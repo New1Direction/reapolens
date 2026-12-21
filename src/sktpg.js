@@ -1,5 +1,5 @@
 // SKTPG — "Skate Where The Puck Is Going." A one-tap directional-intelligence
-// skill (github.com/New1Direction/SKTPG) run on the repo: base-rate anchoring,
+// skill run on the repo: base-rate anchoring,
 // weak-signal detection, hype-vs-motion, bottleneck shift, 6–18mo forecast,
 // pre-mortem, tracking signals, a 0–100 score, and a final thesis. One AI call.
 // On by default (see SKTPG_DEFAULT_ENABLED); reuses Deep Dive's JSON extractor.
