@@ -1,0 +1,353 @@
+namespace rl
+
+// Ports of license-compat.js (license conflicts across the library) and maintenance.js (is the
+// repo still alive).
+
+const SPDX: str = """
+{"MIT":"permissive",
+"ISC":"permissive",
+"Unlicense":"permissive",
+"0BSD":"permissive",
+"BSD-2-Clause":"permissive",
+"BSD-3-Clause":"permissive",
+"Apache-2.0":"permissive",
+"Zlib":"permissive",
+"WTFPL":"permissive",
+"CC0-1.0":"permissive",
+"BlueOak-1.0.0":"permissive",
+"LGPL-2.0-only":"weak-copyleft",
+"LGPL-2.0-or-later":"weak-copyleft",
+"LGPL-2.1-only":"weak-copyleft",
+"LGPL-2.1-or-later":"weak-copyleft",
+"LGPL-3.0-only":"weak-copyleft",
+"LGPL-3.0-or-later":"weak-copyleft",
+"MPL-2.0":"weak-copyleft",
+"CDDL-1.0":"weak-copyleft",
+"EPL-1.0":"weak-copyleft",
+"EPL-2.0":"weak-copyleft",
+"GPL-2.0-only":"strong-copyleft",
+"GPL-2.0-or-later":"strong-copyleft",
+"GPL-3.0-only":"strong-copyleft",
+"GPL-3.0-or-later":"strong-copyleft",
+"AGPL-3.0-only":"strong-copyleft",
+"AGPL-3.0-or-later":"strong-copyleft"}
+"""
+
+/// Short ids the GitHub API returns.
+priv fn canonical(id: str) -> str {
+    for x in ["GPL-2.0", "GPL-3.0", "LGPL-2.0", "LGPL-2.1", "LGPL-3.0", "AGPL-3.0"] {
+        if x == id {
+            return "$id-only"
+        }
+    }
+    id.clone()
+}
+
+pub fn license_compat_call(f: str, a: V) -> Option<str> {
+    if f == "SPDX_BUCKETS" {
+        return .Some(SPDX)
+    }
+    if f == "bucketFor" {
+        return .Some(as_text(bucket_for(a.at(0))))
+    }
+    if f == "bucketLabel" {
+        return .Some(as_text(match a.at(0).show() {
+            "permissive" => "Permissive",
+            "weak-copyleft" => "Weak Copyleft",
+            "strong-copyleft" => "Strong Copyleft",
+            _ => "Unknown",
+        }))
+    }
+    if f == "checkPairCompat" {
+        let r: (str, str) = check_pair(a.at(0), a.at(1))
+        let o = Obj.new()
+        o.text("status", r.0)
+        o.text("note", r.1)
+        return .Some(o.done())
+    }
+    if f == "checkLibraryCompat" {
+        return .Some(check_library(a.at(0), a.at(1)))
+    }
+    .None
+}
+
+pub fn bucket_for(license: V) -> str {
+    let s: str = js_trim(license.or(""))
+    let spdx: str = SPDX
+    V.of(spdx).get(canonical(s)).or("unknown")
+}
+
+/// The license without its -only / -or-later suffix.
+priv fn family(license: V) -> str {
+    let s: str = canonical(license.show())
+    for end in ["-only", "-or-later"] {
+        if s.ends_with(end) {
+            s = s[0..s.len() - end.len()].clone()
+        }
+    }
+    s
+}
+
+/// (status, note) for combining two licenses.
+priv fn check_pair(x: V, y: V) -> (str, str) {
+    let a: str = bucket_for(x)
+    let b: str = bucket_for(y)
+    if a == "unknown" || b == "unknown" {
+        return ("warn", "One or both licenses are unrecognized — review manually.")
+    }
+    match "$a $b" {
+        "permissive permissive" => ("ok", "Both permissive — no restrictions on combination."),
+        "permissive weak-copyleft" => ("ok", "Permissive + weak copyleft — OK to link; modified files must be shared."),
+        "weak-copyleft permissive" => ("ok", "Weak copyleft + permissive — OK to link; modified files must be shared."),
+        "permissive strong-copyleft" => ("conflict", "Permissive + strong copyleft — distribution of proprietary code alongside this is restricted. Review use-case carefully."),
+        "strong-copyleft permissive" => ("conflict", "Strong copyleft + permissive — the strong-copyleft license may require your entire project to be open-sourced on distribution."),
+        "weak-copyleft weak-copyleft" => ("warn", "Both weak copyleft — usually compatible, but verify the specific licenses allow combination."),
+        "strong-copyleft strong-copyleft" => if family(x) == family(y) {
+            ("ok", "Same strong-copyleft license family — compatible.")
+        } else {
+            ("conflict", "Two different strong-copyleft licenses — typically incompatible. Legal review required.")
+        },
+        _ => ("warn", "Weak + strong copyleft — the strong-copyleft license may pull the weak-copyleft code under its terms. Legal review recommended."),
+    }
+}
+
+priv fn plural(n: u64) -> str { if n > 1 { "s" } else { "" } }
+
+pub fn check_library(current: V, repos: V) -> str {
+    let names: [str; 4] = ["permissive", "weak-copyleft", "strong-copyleft", "unknown"]
+    let counts: Vec<u64> = [0, 0, 0, 0]
+    let concerns: Vec<str> = []
+    let total: u64 = 0
+    let conflicts: u64 = 0
+    for r in repos.list() {
+        let license: V = r.get("license")
+        if !r.get("repoId").truthy() || !license.truthy() || license.is("Unknown") {
+            continue
+        }
+        total += 1
+        let bucket: str = bucket_for(license)
+        for i in 0..4 {
+            if names[i] == bucket {
+                counts[i] += 1
+            }
+        }
+        let c: (str, str) = check_pair(current, license)
+        if c.0 != "ok" {
+            if c.0 == "conflict" {
+                conflicts += 1
+            }
+            let o = Obj.new()
+            o.val("repoId", r.get("repoId"))
+            o.val("license", license)
+            o.text("status", c.0)
+            o.text("note", c.1)
+            concerns.push(o.done())
+        }
+    }
+    let warns: u64 = concerns.len() - conflicts
+    let summary: str = if total == 0 {
+        "No repos with known licenses in your library to compare against."
+    } else if conflicts > 0 {
+        "$conflicts conflict${plural(conflicts)} found with your library — review before shipping."
+    } else if warns > 0 {
+        "No outright conflicts, but $warns repo${plural(warns)} warrant a closer look."
+    } else {
+        "${current.show()} is compatible with all $total repo${plural(total)} in your library with known licenses."
+    }
+    let by = Obj.new()
+    for i in 0..4 {
+        by.int(names[i], counts[i])
+    }
+    let o = Obj.new()
+    o.text("currentBucket", bucket_for(current))
+    o.raw("bucketCounts", by.done())
+    o.raw("concerns", json_arr(concerns))
+    o.text("summary", summary)
+    o.int("totalChecked", total)
+    o.done()
+}
+
+const MAINT: str = "active slowing stale abandoned"
+const BUS: str = "safe concentrated solo"
+
+pub fn maintenance_call(f: str, a: V) -> Option<str> {
+    if f == "MAINT_BANDS" {
+        return .Some(json_list(MAINT.split(" ")))
+    }
+    if f == "BUS_FACTORS" {
+        return .Some(json_list(BUS.split(" ")))
+    }
+    if f == "bandFromSignals" {
+        return .Some(as_text(band_from_signals(a.at(0), a.at(1).num0())))
+    }
+    if f == "daysSincePush" {
+        return .Some(days_since_push(a.at(0), a.at(1).num0()))
+    }
+    if f == "ciSignals" {
+        return .Some(as_text(ci_signals(a.at(0))))
+    }
+    if f == "buildMaintenancePrompt" {
+        return .Some(as_text(maintenance_prompt(a.at(0), a.at(1), a.at(2), a.at(3).num0())))
+    }
+    if f == "parseMaintenance" {
+        return .Some(parse_maintenance(a.at(0), a.at(1), a.at(2).num0()))
+    }
+    .None
+}
+
+/// Whole days from an ISO date to `now`; `.None` for a date that doesn't parse.
+priv fn days_to(at: V, now: f64) -> Option<f64> {
+    let .Some(t) = parse_iso(at.show()) else { return .None }
+    .Some(std.f64.floor((now - t) / 86400000.0))
+}
+
+/// The band the GitHub signals alone suggest, for when the AI reply is unusable.
+priv fn band_from_signals(signals: V, now: f64) -> str {
+    if signals.get("archived").truthy() {
+        return "abandoned"
+    }
+    if !signals.get("pushedAt").truthy() {
+        return "unknown"
+    }
+    let days: f64 = days_to(signals.get("pushedAt"), now) ?? 0.0
+    if days > 365.0 { "abandoned" } else if days > 180.0 { "stale" } else if days > 90.0 { "slowing" } else { "active" }
+}
+
+/// Days since the last push as JSON; null when unknown or in the future.
+priv fn days_since_push(at: V, now: f64) -> str {
+    if !at.truthy() {
+        return "null"
+    }
+    let .Some(d) = days_to(at, now) else { return "null" }
+    if d >= 0.0 { jnum(d) } else { "null" }
+}
+
+priv fn format_signals(s: V, today: f64) -> str {
+    if !s.truthy() {
+        return "(GitHub signals unavailable — non-GitHub repo or API error)"
+    }
+    let at: V = s.get("pushedAt")
+    let days: str = if days_to(at, today) is .Some(d) { num_str(d) } else { "null" }
+    let lines: Vec<str> = [
+        "Last commit pushed: ${if at.truthy() { "${at.show()} ($days days ago)" } else { "unknown" }}",
+        "Archived: ${s.get("archived").show()}",
+        "Open issues: ${s.get("openIssues").show()}",
+        "Forks: ${s.get("forks").show()}",
+        "Watchers/subscribers: ${s.get("watchers").show()}",
+    ]
+    let top: Vec<V> = s.get("topContributors").list()
+    if top.is_empty() {
+        lines.push("Contributor data: unavailable")
+    } else {
+        let total: f64 = 0.0
+        let others: Vec<str> = []
+        for c in top {
+            total += c.get("contributions").num0()
+        }
+        for i in 1..top.len() {
+            others.push(top[i].get("login").text())
+        }
+        let mine: V = top[0].get("contributions")
+        let pct: f64 = if total == 0.0 { 0.0 } else { js_round(mine.num0() / total * 100.0) }
+        lines.push("Top contributor share: ${top[0].get("login").show()} — ${mine.show()} commits (${num_str(pct)}% of top-5)")
+        let rest: str = std.text.join(others, ", ")
+        if !rest.is_empty() {
+            lines.push("Other top contributors: $rest")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// CI and project-health files found in the tree, one ✓/✗ line each.
+pub fn ci_signals(tree: V) -> str {
+    if !tree.is_list() || tree.len() == 0 {
+        return "No file tree available."
+    }
+    let paths: Vec<str> = []
+    for p in tree.strs() {
+        paths.push(std.text.lower(p))
+    }
+    let out: Vec<str> = []
+    for row in [
+        ("GitHub Actions (.github/workflows)", ".github/workflows"),
+        ("CircleCI (.circleci)", ".circleci"),
+        ("Travis CI (.travis.yml)", ".travis"),
+        ("Jenkins (Jenkinsfile)", "jenkinsfile"),
+        ("Test files (test/ or tests/ or *.test.* or *.spec.*)", "test/|tests/|.test.|.spec."),
+        ("CONTRIBUTING guide", "contributing"),
+        ("SECURITY policy", "security"),
+        ("CHANGELOG", "changelog|changes.md|history.md"),
+    ] {
+        out.push("${if has_file(paths, row.1) == "true" { "✓" } else { "✗" }} ${row.0}")
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn maintenance_prompt(repo: V, signals: V, tree: V, today: f64) -> str {
+    let data: str = """
+Repository: ${repo.get("repoId").show()}
+Description: ${repo.get("description").or("—")}
+Stars: ${if repo.get("stars").nullish() { "0" } else { repo.get("stars").show() }}
+Language: ${repo.get("language").or("Unknown")}
+License: ${repo.get("license").or("Unknown")}
+
+GitHub signals:
+${format_signals(signals, today)}
+
+Ecosystem signals (file tree):
+${ci_signals(tree)}
+"""
+"""
+You are auditing the maintenance health of a software repository. Your job is to synthesize the signals below into four structured outputs.
+
+${fenced(data)}
+
+Classify across three dimensions:
+
+1. **band** — the maintenance activity level:
+   - "active": last push < 90 days, issues engaged, at least some CI
+   - "slowing": 90–180 days OR visible declining engagement
+   - "stale": 180–365 days, issues accumulating, no recent releases
+   - "abandoned": > 365 days OR archived flag set, OR clear maintainer departure
+
+2. **bus_factor** — contributor concentration risk:
+   - "safe": 3+ active contributors, balanced commit share
+   - "concentrated": 1–2 people hold most commits, others rarely contribute
+   - "solo": single maintainer, no visible co-contributors
+
+3. **watch_list** — 2–4 specific, factual concerns. Quote actual numbers. No fluff. Example: "No CI detected — test reliability cannot be verified", "Top contributor holds 94% of commits — solo bus factor risk".
+
+4. **summary** — 1 honest, specific sentence.
+
+Return ONLY valid JSON, no markdown fences:
+{
+  "band": "active|slowing|stale|abandoned",
+  "bus_factor": "safe|concentrated|solo",
+  "days_since_push": 0,
+  "summary": "One sentence.",
+  "watch_list": ["concern 1", "concern 2"]
+}
+"""
+}
+
+priv fn parse_maintenance(raw: V, signals: V, now: f64) -> str {
+    let band: str = band_from_signals(signals, now)
+    let days: str = days_since_push(signals.get("pushedAt"), now)
+    let o = Obj.new()
+    let .Ok(t) = try extract_json(raw) else {
+        o.text("band", band)
+        o.text("bus_factor", "unknown")
+        o.raw("days_since_push", days)
+        o.text("summary", "Could not parse maintenance analysis.")
+        o.raw("watch_list", "[]")
+        return o.done()
+    }
+    let d: V = V.of(t)
+    let given: f64 = d.get("days_since_push").num() ?? -1.0
+    o.text("band", one_of(d.get("band"), MAINT, band))
+    o.text("bus_factor", one_of(d.get("bus_factor"), BUS, "unknown"))
+    o.raw("days_since_push", if given >= 0.0 { jnum(js_round(given)) } else { days })
+    o.text("summary", d.get("summary").or(""))
+    o.raw("watch_list", d.get("watch_list").json_strs())
+    o.done()
+}

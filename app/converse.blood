@@ -1,0 +1,215 @@
+namespace app
+
+// Talks with the AI the user chose (see `cli/ask_ai`): one process for each message, and none in between. It gets no
+// tools but ReapoLens's own (see `cli/chat_tools`), no settings, no plugins, and its words come back as
+// they are written.
+
+pub struct Question {
+    pub chat: str,
+    /// The AI's name for the conversation so far, or "", and which AI that was.
+    pub session: str,
+    pub by: str,
+    pub words: str,
+    /// Everything the user has typed in this chat: only folders named in here may be opened.
+    pub typed: Vec<str>,
+    /// The state of the window.
+    pub note: str,
+    /// What was said before, for an AI that has lost it, or wasn't there.
+    pub story: str,
+}
+
+/// Nobody waits longer than this for one answer.
+const TALK_MINUTES: u64 = 30
+
+/// What the AI is started with.
+pub struct Order {
+    pub rules: str,
+    pub words: str,
+    /// Where its news goes: a chat, or with `round` the ideas on the Build page.
+    pub chat: str = "",
+    pub round: str = "",
+    /// With `round`: the part it writes again, and the news goes to the Shelf.
+    pub part: str = "",
+    /// Everything the user has typed in the chat.
+    pub typed: Vec<str> = [],
+    /// Goes on with this conversation.
+    pub session: str = "",
+    pub minutes: u64 = TALK_MINUTES,
+}
+
+/// Where chats are kept, and where the AI is started so that it finds them again.
+pub fn chats_dir() -> str needs { std.sys.Env } fails { rl.Thrown } { "${workshop.folder_of(repolen.shelf_dir()?)}/chats" }
+
+/// Works through questions until one says stop.
+pub fn talk_work(jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>, env: std.sys.EnvMap) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    provide { std.sys.Env.Fixed(env.clone()) } {
+        loop {
+            let job: Job = jobs.recv() catch { _ => return }
+            match job {
+                .Stop => return,
+                .Talk { question } => {
+                    let end: Heard = converse(question, jobs, news) catch { rl.Thrown { msg } => .Over { bad: true, said: sentence(msg) } }
+                    let _ = news.send(.Heard { chat: question.chat.clone(), heard: end })
+                },
+                // Nobody is talking.
+                _ => {},
+            }
+        }
+    }
+}
+
+/// A tool server is started with this set. It must never ask an AI itself, or each would start the next.
+pub fn not_from_a_chat() needs { std.sys.Env } fails { rl.Thrown } {
+    if !(std.sys.Env.var("REPOLEN_CHAT_SAID") ?? "").is_empty() {
+        fail rl.Thrown { msg: "a chat can't start another chat" }
+    }
+}
+
+/// Asks, passes on everything that's heard, and gives back how it ended.
+pub fn converse(q: Question, jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>) -> Heard needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    not_from_a_chat()?
+    let ai: repolen.Ai = repolen.the_ai()?
+    // Another AI doesn't know what was said to the one before.
+    let going: bool = session_id(q.session) && (q.by == ai.brain.word() || (q.by.is_empty() && ai.brain == .Claude)) && !ai.path.is_empty()
+    let o = Order { rules: RULES, words: "${q.note}${q.words}", chat: q.chat.clone(), typed: q.typed.clone(), session: q.session.clone() }
+    let earlier: str = if q.story.is_empty() { "" } else { "<earlier>\nThis chat so far, from ReapoLens's own notes:\n\n${q.story}\n</earlier>\n\n" }
+    let anew = Order { session: "", words: "$earlier${o.words}", ..o.clone() }
+    let end: Heard = ask_once(ai, if going { o } else { anew.clone() }, jobs, news)?
+    if going && end is .Over { bad, said } && bad && repolen.lost_it(said) {
+        // Old conversations get thrown away. Ours is still here, so it's told again.
+        return ask_once(ai, anew, jobs, news)?
+    }
+    end
+}
+
+/// One process of the AI, from its start to its end.
+pub fn ask_once(ai: repolen.Ai, q: Order, jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>) -> Heard needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    let room: str = chats_dir()?
+    let dir: str = "${workshop.folder_of(room)}/$ASKING${std.sys.Process.pid()}-${now_s()}"
+    try { std.sys.Fs.make_dir_all(room)?; std.sys.Fs.create_dir_mode(dir, 448)? } catch { e => fail rl.Thrown { msg: "could not write the question: ${e.kind.message()}" } }
+    defer sweep(dir)
+    let me: str = std.sys.Process.self_path() catch { e => fail rl.Thrown { msg: "ReapoLens can't find itself: ${e.kind.message()}" } }
+    try { std.sys.write_text("$dir/typed.txt", std.text.join(q.typed, "\n"))? } catch { e => fail rl.Thrown { msg: "could not write the question: ${e.kind.message()}" } }
+    let ask = repolen.Ask {
+        rules: q.rules.clone(), words: q.words.clone(), session: q.session.clone(),
+        hands: hands_json(me, "$dir/typed.txt", workshop.folder_of(room), repolen.projects_home(), q.chat, q.round, q.part), tools: repolen.tools_for(q.round, q.part),
+    }
+    let start: repolen.Start = repolen.start_for(ai, ask, dir, room)?
+    let since: u64 = now_s()
+    let child = repolen.start_ai(ai.name(), start)?
+    let watcher = watch_over(child.pid(), dir) catch { rl.Thrown { msg } => { child.abort(); fail rl.Thrown { msg } } }
+    hand_over(mut child, start.input)
+    let ear = Ear.of(ai.tongue())
+    let buf = std.bytes.Bytes.new()
+    let seen: u64 = 0
+    let end: Option<Heard> = .None
+    let late: bool = false
+    loop {
+        if jobs.try_recv() is .Ok(j) && (j is .Hush || j is .StopMake || j is .Stop) {
+            // A polite word first, so that it can write down where it was, and Codex can end what it started.
+            let _ = try std.sys.Process.kill(child.pid().to_u64(), std.os.SIGTERM)
+            let _ = try child.wait_within(1500000000)
+            child.abort()
+            watcher.abort()
+            return .Over { bad: false, said: "" }
+        }
+        let got = try child.read_stdout_within(mut buf, 60000000)
+        match got {
+            .Ok(n) => if n == 0 { break },
+            .Err(e) => {
+                if e.kind != .TimedOut {
+                    break
+                }
+                // Over, but something it started still holds the line.
+                if end.is_some() {
+                    break
+                }
+                if now_s() > since + q.minutes * 60 {
+                    late = true
+                    break
+                }
+                continue
+            },
+        }
+        while seen < buf.len() {
+            if buf.view_of()[seen] != 10 {
+                seen += 1
+                continue
+            }
+            let line: str = std.text.from_utf8_lossy(buf.view_of()[0..seen])
+            buf.consume(seen + 1)
+            seen = 0
+            for heard in ear.hear(line) {
+                let h: Heard = match heard {
+                    .Began { session, .. } => .Began { session: session.clone(), by: ai.brain.word() },
+                    .Over { bad, said } => .Over { bad, said: if bad && !repolen.lost_it(said) { ai.trouble(said) } else { said.clone() } },
+                    _ => heard.clone(),
+                }
+                if h is .Over { .. } {
+                    end = .Some(h.clone())
+                } else {
+                    let _ = news.send(if q.round.is_empty() { .Heard { chat: q.chat.clone(), heard: h.clone() } } else if q.part.is_empty() { .Making { heard: h.clone() } } else { .Bricking { heard: h.clone() } })
+                }
+            }
+        }
+    }
+    let errs = std.bytes.Bytes.new()
+    let _ = try child.read_stderr_within(mut errs, 200000000)
+    child.abort()
+    watcher.abort()
+    if end is .Some(h) {
+        return h.clone()
+    }
+    if late { return .Over { bad: true, said: "${ai.name()} took longer than ${q.minutes} minutes" } }
+    let said: str = repolen.last_line(std.text.from_utf8_lossy(errs.view_of()))
+    .Over { bad: true, said: if repolen.lost_it(said) { said } else { ai.trouble(said) } }
+}
+
+/// How the AI starts ReapoLens's own tools: this same program, asked to be a tool server.
+/// A GitHub token is only pointed at, never written down.
+pub fn hands_json(me: str, typed: str, home: str, projects: str, chat: str, round: str = "", part: str = "") -> str {
+    let env = rl.Obj.new()
+    env.text("REPOLEN_CHAT_SAID", typed)
+    env.text("REPOLEN_HOME", home)
+    env.text("REPOLEN_PROJECTS", projects)
+    env.text("REPOLEN_CHAT_ID", chat)
+    if !round.is_empty() { env.text("REPOLEN_ROUND", round) }
+    if !part.is_empty() { env.text("REPOLEN_PART", part) }
+    env.text("GITHUB_TOKEN", "$${GITHUB_TOKEN:-}")
+    let o = rl.Obj.new()
+    o.text("command", me)
+    o.raw("args", rl.json_list([TOOLS_WORD]))
+    o.raw("env", env.done())
+    "{\"mcpServers\":{\"repolen\":${o.done()}}}"
+}
+
+// ---- Chats on disk ----
+
+pub fn keep_chat(c: Chat) needs { std.sys.Fs, std.sys.Env } {
+    if !chat_id(c.id) {
+        return
+    }
+    try { repolen.write_whole("${chats_dir()?}/${c.id}.json", chat_json(c))? } catch { rl.Thrown { .. } => {} }
+}
+
+pub fn read_chat(id: str) -> Option<Chat> needs { std.sys.Fs, std.sys.Env } {
+    if !chat_id(id) {
+        return .None
+    }
+    let dir: str = chats_dir() ?? return .None
+    chat_from(std.sys.Fs.read_text("$dir/$id.json") ?? "")
+}
+
+/// Every chat, the latest first.
+pub fn chat_names() -> Vec<ChatName> needs { std.sys.Fs, std.sys.Env } {
+    let dir: str = chats_dir() ?? return []
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return [] }
+    let out: Vec<ChatName> = []
+    for e in entries {
+        if e.kind == .File && e.name.ends_with(".json") && read_chat(e.name[0..e.name.len() - 5]) is .Some(c) {
+            out.push(ChatName { id: c.id.clone(), title: c.title.clone(), at: c.at })
+        }
+    }
+    out.sort_by { x, y => y.at.cmp(x.at) }
+    out
+}

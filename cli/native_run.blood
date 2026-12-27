@@ -1,0 +1,260 @@
+namespace repolen
+
+// Compiles the C and C++ parts of a build into one small program, `native/side`, that runs next to it, see sides.blood. Apple's own
+// compiler does it, in a sandbox like the build's in which it may write to the build's folder and nowhere else. What
+// it makes is only ever started by a build or a tryout, in the sandbox that every build has.
+
+/// Apple's compiler and what belongs to it.
+priv struct CTools { home: str, sdk: str, lib: str }
+
+pub const NO_COMPILER: str = "Apple's compiler isn't on this Mac, and C and C++ parts need it to run"
+
+priv fn c_tools() -> Option<CTools> needs { std.sys.Fs } {
+    let places: [(str, str); 2] = [
+        ("/Library/Developer/CommandLineTools/usr", "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"),
+        ("/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr", "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"),
+    ]
+    for p in places {
+        if !(std.sys.Fs.exists("${p.0}/bin/clang") ?? false) || !(std.sys.Fs.exists("${p.0}/bin/ld") ?? false) || !(std.sys.Fs.exists(p.1) ?? false) { continue }
+        for v in std.sys.Fs.list("${p.0}/lib/clang") ?? [] {
+            let lib: str = "${p.0}/lib/clang/${v.name}/lib/darwin"
+            if std.sys.Fs.exists("$lib/libclang_rt.asan_osx_dynamic.dylib") ?? false { return .Some(CTools { home: p.0.clone(), sdk: p.1.clone(), lib }) }
+        }
+    }
+    .None
+}
+
+/// Whether C and C++ parts can run on this Mac at all.
+pub fn has_compiler() -> bool needs { std.sys.Fs } { c_tools().is_some() }
+
+/// `unknown type name '__EXPORT'`: a word that only says something to the project's own build.
+priv fn idle_words(said: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in said.split("\n") {
+        let at: u64 = std.text.find(l, "unknown type name '") ?? continue
+        let rest: str = l[at + 19..l.len()].clone()
+        let w: str = rest[0..std.text.find(rest, "'") ?? 0].clone()
+        let loud: bool = w.len() > 2
+        for c in w.chars() { loud = loud && (c == 95 || (c >= 65 && c <= 90) || (c >= 48 && c <= 57)) }
+        if loud && !out.contains(w) { out.push(w) }
+    }
+    out
+}
+
+/// `'px4_boardconfig.h' file not found`: settings that the project's own build writes. Without them every switch is off,
+/// so an empty file stands in. Any other header that's missing really is missing.
+priv fn missing_settings(said: str) -> Option<str> {
+    for l in said.split("\n") {
+        let e: u64 = std.text.find(l, "' file not found") ?? continue
+        let a: u64 = std.text.rfind(l[0..e].clone(), "'") ?? continue
+        let name: str = l[a + 1..e].clone()
+        if std.text.ascii_lower_str(workshop.file_name(name)).contains("config") && workshop.safe_path(name) { return .Some(name) }
+    }
+    .None
+}
+
+/// The first thing the compiler didn't like, without the folder it happened in.
+priv fn first_error(said: str, dir: str) -> str {
+    for l in said.split("\n") {
+        if l.contains("error: ") || l.contains("Undefined symbols") || l.contains("ld: ") { return rl.one_line(l.replace("$dir/", ""), 200) }
+    }
+    rl.one_line(said.replace("$dir/", ""), 200)
+}
+
+/// How long compiling one side may take in all, in nanoseconds.
+const MOST_COMPILING: i64 = 75000000000
+
+priv struct Compiler { t: CTools, dir: str, rules: str, dirs: Vec<str>, idle: Vec<str> = [], until: i64 }
+
+priv fn Compiler.run(c: Compiler, program: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    let all: Vec<str> = ["-i", "PATH=/usr/bin:/bin", "HOME=/var/empty", "LANG=en_US.UTF-8", "TMPDIR=${c.dir}/native", "/usr/bin/sandbox-exec", "-p", c.rules.clone(), "${c.t.home}/bin/$program"]
+    for a in args { all.push(a.clone()) }
+    if std.time.wall_ns() > c.until { fail thrown("compiling took too long") }
+    let r: Ran = run_short("/usr/bin/env", all, c.dir, 60)?
+    if r.late { fail thrown("compiling took too long") }
+    // The one that only spells names out says it there.
+    if program == "c++filt" { r.out.clone() } else { r.err.clone() }
+}
+
+/// Compiles one file. Gives back what the compiler had to say, or nothing when there's something to link.
+priv fn Compiler.one(mut c: Compiler, file: str, to: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    let ext: str = file[(std.text.rfind(file, ".") ?? 0)..file.len()].clone()
+    let plain: bool = ext == ".c" || ext == ".m"
+    for _ in 0..8 {
+        // -fintegrated-cc1: the compiler does it all itself; in here it may not start another program.
+        // -idirafter: a project's own `string.h` never stands in front of the system's.
+        let args: Vec<str> = ["-fintegrated-cc1", "-c", file.clone(), "-o", to.clone(), "-isysroot", c.t.sdk.clone(), "-mmacosx-version-min=14.0", if plain { "-std=gnu17" } else { "-std=gnu++20" }, "-O1", "-w", "-MD", "-MF", "$to.d", "-ferror-limit=0", "-ftemplate-backtrace-limit=0", "-fno-color-diagnostics", "-fno-caret-diagnostics", "-fsanitize=address", "-fno-omit-frame-pointer"]
+        for d in c.dirs {
+            for x in ["-iquote", d.clone(), "-idirafter", d.clone()] { args.push(x.clone()) }
+        }
+        for x in ["-idirafter", "native/stand"] { args.push(x.clone()) }
+        // Much code uses these without saying so, and gets them from whatever its own system includes first.
+        for x in if plain { ["stddef.h", "stdint.h", "string.h"] } else { ["cstddef", "cstdint", "cstring"] } {
+            args.push("-include")
+            args.push(x.clone())
+        }
+        for w in c.idle { args.push("-D$w=") }
+        let said: str = c.run(if plain { "clang" } else { "clang++" }, args)?
+        if std.sys.Fs.exists("${c.dir}/$to") ?? false { return "" }
+        let more: bool = false
+        for w in idle_words(said) { if !c.idle.contains(w) {
+            c.idle.push(w.clone())
+            more = true
+        } }
+        if missing_settings(said) is .Some(name) && !(std.sys.Fs.exists("${c.dir}/native/stand/$name") ?? false) {
+            write_below(c.dir, "native/stand/$name", std.bytes.of_str("// The project's own build writes this file. ReapoLens left it empty, so every setting in it is off.\n"))?
+            more = true
+        }
+        if !more { return if said.trim().is_empty() { "the compiler stopped without a word" } else { said } }
+    }
+    "the compiler doesn't know too many of its words"
+}
+
+/// What the linker looked for and nobody has: `"__ZN4demo4moveEi", referenced from:`.
+priv fn missing_symbols(said: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in said.split("\n") {
+        let e: u64 = std.text.find(l, "\", referenced from:") ?? continue
+        let a: u64 = std.text.find(l, "\"") ?? continue
+        if a < e { out.push(l[a + 1..e].clone()) }
+    }
+    out
+}
+
+/// Functions that weren't taken out with the part get one that says so when it's called: the rest of the part doesn't need
+/// them. A value that's missing can't be made up, it would only make the answers wrong.
+priv fn Compiler.stand_in(mut c: Compiler, gone: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    let names: Vec<str> = []
+    let calls: Vec<bool> = []
+    for l in c.run("c++filt", gone)?.split("\n") {
+        if l.trim().is_empty() { continue }
+        let full: str = l.trim().replace("(anonymous namespace)::", "")
+        let call: bool = full.ends_with(")") || full.ends_with(") const")
+        // `demo::move(int, std::__1::basic_string_view<…>)` is long enough as `demo::move()`.
+        names.push(if call { "${rl.one_line(full[0..std.text.find(full, "(") ?? full.len()], 110)}()" } else { rl.one_line(full, 110) })
+        calls.push(call)
+    }
+    if names.len() != gone.len() { fail thrown("it needs ${gone[0]}, which isn't in this part") }
+    let code: str = "extern \"C\" [[noreturn]] void repolen_gone(const char*);\n"
+    for i in 0..gone.len() {
+        // The table of a class's functions: empty, so that using it ends with a message.
+        let table: bool = names[i].starts_with("vtable for ") || names[i].starts_with("typeinfo for ") || names[i].starts_with("typeinfo name for ") || names[i].starts_with("VTT for ")
+        if !calls[i] && !table { fail thrown("it needs ${names[i]}, which isn't in this part") }
+        for b in std.bytes.of_str(gone[i]) { if !(b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 95 || b == 36 || b == 46) { fail thrown("it needs ${names[i]}, which isn't in this part") } }
+        if table {
+            code.push("extern \"C\" char gone_$i[] __asm__(\"${gone[i]}\");\nalignas(16) char gone_$i[2048] = {};\n")
+            continue
+        }
+        code.push("extern \"C\" void gone_$i() __asm__(\"${gone[i]}\");\nvoid gone_$i() { repolen_gone(${rl.jstr(names[i])}); }\n")
+    }
+    write_below(c.dir, "native/gone.cpp", std.bytes.of_str(code))?
+    let said: str = c.one("native/gone.cpp", "native/gone.o")?
+    if !said.is_empty() { fail thrown("the C++ side didn't come together: ${first_error(said, c.dir)}") }
+}
+
+/// What the compiler made says itself which kind of Mac it's for: the byte after the first four.
+priv fn made_for_arm(path: str) -> bool needs { std.sys.Fs } {
+    let b: Vec<u8> = std.sys.Fs.read(path) ?? []
+    b.len() > 4 && b[4] == 12
+}
+
+/// Whether everything of the project's that went into a compiled file is here too: with less, it wouldn't have compiled.
+priv fn all_there(dir: str, went_in: str) -> bool needs { std.sys.Fs } {
+    if went_in.is_empty() || went_in.contains("\\ ") { return false }
+    for w in went_in.replace("\\\n", " ").split(" ") {
+        let at: str = w.trim().clone()
+        if at.is_empty() || at.starts_with("/") || at.ends_with(":") { continue }
+        if !(std.sys.Fs.exists("$dir/$at") ?? false) { return false }
+    }
+    true
+}
+
+/// Makes `native/side` when it isn't there yet. What a part offers and the compiler doesn't take is left out. The half that's
+/// the same for every part is kept as `ready` for the next one, when that isn't empty.
+pub fn make_side(dir: str, by: Ways, ready: str = "") needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    if std.sys.Fs.exists("$dir/native/side") ?? false { return }
+    let t: CTools = c_tools() ?? fail thrown(NO_COMPILER)
+    let text: str = std.sys.Fs.read_text("$dir/native/plan.json") ?? fail thrown("the plan for the compiler is missing")
+    let plan: workshop.NativePlan = workshop.native_plan_from(rl.V.of(rl.json_parse(text)?))
+    let rules: str = cage(dir, t.home, by.home)?
+    rules.push("(allow file-write* (subpath ${quoted(dir)?}))")
+    if plan.sources.len() > workshop.MOST_SOURCES * 2 { fail thrown("it brings ${plan.sources.len()} files to compile along, which is a program of its own and no part") }
+    let c = Compiler { t, dir: dir.clone(), rules, dirs: plan.dirs.clone(), until: std.time.wall_ns() + MOST_COMPILING }
+    write_below(dir, "native/side.hpp", std.bytes.of_str(SIDE_HPP.trim_start()))?
+    write_below(dir, "native/side.cpp", std.bytes.of_str(SIDE_CPP.trim_start()))?
+    let parts: Vec<str> = ["native/side.o"]
+    let had: Vec<u8> = if ready.is_empty() { [] } else { std.sys.Fs.read("$ready.o") ?? [] }
+    if had.is_empty() {
+        let own: str = c.one("native/side.cpp", "native/side.o")?
+        if !own.is_empty() { fail thrown("ReapoLens's own C++ didn't compile: ${first_error(own, dir)}") }
+        if !ready.is_empty() { let _ = try std.sys.Fs.write_atomic("$ready.o", std.sys.Fs.read("$dir/native/side.o") ?? []) }
+    } else { write_below(dir, "native/side.o", had)? }
+    for i in 0..plan.sources.len() {
+        parts.push("native/part_$i.o")
+        // Parts of one repo share much of their code, and it's the same every time.
+        let shared: str = if ready.is_empty() { "" } else { "$ready-${plan.sources[i].replace("/", "~")}" }
+        if !shared.is_empty() && all_there(dir, std.sys.Fs.read_text("$shared.d") ?? "") {
+            let done: Vec<u8> = std.sys.Fs.read("$shared.o") ?? []
+            if !done.is_empty() {
+                write_below(dir, "native/part_$i.o", done)?
+                continue
+            }
+        }
+        let said: str = c.one(plan.sources[i], "native/part_$i.o")?
+        if !said.is_empty() { fail thrown("${workshop.file_name(plan.sources[i])} doesn't compile outside its project: ${first_error(said, dir)}") }
+        if !shared.is_empty() {
+            let _ = try {
+                std.sys.Fs.write_atomic("$shared.o", std.sys.Fs.read("$dir/native/part_$i.o")?)?
+                std.sys.Fs.write_atomic("$shared.d", std.sys.Fs.read("$dir/native/part_$i.o.d")?)?
+            }
+        }
+    }
+    for each in plan.files {
+        let u: workshop.GlueFile = each.clone()
+        let file: str = "native/glue_${u.module}.cpp"
+        let taken: Vec<workshop.LineTaken> = []
+        for _ in u.lines { taken.push(.Typed) }
+        let done: bool = false
+        let said_twice: bool = false
+        // The compiler says only once what's wrong with a type, so the next line that uses it comes up a round later.
+        for _ in 0..40 {
+            write_below(dir, file, std.bytes.of_str(u.text(taken)))?
+            let said: str = c.one(file, "native/glue_${u.module}.o")?
+            if said.is_empty() {
+                done = true
+                break
+            }
+            let bad: Vec<u64> = workshop.refused_lines(said, file)
+            let moved: bool = false
+            for n in bad {
+                if n >= taken.len() || taken[n] == .Out { continue }
+                taken[n] = if taken[n] == .Typed && u.lines[n].typed != u.lines[n].loose { .Loose } else { .Out }
+                moved = true
+            }
+            // What's wrong is in the header itself.
+            if u.plain && !said_twice && said.contains("/${u.file}:") {
+                let c_text: str = std.sys.Fs.read_text("$dir/${u.file}") ?? ""
+                u.file = "${u.file}.for-c++.h"
+                write_below(dir, u.file, std.bytes.of_str(workshop.c_for_cpp(c_text)))?
+                said_twice = true
+                for t in mut taken { t = .Typed }
+                continue
+            }
+            if !moved { fail thrown("${workshop.file_name(u.file)} doesn't compile outside its project: ${first_error(said, dir)}") }
+        }
+        if !done { fail thrown("${workshop.file_name(u.file)} can't be called from outside its project") }
+        parts.push("native/glue_${u.module}.o")
+    }
+    // The linker itself: the compiler would start it as another program, and in here none may start.
+    let args: Vec<str> = ["-dynamic", "-arch", if made_for_arm("$dir/native/side.o") { "arm64" } else { "x86_64" }, "-platform_version", "macos", "14.0", "14.0", "-syslibroot", c.t.sdk.clone(), "-o", "native/side"]
+    for p in parts { args.push(p.clone()) }
+    for x in ["-lc++", "${c.t.lib}/libclang_rt.asan_osx_dynamic.dylib", "-rpath", c.t.lib.clone(), "-lSystem", "${c.t.lib}/libclang_rt.osx.a"] { args.push(x.clone()) }
+    let said: str = c.run("ld", args)?
+    let gone: Vec<str> = missing_symbols(said)
+    if !gone.is_empty() {
+        c.stand_in(gone)?
+        args.push("native/gone.o")
+        said = c.run("ld", args)?
+    }
+    if !(std.sys.Fs.exists("$dir/native/side") ?? false) { fail thrown("the C++ side didn't come together: ${first_error(said, dir)}") }
+}

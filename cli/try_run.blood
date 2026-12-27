@@ -1,0 +1,339 @@
+namespace repolen
+
+// Tries the parts of a repo, one after the other: `repolen try owner/repo`. Each is taken out on its own, as a build
+// would, and called with example input in the sandbox, offline.
+
+pub fn trials_dir(shelf: str) -> str { "${workshop.folder_of(shelf)}/tried" }
+
+/// How long one round with a part may take.
+const TRY_SECONDS: u64 = 25
+
+/// How many parts are tried at the same time. A small laptop stays usable with three.
+const AT_ONCE: u64 = 3
+
+/// The packages a repo's parts need, fetched once for all of them. Empty when there are none.
+priv struct Larder { js: str, py: str }
+
+/// How long getting the packages may take, and one go at it.
+const LARDER_SECONDS: u64 = 240
+const LARDER_GO: u64 = 100
+
+/// Gets the packages into a folder of their own: nothing of them runs, and one that can't be had is left out.
+priv fn stock_up(place: str, want: Vec<workshop.Pack>, py: bool, by: Ways) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    if want.is_empty() { return "" }
+    let tool: str = find_program(if py { "python3" } else { "node" }, by) ?? return ""
+    let home: str = workshop.folder_of(workshop.folder_of(tool))
+    let npm: str = if py { "" } else { npm_near(home, by) ?? return "" }
+    make_folder("$place/.tmp")?
+    let full: str = std.sys.Fs.resolve(place) ?? place
+    let rules: str = run_cage(full, home, by.home, true, [])?
+    rules.push("(allow file-write* (subpath ${quoted(full)?}))")
+    if !npm.is_empty() { rules.push("(allow file-read-data (subpath ${quoted(workshop.folder_of(workshop.folder_of(npm)))?}))") }
+    let since: u64 = (std.time.wall_ns() / 1000000000).to_u64()
+    // npm wants to know all of them at once; what went well before stays on its list.
+    let have: Vec<workshop.Pack> = []
+    let queue: Vec<Vec<workshop.Pack>> = [want.clone()]
+    let i: u64 = 0
+    while i < queue.len() {
+        let spent: u64 = (std.time.wall_ns() / 1000000000).to_u64() - since
+        if spent >= LARDER_SECONDS { break }
+        let now: Vec<workshop.Pack> = queue[i].clone()
+        i += 1
+        if now.is_empty() { continue }
+        let list: Vec<workshop.Pack> = if py { [] } else { have.clone() }
+        for p in now { list.push(p.clone()) }
+        write_below(full, if py { "requirements.txt" } else { "package.json" }, std.bytes.of_str(workshop.larder_list(list, py)))?
+        let args: Vec<str> = ["-i", "PATH=/usr/bin:/bin", "HOME=$full/.tmp", "TMPDIR=$full/.tmp", "LANG=en_US.UTF-8", "/usr/bin/sandbox-exec", "-p", rules.clone(), tool.clone()]
+        // What was fetched stays until the end, so a round that ran out of time wasn't for nothing.
+        let rest: Vec<str> = if py { [] } else {
+            [npm.clone(), "install", "--ignore-scripts", "--legacy-peer-deps", "--no-audit", "--no-fund", "--no-update-notifier", "--omit=dev", "--loglevel=error", "--cache=$full/.tmp/npm", "--prefix=$full"]
+        }
+        for a in rest { args.push(a.clone()) }
+        // The last word says whether it went well; npm and pip can end badly with half of it there.
+        let time: u64 = std.num.min(LARDER_GO, LARDER_SECONDS - spent)
+        let ran: Ran = if py { run_pip(args, full, "$full/requirements.txt", time)? } else { run_short("/usr/bin/env", args, full, time)? }
+        let said: str = "${ran.err}\n${ran.out}"
+        let low: str = std.text.ascii_lower_str(said)
+        let there: bool = std.sys.Fs.exists(if py { "$full/packs" } else { "$full/node_modules/${now[0].name}" }) ?? false
+        if there && !ran.late && !low.contains("error") {
+            for p in now { have.push(p.clone()) }
+            continue
+        }
+        let left: Vec<workshop.Pack> = workshop.without_missing(now, said, py)
+        if left.len() < now.len() {
+            queue.push(left.clone())
+        } else if now.len() > 1 {
+            // It doesn't say which one is the trouble: half of them at a time.
+            queue.push(now.slice(0, now.len() / 2))
+            queue.push(now.slice(now.len() / 2, now.len()))
+        }
+    }
+    let _ = try std.sys.Fs.remove_tree("$full/.tmp")
+    if have.is_empty() { "" } else { full }
+}
+
+/// What's left of tryouts that were cut short: everything of ours in here that nobody touched for six hours.
+priv fn drop_leftovers(place: str, now: i64) needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(place) ?? [] {
+        let _ = std.num.parse_u64(e.name[0..std.text.find(e.name, "-") ?? 0]) ?? continue
+        let at: str = "$place/${e.name}"
+        let .Ok(m) = try std.sys.Fs.stat(at) else { continue }
+        if m.modified.ns + 21600000000000 > now { continue }
+        if e.kind == .Dir { let _ = try std.sys.Fs.remove_tree(at) } else { let _ = try std.sys.Fs.remove(at) }
+    }
+}
+
+/// How the parts of a repo did before, those that are still the same.
+pub fn tried_before(s: Shelved, dir: str) -> Vec<workshop.TriedPart> needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text("${trials_dir(dir)}/${shelf_file(s.teardown.repo)}") ?? return []
+    let known: Set<str> = Set.new()
+    for p in s.teardown.parts { if p.fared.is_some() { let _ = known.insert(p.id.clone()) } }
+    let out: Vec<workshop.TriedPart> = []
+    for x in workshop.trial_from(rl.V.of(rl.json_parse(text) ?? "{}")).parts { if known.contains(x.id) { out.push(x.clone()) } }
+    out
+}
+
+/// Tries all parts of a repo, except those in `had`, whose results stay. `watch` hears how many are done, first of all none
+/// while the packages are fetched, and says whether to go on. Told to stop, it gives back what it has so far.
+pub fn try_repo(s: Shelved, shelf: Vec<Shelved>, had: Vec<workshop.TriedPart>, dir: str, token: str, by: Ways, at: u64, fetch: bool, watch: |u64, u64| -> bool) -> (workshop.Trial, workshop.Teardown) needs { std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    if std.os.target() != .MacOs { fail thrown("parts can only be tried on a Mac so far") }
+    let t = workshop.Trial { repo: s.teardown.repo.clone(), commit: s.teardown.commit.clone(), at, parts: had.clone() }
+    let (stocks, extras): (Vec<workshop.Stock>, Vec<Vec<(str, Vec<u8>)>>) = open_stocks(shelf, s.teardown.parts, token)?
+    drop_leftovers("${workshop.folder_of(dir)}/tries", std.time.wall_ns())
+    let place: str = "${workshop.folder_of(dir)}/tries/${std.sys.Process.pid()}"
+    let down: workshop.Teardown = s.teardown.clone()
+    let now: Vec<workshop.Part> = []
+    for p in s.teardown.parts { now.push(if stocks.is_empty() { p.clone() } else { workshop.refreshed(stocks[0], p) }) }
+    down.parts = now.clone()
+    // Now that it's clear what they need: files that aren't code have to be asked for by name.
+    let more: bool = false
+    for p in now {
+        for a in p.assets {
+            let there: bool = false
+            for e in extras { for x in e { there = there || x.0 == a } }
+            more = more || !there
+        }
+    }
+    if more { extras = open_stocks([Shelved { teardown: down.clone(), source: s.source.clone() }], now, token)?.1.clone() }
+    let larder = Larder { js: "", py: "" }
+    let todo: Vec<u64> = []
+    let fresh: Vec<workshop.Part> = []
+    for k in 0..now.len() {
+        if had.any(|x| x.id == now[k].id) { continue }
+        todo.push(k)
+        fresh.push(now[k].clone())
+    }
+    let go: bool = watch(0, todo.len())
+    if go && fetch && !stocks.is_empty() {
+        larder.js = try { stock_up("$place-js", workshop.larder_packs(fresh, stocks[0], false), false, by)? } catch { _ => "" }
+        larder.py = try { stock_up("$place-py", workshop.larder_packs(fresh, stocks[0], true), true, by)? } catch { _ => "" }
+    }
+    // What the authors wrote to check these parts with, and what those files share.
+    let tests: Map<str, Vec<workshop.OwnTest>> = Map.new()
+    if go && !stocks.is_empty() && s.source.is_empty() {
+        for round in 0..2 {
+            let more: Vec<workshop.Source> = some_files(s.teardown.repo, s.teardown.commit, workshop.missing_tests(stocks[0], fresh), token)
+            if more.is_empty() { break }
+            for f in more { stocks[0].sources.push(f.clone()) }
+        }
+    }
+    if go && !stocks.is_empty() && fresh.any(|p| !p.tests.is_empty()) {
+        let finder: workshop.OwnFinder = workshop.OwnFinder.new(stocks[0])
+        for p in fresh { if !p.tests.is_empty() && workshop.not_here(p).is_empty() && !p.lang.compiled() { tests.insert(p.id.clone(), finder.tests(stocks[0], p)) } }
+    }
+    let n: u64 = 0
+    while go && n < todo.len() {
+        let next: Vec<(u64, workshop.Part)> = []
+        for k in n..std.num.min(n + AT_ONCE, todo.len()) { next.push((k, fresh[k].clone())) }
+        let did: Vec<(workshop.TriedPart, Option<workshop.Part>)> = std.tasks.par_map(next, |x| try_one(x.1, stocks, extras, tests.lookup(x.1.id) ?? [], "$place-${x.0 + 1}", larder, by))
+        for k in 0..did.len() {
+            t.parts.push(did[k].0.clone())
+            if did[k].1 is .Some(whole) { down.parts[todo[n + k]] = whole.clone() }
+        }
+        n += did.len()
+        go = watch(n, todo.len()) || n == todo.len()
+    }
+    // What the compiled parts shared among each other.
+    let tries: str = workshop.folder_of(place)
+    for e in std.sys.Fs.list(tries) ?? [] { if e.name.starts_with("${std.sys.Process.pid()}-side") { let _ = try std.sys.Fs.remove_tree("$tries/${e.name}") } }
+    for at in ["$place-js", "$place-py"] { let _ = try std.sys.Fs.remove_tree(at) }
+    if !go && n == 0 { fail thrown("stopped") }
+    (t, down)
+}
+
+/// One part, and the part itself again when it only works with its files as they are.
+priv fn try_one(p: workshop.Part, stocks: Vec<workshop.Stock>, extras: Vec<Vec<(str, Vec<u8>)>>, tests: Vec<workshop.OwnTest>, dir: str, larder: Larder, by: Ways) -> (workshop.TriedPart, Option<workshop.Part>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let got: workshop.TriedPart = try { try_part(p, stocks, extras, tests, dir, larder, by)? } catch { e => workshop.TriedPart { id: p.id.clone(), fared: .Broken, why: e.msg.clone(), gives: [], lines: workshop.size_of(p) } }
+    let _ = try std.sys.Fs.remove_tree(dir)
+    // Cutting it out may have left something behind. Then its files come along as they are.
+    let wrong: u64 = if got.own is .Some(o) { o.missed } else { 0 }
+    if !p.cut || (got.fared != .Broken && wrong == 0) || stocks.is_empty() { return (got, .None) }
+    let whole: workshop.Part = p.clone()
+    whole.cut = false
+    whole = workshop.refreshed(stocks[0], whole)
+    let again: Option<workshop.TriedPart> = try { .Some(try_part(whole, stocks, extras, tests, dir, larder, by)?) } catch { _ => .None }
+    let _ = try std.sys.Fs.remove_tree(dir)
+    if again is .Some(x) && x.fared != .Broken && x.fared != .Packs {
+        let left: u64 = if x.own is .Some(o) { o.missed } else { 0 }
+        if got.fared == .Broken || (x.own.is_some() && left < wrong) { return (x.clone(), .Some(whole)) }
+    }
+    (got, .None)
+}
+
+priv fn try_part(p: workshop.Part, stocks: Vec<workshop.Stock>, extras: Vec<Vec<(str, Vec<u8>)>>, tests: Vec<workshop.OwnTest>, dir: str, larder: Larder, by: Ways) -> workshop.TriedPart needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    let away: str = workshop.not_here(p)
+    if !away.is_empty() { return workshop.TriedPart { id: p.id.clone(), fared: .Place, why: away, gives: [], lines: workshop.size_of(p) } }
+    if p.lang.compiled() { return try_compiled(p, stocks, extras, dir, by)? }
+    let py: bool = p.lang == .Python
+    let (plan, kit) = workshop.flow_kit([p.clone()], stocks, py)?
+    make_folder(dir)?
+    let _ = write_plan(dir, plan, extras)?
+    let full: str = std.sys.Fs.resolve(dir) ?? dir
+    let script: str = if py { "try.py" } else { "try.mjs" }
+    write_below(full, script, std.bytes.of_str(workshop.try_script(kit)))?
+    write_below(full, "try.json", std.bytes.of_str(workshop.try_json(p, kit)))?
+    // Something real to read, for what takes a path.
+    write_below(full, "example.txt", std.bytes.of_str("Hello world\nThe second line\n"))?
+    write_below(full, "example.json", std.bytes.of_str("{\"a\": 1, \"name\": \"b\"}\n"))?
+    write_below(full, "example/a.txt", std.bytes.of_str("Hello\n"))?
+    if !py { write_below(full, "package.json", std.bytes.of_str("{\"private\":true,\"type\":\"module\"}\n"))? }
+    let tool: str = find_program(if py { "python3" } else { "node" }, by) ?? fail thrown("${if py { "Python" } else { "Node" }} isn't installed on this Mac")
+    let home: str = workshop.folder_of(workshop.folder_of(tool))
+    let rules: str = cage(full, home, by.home)?
+    let shared: str = if py { larder.py.clone() } else { larder.js.clone() }
+    if !shared.is_empty() {
+        let folder: str = if py { "packs" } else { "node_modules" }
+        std.sys.Fs.symlink("$shared/$folder", "$full/$folder") catch { e => fail thrown("could not hand over the packages: ${e.kind.message()}") }
+        rules.push("(allow file-read-data (subpath ${quoted("$shared/$folder")?}))")
+    }
+    let gives: Vec<workshop.TriedGive> = []
+    let from: u64 = 0
+    let all: u64 = workshop.how_many_tried(p, kit)
+    // One that never ends takes the whole run with it; the next run goes on behind it.
+    for round in 0..5 {
+        if from >= all { break }
+        let mark: str = "m${sum_of("$full ${std.time.wall_ns()} $round")}"
+        let args: Vec<str> = ["-i", "PATH=/usr/bin:/bin", "HOME=/var/empty", "LANG=en_US.UTF-8", "/usr/bin/sandbox-exec", "-p", rules.clone(), tool.clone()]
+        let rest: Vec<str> = if py { ["-I", "-B", "$full/$script", "--for=$mark", "--from=$from"] } else { ["--no-warnings", "--max-old-space-size=600", "$full/$script", "--for=$mark", "--from=$from"] }
+        for a in rest { args.push(a.clone()) }
+        let r: Ran = run_short("/usr/bin/env", args, full, TRY_SECONDS)?
+        let h: workshop.Heard = workshop.hear_try(r.out, mark, p, kit)
+        for g in h.gives { gives.push(g.clone()) }
+        if h.done { break }
+        if !h.started { fail thrown(if r.err.trim().is_empty() { "the test didn't start" } else { rl.one_line(r.err.replace("$full/", ""), 300) }) }
+        if workshop.cut_short(h, p, kit) is .Some(g) { gives.push(g.clone()) }
+        from = h.now + 1
+    }
+    let did: workshop.TriedPart = workshop.judged(p, gives)
+    if all == 0 || (tests.is_empty() && !workshop.has_examples(p, plan.files, py)) { return did }
+    // Its author's own tests, against nothing but this part.
+    for t in tests { write_below(full, "${workshop.part_folder(p.repo)}/${t.path}", std.bytes.of_str(t.text))? }
+    write_below(full, "own.json", std.bytes.of_str(workshop.own_json(p, kit, tests)))?
+    let own: str = if py { "own.py" } else { "own.mjs" }
+    write_below(full, own, std.bytes.of_str(workshop.own_script(kit)))?
+    let heard = workshop.OwnHeard {}
+    from = 0
+    for round in 0..4 {
+        if from > tests.len() { break }
+        let mark: str = "o${sum_of("$full ${std.time.wall_ns()} $round")}"
+        let args: Vec<str> = ["-i", "PATH=/usr/bin:/bin", "HOME=/var/empty", "LANG=en_US.UTF-8", "TZ=UTC", "/usr/bin/sandbox-exec", "-p", rules.clone(), tool.clone()]
+        let rest: Vec<str> = if py { ["-I", "-B", "$full/$own", "--for=$mark", "--from=$from"] } else { ["--no-warnings", "--max-old-space-size=600", "$full/$own", "--for=$mark", "--from=$from"] }
+        for a in rest { args.push(a.clone()) }
+        let r: Ran = run_short("/usr/bin/env", args, full, TRY_SECONDS)?
+        let h: workshop.OwnHeard = workshop.hear_own(r.out, mark, p, tests)
+        for x in h.rows { heard.rows.push(x.clone()) }
+        for x in h.gives { heard.gives.push(x.clone()) }
+        if h.done || !h.started { break }
+        from = h.now + 1
+    }
+    did.with_own(heard)
+}
+
+/// The same for what has to be compiled: that comes first, and then it's asked one thing after the other.
+priv fn try_compiled(p: workshop.Part, stocks: Vec<workshop.Stock>, extras: Vec<Vec<(str, Vec<u8>)>>, dir: str, by: Ways) -> workshop.TriedPart needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    let side: str = workshop.side_name(p.lang)
+    let no: str = no_tool(side, by)
+    if !no.is_empty() { return workshop.TriedPart { id: p.id.clone(), fared: .Place, why: no, gives: [], lines: workshop.size_of(p) } }
+    let (plan, kit) = workshop.side_kit(side, [p.clone()], stocks)?
+    make_folder(dir)?
+    let _ = write_plan(dir, plan, extras)?
+    let full: str = std.sys.Fs.resolve(dir) ?? dir
+    // The place is `…/1234-7`, and all parts of one tryout share the first half.
+    if make_ready(side, full, by, "${full[0..std.text.rfind(full, "-") ?? full.len()]}-side")? is .Some(why) { return workshop.TriedPart { id: p.id.clone(), fared: if why.starts_with("only runs on") { .Place } else if why.starts_with("needs the package") { .Packs } else { .Broken }, why, gives: [], lines: workshop.size_of(p) } }
+    let tool: SideTool = side_tool(side, full, by)?
+    write_below(full, "example.txt", std.bytes.of_str("Hello world\nThe second line\n"))?
+    let rules: str = "${cage(full, tool.home, by.home)?}${tool.rules}"
+    let asks: Vec<workshop.SideAsk> = workshop.side_asks(p, kit)
+    let answers: Vec<str> = []
+    // One that crashes or never ends takes the program with it; the next run goes on behind it.
+    // What the earlier ones made is gone then, too, and is made once more.
+    let makers: Vec<str> = []
+    for _ in 0..48 {
+        if answers.len() >= asks.len() { break }
+        let left: str = ""
+        for m in makers { left.push("$m\n") }
+        for i in answers.len()..asks.len() { left.push("${asks[i].line}\n") }
+        write_below(full, "ask.txt", std.bytes.of_str(left))?
+        let words: Vec<str> = ["-i", "PATH=/usr/bin:/bin", "HOME=/var/empty", "LANG=en_US.UTF-8", "/usr/bin/sandbox-exec", "-p", rules.clone()]
+        for w in tool.words { words.push(w.clone()) }
+        words.push("$full/ask.txt")
+        let r: Ran = run_short("/usr/bin/env", words, full, TRY_SECONDS)?
+        let had: u64 = answers.len()
+        let again: u64 = makers.len()
+        for l in r.out.split("\n") {
+            if !l.starts_with("{") { continue }
+            if again > 0 {
+                again -= 1
+                continue
+            }
+            if answers.len() >= asks.len() { break }
+            let a: view workshop.SideAsk = asks[answers.len()]
+            if makers.len() < 12 && !a.sets_up && a.line.starts_with("{\"call\"") && !a.line.contains("\"any\"") && l.starts_with("{\"ok\":{\"$$\":\"thing\"") { makers.push(a.line.clone()) }
+            answers.push(l.clone())
+        }
+        if answers.len() == had && !r.late && !r.err.trim().is_empty() { fail thrown(rl.one_line(r.err.replace("$full/", ""), 300)) }
+        if answers.len() < asks.len() && (r.late || answers.len() == had) { answers.push("{\"how\":\"x\",\"why\":\"never ends, or ends the whole program\"}") }
+    }
+    workshop.judged(p, workshop.side_heard(asks, answers))
+}
+
+/// Writes down how the parts of a repo did, and what is known better about them since.
+pub fn keep_tried(shelf: str, t: workshop.Trial, down: workshop.Teardown, source: str) needs { std.sys.Fs } fails { rl.Thrown } {
+    write_whole("${trials_dir(shelf)}/${shelf_file(t.repo)}", workshop.trial_json(t))?
+    put_on_shelf(shelf, down, source)?
+}
+
+/// Results from before they said how big each part was can't be matched to parts that were cut again.
+pub fn drop_old_tries(shelf: str, repo: str) needs { std.sys.Fs } {
+    let path: str = "${trials_dir(shelf)}/${shelf_file(repo)}"
+    let text: str = std.sys.Fs.read_text(path) ?? return
+    for p in workshop.trial_from(rl.V.of(rl.json_parse(text) ?? "{}")).parts { if p.lines > 0 { return } }
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// How many parts nobody tried yet that could be.
+pub fn untried(s: Shelved) -> u64 {
+    let n: u64 = 0
+    for p in s.teardown.parts { if p.fared.is_none() && (workshop.runs_in_builds(p.lang) || p.lang.compiled()) { n += 1 } }
+    n
+}
+
+pub fn try_command(only: str, dir: str, token: str, fetch: bool) -> str needs { std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process } fails { rl.Thrown } {
+    let bad: Vec<str> = []
+    let shelf: Vec<Shelved> = read_shelf(dir, mut bad)
+    let o: str = "\n"
+    let any: bool = false
+    for s in shelf {
+        if !only.is_empty() && s.teardown.repo != only { continue }
+        any = true
+        std.sys.Stdio.eprintln("repolen: trying ${workshop.count(s.teardown.parts.len(), "part")} of ${s.teardown.repo} ...")
+        let (t, down): (workshop.Trial, workshop.Teardown) = try_repo(s, shelf, [], dir, token, ways(), (std.time.wall_ns() / 1000000000).to_u64(), fetch, |_n, _all| true)?
+        keep_tried(dir, t, down, s.source)?
+        o.push("  ${t.repo}: ${t.count(.Works)} of ${t.parts.len()} work\n")
+        for x in [(workshop.Fared.Quiet, "run, but give nothing back"), (workshop.Fared.Wants, "load, but want something of their own"), (workshop.Fared.Packs, "need packages first"), (workshop.Fared.Place, "only run somewhere else"), (workshop.Fared.Broken, "don't load on their own")] {
+            if t.count(x.0) > 0 { o.push("    ${t.count(x.0)} ${x.1}\n") }
+        }
+    }
+    if !any { fail thrown(if only.is_empty() { "the shelf is empty" } else { "$only isn't on the shelf; take it apart first" }) }
+    o
+}

@@ -1,0 +1,409 @@
+namespace workshop
+
+// What the invention engine knows about a part: small numbers and bits instead of texts, so that every part of a large
+// shelf can take part and tens of thousands of combinations are looked at in a moment. Nothing here is an opinion. It's
+// what the scanner, the tryouts and the license already said, plus jobs guessed from words, which stay guesses.
+
+/// One part in numbers.
+@derive(Copy, std.Eq, std.Show)
+pub struct Fact {
+    /// Which project, and which field, by their places in `Facts`.
+    pub repo: u64,
+    pub field: u64,
+    /// A bit per job in `all_jobs`: what it's called to do, and what its words point to.
+    pub jobs: u64,
+    /// The job it does first; 99 when none is known.
+    pub job: u64,
+    /// A bit per shape: what it can take and give, and the main one of each.
+    pub takes: u64,
+    pub gives: u64,
+    pub main_in: u64,
+    pub main_out: u64,
+    /// Bits from the lists below.
+    pub traits: u64,
+    pub words: u64,
+    pub lines: u64,
+    /// How much hard-won knowledge there seems to be in it, up to 100: tested, used, explained, neither trivial nor huge.
+    pub depth: u64,
+    /// The knacks its name itself speaks of; the rest is only mentioned.
+    pub named: u64,
+    /// How much its name makes sense outside its own project, up to 100. `LowPassFilter` does, `withoutSidebarRowItem` hardly.
+    pub common: u64,
+    pub lang: Lang,
+}
+
+// ---- Traits ----
+
+pub const RAN: u64 = 1
+pub const CAN_RUN: u64 = 2
+pub const MINE: u64 = 4
+pub const TESTED: u64 = 8
+/// Made for the project's own people: scripts, tools, checks.
+pub const INSIDE: u64 = 16
+pub const LIGHT: u64 = 32
+pub const HEAVY: u64 = 64
+pub const PACKED: u64 = 128
+pub const ONLINE: u64 = 256
+pub const SCREEN: u64 = 512
+pub const CARD: u64 = 1024
+pub const FILES: u64 = 2048
+pub const CLOCK: u64 = 4096
+pub const OTHERS: u64 = 8192
+pub const COMPILED: u64 = 16384
+/// From a big project, of the kind companies run.
+pub const BIG: u64 = 32768
+/// Its project is new and rising, or given up. Only known when somebody looked.
+pub const NEW: u64 = 65536
+pub const OLD: u64 = 131072
+/// It has more to give than the thing it's known for.
+pub const EXTRA: u64 = 262144
+/// Everything it needs can be made from plain data.
+pub const PLAIN_IN: u64 = 524288
+pub const PLAIN_OUT: u64 = 1048576
+/// It has things to sense: sound, a camera, a device.
+pub const SENSES: u64 = 2097152
+pub const DATED: u64 = 4194304
+/// Much of its own project leans on it.
+pub const HEART: u64 = 8388608
+
+/// Groups of words a strategy can ask for, beyond the jobs. A part has a group when its name, its description or its own
+/// words have one of them.
+const KNACKS: str = """
+steady: hysteresis debounce smooth smoothing filter kalman median average ema lowpass damping deadzone stabilize jitter
+fade: expire expiry ttl decay age aging evict eviction retention cleanup prune forget stale rotate
+threshold: threshold limit quota budget cap capacity ceiling floor bound bounds tolerance
+rank: rank ranking score scoring priority relevance
+usage: usage counter frequency hits stats popular recent
+hide: redact mask sanitize scrub secret private anonymize strip escape
+small: quantize quantized int8 simd compress pack compact shrink simplify decimate lod reduce
+trust: verify signature hash checksum proof attest certificate provenance signed digest
+rules: policy allow deny permission rule acl role scope guard sandbox restrict
+fleet: tenant cluster fleet audit telemetry quota admin organization enterprise monitor
+undo: undo rollback revert history snapshot restore backup checkpoint
+match: match fuzzy similar similarity distance nearest compare align diff
+signal: signal sensor wave frequency spectrum fft phase sample samples
+path: path route graph tree edge node neighbor traversal spatial morton
+queue: queue pending backlog inflight concurrency semaphore pool worker batch
+guess: estimate predict infer detect classify heuristic probability likely
+words: text string sentence word language translate label title message
+retry: retry backoff fallback recover resilient reconnect failover
+time: elapsed duration interval deadline schedule calendar timezone cron
+shape: polygon mesh vertex matrix quaternion rotation vector curve bezier transform
+money: price cost currency invoice payment tax discount rate
+place: latitude longitude gps geo map altitude heading waypoint
+voice: speech voice audio pitch tone volume loudness mute playback
+"""
+
+pub fn knack_names() -> Vec<str> {
+    let out: Vec<str> = []
+    for l in KNACKS.lines() {
+        let at: u64 = l.find(": ") ?? continue
+        out.push(l[0..at].clone())
+    }
+    out
+}
+
+/// What a project is, as far as somebody looked: `new` or `old`; missing when nobody did.
+pub struct Standing { pub repo: str, pub new: bool = false, pub old: bool = false }
+
+/// A shelf as the engine sees it.
+pub struct Facts {
+    pub rows: Vec<Fact> = [],
+    pub repos: Vec<str> = [],
+    pub fields: Vec<str> = [],
+    /// How many projects have a job, and have two of them together.
+    pub job_repos: Vec<u64> = [],
+    pub pair_repos: Vec<u64> = [],
+    /// The same for a field.
+    pub field_jobs: Vec<u64> = [],
+    /// What each part is about, in words that tell it from most others: `topics[from[i]..from[i + 1]]`, as places in `subjects`.
+    pub topics: Vec<u64> = [],
+    pub from: Vec<u64> = [],
+    pub subjects: Vec<str> = [],
+    /// How much it says when two parts share a subject.
+    pub says: Vec<u64> = [],
+}
+
+/// There's a bit for each of the jobs, and there are fewer than this.
+pub const JOBS_ROOM: u64 = 40
+const NO_JOB: u64 = 99
+
+pub fn bit(n: u64) -> u64 { if n > 62 { 0 } else { 1u64 << n } }
+
+pub fn shape_at(s: Shape) -> u64 {
+    match s {
+        .Text => 0, .Bytes => 1, .Number => 2, .Flag => 3, .List => 4, .Table => 5, .Function => 6, .Stream => 7, .Element => 8, .Drawing => 9,
+        .Image => 10, .Sound => 11, .Time => 12, .Address => 13, .Web => 14, .Settings => 15, .Own => 16, .Nothing => 17, .Unknown => 18,
+    }
+}
+
+/// Shapes that are plain data: they pass between any two bricks.
+pub const PLAIN_SHAPES: u64 = 1 | 2 | 4 | 8 | 16 | 32 | 4096 | 8192
+
+/// What each kind of data can be made into without losing its meaning, shape by shape: the same as `adapter` allows.
+pub fn reach_of(s: u64, shapes: Vec<Shape>) -> u64 {
+    let out: u64 = bit(s)
+    for t in shapes { if adapter(shapes[s], t).is_some() { out = out | bit(shape_at(t)) } }
+    out
+}
+
+pub fn shapes_by_place() -> Vec<Shape> { [.Text, .Bytes, .Number, .Flag, .List, .Table, .Function, .Stream, .Element, .Drawing, .Image, .Sound, .Time, .Address, .Web, .Settings, .Own, .Nothing, .Unknown] }
+
+priv fn place_in(mut xs: Vec<str>, mut at: Map<str, u64>, x: str) -> u64 {
+    if at.lookup(x) is .Some(i) { return i }
+    xs.push(x.clone())
+    at.insert(x.clone(), xs.len() - 1)
+    xs.len() - 1
+}
+
+/// How much is in it that somebody had to find out the hard way.
+priv fn depth_of(p: Part) -> u64 {
+    let lines: u64 = part_lines(p)
+    let d: u64 = if lines < 8 { 4 } else if lines < 25 { 18 } else if lines < 60 { 30 } else if lines < 400 { 38 } else if lines < 1200 { 26 } else { 10 }
+    if !p.tests.is_empty() { d += 22 }
+    d += std.num.min(p.used_by * 4, 20)
+    if p.about.len() > 60 { d += 8 }
+    if p.about.len() > 140 { d += 6 }
+    if one_of(slug_of(p.name), DULL) { d = d / 3 }
+    std.num.min(d, 100)
+}
+
+priv fn touch_bits(p: Part) -> u64 {
+    let t: u64 = 0
+    for x in p.touches {
+        t = t | (match x {
+            "network" => ONLINE, "web page" | "window" | "browser extension" | "browser storage" => SCREEN, "graphics card" => CARD, "files" => FILES, "clock" => CLOCK,
+            "other programs" | "database" => OTHERS, "sound" | "camera" => SENSES, _ => 0,
+        })
+    }
+    t
+}
+
+const INSIDE_WORDS: [str; 14] = ["scripts", "script", "tools", "tool", "internal", "ci", "dev", "devtools", "build", "bench", "benchmarks", "release", "hack", "maintenance"]
+
+/// In how many projects a word is part of a name.
+priv fn spread_of(parts: Vec<Part>) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    // The projects come one after the other, so it's enough to know the last one that said it.
+    let last: Map<str, u64> = Map.new()
+    let turn: u64 = 0
+    let repo: str = ""
+    for p in parts {
+        if p.repo != repo { turn += 1; repo = p.repo.clone() }
+        for w in words_of(p.name) {
+            let r: str = word_root(w)
+            if (last.lookup(r) ?? 0) == turn { continue }
+            last.insert(r.clone(), turn)
+            out.insert(r.clone(), (out.lookup(r) ?? 0) + 1)
+        }
+    }
+    out
+}
+
+/// Reads the whole shelf. Every part gets a row, also those nobody can run and those without a known job.
+pub fn facts_of(parts: Vec<Part>, standings: Vec<Standing> = []) -> Facts {
+    let f = Facts {}
+    let repo_at: Map<str, u64> = Map.new()
+    let field_at: Map<str, u64> = Map.new()
+    let job_at: Map<str, u64> = Map.new()
+    let jobs: Vec<str> = all_jobs()
+    for i in 0..jobs.len() { job_at.insert(jobs[i].clone(), i) }
+    // Word -> bits, so that a part's words are looked up once.
+    let job_words: Map<str, u64> = Map.new()
+    for r in table_rows(JOBS) { job_words.insert(word_root(r.1), (job_words.lookup(word_root(r.1)) ?? 0) | bit(job_at.lookup(r.0) ?? continue)) }
+    let knack_words: Map<str, u64> = Map.new()
+    let names: Vec<str> = knack_names()
+    for r in table_rows(KNACKS) {
+        let k: u64 = 0
+        for i in 0..names.len() { if names[i] == r.0 { k = i } }
+        let w: str = word_root(r.1)
+        knack_words.insert(w.clone(), (knack_words.lookup(w) ?? 0) | bit(k))
+    }
+    let spread: Map<str, u64> = spread_of(parts)
+    let plenty: u64 = 3
+    let sizes: Map<str, u64> = Map.new()
+    for p in parts { sizes.insert(p.repo.clone(), (sizes.lookup(p.repo) ?? 0) + 1) }
+    let stands: Map<str, u64> = Map.new()
+    for s in standings { stands.insert(s.repo.clone(), (if s.new { NEW | DATED } else { 0 }) | (if s.old { OLD | DATED } else { DATED })) }
+    for p in parts {
+        let mask: u64 = 0
+        let first: u64 = NO_JOB
+        for d in p.does {
+            let k: u64 = job_at.lookup(d) ?? continue
+            if first == NO_JOB { first = k }
+            mask = mask | bit(k)
+        }
+        let knacks: u64 = 0
+        let heard: u64 = 0
+        let named: u64 = 0
+        let (known, all_words): (u64, u64) = (0, 0)
+        for w in words_of(p.name) {
+            let r: str = word_root(w)
+            heard = heard | (job_words.lookup(r) ?? 0)
+            named = named | (knack_words.lookup(r) ?? 0)
+            if w.len() < 3 { continue }
+            all_words += 1
+            // A word counts as common when parts of other projects say it too, the more the better.
+            let n: u64 = spread.lookup(r) ?? 1
+            known += if n >= plenty { 100 } else if n >= 2 { 60 } else { 0 }
+        }
+        for w in words_of(p.about) {
+            let r: str = word_root(w)
+            heard = heard | (job_words.lookup(r) ?? 0)
+            knacks = knacks | (knack_words.lookup(r) ?? 0)
+        }
+        knacks = knacks | named
+        let common: u64 = if all_words == 0 { 0 } else { known / all_words }
+        // Long names say more about one screen of one program than about a mechanism.
+        if all_words > 4 { common = common * 4 / all_words }
+        // Without a job of its own a part goes by what its name and description say.
+        if first == NO_JOB { for k in 0..jobs.len() { if first == NO_JOB && heard & bit(k) != 0 { first = k } } }
+        mask = mask | heard
+        let (into, out): (u64, u64) = (0, 0)
+        let more: u64 = 0
+        let plain: bool = false
+        for g in p.gives {
+            if g.kind == "type" { continue }
+            let hard: bool = false
+            for t in g.takes { into = into | bit(shape_at(t.shape)); hard = hard || (t.shape == .Own && !t.free) }
+            out = out | bit(shape_at(g.gives.shape))
+            if !hard && PLAIN_SHAPES & bit(shape_at(g.gives.shape)) != 0 { more += 1; plain = true }
+            for w in g.ways {
+                for t in w.takes { into = into | bit(shape_at(t.shape)) }
+                out = out | bit(shape_at(w.gives.shape))
+                if PLAIN_SHAPES & bit(shape_at(w.gives.shape)) != 0 { more += 1 }
+            }
+        }
+        let t: u64 = touch_bits(p) | (stands.lookup(p.repo) ?? 0)
+        if p.runs() { t = t | RAN }
+        if can_run(p) || !p.bricks.is_empty() { t = t | CAN_RUN }
+        if p.repo.starts_with("local/") { t = t | MINE }
+        if !p.tests.is_empty() { t = t | TESTED }
+        if !p.packs.is_empty() { t = t | PACKED }
+        if p.lang.compiled() || p.lang == .Rust || p.lang == .Blood { t = t | COMPILED }
+        if (sizes.lookup(p.repo) ?? 0) >= 300 { t = t | BIG }
+        if p.used_by >= 4 { t = t | HEART }
+        if more > 2 { t = t | EXTRA }
+        if plain { t = t | PLAIN_OUT }
+        if into & (PLAIN_SHAPES | bit(18)) == into { t = t | PLAIN_IN }
+        if !p.files.is_empty() { for w in words_of(p.files[0].path) { if one_of(w, INSIDE_WORDS) { t = t | INSIDE } } }
+        let all: u64 = part_lines(p) + carried_lines(p)
+        if all <= 160 && p.packs.is_empty() && p.removal == "easy" { t = t | LIGHT }
+        if all > 900 || p.removal == "hard" { t = t | HEAVY }
+        let field: str = if p.field.is_empty() { "?" } else { p.field.clone() }
+        let row = Fact {
+            repo: place_in(mut f.repos, mut repo_at, p.repo), field: place_in(mut f.fields, mut field_at, field), jobs: mask, job: first, takes: into, gives: out,
+            main_in: shape_at(main_in(p)), main_out: shape_at(main_out(p)), traits: t, words: knacks, lines: all, depth: depth_of(p), named, common, lang: p.lang,
+        }
+        f.rows.push(row)
+    }
+    f.count_pairs(jobs.len())
+    f.find_subjects(parts)
+    f
+}
+
+/// Words every description has. The rarest words decide, so this needn't be long.
+const FILLER: [str; 139] = [
+    "the", "and", "for", "with", "that", "this", "from", "into", "turn", "turns", "one", "own", "can", "not", "its", "when",
+    "which", "used", "use", "uses", "true", "false", "return", "returns", "gives", "give", "take", "takes", "list", "table", "text", "number",
+    "value", "values", "yes", "tell", "tells", "whether", "has", "have", "are", "only", "each", "any", "all", "get", "gets", "none",
+    "non", "without", "within", "before", "after", "first", "last", "next", "end", "back", "full", "part", "parts", "doe", "does", "done",
+    "make", "makes", "made", "new", "old", "same", "other", "others", "than", "then", "they", "them", "their", "what", "where", "who",
+    "how", "why", "was", "were", "will", "would", "should", "could", "must", "may", "about", "over", "under", "between", "und", "tre",
+    "bas", "fil", "base", "file", "files", "per", "via", "also", "just", "like", "such", "more", "most", "less", "least", "two",
+    "three", "both", "way", "ways", "set", "sets", "works", "work", "out", "off", "given", "named", "name", "names", "kept", "keep",
+    "keeps", "every", "else", "ever", "never", "even", "still", "already", "now", "here", "there",
+]
+
+const MOST_TOPICS: u64 = 12
+
+/// Finds what the parts are about: words that at least two projects use and that most parts don't.
+priv fn Facts.find_subjects(mut f: Facts, parts: Vec<Part>) {
+    let id_of: Map<str, u64> = Map.new()
+    let names: Vec<str> = []
+    let seen: Vec<u64> = []
+    let repos: Vec<u64> = []
+    let last: Vec<u64> = []
+    let heard: Vec<Vec<u64>> = []
+    for i in 0..parts.len() {
+        let mine: Vec<u64> = []
+        let p: view Part = parts[i]
+        for w in words_of("${p.name} ${p.about}") {
+            if w.len() < 3 || one_of(w, FILLER) { continue }
+            let r: str = word_root(w)
+            if one_of(r, FILLER) { continue }
+            let k: u64 = id_of.lookup(r) ?? names.len()
+            if k == names.len() { id_of.insert(r.clone(), k); names.push(w.clone()); seen.push(0); repos.push(0); last.push(NO_REPO) }
+            if mine.contains(k) { continue }
+            mine.push(k)
+            seen[k] += 1
+            if last[k] != f.rows[i].repo { last[k] = f.rows[i].repo; repos[k] += 1 }
+            if mine.len() >= 40 { break }
+        }
+        heard.push(mine)
+    }
+    for k in 0..names.len() {
+        // Halving how many parts say it makes it worth six more.
+        let share: u64 = parts.len() / std.num.max(seen[k], 1)
+        let halvings: u64 = 0
+        while share > 1 { share = share / 2; halvings += 1 }
+        f.says.push(if repos[k] < 2 || halvings < 3 { 0 } else { std.num.min(halvings * 6, 60) })
+    }
+    f.subjects = names
+    for i in 0..parts.len() {
+        f.from.push(f.topics.len())
+        let mine: Vec<(u64, u64)> = []
+        for k in heard[i] { if f.says[k] > 0 { mine.push((f.says[k], k)) } }
+        mine.sort_by { x, y => if x.0 == y.0 { x.1.cmp(y.1) } else { y.0.cmp(x.0) } }
+        for n in 0..std.num.min(mine.len(), MOST_TOPICS) { f.topics.push(mine[n].1) }
+    }
+    f.from.push(f.topics.len())
+}
+
+const NO_REPO: u64 = 999999999
+
+/// What two parts have in common, up to 100.
+pub fn Facts.link(f: Facts, a: u64, b: u64) -> u64 {
+    let n: u64 = 0
+    for i in f.from[a]..f.from[a + 1] { for j in f.from[b]..f.from[b + 1] { if f.topics[i] == f.topics[j] { n += f.says[f.topics[i]] } } }
+    std.num.min(n, 100)
+}
+
+/// The words they share, the most telling first.
+pub fn Facts.shared(f: Facts, a: u64, b: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in f.from[a]..f.from[a + 1] { for j in f.from[b]..f.from[b + 1] { if f.topics[i] == f.topics[j] { out.push(f.subjects[f.topics[i]].clone()) } } }
+    out
+}
+
+/// Which jobs live together in how many projects. What's rare together is where nobody has been, as far as the shelf knows.
+priv fn Facts.count_pairs(mut f: Facts, jobs: u64) {
+    let by_repo: Vec<u64> = []
+    for _ in 0..f.repos.len() { by_repo.push(0) }
+    for _ in 0..f.fields.len() { f.field_jobs.push(0) }
+    for r in f.rows {
+        // Only what a part does first counts here; loose words would join everything with everything.
+        if r.job >= jobs { continue }
+        by_repo[r.repo] = by_repo[r.repo] | bit(r.job)
+        f.field_jobs[r.field] = f.field_jobs[r.field] | bit(r.job)
+    }
+    for _ in 0..JOBS_ROOM { f.job_repos.push(0) }
+    for _ in 0..JOBS_ROOM * JOBS_ROOM { f.pair_repos.push(0) }
+    for m in by_repo {
+        for a in 0..jobs {
+            if m & bit(a) == 0 { continue }
+            f.job_repos[a] += 1
+            for b in 0..jobs { if m & bit(b) != 0 { f.pair_repos[a * JOBS_ROOM + b] += 1 } }
+        }
+    }
+}
+
+/// How unusual it is for two jobs to meet, from 0 (every project that has one has the other) to 100 (none on this shelf
+/// does). A shelf is a small sample of the world: this says where to look, not that nobody did it.
+pub fn Facts.rare(f: Facts, a: u64, b: u64) -> u64 {
+    if a >= JOBS_ROOM || b >= JOBS_ROOM { return 40 }
+    if a == b { return 10 }
+    let least: u64 = std.num.min(f.job_repos[a], f.job_repos[b])
+    if least == 0 { return 40 }
+    100 - f.pair_repos[a * JOBS_ROOM + b] * 100 / least
+}

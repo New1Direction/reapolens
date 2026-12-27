@@ -1,0 +1,387 @@
+namespace workshop
+
+// How files lean on each other in the languages of tongues.blood. Some name the file they want, some a name space, and
+// in some every file sees every other. So this keeps one list of who makes which name, and asks it by the language's rule.
+
+/// Who makes which name.
+pub struct Names {
+    /// "jvm Ring" -> the files that make it.
+    by: Map<str, Vec<u64>>,
+    /// "jvm com.acme.Ring" -> the same with the whole name.
+    full: Map<str, Vec<u64>>,
+    /// Every name space there is: "jvm com.acme".
+    spaces: Set<str>,
+    /// File name -> the files called that.
+    called: Map<str, Vec<u64>>,
+    /// Folder names, for modules that are a folder.
+    places: Set<str>,
+    /// Folder -> its files.
+    beside: Map<str, Vec<u64>>,
+}
+
+priv fn note(mut m: Map<str, Vec<u64>>, key: str, i: u64) {
+    let had: Vec<u64> = m.lookup(key) ?? []
+    if had.contains(i) { return }
+    had.push(i)
+    m.insert(key.clone(), move had)
+}
+
+fn Names.new(y: Yard) -> Names {
+    let n = Names { by: Map.new(), full: Map.new(), spaces: Set.new(), called: Map.new(), places: Set.new(), beside: Map.new() }
+    let any: bool = false
+    for f in y.files { any = any || f.lang.is_tongue() }
+    if !any { return n }
+    for i in 0..y.files.len() {
+        let f: view FileFacts = y.files[i]
+        note(mut n.called, std.text.ascii_lower_str(file_name(f.path)), i)
+        note(mut n.beside, folder_of(f.path), i)
+        for d in folder_of(f.path).split("/") { if !d.is_empty() && !n.places.contains(d) { let _ = n.places.insert(d.clone()) } }
+        if !f.lang.is_tongue() { continue }
+        let kin: str = f.lang.kin()
+        let small: bool = f.lang.free()
+        if !f.space.is_empty() { let _ = n.spaces.insert("$kin ${lowered(f.space, small)}") }
+        for d in f.defines {
+            let name: str = lowered(d.clone(), small)
+            note(mut n.by, "$kin ${last_name(name)}", i)
+            note(mut n.full, "$kin $name", i)
+            if !f.space.is_empty() && !name.starts_with("${f.space}.") { note(mut n.full, "$kin ${lowered(f.space, small)}.$name", i) }
+        }
+    }
+    n
+}
+
+/// Whether capitals don't count in this language.
+fn Lang.free(l: Lang) -> bool { if l is .Tongue(n) { row_of(n).free } else { false } }
+
+priv fn lowered(s: str, small: bool) -> str { if small { std.text.ascii_lower_str(s) } else { s.clone() } }
+
+/// Whether a name comes with the language itself.
+fn comes_along(t: Tongue, spec: str) -> bool {
+    for o in t.own.split(" ") {
+        if o.is_empty() { continue }
+        if spec == o { return true }
+        let last: u8 = o.byte(o.len() - 1)
+        if last == 46 || last == 47 || last == 58 {
+            if spec.starts_with(o) || "$spec${o[o.len() - 1..o.len()]}" == o { return true }
+        } else if spec.starts_with(o) && spec.len() > o.len() && (spec.byte(o.len()) == 46 || spec.byte(o.len()) == 47 || spec.byte(o.len()) == 58) { return true }
+    }
+    false
+}
+
+/// Of several files, the one nearest to `from`; none when two are as near.
+priv fn nearest(y: Yard, from: str, xs: Vec<u64>, hint: str) -> Option<u64> {
+    if xs.len() == 1 { return .Some(xs[0]) }
+    let best: u64 = 0
+    let at: Option<u64> = .None
+    let even: bool = false
+    for x in xs {
+        let path: str = y.files[x].path.clone()
+        let s: u64 = 1 + shared_depth(folder_of(from), folder_of(path)) * 2 + (if folder_of(from) == folder_of(path) { 3 } else { 0 })
+        // `Site.Utils.Platforms` is more likely in `utils/platforms.rb`.
+        let low: str = "/${std.text.ascii_lower_str(stem_of(path)).replace("_", "").replace("-", "")}/"
+        for w in std.text.ascii_lower_str(hint).split(".") { if !w.is_empty() && low.contains("/${w.replace("_", "")}/") { s += 4 } }
+        // The header, not the code behind it.
+        if !y.files[x].gives.is_empty() { s += 1 }
+        if s == best { even = true }
+        if s > best {
+            best = s
+            at = .Some(x)
+            even = false
+        }
+    }
+    if even { .None } else { at }
+}
+
+/// Files whose path ends with `tail`, the nearest one first.
+priv fn Names.ends_in(n: Names, y: Yard, from: str, tail: str) -> Option<u64> {
+    let some: Vec<u64> = []
+    let low: str = std.text.ascii_lower_str(tail)
+    for x in n.called.lookup(file_name(low)) ?? [] {
+        let p: str = std.text.ascii_lower_str(y.files[x].path)
+        if p == low || p.ends_with("/$low") { some.push(x) }
+    }
+    if some.is_empty() { return .None }
+    if nearest(y, from, some, "") is .Some(x) { return .Some(x) }
+    .Some(some[0])
+}
+
+/// What to put behind a path without an ending.
+priv fn endings(t: Tongue) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in t.ends.split(" ") { if !e.is_empty() { out.push(".$e") } }
+    if t.name == "Lua" { for e in ["/init.lua", "/init.luau"] { out.push(e.clone()) } }
+    if t.name == "Fennel" { out.push("/init.fnl") }
+    if t.name == "Zig" || t.name == "Racket" || t.name == "Haskell" { out.push(if t.name == "Zig" { "/root.zig" } else if t.name == "Racket" { "/main.rkt" } else { ".lhs" }) }
+    out
+}
+
+/// The name of the outside package behind `spec`.
+priv fn outside_name(t: Tongue, spec: str) -> str {
+    let s: str = spec.clone()
+    if s.starts_with("<") {
+        s = s[1..s.len()].clone().replace(">", "")
+        return if s.contains("/") { s[0..s.find("/") ?? s.len()].clone() } else { "" }
+    }
+    if s.starts_with("package:") { s = s[8..s.len()].clone() }
+    if s.starts_with("@") {
+        // `@openzeppelin/contracts/token/…`
+        let ws: Vec<str> = s.split("/")
+        return if ws.len() > 1 { "${ws[0]}/${ws[1]}" } else { s }
+    }
+    let ws: Vec<str> = if s.contains("/") { s.split("/") } else { s.split(".") }
+    let many: u64 = match t.name {
+        "Java" | "Kotlin" | "Groovy" | "Scala" => 3,
+        "PHP" | "C#" | "F#" | "Visual Basic" | "Haskell" | "Perl" | "Gleam" => 2,
+        _ => 1,
+    }
+    let out: str = ""
+    for i in 0..std.num.min(many, ws.len()) {
+        // `io.ktor.client.HttpClient`: names of classes aren't part of it.
+        if t.kin == "jvm" && i > 0 && is_upper(ws[i]) { break }
+        if i > 0 { out.push(if t.name == "Perl" { "::" } else if t.name == "PHP" { "\\" } else if s.contains("/") { "/" } else { "." }) }
+        out.push(ws[i])
+    }
+    out
+}
+
+/// Where one import leads. Empty when it's a name space, from outside, or part of the language.
+fn Names.follow(n: Names, y: Yard, f: FileFacts, m: Import, mut packs: Vec<str>) -> Vec<(str, u64)> {
+    let .Tongue(k) = f.lang else { return [] }
+    let t: Tongue = row_of(k)
+    let kin: str = t.kin_name()
+    let spec: str = m.spec.clone()
+    let small: str = lowered(spec, t.free)
+    // By its whole name: `com.acme.Ring`, `App.Ring`, `Data.Ring`.
+    if !spec.contains("/") {
+        if n.full.lookup("$kin $small") is .Some(xs) {
+            // A module that's spread over files comes with all of them.
+            let out: Vec<(str, u64)> = []
+            if m.star && xs.len() <= 6 { for x in xs { if y.files[x].path != f.path { out.push(("", x)) } } } else if nearest(y, f.path, xs, small) is .Some(x) { out.push(("", x)) }
+            if !out.is_empty() { return out }
+        }
+        // `import com.acme.Ring.Slot`: something inside a class.
+        if t.sees == .Space && spec.contains(".") { if n.full.lookup("$kin ${folder_part(small)}") is .Some(xs) { if xs.len() == 1 { return [("", xs[0])] } } }
+        if n.spaces.contains("$kin $small") || n.within(kin, small) { return [] }
+    }
+    if comes_along(t, spec) { return [] }
+    // By its path.
+    let quoted: bool = spec.contains("/") || spec.starts_with(".") || t.hash
+    let path: str = spec.clone()
+    if path.starts_with("<") { path = path[1..path.len()].clone().replace(">", "") }
+    if path.starts_with("package:") {
+        let cut: u64 = path.find("/") ?? path.len()
+        path = "lib${path[cut..path.len()]}"
+        if !y.parts_list.is_own(spec[8..cut].clone()) {
+            need(mut packs, spec[8..cut].clone())
+            return []
+        }
+    }
+    if path.starts_with("dart:") { return [] }
+    let dotted: str = path.replace(".", "/")
+    if t.name == "Clojure" { dotted = dotted.replace("-", "_") }
+    let tries: Vec<str> = []
+    for e in endings(t) {
+        if !path.ends_with(e) {
+            if !quoted || t.name == "Lua" || t.name == "Perl" { tries.push("$dotted$e") }
+            tries.push("$path$e")
+        }
+    }
+    tries.push(path.clone())
+    let home: str = folder_of(f.path)
+    for p in tries {
+        if p.starts_with("..") && !p.starts_with("../") && !p.starts_with("..") { continue }
+        if join_path(home, p) is .Some(full) { if y.by_path.lookup(full) is .Some(i) { return [("", i)] } }
+    }
+    // `use ring;` in a language that means a whole folder.
+    if t.sees == .Folder {
+        let full: str = if path.starts_with(".") { join_path(home, path) ?? "" } else { dotted.clone() }
+        for d in n.beside.keys_view() { if !full.is_empty() && (d == full || d.ends_with("/$full")) { return [] } }
+    }
+    for p in tries {
+        let tail: str = p.clone()
+        while tail.starts_with("../") || tail.starts_with("./") { tail = tail[(tail.find("/") ?? 0) + 1..tail.len()].clone() }
+        // One bare name could be anything; in these languages it's a file, though.
+        if !tail.contains("/") && !(t.sees == .Files || t.how == .Shell || t.how == .Lisp || t.hash) { continue }
+        if n.ends_in(y, f.path, tail) is .Some(i) { if y.files[i].path != f.path { return [("", i)] } }
+    }
+    if spec.starts_with(".") || t.how == .Shell { return [] }
+    let name: str = outside_name(t, spec)
+    // A target of the project itself: `import RingKit` with `Sources/RingKit`.
+    if n.places.contains(name) || comes_along(t, name) { return [] }
+    if t.kin == "jvm" && n.within(kin, name) { return [] }
+    need(mut packs, name)
+    []
+}
+
+fn Tongue.kin_name(t: Tongue) -> str { if t.kin.is_empty() { t.name.clone() } else { t.kin.clone() } }
+
+/// Whether the project has name spaces inside this one.
+priv fn Names.within(n: Names, kin: str, space: str) -> bool {
+    let head: str = "$kin $space."
+    for s in n.spaces.items_view() { if s.starts_with(head) { return true } }
+    false
+}
+
+/// More files than this making one name, and it's no name of a thing but of a place, like the module around everything.
+const COMMON: u64 = 5
+
+/// The files that `f` needs for the names it uses.
+fn Names.users(n: Names, y: Yard, f: FileFacts) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Tongue(k) = f.lang else { return out }
+    let t: Tongue = row_of(k)
+    let around: Vec<str> = []
+    for d in f.defines { around.push(lowered(d.clone(), t.free)) }
+    let kin: str = t.kin_name()
+    let home: str = folder_of(f.path)
+    let own: Set<str> = Set.new()
+    for d in f.defines { let _ = own.insert(lowered(last_name(d), t.free)) }
+    // What it can see without saying where it's from.
+    let open: Vec<str> = [lowered(f.space, t.free)]
+    if t.kin == "net" || t.name == "Scala" {
+        let up: str = folder_part(open[0])
+        while !up.is_empty() {
+            open.push(up.clone())
+            up = folder_part(up)
+        }
+    }
+    for m in f.imports { if m.star { open.push(lowered(m.spec, t.free)) } }
+    if t.sees == .Files && t.name != "OCaml" && t.name != "ReScript" { return out }
+    for u in f.uses {
+        let name: str = last_name(u)
+        let long: bool = name.len() < u.len()
+        // `Ring.push`: the class counts, what's called on it is inside.
+        if long && !is_upper(name) && t.sees != .Folder && !t.free { continue }
+        if own.contains(name) && !long { continue }
+        let xs: Vec<u64> = n.by.lookup("$kin $name") ?? []
+        if !long && t.sees != .Folder { xs.retain { x => in_sight(y.files[x], name, around, f.uses, t) } }
+        match t.sees {
+            .Files => {
+                // OCaml: `Ring.push` is in ring.ml.
+                if long || !is_upper(u) { continue }
+                for e in endings(t) {
+                    let file: str = "${std.text.ascii_lower_str(u)}$e"
+                    let same: Vec<u64> = n.called.lookup(file) ?? []
+                    if same.is_empty() { continue }
+                    if nearest(y, f.path, same, "") is .Some(x) { put_one(y, mut out, x, f.path) }
+                }
+            },
+            .Folder => {
+                for x in xs {
+                    let there: str = folder_of(y.files[x].path)
+                    if !long && there == home { put_one(y, mut out, x, f.path) }
+                    if long && !folder_part(u).contains(".") {
+                        for m in f.imports {
+                            let s: str = m.spec.replace(".", "/")
+                            while s.starts_with("/") { s = s[1..s.len()].clone() }
+                            if file_name(s) == folder_part(u) && (there == s || there.ends_with("/$s") || there == (join_path(home, m.spec) ?? "?")) { put_one(y, mut out, x, f.path) }
+                        }
+                    }
+                }
+            },
+            .Space => {
+                let some: Vec<u64> = []
+                if long { if n.full.lookup("$kin $u") is .Some(ys) { for x in ys { some.push(x) } } } else {
+                    for x in xs { if open.contains(lowered(y.files[x].space, t.free)) { some.push(x) } }
+                }
+                // One class can be spread over files: `partial class`.
+                if some.len() <= COMMON { for x in some { put_one(y, mut out, x, f.path) } }
+            },
+            .All => {
+                if xs.is_empty() || xs.len() > COMMON { continue }
+                if long {
+                    let ys: Vec<u64> = n.full.lookup("$kin $u") ?? []
+                    if nearest(y, f.path, if ys.is_empty() { xs.clone() } else { ys }, u) is .Some(x) { put_one(y, mut out, x, f.path) }
+                    continue
+                }
+                if nearest(y, f.path, xs, u) is .Some(x) { put_one(y, mut out, x, f.path) }
+            },
+        }
+    }
+    out
+}
+
+/// Whether `name` can be said without saying where it's from: `Request` made as `Sinatra::Request` means nothing to a file
+/// that has to do with neither `Sinatra` nor anything in it.
+priv fn in_sight(of: FileFacts, name: str, around: Vec<str>, uses: Vec<str>, t: Tongue) -> bool {
+    for d in of.defines {
+        let whole: str = lowered(d.clone(), t.free)
+        if last_name(whole) != name { continue }
+        let up: str = folder_part(whole)
+        if up.is_empty() || (t.sees != .All && up == lowered(of.space, t.free)) || uses.contains(last_name(up)) { return true }
+        for a in around { if a == up || a.starts_with("$up.") { return true } }
+    }
+    false
+}
+
+priv fn put_one(y: Yard, mut out: Vec<u64>, x: u64, me: str) { if y.files[x].path != me && !out.contains(x) { out.push(x) } }
+
+// ---- A promise in one file, its code in another ----
+
+const PAIRS: [(str, str); 12] = [("h", "m"), ("h", "mm"), ("mli", "ml"), ("resi", "res"), ("fsi", "fs"), ("ads", "adb"), ("sig", "sml"), ("pyx", "pxd"), ("svh", "sv"), ("vh", "v"), ("hrl", "erl"), ("d", "di")]
+
+/// `s` finishes what `h` promises, if they make the same thing in the same name space.
+priv fn join_mates(mut y: Yard, h: u64, s: u64) {
+    if s == h || !y.files[s].path.contains("Main/") || y.files[s].path.contains("commonMain/") || y.mates[s].contains(h) || y.files[s].space != y.files[h].space { return }
+    let same: bool = false
+    for g in y.files[h].gives { for o in y.files[s].gives { same = same || o.name == g.name } }
+    if !same { return }
+    y.mates[h].push(s)
+    y.mates[s].push(h)
+    put(mut y.finish[h], s, h)
+    let far: Vec<Give> = y.files[s].gives.clone()
+    for g in mut y.files[h].gives { for o in far { if o.name == g.name && g.doc.is_empty() { g.doc = o.doc.clone() } } }
+    y.files[s].gives = []
+}
+
+/// Puts `Ring.h` and `Ring.m`, or `ring.mli` and `ring.ml`, together: one piece, with the promise in front.
+fn finish_pairs(mut y: Yard) {
+    let n: u64 = y.files.len()
+    let any: bool = false
+    for f in y.files { any = any || f.lang.is_tongue() }
+    if !any { return }
+    let stems: Map<str, Vec<u64>> = Map.new()
+    for i in 0..n { if y.files[i].lang.is_tongue() { note(mut stems, stem_of(file_name(y.files[i].path)), i) } }
+    // Kotlin: `expect class Ring` for everybody, and an `actual class Ring` for each kind of machine.
+    for h in 0..n {
+        let path: str = y.files[h].path.clone()
+        if !path.contains("commonMain/") || y.files[h].lang.label() != "Kotlin" { continue }
+        for s in stems.lookup(stem_of(file_name(path))) ?? [] { join_mates(mut y, h, s) }
+        for m in ["android", "jvm", "native", "ios", "js", "apple", "nonJvm", "wasmJs", "skiko", "desktop"] { for s in stems.lookup("${stem_of(file_name(path))}.$m") ?? [] { join_mates(mut y, h, s) } }
+    }
+    for h in 0..n {
+        if !y.files[h].lang.is_tongue() { continue }
+        let ext: str = extension(y.files[h].path)
+        for p in PAIRS {
+            if p.0 != ext { continue }
+            let home: str = folder_of(y.files[h].path)
+            let stem: str = stem_of(y.files[h].path)
+            let at: Option<u64> = y.by_path.lookup("$stem.${p.1}")
+            // The two can live in folders of their own, `include` and `src`.
+            if at.is_none() && p.0 == "h" {
+                let far: Vec<u64> = []
+                for x in stems.lookup(file_name(stem)) ?? [] { if extension(y.files[x].path) == p.1 { far.push(x) } }
+                if far.len() == 1 { at = .Some(far[0]) }
+            }
+            let .Some(s) = at else { continue }
+            if !y.files[s].lang.is_tongue() || y.mates[s].contains(h) { continue }
+            let _ = home
+            y.mates[h].push(s)
+            y.mates[s].push(h)
+            put(mut y.finish[h], s, h)
+            let far: Vec<Give> = y.files[s].gives.clone()
+            let said: Vec<(str, str, u64)> = y.files[s].said.clone()
+            for g in mut y.files[h].gives {
+                for o in far {
+                    if o.name != g.name { continue }
+                    if g.doc.is_empty() { g.doc = o.doc.clone() }
+                    // Only the code says what the inputs are called.
+                    for q in 0..std.num.min(g.takes.len(), o.takes.len()) { if g.takes[q].name.is_empty() { g.takes[q].name = o.takes[q].name.clone() } }
+                }
+                for d in said { if d.0 == g.name && g.doc.is_empty() { g.doc = d.1.clone() } }
+            }
+            if y.files[h].doc.is_empty() { y.files[h].doc = y.files[s].doc.clone() }
+            if !y.files[h].gives.is_empty() { y.files[s].gives = [] }
+        }
+    }
+}

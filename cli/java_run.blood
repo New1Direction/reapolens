@@ -1,0 +1,97 @@
+namespace repolen
+
+// Compiles the Java parts of a build with the Java that's on this Mac, in a sandbox like the build's in which it may write
+// to the build's folder and nowhere else. ReapoLens's own half, `Side.java`, looks at the classes while they run.
+
+pub const NO_JAVA: str = "Java isn't on this Mac (17 or newer, with its compiler), and Java parts need it to run"
+
+/// `JAVA_VERSION="21.0.2"` -> 21, and `"1.8.0_392"` -> 8.
+priv fn java_age(release: str) -> u64 {
+    for l in release.lines() {
+        if !l.starts_with("JAVA_VERSION=") { continue }
+        let line: str = l.clone()
+        let said: str = line[13..line.len()].clone().replace("\"", "")
+        let bits: Vec<str> = said.split(".")
+        let first: u64 = std.num.parse_u64(bits[0].trim()) ?? 0
+        return if first == 1 && bits.len() > 1 { std.num.parse_u64(bits[1]) ?? 0 } else { first }
+    }
+    0
+}
+
+/// The newest Java on this Mac that has a compiler. `/usr/bin/java` is only Apple's sign that says where to get one.
+pub fn find_jdk(by: Ways) -> Option<str> needs { std.sys.Fs } {
+    let places: Vec<str> = ["/Applications/Android Studio.app/Contents/jbr/Contents/Home"]
+    for brew in ["/opt/homebrew/opt", "/usr/local/opt"] {
+        for e in std.sys.Fs.list(brew) ?? [] { if e.name == "openjdk" || e.name.starts_with("openjdk@") { places.push("$brew/${e.name}/libexec/openjdk.jdk/Contents/Home") } }
+    }
+    let shared: Vec<str> = ["/Library/Java/JavaVirtualMachines"]
+    if by.home.starts_with("/") {
+        shared.push("${by.home}/Library/Java/JavaVirtualMachines")
+        places.push("${by.home}/.sdkman/candidates/java/current")
+    }
+    for at in shared { for e in std.sys.Fs.list(at) ?? [] { places.push("$at/${e.name}/Contents/Home") } }
+    let best: Option<str> = .None
+    let age: u64 = 16
+    for p in places {
+        let n: u64 = java_age(std.sys.Fs.read_text("$p/release") ?? "")
+        if n <= age || !(std.sys.Fs.exists("$p/bin/javac") ?? false) || !(std.sys.Fs.exists("$p/bin/java") ?? false) { continue }
+        best = .Some(std.sys.Fs.resolve(p) ?? p.clone())
+        age = n
+    }
+    best
+}
+
+/// A Java in the home folder has to be able to read its own settings, too.
+priv fn java_rules(home: str) -> str fails { rl.Thrown } { "(allow file-read-data (subpath ${quoted("$home/conf")?}))" }
+
+priv fn compile_java(home: str, dir: str, by: Ways, to: str, roots: Vec<str>, files: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    let rules: str = "${cage(dir, home, by.home)?}${java_rules(home)?}(allow file-write* (subpath ${quoted(dir)?}))"
+    let args: Vec<str> = ["-i", "PATH=/usr/bin:/bin", "HOME=/var/empty", "LANG=en_US.UTF-8", "/usr/bin/sandbox-exec", "-p", rules, "$home/bin/javac"]
+    for x in ["-J-XX:-UsePerfData", "-J-XX:+UseSerialGC", "-J-XX:TieredStopAtLevel=1", "-J-Xmx600m", "-J-Duser.language=en", "-proc:none", "-parameters", "-nowarn", "-encoding", "UTF-8", "-Xmaxerrs", "400", "-d", to.clone()] { args.push(x.clone()) }
+    // Without this it would look for more in whatever folder it's in.
+    for x in ["-classpath", to.clone(), "-sourcepath", if roots.is_empty() { to.clone() } else { std.text.join(roots, ":") }] { args.push(x.clone()) }
+    for f in files { args.push(f.clone()) }
+    let r: Ran = run_short("/usr/bin/env", args, dir, 60)?
+    if r.late { fail thrown("compiling took too long") }
+    r.err.clone()
+}
+
+/// Makes `java/out` when it isn't there yet. Gives back why the parts can't be compiled, when they can't.
+pub fn make_java(dir: str, by: Ways, ready: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    if std.sys.Fs.exists("$dir/java/done") ?? false { return .None }
+    let home: str = find_jdk(by) ?? fail thrown(NO_JAVA)
+    let text: str = std.sys.Fs.read_text("$dir/java/plan.json") ?? fail thrown("the plan for Java's compiler is missing")
+    for u in workshop.java_plan_from(rl.V.of(rl.json_parse(text)?)) {
+        let to: str = "java/out/${u.name}"
+        make_folder("$dir/$to")?
+        if u.files.is_empty() { continue }
+        let said: str = compile_java(home, dir, by, to, u.roots, u.files)?
+        if said.contains(": error: ") || said.contains("error: ") { return .Some(workshop.java_trouble(said.replace("$dir/", "")).1) }
+    }
+    let own: str = "java/out/side/repolen"
+    for e in if ready.is_empty() { [] } else { std.sys.Fs.list(ready) ?? [] } { write_below(dir, "$own/${e.name}", std.sys.Fs.read("$ready/${e.name}") ?? [])? }
+    if !(std.sys.Fs.exists("$dir/$own/Side.class") ?? false) {
+        write_below(dir, "java/Side.java", std.bytes.of_str(SIDE_JAVA.trim_start()))?
+        make_folder("$dir/java/out/side")?
+        let said: str = compile_java(home, dir, by, "java/out/side", [], ["java/Side.java"])?
+        if !(std.sys.Fs.exists("$dir/$own/Side.class") ?? false) { fail thrown("ReapoLens's own Java didn't compile: ${rl.one_line(said, 200)}") }
+        // Another part may be doing the same right now, so it only shows up there once it's whole.
+        if !ready.is_empty() && !(std.sys.Fs.exists(ready) ?? false) {
+            let half: str = "$ready.${sum_of(dir)}"
+            make_folder(half)?
+            let _ = try {
+                for e in std.sys.Fs.list("$dir/$own")? { std.sys.Fs.write_atomic("$half/${e.name}", std.sys.Fs.read("$dir/$own/${e.name}")?)? }
+                std.sys.Fs.rename(half, ready)?
+            }
+        }
+    }
+    write_below(dir, "java/done", std.bytes.of_str(""))?
+    .None
+}
+
+pub fn java_tool(dir: str, by: Ways) -> SideTool needs { std.sys.Fs } fails { rl.Thrown } {
+    let home: str = find_jdk(by) ?? fail thrown(NO_JAVA)
+    // No files of its own outside, one plain way to clean up, and no long warm-up: a build is over in seconds.
+    let words: Vec<str> = ["$home/bin/java", "-XX:-UsePerfData", "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-Xmx600m", "-Djava.awt.headless=true", "-cp", "$dir/java/out/side", "repolen.Side", dir.clone()]
+    SideTool { home: home.clone(), rules: java_rules(home)?, words }
+}

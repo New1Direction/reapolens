@@ -1,0 +1,396 @@
+namespace app
+
+// The Discover page. Every repo, wherever it shows up, can be looked at, added to the chat or taken apart
+// with one click.
+
+const PEEK_W: f32 = 430.0
+
+/// A page this narrow has no room for a list beside the drawer.
+const LIST_W: f32 = 430.0
+
+/// A label, and what GitHub calls the language.
+const TONGUES: [(str, str); 10] = [("All", ""), ("TypeScript", "TypeScript"), ("Python", "Python"), ("Rust", "Rust"), ("Go", "Go"), ("JavaScript", "JavaScript"), ("C++", "C++"), ("Swift", "Swift"), ("Java", "Java"), ("Blood", "Blood")]
+
+const PERIODS: [(str, str); 3] = [("Today", "daily"), ("This week", "weekly"), ("This month", "monthly")]
+
+const SIFTS: [(str, workshop.Sift); 4] = [("Best match", .Best), ("Most stars", .Stars), ("New", .New), ("Hidden gems", .Gems)]
+
+/// Where the search field is, for ⌘F.
+pub fn search_id() -> ui.Id { ui.Id.root().child("root").child("page").child("main").child("head").child("top").child("q") }
+
+pub fn discover_view(s: State, mut v: ui.View<Msg>, w: f32, h: f32) needs { Skin } {
+    let page: ui.Box = page_box(mut v)
+    let list: f32 = if s.peek.is_some() { w - PEEK_W } else { w }
+    v.row("page", page) { mut v =>
+        if list >= LIST_W {
+            v.col("main", ui.Box { w: .Fixed(list), h: .Fill }) { mut v =>
+                discover_head(s, mut v, list)
+                discover_list(s, mut v, list)
+                if !s.picks.is_empty() { pick_bar(s, mut v, list) }
+            }
+        }
+        if s.peek is .Some(p) { peek_drawer(s, mut v, p, if list >= LIST_W { PEEK_W } else { w }) }
+    }
+}
+
+/// Trending, Rising and Forecasts, and what was searched for: the title of the page and the way between them.
+pub fn discover_tabs(s: State) -> Vec<(str, bool, Msg)> {
+    let on: bool = s.page == .Discover
+    let all: Vec<(str, bool, Msg)> = [("Trending", on && s.tab == .Trending, .Tab(.Trending)), ("Rising", on && s.tab == .Rising, .Tab(.Rising))]
+    if !s.found_for.is_empty() { all.push(("Results", on && s.tab == .Search, .Tab(.Search))) }
+    all.push(("Forecasts", s.page == .Forecasts, .Go(.Forecasts)))
+    all
+}
+
+priv fn discover_head(s: State, mut v: ui.View<Msg>, w: f32) needs { Skin } {
+    let room: f32 = w - 56.0
+    let beside: bool = room >= 660.0
+    v.col("head", ui.Box { w: .Fill, gap: 12.0, pad: ui.Insets { left: 28.0, right: 28.0, top: 26.0, bottom: 14.0 } }) { mut v =>
+        if !beside { big_tabs(mut v, discover_tabs(s), 27.0) }
+        v.row("top", ui.Box { w: .Fill, h: .Fixed(40.0), align: .Center, gap: 8.0 }) { mut v =>
+            if beside {
+                big_tabs(mut v, discover_tabs(s), 30.0)
+                v.space()
+            }
+            box_field(mut v, "q", "Search GitHub", s.query, if beside { .Fixed(std.num.clamp(room - 480.0, 180.0, 300.0)) } else { .Fill }, 34.0, |move t| .Query(move t))
+            v.on_key(.Enter, ui.Mods {}, .Search)
+            if !s.query.trim().is_empty() && !s.searching { round_button(mut v, "go", "arrow.right", "Search", 34.0, .Hot, .Search) }
+        }
+        v.row("sort", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, gap: 7.0 }) { mut v =>
+            if s.tab == .Trending { for p in PERIODS { chip(mut v, p.0, p.0, s.since == p.1, .Since(p.1.clone())) } }
+            if s.tab == .Search { for x in SIFTS { chip(mut v, x.0, x.0, s.sift_by == x.1, .Sift(x.1)) } }
+            if s.tab == .Rising && s.feed.at > 0 { v.text("w", "Looked ${repolen.ago(s.feed.at, s.now)}${if s.feed.junk == 0 { "" } else { "  ·  ${workshop.count(s.feed.junk, "likely fake")} left out" }}", say(mut v, 12.5, ui.FACE_REGULAR, faint_ink())) }
+            v.space()
+            let tongue: str = match s.tab { .Trending => s.tongue.clone(), .Rising => s.language.clone(), .Search => s.search_in.clone() }
+            chip(mut v, "lang", "${if tongue.is_empty() { "Any language" } else { tongue }}  ${if s.langs_open { "▴" } else { "▾" }}", !tongue.is_empty(), .Langs)
+            if s.tab == .Trending && s.trend_here().is_some() && !s.trend_waits() { round_button(mut v, "again", "arrow.clockwise", "Refresh", 26.0, .Bare, .TrendAgain) }
+            if s.tab == .Rising && s.feed.at > 0 && !s.looking { round_button(mut v, "look", "arrow.clockwise", "Look again", 26.0, .Bare, .Look) }
+        }
+        if s.langs_open {
+            let langs: Vec<(str, bool, Msg)> = []
+            for t in TONGUES {
+                let name: str = if t.1.is_empty() { "Any" } else { t.0.clone() }
+                match s.tab {
+                    .Trending => langs.push((name, s.tongue == t.1, .Tongue(t.1.clone()))),
+                    .Rising => langs.push((name, s.language == t.1, .Language(t.1.clone()))),
+                    .Search => langs.push((name, s.search_in == t.1, .SearchIn(t.1.clone()))),
+                }
+            }
+            chips(mut v, "langs", langs, room)
+        }
+        discover_news(s, mut v)
+    }
+}
+
+/// Buttons in a row, going on in the next line when there's no room.
+priv fn chips(mut v: ui.View<Msg>, key: str, all: Vec<(str, bool, Msg)>, room: f32) needs { Skin } {
+    let needs: Vec<f32> = []
+    for c in all { needs.push(v.measure_text(c.0, ui.Font.sized(12.0, ui.FACE_MEDIUM)) + 32.0) }
+    let lines: Vec<Vec<u64>> = wrapped(needs, room)
+    v.col(key, ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
+        for l in 0..lines.len() {
+            v.row_ix(l, ui.Box { w: .Fill, align: .Center, gap: 7.0 }) { mut v =>
+                for i in lines[l] { chip(mut v, all[i].0, all[i].0, all[i].1, all[i].2.clone()) }
+            }
+        }
+    }
+}
+
+/// Which things go on which line, when each needs this much room.
+pub fn wrapped(needs: Vec<f32>, room: f32) -> Vec<Vec<u64>> {
+    let lines: Vec<Vec<u64>> = [[]]
+    let x: f32 = 0.0
+    for i in 0..needs.len() {
+        if x > 0.0 && x + needs[i] > room {
+            lines.push([])
+            x = 0.0
+        }
+        lines[lines.len() - 1].push(i)
+        x += needs[i]
+    }
+    lines
+}
+
+/// Only what's happening now or what went wrong.
+priv fn discover_news(s: State, mut v: ui.View<Msg>) needs { Skin } {
+    match s.tab {
+        .Trending => {
+            if s.trend_waits() { note(mut v, "news", "Reading GitHub's trending page…", true, false) } else if !s.trend_failed.is_empty() { note(mut v, "news", s.trend_failed, false, true) }
+        },
+        .Rising => {
+            if s.looking { note(mut v, "news", if s.line.is_empty() { "Starting…" } else { "${s.line}…" }, true, false) } else if !s.look_failed.is_empty() { note(mut v, "news", s.look_failed, false, true) } else if !s.feed.trouble.is_empty() { note(mut v, "news", s.feed.trouble[0], false, true) }
+        },
+        .Search => {
+            if s.searching {
+                note(mut v, "news", "Searching for “${s.found_for}”…", true, false)
+            } else if !s.search_failed.is_empty() {
+                note(mut v, "news", s.search_failed, false, true)
+            } else if s.found.loose && !s.found.repos.is_empty() {
+                note(mut v, "news", "Few repos have all of those words, so these have some of them.", false, false)
+            }
+        },
+    }
+}
+
+priv fn discover_list(s: State, mut v: ui.View<Msg>, w: f32) needs { Skin } {
+    let room: f32 = w - 28.0
+    // A list of its own for each tab, language and period, so that a new one starts at the top.
+    let key: str = match s.tab {
+        .Trending => "t-${trend_key(s.tongue, s.since)}",
+        .Rising => "rising",
+        .Search => "s-${s.found_for}",
+    }
+    v.scroll(key, ui.Box { w: .Fill, h: .Fill, gap: 3.0, pad: ui.Insets { left: 14.0, right: 14.0, top: 0.0, bottom: 26.0 } }) { mut v =>
+        match s.tab {
+            .Trending => {
+                if s.trend_here() is .Some(i) {
+                    for k in 0..s.trends[i].repos.len() { repo_card(s, mut v, "t", k, s.trends[i].repos[k], room, "") }
+                }
+            },
+            .Rising => rising_list(s, mut v, room),
+            .Search => {
+                for k in 0..s.found.repos.len() { repo_card(s, mut v, "f", k, s.found.repos[k], room, "") }
+                if s.found.repos.is_empty() && !s.searching && s.search_failed.is_empty() {
+                    empty(mut v, "magnifyingglass", "Nothing with those words", "Try fewer or other words, or describe it in the chat and ReapoLens looks for you.")
+                    if s.ai.is_some() { v.row("ask", ui.Box { w: .Fill, justify: .Center }) { mut v => push(mut v, "claude", "Ask in the chat", .Warm, .LetClaudeFind) } }
+                }
+                if s.found.more && !s.searching {
+                    v.row("more", ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, justify: .Center }) { mut v => push(mut v, "m", "Show more", .Quiet, .MoreFound) }
+                }
+            },
+        }
+    }
+}
+
+/// The owner's picture, or the first letter of the name until it's here.
+pub fn face(s: State, mut v: ui.View<Msg>, key: str, repo: str, size: f32) needs { Skin } {
+    let owner: str = halves(repo).0
+    let round: f32 = (size * 0.24).round()
+    if s.faces.lookup(owner) is .Some(id) {
+        v.image_styled(key, ui.Size { w: size, h: size }, id, v.style(ui.Style { radius: round }))
+    } else {
+        let first: str = ""
+        for c in owner.chars() { if first.is_empty() { first.push_char(c) } }
+        v.row(key, ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(lift_ink()), radius: round }) }) { mut v =>
+            v.text("l", std.text.ascii_upper_str(first), v.style(ui.Style { font: ui.Font.aligned(size * 0.45, ui.FACE_SEMIBOLD, .Center), color: .Some(faint_ink()) }))
+        }
+    }
+    v.decorative()
+}
+
+/// What's known about a repo in a line: "12,400 stars · Rust · MIT · last code 3 days ago".
+pub fn repo_facts(r: workshop.Repo, now: u64) -> str {
+    let o: Vec<str> = []
+    if !r.is_bare() { o.push("${workshop.count(r.stars, "star")}${if r.gained > 0 { " (+${workshop.grouped(r.gained)})" } else { "" }}") }
+    if !r.language.is_empty() { o.push(r.language.clone()) }
+    if !r.license.is_empty() { o.push(r.license.clone()) }
+    if r.pushed > 0 { o.push("last code ${workshop.long_ago(r.pushed, now)}") }
+    if r.archived { o.push("archived") }
+    std.text.join(o, "  ·  ")
+}
+
+/// What stands on the right of a repo: what it gained lately, or its stars.
+priv fn stars_line(mut v: ui.View<Msg>, r: workshop.Repo) needs { Skin } {
+    if r.is_bare() {
+        return
+    }
+    v.col("stars", ui.Box { w: .Fixed(74.0), align: .End, gap: 2.0 }) { mut v =>
+        if r.gained > 0 { v.text("up", "+${workshop.grouped(r.gained)}", say(mut v, 14.0, ui.FACE_SEMIBOLD, good_ink())) }
+        v.row("n", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+            sign(mut v, "star", "star.fill", 9.5, if r.gained > 0 { faint_ink() } else { hot_ink() })
+            v.text("w", workshop.short_count(r.stars), say(mut v, if r.gained > 0 { 11.5 } else { 13.5 }, if r.gained > 0 { ui.FACE_REGULAR } else { ui.FACE_SEMIBOLD }, if r.gained > 0 { faint_ink() } else { text_ink() }))
+        }
+    }
+}
+
+/// "Add to chat", or that it's in already.
+pub fn pick_button(s: State, mut v: ui.View<Msg>, r: workshop.Repo, how: Push) needs { Skin } {
+    if s.picked(r.name) {
+        push(mut v, "pick", "In chat ✓", .Warm, .Pick(r.clone()))
+    } else if s.picks.len() >= MOST_PICKS {
+        push(mut v, "pick", "Chat is full", .Off, .Poll)
+    } else {
+        push(mut v, "pick", "Add to chat", how, .Pick(r.clone()))
+    }
+}
+
+/// Taking apart as a small wrench: parts are one click away without a second label on every row.
+pub fn wrench(s: State, mut v: ui.View<Msg>, repo: str) needs { Skin } {
+    if s.taking(repo) is .Some(k) && !s.takes[k].ended {
+        v.row("take", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center }) { mut v => turning(mut v, "turn", 16.0) }
+    } else if s.shelved(repo) {
+        round_button(mut v, "take", "shippingbox.fill", "See parts", 30.0, .Bare, .SeeRepo(repo.clone()))
+    } else {
+        round_button(mut v, "take", "wrench.adjustable.fill", "Take apart", 30.0, .Bare, .Take(repo.clone()))
+    }
+}
+
+priv fn row_style(mut v: ui.View<Msg>, on: bool) -> ui.StyleId needs { Skin } {
+    v.style(ui.Style {
+        bg: .Some(if on { card_ink() } else { ui.Color.clear() }), hover_bg: .Some(card_ink()), border_w: 1.0, border: .Some(if on { hot_ink() } else { ui.Color.clear() }), radius: 11.0,
+        pad: ui.Insets { left: 14.0, right: 12.0, top: 12.0, bottom: 12.0 }, transition: .Curve(ui.motion.SWIFT.enter),
+    })
+}
+
+/// Whether builds can use it, before anybody clicks.
+pub fn fit_mark(s: State, mut v: ui.View<Msg>, r: workshop.Repo, room: f32) needs { Skin } {
+    let (words, good) = s.fit(r)
+    // Where there's no room for all of it, the colour says the rest.
+    let short: bool = room < 150.0 && !s.shelved(r.name)
+    if short { words = trimmed(r.language, room, 12.0, 1) }
+    if !words.is_empty() { v.text("fit", trimmed(words, room, 12.0, 1), say(mut v, 12.0, ui.FACE_MEDIUM, if good { good_ink() } else { faint_ink() })) }
+}
+
+/// One repo in a list. `why` is a line about how it got here, or "".
+pub fn repo_card(s: State, mut v: ui.View<Msg>, name: str, i: u64, r: workshop.Repo, room: f32, why: str) needs { Skin } {
+    let on: bool = s.peek is .Some(p) && p.repo.name == r.name
+    let mid: f32 = room - 26.0 - 42.0 - 74.0 - 146.0 - 48.0
+    let (owner, repo) = halves(r.name)
+    v.row_at(name, i, ui.Box { w: .Fill, gap: 15.0, align: .Center, style: row_style(mut v, on) }) { mut v =>
+        v.on_click(.Peek(r.clone()))
+        face(s, mut v, "face", r.name, 42.0)
+        v.col("mid", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            v.row("title", ui.Box { w: .Fill, align: .Baseline, gap: 7.0 }) { mut v =>
+                v.text_box("r", trimmed(repo, mid * 0.48, 15.5, 1), .Hug, .Fixed(21.0), say(mut v, 15.5, ui.FACE_SEMIBOLD, text_ink()))
+                v.text("o", trimmed(owner, mid * 0.18, 12.0, 1), say(mut v, 12.0, ui.FACE_REGULAR, faint_ink()))
+                fit_mark(s, mut v, r, mid * 0.34)
+            }
+            if !r.about.is_empty() { v.text_box("about", trimmed(r.about, mid, 13.2, 2), .Fill, .Hug, say(mut v, 13.0, ui.FACE_REGULAR, soft_ink())) }
+            if !why.is_empty() { v.text_box("why", trimmed(why, mid, 12.4, 2), .Fill, .Hug, say(mut v, 12.0, ui.FACE_MEDIUM, glow_ink())) }
+        }
+        stars_line(mut v, r)
+        v.row("do", ui.Box { w: .Fixed(134.0), align: .Center, justify: .End, gap: 4.0 }) { mut v =>
+            wrench(s, mut v, r.name)
+            pick_button(s, mut v, r, .Quiet)
+        }
+    }
+}
+
+/// A repo on one line, for the chat.
+pub fn lean_row(s: State, mut v: ui.View<Msg>, i: u64, r: workshop.Repo, wide: f32) needs { Skin } {
+    let st = v.style(ui.Style { bg: .Some(wall_ink()), hover_bg: .Some(lift_ink()), radius: 9.0, pad: ui.Insets { left: 9.0, right: 7.0, top: 0.0, bottom: 0.0 }, transition: .Curve(ui.motion.SWIFT.enter) })
+    v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(46.0), align: .Center, gap: 10.0, style: st }) { mut v =>
+        v.on_click(.Peek(r.clone()))
+        face(s, mut v, "face", r.name, 28.0)
+        v.text("n", trimmed(halves(r.name).1, wide * 0.27, 13.5, 1), say(mut v, 13.5, ui.FACE_SEMIBOLD, text_ink()))
+        one_line(mut v, "a", r.about, 12.5, ui.FACE_REGULAR, faint_ink())
+        if r.stars > 0 {
+            sign(mut v, "star", "star.fill", 9.5, hot_ink())
+            v.text("s", workshop.short_count(r.stars), say(mut v, 12.0, ui.FACE_MEDIUM, soft_ink()))
+        }
+        wrench(s, mut v, r.name)
+        pick_button(s, mut v, r, .Quiet)
+    }
+}
+
+// ---- The picked repos ----
+
+/// Small tags for repos, each with a way out of the message.
+pub fn pick_tags(s: State, mut v: ui.View<Msg>, room: f32) needs { Skin } {
+    let left: f32 = room
+    let shown: u64 = 0
+    for r in s.picks {
+        let words: str = trimmed(halves(r.name).1, 150.0, 12.0, 1)
+        let need: f32 = v.measure_text(words, ui.Font.sized(12.0, ui.FACE_MEDIUM)) + 66.0
+        if need > left - 34.0 && shown > 0 {
+            break
+        }
+        left -= need
+        shown += 1
+        v.row(r.name, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0, style: v.style(ui.Style { bg: .Some(lift_ink()), radius: 7.0, border_w: 1.0, border: .Some(edge_ink()), pad: ui.Insets { left: 5.0, right: 2.0, top: 0.0, bottom: 0.0 } }) }) { mut v =>
+            face(s, mut v, "face", r.name, 18.0)
+            v.text("n", words, say(mut v, 12.0, ui.FACE_MEDIUM, text_ink()))
+            small_button(mut v, "x", "xmark", "Leave ${r.name} out", .Unpick(r.name.clone()))
+        }
+    }
+    if shown < s.picks.len() { v.text("more", "+${s.picks.len() - shown}", say(mut v, 12.0, ui.FACE_MEDIUM, soft_ink())) }
+}
+
+/// The questions about these repos, each a click away from an answer. Returns how tall that is.
+pub fn question_lines(mut v: ui.View<Msg>, n: u64, room: f32) -> Vec<Vec<u64>> {
+    let needs: Vec<f32> = []
+    let all: Vec<u64> = questions_for(n)
+    for i in all { needs.push(v.measure_text(QUESTIONS[i].0, ui.Font.sized(12.5, ui.FACE_SEMIBOLD)) + 35.0) }
+    let out: Vec<Vec<u64>> = []
+    for l in wrapped(needs, room) {
+        let line: Vec<u64> = []
+        for k in l { line.push(all[k]) }
+        out.push(line)
+    }
+    out
+}
+
+pub fn questions(mut v: ui.View<Msg>, lines: Vec<Vec<u64>>) needs { Skin } {
+    v.col("asks", ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
+        for l in 0..lines.len() {
+            v.row_ix(l, ui.Box { w: .Fill, gap: 7.0, justify: .Center }) { mut v =>
+                for i in lines[l] { push(mut v, QUESTIONS[i].0, QUESTIONS[i].0, if i == 0 { .Hot } else { .Quiet }, .AskPicks(i)) }
+            }
+        }
+    }
+}
+
+/// Why a question can't be asked now, or "".
+pub fn no_answer_now(s: State) -> str {
+    if !s.loaded { "" } else if s.ai.is_none() { "Questions need an AI. Connect one in Settings." } else if !s.talker.is_empty() { "Still busy with your last question. Your repos stay here until it's done." } else { "" }
+}
+
+priv fn pick_bar(s: State, mut v: ui.View<Msg>, w: f32) needs { Skin } {
+    v.col("bar", ui.Box { w: .Fill, style: v.style(ui.Style { bg: .Some(floor_ink()) }) }) { mut v =>
+        v.rect("edge", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(line_ink()) }) })
+        v.row("in", ui.Box { w: .Fill, h: .Fixed(56.0), align: .Center, gap: 7.0, pad: ui.Insets.xy(28.0, 0.0) }) { mut v =>
+            pick_tags(s, mut v, w - 260.0)
+            v.space()
+            push(mut v, "drop", "Clear", .Bare, .DropPicks)
+            push(mut v, "go", "Ask about ${if s.picks.len() == 1 { "it" } else { "them" }}", .Hot, .Go(.Chat))
+        }
+    }
+}
+
+// ---- The drawer ----
+
+priv fn peek_drawer(s: State, mut v: ui.View<Msg>, p: Peek, w: f32) needs { Skin } {
+    let r: view workshop.Repo = p.repo
+    let (owner, repo) = halves(r.name)
+    let room: f32 = w - 41.0
+    v.row("peek", ui.Box { w: .Fixed(w), h: .Fill, style: v.style(ui.Style { bg: .Some(card_ink()), clip_children: true }) }) { mut v =>
+        v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(line_ink()) }) })
+        v.col("in", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("top", ui.Box { w: .Fill, gap: 9.0, pad: ui.Insets { left: 20.0, right: 20.0, top: 24.0, bottom: 14.0 } }) { mut v =>
+                v.row("name", ui.Box { w: .Fill, align: .Center, gap: 12.0 }) { mut v =>
+                    face(s, mut v, "face", r.name, 44.0)
+                    v.col("n", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                        one_line(mut v, "o", owner, 12.0, ui.FACE_REGULAR, faint_ink())
+                        one_line(mut v, "r", repo, 18.0, ui.FACE_SEMIBOLD, text_ink())
+                    }
+                    push(mut v, "x", "Close", .Bare, .PeekOff)
+                }
+                if !r.about.is_empty() { v.text_box("about", trimmed(r.about, room, 13.5, 4), .Fill, .Hug, say(mut v, 13.5, ui.FACE_REGULAR, text_ink())) }
+                let facts: str = repo_facts(r, s.now)
+                if !facts.is_empty() { v.text_box("facts", facts, .Fill, .Hug, say(mut v, 12.0, ui.FACE_REGULAR, faint_ink())) }
+                let (tag, good) = s.fit(r)
+                let fits: str = if s.shelved(r.name) { "$tag." } else { workshop.fit_words(r.language, p.mix) }
+                if fits.len() > 1 { v.text_box("fits", trimmed(fits, room, 12.5, 3), .Fill, .Hug, say(mut v, 12.5, ui.FACE_MEDIUM, if good { good_ink() } else { soft_ink() })) }
+                v.spacer("g", .Fill, .Fixed(1.0))
+                v.row("do", ui.Box { w: .Fill, gap: 7.0, align: .Center }) { mut v =>
+                    if no_answer_now(s).is_empty() { push(mut v, "run", QUESTIONS[0].0, .Hot, .AskOne(p.repo.clone(), 0)) }
+                    pick_button(s, mut v, r, .Quiet)
+                    take_button(s, mut v, r.name, .Quiet)
+                    v.space()
+                    round_button(mut v, "gh", "arrow.up.right", "Open on GitHub", 30.0, .Bare, .Open("https://github.com/${r.name}"))
+                }
+            }
+            v.scroll("readme-${r.name}", ui.Box { w: .Fill, h: .Fill, gap: 9.0, pad: ui.Insets { left: 20.0, right: 20.0, top: 4.0, bottom: 28.0 } }) { mut v =>
+                if p.reading {
+                    note(mut v, "wait", "Reading…", true, false)
+                } else if !p.failed.is_empty() {
+                    note(mut v, "bad", p.failed, false, true)
+                } else if p.words.is_empty() {
+                    v.text("none", "It has no README.", say(mut v, 13.0, ui.FACE_REGULAR, soft_ink()))
+                } else {
+                    drawn_blocks(mut v, p.words, 13.0)
+                }
+            }
+        }
+    }
+}

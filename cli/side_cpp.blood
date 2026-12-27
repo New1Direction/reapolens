@@ -1,0 +1,827 @@
+namespace repolen
+
+// The program that C and C++ bricks run in, next to a build. It's compiled on this Mac together with the parts and the
+// lines from core/workshop/native.blood. It stands here and not in the core only because of the core's rule about
+// words that say what a program needs.
+
+/// `native/side.hpp`: what goes in and what comes out, checked against the types the code really has.
+const SIDE_HPP: str = r#"
+// How the C and C++ bricks of a build are called, by ReapoLens. The rest of the build asks for one thing after the other
+// over two pipes, in JSON. What goes in is checked against the types the code really has, so 300 never becomes 44.
+#pragma once
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <chrono>
+#include <cmath>
+#include <complex>
+#include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <functional>
+#include <limits>
+#include <list>
+#include <map>
+#include <memory>
+#include <numeric>
+#include <optional>
+#include <set>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace repolen_side {
+
+struct Wrong : std::runtime_error { using std::runtime_error::runtime_error; };
+
+struct Json {
+    enum Kind { Nothing, Flag, Whole, Number, Text, List, Table } kind = Nothing;
+    bool flag = false;
+    __int128 whole = 0;
+    double number = 0;
+    std::string text;
+    std::vector<Json> list;
+    std::vector<std::pair<std::string, Json>> table;
+    const Json* get(std::string_view k) const {
+        for (auto& [name, v] : table) if (name == k) return &v;
+        return nullptr;
+    }
+};
+
+Json read(std::string_view s);
+
+// ---- What comes out ----
+
+template <class T> struct Fields { static constexpr bool known = false; };
+template <class T> constexpr bool text_like = std::is_convertible_v<std::add_lvalue_reference_t<const T>, std::string_view>;
+template <class T> concept Ranged = !std::is_void_v<T> && requires(const std::conditional_t<std::is_void_v<T>, int, T>& v) { v.begin(); v.end(); };
+template <class T> concept Mapped = Ranged<T> && requires { typename T::mapped_type; typename T::key_type; };
+template <class T> concept Pointing = requires(const T& v) { *v; static_cast<bool>(v); } && !std::is_arithmetic_v<T>;
+template <class T> concept Filled = requires(T& v) { typename T::value_type; v.insert(v.end(), std::declval<typename T::value_type>()); };
+template <class T> constexpr bool pair_like = false;
+template <class... A> constexpr bool pair_like<std::tuple<A...>> = true;
+template <class A, class B> constexpr bool pair_like<std::pair<A, B>> = true;
+template <class T> constexpr bool is_array = false;
+template <class T, size_t N> constexpr bool is_array<std::array<T, N>> = true;
+template <class T> constexpr bool is_span = false;
+template <class T, size_t N> constexpr bool is_span<std::span<T, N>> = true;
+template <class T> constexpr bool is_optional = false;
+template <class T> constexpr bool is_optional<std::optional<T>> = true;
+template <class T> constexpr bool is_time = false;
+template <class R, class P> constexpr bool is_time<std::chrono::duration<R, P>> = true;
+template <class T> constexpr bool is_complex = false;
+template <class T> constexpr bool is_complex<std::complex<T>> = true;
+template <class T> concept Whole = requires { sizeof(T); };
+template <class T> constexpr bool made_of = std::is_class_v<T> || std::is_union_v<T>;
+// Everything else is a thing of its own: it stays here, and what goes over is its number. So does what a header only
+// names and doesn't show.
+template <class T> constexpr bool own_kind = [] {
+    if constexpr (!made_of<T>) return false;
+    else if constexpr (!Whole<T>) return true;
+    else return !Fields<T>::known && !text_like<T> && !Ranged<T> && !pair_like<T> && !is_optional<T> && !is_time<T> && !is_complex<T> && !std::is_same_v<T, std::filesystem::path>;
+}();
+
+template <class T> const char* type_mark() { static const char mark = 0; return &mark; }
+template <class T> std::string type_name() {
+    std::string s = __PRETTY_FUNCTION__;
+    size_t a = s.find("T = ");
+    s = s.substr(a + 4, s.size() - a - 5);
+    size_t angle = s.find('<');
+    size_t colon = s.rfind("::", angle);
+    return colon == s.npos ? s : s.substr(colon + 2);
+}
+struct Thing { std::shared_ptr<void> at; const char* type; };
+extern std::map<long long, Thing> things;
+long long keep(std::shared_ptr<void> at, const char* type);
+// What's being asked right now. Something inside it keeps it alive.
+extern std::shared_ptr<void> asked;
+extern int showing;
+
+template <class U, bool Named> struct Place;
+template <class T> struct Space;
+template <class T> constexpr bool is_place = false;
+template <class U, bool N> constexpr bool is_place<Place<U, N>> = true;
+template <class T> constexpr bool is_space = false;
+template <class T> constexpr bool is_space<Space<T>> = true;
+void put_loose(std::string& o, const char* at, size_t n);
+void put_thing(std::string& o, long long n, const std::string& made, const std::string& show);
+
+// Something that lives where the code put it.
+template <class T> void put_aimed(std::string& o, T* at);
+
+void put_text(std::string& o, std::string_view s);
+void put_whole(std::string& o, __int128 v);
+void put_number(std::string& o, double v, bool small);
+void put_bytes(std::string& o, const unsigned char* at, size_t n);
+
+// `auto` makes the compiler look at it right away, so what it says names the line that asked.
+template <class T> auto put(std::string& o, const T& v) {
+    if constexpr (is_place<T> || is_space<T>) v.put_in(o);
+    else if constexpr (std::is_same_v<T, bool>) o += v ? "true" : "false";
+    else if constexpr (std::is_same_v<T, char>) put_text(o, std::string_view(&v, v ? 1 : 0));
+    else if constexpr (std::is_integral_v<T>) put_whole(o, v);
+    else if constexpr (std::is_enum_v<T>) put_whole(o, static_cast<std::underlying_type_t<T>>(v));
+    else if constexpr (std::is_floating_point_v<T>) put_number(o, v, sizeof(T) < 8);
+    else if constexpr (std::is_same_v<T, std::nullptr_t> || std::is_same_v<T, std::monostate>) o += "null";
+    else if constexpr (std::is_same_v<T, std::filesystem::path>) put_text(o, v.string());
+    else if constexpr (std::is_pointer_v<T> && (made_of<std::remove_cv_t<std::remove_pointer_t<T>>> || std::is_void_v<std::remove_pointer_t<T>>)) put_aimed(o, v);
+    else if constexpr (std::is_pointer_v<T> && text_like<T>) { if (v) put_text(o, std::string_view(v)); else o += "null"; }
+    else if constexpr (text_like<T>) put_text(o, std::string_view(v));
+    else if constexpr (is_time<T>) put_number(o, std::chrono::duration<double>(v).count(), false);
+    else if constexpr (is_complex<T>) put(o, std::pair(v.real(), v.imag()));
+    else if constexpr (pair_like<T>) {
+        o += '[';
+        bool more = false;
+        std::apply([&](const auto&... x) { ((more ? o += ',' : o, more = true, put(o, x)), ...); }, v);
+        o += ']';
+    } else if constexpr (Mapped<T>) {
+        o += '{';
+        bool more = false;
+        for (auto& [k, x] : v) {
+            if (more) o += ',';
+            more = true;
+            std::string name;
+            put(name, k);
+            if (name[0] == '"') o += name; else put_text(o, name);
+            o += ':';
+            put(o, x);
+        }
+        o += '}';
+    } else if constexpr (Ranged<T>) {
+        using One = std::remove_cvref_t<decltype(*v.begin())>;
+        if constexpr (std::is_same_v<One, unsigned char> && requires { v.data(); v.size(); }) put_bytes(o, v.data(), v.size());
+        else {
+            o += '[';
+            bool more = false;
+            for (const auto& x : v) {
+                if (more) o += ',';
+                more = true;
+                put(o, static_cast<const One&>(x));
+            }
+            o += ']';
+        }
+    } else if constexpr (Fields<T>::known) {
+        o += '{';
+        bool more = false;
+        Fields<T>::each(v, [&](const char* name, const auto& x) {
+            if (more) o += ',';
+            more = true;
+            put_text(o, name);
+            o += ':';
+            if constexpr (std::is_array_v<std::remove_cvref_t<decltype(x)>>) put(o, std::span(x)); else put(o, x);
+        });
+        o += '}';
+    } else if constexpr (is_optional<T> || (Pointing<T> && std::is_class_v<T>)) { if (v) put(o, *v); else o += "null"; }
+    else if constexpr (std::is_class_v<T>) {
+        static_assert(std::is_copy_constructible_v<T>, "a thing that can't be copied");
+        put_thing(o, keep(std::make_shared<T>(v), type_mark<T>()), type_name<T>(), "{}");
+    } else static_assert(!sizeof(T), "this can't go over a pipe");
+}
+
+template <class T> void put_aimed(std::string& o, T* at) {
+    using U = std::remove_cv_t<T>;
+    if (!at) { o += "null"; return; }
+    std::string show = "{}";
+    if constexpr (made_of<U>) if constexpr (Fields<U>::known) if (!showing) {
+        showing++;
+        show.clear();
+        put(show, static_cast<const U&>(*at));
+        showing--;
+    }
+    put_thing(o, keep(std::shared_ptr<void>(asked, const_cast<U*>(at)), type_mark<U>()), type_name<U>(), show);
+}
+
+// Room for as many as the code may write. What's behind the last thing it wrote doesn't come out.
+template <class T> struct Space {
+    std::vector<T> all;
+    bool given = false, whole = false;
+    long long wrote = -1;
+    Space() : all(sizeof(T) == 1 ? 65536 : 4096) {}
+    explicit Space(size_t n) : all(n + 1), whole(true) {}
+    template <class I> requires requires(const I& i) { i.kept; } explicit Space(const I& in) : given(true) {
+        if (in.v->kind != 0) all = in.template as<std::vector<T>>();
+        all.resize(all.size() + 4096);
+    }
+    T* data() { return all.data(); }
+    struct Fit { size_t n; template <class I> operator I() const { return static_cast<I>(std::min<unsigned long long>(n, std::numeric_limits<I>::max())); } };
+    Fit room() const { return {all.size() - 1}; }
+    void put_in(std::string& o) const {
+        size_t n = all.size() - 1, last = all.size();
+        while (last && all[last - 1] == T{}) last--;
+        if (!whole) n = last;
+        if (!whole && !given && wrote >= static_cast<long long>(last) && wrote < static_cast<long long>(all.size())) n = size_t(wrote);
+        else if (!whole && std::is_same_v<T, char>) n = strnlen(reinterpret_cast<const char*>(all.data()), all.size());
+        if constexpr (std::is_same_v<T, char>) put_loose(o, all.data(), n); else put(o, std::vector<T>(all.begin(), all.begin() + long(n)));
+    }
+};
+
+// A struct that's handed over to be changed: one that's here already, or a new one with what the build says is in it.
+template <class U, bool Named> struct Place {
+    U* at = nullptr;
+    long long was = 0;
+    std::shared_ptr<U> own;
+    std::vector<U>* many = nullptr;
+    U* data() const { return at; }
+    U& one() const { if (!at) throw Wrong("it takes a " + type_name<U>() + ", and this is nothing"); return *at; }
+    // Whoever gave something that lives here has it already.
+    static constexpr bool hushed = Named && own_kind<U>;
+    void put_in(std::string& o) const {
+        if (!at) o += "null";
+        else if (was) put_thing(o, was, type_name<U>(), "{}");
+        else if constexpr (own_kind<U>) put_thing(o, keep(own, type_mark<U>()), type_name<U>(), "{}");
+        else if (many) put(o, *many);
+        else put(o, *at);
+    }
+};
+
+// ---- What goes in ----
+
+const char* kind_word(const Json& v);
+[[noreturn]] void not_a(const Json& v, const char* what);
+std::string bytes_of(const Json& v);
+
+struct In {
+    const Json* v = nullptr;
+    std::vector<std::shared_ptr<void>>* kept = nullptr;
+
+    In inner(const Json& x) const { return In{&x, kept}; }
+
+    size_t count() const {
+        if (v->kind == Json::Text) return v->text.size();
+        if (v->kind == Json::List) return v->list.size();
+        if (v->get("$")) return bytes_of(*v).size();
+        return 0;
+    }
+
+    template <class T> T number() const {
+        if constexpr (std::is_same_v<T, bool>) {
+            if (v->kind == Json::Flag) return v->flag;
+            if (v->kind == Json::Whole && (v->whole == 0 || v->whole == 1)) return v->whole == 1;
+            not_a(*v, "yes or no");
+        } else if constexpr (std::is_floating_point_v<T>) {
+            if (v->kind == Json::Whole) return static_cast<T>(v->whole);
+            if (v->kind == Json::Number) return static_cast<T>(v->number);
+            not_a(*v, "a number");
+        } else {
+            if (std::is_same_v<T, char> && v->kind == Json::Text && v->text.size() == 1) return static_cast<T>(v->text[0]);
+            if (v->kind == Json::Flag) return static_cast<T>(v->flag);
+            __int128 n = v->whole;
+            if (v->kind == Json::Number) {
+                if (!(std::fabs(v->number) < 1e30) || v->number != std::floor(v->number)) not_a(*v, "a whole number");
+                n = static_cast<__int128>(v->number);
+            } else if (v->kind != Json::Whole) not_a(*v, "a whole number");
+            if (n < static_cast<__int128>(std::numeric_limits<T>::min()) || n > static_cast<__int128>(std::numeric_limits<T>::max())) {
+                std::string o;
+                put_whole(o, n);
+                throw Wrong(o + " doesn't fit: this takes " + std::to_string(std::numeric_limits<T>::min()) + " to " + std::to_string(std::numeric_limits<T>::max()));
+            }
+            return static_cast<T>(n);
+        }
+    }
+
+    // A list that has to stay where it is while the code looks at it.
+    template <class U> std::vector<U>& held() const {
+        auto at = std::make_shared<std::vector<U>>(as<std::vector<U>>());
+        kept->push_back(at);
+        return *at;
+    }
+
+    template <class T> decltype(auto) as() const {
+        using D = std::remove_cvref_t<T>;
+        if constexpr (own_kind<D>) return static_cast<D&>(*thing<D>());
+        else return make<D>();
+    }
+
+    // Its number, or 0. Whoever tries a part out takes the last one that was made.
+    template <class D> long long number_of() const {
+        const Json* what = v->get("$");
+        const Json* n = v->get("v");
+        if (what && n && what->text == "thing") {
+            auto it = things.find(static_cast<long long>(n->whole));
+            if (it != things.end() && (std::is_void_v<D> || it->second.type == type_mark<D>())) return it->first;
+        }
+        if (what && what->text == "any") for (auto it = things.rbegin(); it != things.rend(); ++it) if (it->second.type == type_mark<D>()) return it->first;
+        return 0;
+    }
+    bool bare() const { return v->kind == Json::Nothing || (v->kind == Json::Table && v->table.empty()) || (v->get("$") && v->get("$")->text == "any"); }
+
+    template <class D> std::shared_ptr<D> made() const {
+        if constexpr (Whole<D>) if constexpr (std::is_default_constructible_v<D> && !std::is_same_v<D, FILE>) if (bare()) {
+            auto at = std::shared_ptr<D>(new D());
+            kept->push_back(at);
+            return at;
+        }
+        not_a(*v, ("a " + type_name<D>()).c_str());
+    }
+
+    template <class D> D* thing() const {
+        if (long long n = number_of<D>()) return static_cast<D*>(things[n].at.get());
+        return made<D>().get();
+    }
+
+    template <class U, bool Named> Place<U, Named> place() const {
+        Place<U, Named> p;
+        if (v->kind == Json::Nothing) return p;
+        if constexpr (made_of<U>) if (long long n = number_of<U>()) {
+            p.was = n;
+            p.at = static_cast<U*>(things[n].at.get());
+            return p;
+        }
+        if constexpr (own_kind<U>) p.own = made<U>();
+        else {
+            if constexpr (!Ranged<U> && !Named) if (v->kind == Json::List) {
+                p.many = &held<U>();
+                if (p.many->empty()) p.many->reserve(1);
+                p.at = p.many->data();
+                return p;
+            }
+            p.own = std::shared_ptr<U>(new U(bare() ? U{} : make<U>()));
+            kept->push_back(p.own);
+        }
+        p.at = p.own.get();
+        return p;
+    }
+
+    template <class D> auto make() const { return [&]() -> D {
+        if constexpr (std::is_arithmetic_v<D>) return number<D>();
+        else if constexpr (std::is_enum_v<D>) return static_cast<D>(number<std::underlying_type_t<D>>());
+        else if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, std::filesystem::path>) {
+            if (v->kind == Json::Text) return D(v->text);
+            if (v->get("$")) return D(bytes_of(*v));
+            not_a(*v, "text");
+        } else if constexpr (std::is_same_v<D, std::string_view>) {
+            if (v->kind != Json::Text) not_a(*v, "text");
+            return v->text;
+        } else if constexpr (std::is_same_v<D, const char*>) {
+            if (v->kind == Json::Nothing) return nullptr;
+            if (v->kind != Json::Text) not_a(*v, "text");
+            return v->text.c_str();
+        } else if constexpr (std::is_pointer_v<D>) {
+            using U = std::remove_cv_t<std::remove_pointer_t<D>>;
+            if constexpr (std::is_function_v<U>) {
+                if (v->kind != Json::Nothing) throw Wrong("it takes a function in C, and a build has none to give");
+                return nullptr;
+            } else if constexpr (std::is_void_v<U>) {
+                if (v->kind == Json::Nothing) return nullptr;
+                if (long long n = number_of<void>()) return things[n].at.get();
+                if (v->kind != Json::Text && v->kind != Json::List && !v->get("$")) not_a(*v, "text, a list or something made here");
+                auto& all = held<unsigned char>();
+                if (all.empty()) all.reserve(1);
+                return all.data();
+            } else if constexpr (own_kind<U>) return v->kind == Json::Nothing ? nullptr : thing<U>();
+            else if constexpr (std::is_same_v<D, char*>) {
+                if (v->kind == Json::Nothing) return nullptr;
+                auto at = std::make_shared<Space<char>>(*this);
+                kept->push_back(at);
+                return at->data();
+            } else if constexpr (made_of<U> && !Ranged<U>) {
+                if (v->kind != Json::List) return place<U, false>().at;
+                static_assert(std::is_const_v<std::remove_pointer_t<D>>, "somewhere to write to");
+                auto& all = held<U>();
+                if (all.empty()) all.reserve(1);
+                return all.data();
+            } else {
+                static_assert(std::is_const_v<std::remove_pointer_t<D>> && !std::is_void_v<U>, "somewhere to write to");
+                static_assert(!std::is_same_v<U, bool>);
+                if (v->kind == Json::Nothing) return nullptr;
+                auto& all = held<U>();
+                // Nothing at all still needs a place.
+                if (all.empty()) all.reserve(1);
+                return all.data();
+            }
+        } else if constexpr (is_span<D>) return D(held<std::remove_cv_t<typename D::element_type>>());
+        else if constexpr (is_optional<D>) {
+            if (v->kind == Json::Nothing) return std::nullopt;
+            return D(inner(*v).template as<typename D::value_type>());
+        } else if constexpr (is_time<D>) return std::chrono::duration_cast<D>(std::chrono::duration<double>(number<double>()));
+        else if constexpr (is_complex<D>) {
+            if (v->kind != Json::List || v->list.size() != 2) not_a(*v, "a list of 2");
+            return D(inner(v->list[0]).template number<double>(), inner(v->list[1]).template number<double>());
+        } else if constexpr (pair_like<D>) {
+            if (v->kind != Json::List || v->list.size() != std::tuple_size_v<D>) not_a(*v, ("a list of " + std::to_string(std::tuple_size_v<D>)).c_str());
+            return [&]<size_t... I>(std::index_sequence<I...>) { return D(inner(v->list[I]).template as<std::tuple_element_t<I, D>>()...); }(std::make_index_sequence<std::tuple_size_v<D>>{});
+        } else if constexpr (is_array<D>) {
+            D out{};
+            if (v->kind != Json::List || v->list.size() != out.size()) not_a(*v, ("a list of " + std::to_string(out.size())).c_str());
+            for (size_t i = 0; i < out.size(); i++) out[i] = inner(v->list[i]).template as<typename D::value_type>();
+            return out;
+        } else if constexpr (Mapped<D>) {
+            if (v->kind != Json::Table) not_a(*v, "a table");
+            D out;
+            for (auto& [k, x] : v->table) {
+                Json key = read(std::is_arithmetic_v<typename D::key_type> ? k : std::string("null"));
+                if (!std::is_arithmetic_v<typename D::key_type>) { key.kind = Json::Text; key.text = k; }
+                out.insert({inner(key).template as<typename D::key_type>(), inner(x).template as<typename D::mapped_type>()});
+            }
+            return out;
+        } else if constexpr (Filled<D>) {
+            using U = typename D::value_type;
+            D out;
+            if constexpr (std::is_arithmetic_v<U> && sizeof(U) == 1) {
+                if (v->kind == Json::Text || v->get("$")) {
+                    for (char c : v->kind == Json::Text ? v->text : bytes_of(*v)) out.insert(out.end(), static_cast<U>(c));
+                    return out;
+                }
+            }
+            if (v->kind != Json::List) not_a(*v, "a list");
+            for (auto& x : v->list) out.insert(out.end(), inner(x).template as<U>());
+            return out;
+        } else if constexpr (Fields<D>::known) {
+            if (v->kind != Json::Table && v->kind != Json::Nothing) not_a(*v, ("a table for a " + type_name<D>()).c_str());
+            D out{};
+            Fields<D>::each(out, [&](const char* name, auto& x) {
+                using X = std::remove_reference_t<decltype(x)>;
+                const Json* at = v->get(name);
+                if (!at) return;
+                if constexpr (std::is_array_v<X>) {
+                    if (at->kind != Json::List || at->list.size() != std::extent_v<X>) not_a(*at, ("a list of " + std::to_string(std::extent_v<X>)).c_str());
+                    for (size_t i = 0; i < std::extent_v<X>; i++) x[i] = inner(at->list[i]).template as<std::remove_extent_t<X>>();
+                } else x = inner(*at).template as<X>();
+            });
+            return out;
+        } else static_assert(!sizeof(D), "this can't come out of JSON");
+    }(); }
+
+    // For code whose types can't be named from outside: it says itself what it wants.
+    template <class T> requires(!own_kind<std::remove_cvref_t<T>>) operator T() const { return as<T>(); }
+    template <class T> requires(own_kind<std::remove_cvref_t<T>>) operator T&() const { return as<T>(); }
+};
+
+// In C a `void*` becomes whatever it's needed as, in C++ it doesn't. This one does.
+struct Any {
+    void* at;
+    Any(const volatile void* p) : at(const_cast<void*>(p)) {}
+    Any(long n) : at(reinterpret_cast<void*>(n)) {}
+    template <class T> operator T*() const { return static_cast<T*>(at); }
+};
+
+// ---- What can be called ----
+
+using Run = std::function<std::string(void* self, In* a, int n)>;
+struct Known { int least, most; Run run; };
+extern std::map<std::string, Known>& calls();
+extern std::map<std::pair<const char*, std::string>, Known>& ways();
+
+template <class F> auto gave(F f) {
+    std::string o;
+    using R = decltype(f());
+    using D = std::remove_cvref_t<R>;
+    if constexpr (std::is_void_v<R>) { f(); o = "null"; }
+    else if constexpr (own_kind<D> && !std::is_reference_v<R>) put_thing(o, keep(std::shared_ptr<D>(new D(f())), type_mark<D>()), type_name<D>(), "{}");
+    else if constexpr (own_kind<D>) {
+        // `parser.add("x").help("y")`: what comes back is a piece of what's there, and stays one.
+        if constexpr (!Whole<D>) put_aimed(o, &f());
+        else if constexpr (std::is_lvalue_reference_v<R> && (!std::is_const_v<std::remove_reference_t<R>> || !std::is_copy_constructible_v<D>)) put_aimed(o, &f());
+        else put(o, static_cast<const D&>(f()));
+    } else put(o, static_cast<const D&>(f()));
+    return o;
+}
+
+// What a function fills in for its caller comes out with the rest.
+template <class O> constexpr bool shown() { if constexpr (is_place<O>) return !O::hushed; else return true; }
+template <class F, class... O> auto with(F f, O&... outs) {
+    std::string o;
+    using R = decltype(f());
+    constexpr int many = (0 + ... + (shown<O>() ? 1 : 0)) + (std::is_void_v<R> ? 0 : 1);
+    if constexpr (std::is_integral_v<std::remove_cvref_t<R>> && !std::is_same_v<std::remove_cvref_t<R>, bool>) {
+        auto r = f();
+        // How much it wrote is often what it gives back.
+        ([&](auto& x) { if constexpr (is_space<std::remove_cvref_t<decltype(x)>>) x.wrote = static_cast<long long>(r); }(outs), ...);
+        put(o, r);
+    } else o = gave(f);
+    if constexpr (many == 0 || (many == 1 && !std::is_void_v<R>)) return o;
+    else {
+        bool more = !std::is_void_v<R>;
+        if (!more) o.clear();
+        auto add = [&](auto& x) { if constexpr (shown<std::remove_cvref_t<decltype(x)>>()) { if (more) o += ','; more = true; put(o, static_cast<const std::remove_cvref_t<decltype(x)>&>(x)); } };
+        (add(outs), ...);
+        return many == 1 ? o : "[" + o + "]";
+    }
+}
+
+template <class T> std::string fresh(T* at) {
+    std::string o;
+    put_thing(o, keep(std::shared_ptr<T>(at), type_mark<T>()), type_name<T>(), "{}");
+    return o;
+}
+
+struct Call { Call(const char* name, int least, int most, Run run) { calls()[name] = {least, most, std::move(run)}; } };
+template <class T> struct Of {
+    Of(const char* name, int least, int most, std::string (*run)(T&, In*, int)) {
+        ways()[{type_mark<T>(), name}] = {least, most, [run](void* self, In* a, int n) { return run(*static_cast<T*>(self), a, n); }};
+    }
+};
+
+}  // namespace repolen_side
+namespace rl_ = repolen_side;
+"#
+
+/// `native/side.cpp`: the two pipes, JSON, and what's said when something crashes.
+const SIDE_CPP: str = r#"
+// The program the C and C++ bricks of a build run in, by ReapoLens.
+#include "side.hpp"
+
+#include <unistd.h>
+#include <fcntl.h>
+
+namespace repolen_side {
+
+std::map<long long, Thing> things;
+std::map<std::string, Known>& calls() { static std::map<std::string, Known> all; return all; }
+std::map<std::pair<const char*, std::string>, Known>& ways() { static std::map<std::pair<const char*, std::string>, Known> all; return all; }
+
+std::shared_ptr<void> asked;
+int showing = 0;
+static long long next = 0;
+long long keep(std::shared_ptr<void> at, const char* type) {
+    things[++next] = {std::move(at), type};
+    return next;
+}
+
+// ---- JSON ----
+
+struct Reader {
+    std::string_view s;
+    size_t i = 0;
+    [[noreturn]] void bad() { throw Wrong("this isn't JSON"); }
+    void skip() { while (i < s.size() && (s[i] == ' ' || s[i] == '\n' || s[i] == '\t' || s[i] == '\r')) i++; }
+    bool take(char c) { skip(); if (i < s.size() && s[i] == c) { i++; return true; } return false; }
+    unsigned hex() {
+        unsigned n = 0;
+        if (i + 4 > s.size() || std::from_chars(s.data() + i, s.data() + i + 4, n, 16).ptr != s.data() + i + 4) bad();
+        i += 4;
+        return n;
+    }
+    std::string text() {
+        std::string o;
+        while (i < s.size() && s[i] != '"') {
+            if (s[i] != '\\') { o += s[i++]; continue; }
+            if (++i >= s.size()) bad();
+            char c = s[i++];
+            if (c != 'u') { o += c == 'n' ? '\n' : c == 't' ? '\t' : c == 'r' ? '\r' : c == 'b' ? '\b' : c == 'f' ? '\f' : c; continue; }
+            unsigned u = hex();
+            if (u >= 0xD800 && u < 0xDC00 && i + 6 <= s.size() && s[i] == '\\' && s[i + 1] == 'u') {
+                i += 2;
+                u = 0x10000 + ((u - 0xD800) << 10) + (hex() - 0xDC00);
+            }
+            if (u < 0x80) o += char(u);
+            else if (u < 0x800) { o += char(0xC0 | u >> 6); o += char(0x80 | (u & 63)); }
+            else if (u < 0x10000) { o += char(0xE0 | u >> 12); o += char(0x80 | (u >> 6 & 63)); o += char(0x80 | (u & 63)); }
+            else { o += char(0xF0 | u >> 18); o += char(0x80 | (u >> 12 & 63)); o += char(0x80 | (u >> 6 & 63)); o += char(0x80 | (u & 63)); }
+        }
+        if (i++ >= s.size()) bad();
+        return o;
+    }
+    Json value(int deep) {
+        Json v;
+        skip();
+        if (deep > 200 || i >= s.size()) bad();
+        if (s[i] == '"') { i++; v.kind = Json::Text; v.text = text(); return v; }
+        if (take('[')) {
+            v.kind = Json::List;
+            if (take(']')) return v;
+            do v.list.push_back(value(deep + 1)); while (take(','));
+            if (!take(']')) bad();
+            return v;
+        }
+        if (take('{')) {
+            v.kind = Json::Table;
+            if (take('}')) return v;
+            do {
+                if (!take('"')) bad();
+                std::string k = text();
+                if (!take(':')) bad();
+                v.table.emplace_back(std::move(k), value(deep + 1));
+            } while (take(','));
+            if (!take('}')) bad();
+            if (v.table.size() == 2 && v.table[0].first == "$" && v.table[1].first == "v") {
+                if (v.table[0].second.text == "number") {
+                    const std::string n = v.table[1].second.text;
+                    if (n == "NaN" || n == "Infinity" || n == "-Infinity") { v = Json{}; v.kind = Json::Number; v.number = n == "NaN" ? NAN : n[0] == '-' ? -INFINITY : INFINITY; return v; }
+                    return Reader{n}.value(0);
+                }
+                if (v.table[0].second.text == "table") {
+                    Json t;
+                    t.kind = Json::Table;
+                    for (auto& row : v.table[1].second.list) if (row.list.size() == 2) t.table.emplace_back(row.list[0].text, row.list[1]);
+                    return t;
+                }
+            }
+            return v;
+        }
+        for (auto [word, kind, flag] : {std::tuple("true", Json::Flag, true), std::tuple("false", Json::Flag, false), std::tuple("null", Json::Nothing, false)})
+            if (s.substr(i, strlen(word)) == word) { i += strlen(word); v.kind = kind; v.flag = flag; return v; }
+        size_t a = i;
+        bool whole = true;
+        while (i < s.size() && (isdigit(static_cast<unsigned char>(s[i])) || strchr("+-.eE", s[i]))) { whole = whole && (isdigit(static_cast<unsigned char>(s[i])) || s[i] == '-'); i++; }
+        if (a == i) bad();
+        if (whole && i - a < 30) {
+            v.kind = Json::Whole;
+            for (size_t k = a + (s[a] == '-'); k < i; k++) v.whole = v.whole * 10 + (s[k] - '0');
+            if (s[a] == '-') v.whole = -v.whole;
+            return v;
+        }
+        v.kind = Json::Number;
+        v.number = strtod(std::string(s.substr(a, i - a)).c_str(), nullptr);
+        return v;
+    }
+};
+
+Json read(std::string_view s) { return Reader{s}.value(0); }
+
+void put_text(std::string& o, std::string_view s) {
+    o += '"';
+    for (size_t i = 0; i < s.size();) {
+        unsigned char c = s[i];
+        if (c < 0x20 || c == '"' || c == '\\') {
+            char b[8];
+            snprintf(b, sizeof b, c < 0x20 ? "\\u%04x" : "\\%c", c);
+            o += b;
+            i++;
+            continue;
+        }
+        size_t n = c < 0x80 ? 1 : c >> 5 == 6 && c >= 0xC2 ? 2 : c >> 4 == 14 ? 3 : c >> 3 == 30 ? 4 : 0;
+        bool good = n > 0 && i + n <= s.size();
+        for (size_t k = 1; good && k < n; k++) good = (static_cast<unsigned char>(s[i + k]) & 0xC0) == 0x80;
+        // Not every text in C is one.
+        if (good) o.append(s.substr(i, n)); else o += "\xEF\xBF\xBD";
+        i += good ? n : 1;
+    }
+    o += '"';
+}
+
+void put_whole(std::string& o, __int128 v) {
+    bool minus = v < 0, big = v > 9007199254740991 || v < -9007199254740991;
+    unsigned __int128 u = minus ? -static_cast<unsigned __int128>(v) : v;
+    std::string s;
+    do s += char('0' + int(u % 10)); while (u /= 10);
+    if (minus) s += '-';
+    std::reverse(s.begin(), s.end());
+    o += big ? "{\"$\":\"number\",\"v\":\"" + s + "\"}" : s;
+}
+
+void put_number(std::string& o, double v, bool small) {
+    if (!std::isfinite(v)) { o += std::string("{\"$\":\"number\",\"v\":\"") + (std::isnan(v) ? "NaN" : v < 0 ? "-Infinity" : "Infinity") + "\"}"; return; }
+    char b[64];
+    auto end = small ? std::to_chars(b, b + 64, static_cast<float>(v)) : std::to_chars(b, b + 64, v);
+    o.append(b, end.ptr);
+}
+
+const char* const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+void put_bytes(std::string& o, const unsigned char* at, size_t n) {
+    o += "{\"$\":\"bytes\",\"v\":\"";
+    for (size_t i = 0; i < n; i += 3) {
+        unsigned u = at[i] << 16 | (i + 1 < n ? at[i + 1] << 8 : 0) | (i + 2 < n ? at[i + 2] : 0);
+        o += B64[u >> 18];
+        o += B64[u >> 12 & 63];
+        o += i + 1 < n ? B64[u >> 6 & 63] : '=';
+        o += i + 2 < n ? B64[u & 63] : '=';
+    }
+    o += "\"}";
+}
+
+void put_thing(std::string& o, long long n, const std::string& made, const std::string& show) {
+    o += "{\"$\":\"thing\",\"v\":" + std::to_string(n) + ",\"made\":";
+    put_text(o, made);
+    o += ",\"show\":" + show + "}";
+}
+
+// Characters that are text go over as text, and everything else as bytes.
+void put_loose(std::string& o, const char* at, size_t n) {
+    bool good = !memchr(at, 0, n);
+    for (size_t i = 0; good && i < n;) {
+        unsigned char c = at[i++];
+        int more = c < 0x80 ? 0 : c >> 5 == 6 && c >= 0xC2 ? 1 : c >> 4 == 14 ? 2 : c >> 3 == 30 ? 3 : -1;
+        for (good = more >= 0; good && more > 0; more--) good = i < n && (static_cast<unsigned char>(at[i++]) & 0xC0) == 0x80;
+    }
+    if (good) put_text(o, {at, n}); else put_bytes(o, reinterpret_cast<const unsigned char*>(at), n);
+}
+
+std::string bytes_of(const Json& v) {
+    std::string o;
+    const Json* s = v.get("v");
+    if (!s || !v.get("$") || v.get("$")->text != "bytes") not_a(v, "bytes");
+    unsigned u = 0;
+    int bits = 0;
+    for (char c : s->text) {
+        const char* at = strchr(B64, c);
+        if (!at || !c) break;
+        u = u << 6 | unsigned(at - B64);
+        if ((bits += 6) >= 8) o += char(u >> (bits -= 8) & 255);
+    }
+    return o;
+}
+
+const char* kind_word(const Json& v) {
+    static const char* const words[] = {"nothing", "yes or no", "a whole number", "a number", "text", "a list", "a table"};
+    return v.get("$") ? "a thing of another kind" : words[v.kind];
+}
+
+void not_a(const Json& v, const char* what) { throw Wrong(std::string("it takes ") + what + ", and this is " + kind_word(v)); }
+
+// What stands in for a function that the part leans on and didn't bring.
+extern "C" [[noreturn]] void repolen_gone(const char* name) { throw Wrong(std::string("it needs ") + name + ", which isn't in this part"); }
+
+// ---- The two pipes ----
+
+int answers = 1;
+volatile sig_atomic_t busy = 0;
+
+void send(std::string_view s) {
+    while (!s.empty()) {
+        ssize_t n = ::write(answers, s.data(), s.size());
+        if (n <= 0) _exit(0);
+        s.remove_prefix(size_t(n));
+    }
+}
+
+void crash(int what) {
+    const char* why = what == SIGABRT ? "{\"how\":\"x\",\"why\":\"it gave up by itself (abort), which it does when something can't be true\"}\n"
+        : what == SIGFPE ? "{\"how\":\"x\",\"why\":\"it crashed: it divided by zero\"}\n"
+        : "{\"how\":\"x\",\"why\":\"it crashed: it reads or writes where it must not\"}\n";
+    if (busy) (void)!::write(answers, why, strlen(why));
+    _exit(1);
+}
+
+std::string answer(const Json& said) {
+    if (auto* gone = said.get("gone")) for (auto& n : gone->list) things.erase(static_cast<long long>(n.whole));
+    std::vector<std::shared_ptr<void>> kept;
+    std::vector<In> a;
+    asked.reset();
+    showing = 0;
+    static const Json none;
+    if (auto* args = said.get("args")) for (auto& x : args->list) a.push_back({&x, &kept});
+    int n = int(a.size());
+    const Known* what = nullptr;
+    void* self = nullptr;
+    std::string name;
+    if (auto* key = said.get("call"); key && key->list.size() == 2) {
+        name = key->list[1].text;
+        auto it = calls().find(key->list[0].text + " " + name);
+        if (it != calls().end()) what = &it->second;
+    } else if (auto* on = said.get("on"); on && on->get("v")) {
+        // 0 is what was made last: whoever tries a part out can't know the number yet.
+        long long which = static_cast<long long>(on->get("v")->whole);
+        auto thing = things.find(which ? which : next);
+        if (thing == things.end()) throw Wrong("it isn't there any more");
+        auto* way = said.get("way") ? said.get("way") : said.get("field");
+        name = way ? way->text : "";
+        self = thing->second.at.get();
+        asked = thing->second.at;
+        auto it = ways().find({thing->second.type, name});
+        if (it != ways().end()) what = &it->second;
+    }
+    if (!what) throw Wrong("there is no " + name + " to call");
+    if (n < what->least) throw Wrong(name + " takes " + std::to_string(what->least) + " things and got " + std::to_string(n));
+    n = std::min(n, what->most);
+    a.resize(size_t(std::max(n, 1)), In{&none, &kept});
+    return what->run(self, a.data(), n);
+}
+
+}  // namespace repolen_side
+
+// Looking up names in a crash report would need another program, and here none may start.
+extern "C" const char* __asan_default_options() { return "symbolize=0:detect_leaks=0:print_summary=0"; }
+extern "C" void __sanitizer_set_death_callback(void (*)()) __attribute__((weak));
+
+int main(int count, char** words) {
+    using namespace repolen_side;
+    FILE* asked = count > 1 ? fopen(words[1], "r") : fdopen(dup(0), "r");
+    if (!asked) return 1;
+    answers = dup(1);
+    // What the parts print is no answer, so it goes where the errors go.
+    dup2(open("/dev/null", O_RDONLY), 0);
+    dup2(2, 1);
+    for (int s : {SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE, SIGABRT}) signal(s, crash);
+    if (__sanitizer_set_death_callback) __sanitizer_set_death_callback([] { crash(SIGSEGV); });
+    std::atexit([] { if (busy) send("{\"how\":\"x\",\"why\":\"it ends the whole program\"}\n"); });
+    char* line = nullptr;
+    size_t room = 0;
+    for (ssize_t n; (n = getline(&line, &room, asked)) > 0;) {
+        std::string out;
+        busy = 1;
+        try {
+            out = "{\"ok\":" + answer(read({line, size_t(n)})) + "}\n";
+        } catch (const std::exception& e) {
+            out = "{\"how\":\"x\",\"why\":";
+            put_text(out, dynamic_cast<const Wrong*>(&e) ? e.what() : std::string("it says: ") + e.what());
+            out += "}\n";
+        } catch (...) { out = "{\"how\":\"x\",\"why\":\"it threw something without words\"}\n"; }
+        busy = 0;
+        send(out);
+    }
+    _exit(0);
+}
+"#

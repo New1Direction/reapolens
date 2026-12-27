@@ -1,0 +1,211 @@
+namespace workshop
+
+/// 24 December 2026, 12:00 UTC, a Thursday. The week started on Sunday the 20th.
+const NOON: u64 = 1798113600
+
+const DAY: u64 = 86400
+
+priv fn climber(repo: str, stars: u64, days_old: u64) -> Climber {
+    Climber { repo: repo.clone(), about: "Does a thing", language: "Rust", stars, born: NOON - days_old * DAY, posted: false }
+}
+
+test "the search answer keeps living code projects and drops spam" {
+    let v = rl.V.of("""
+    {"items":[
+    {"full_name":"a/tool","language":"Go","description":"Cracks nothing, crackers welcome","stargazers_count":120,"created_at":"2026-12-20T08:00:00Z"},
+    {"full_name":"a/links","language":null,"stargazers_count":900},
+    {"full_name":"a/copy","language":"Go","fork":true},
+    {"full_name":"a/old","language":"Go","archived":true},
+    {"full_name":"x/Photoshop-Crack","language":"C++","description":"free"},
+    {"full_name":"x/codex","language":"Python","description":"codex 破甲提示词"},
+    {"full_name":"x/fun","language":"Rust","description":"MEV bot for you"},
+    {"full_name":"../x","language":"Go"},
+    {"full_name":"b/rusty","language":"Rust","description":null,"stargazers_count":7}
+    ]}
+    """)
+    let (all, spam) = climbers_in(v, "", 0)
+    assert spam == 3
+    assert all.len() == 2
+    assert all[0].repo == "a/tool" && all[0].stars == 120 && all[0].born == NOON - 4 * DAY - 4 * 3600
+    assert all[1].about == ""
+    let (rust, _) = climbers_in(v, "rust", 0)
+    assert rust.len() == 1 && rust[0].repo == "b/rusty"
+}
+
+test "a new account's repo that nobody forks or asks about is a fake" {
+    let v = rl.V.of("""
+    {"items":[
+    {"full_name":"new/waves-plugin","language":"Rust","forks_count":0,"open_issues_count":0,"owner":{"id":372008285}},
+    {"full_name":"new/forked","language":"Rust","forks_count":9,"open_issues_count":0,"owner":{"id":372613683}},
+    {"full_name":"new/asked","language":"Rust","forks_count":0,"open_issues_count":3,"owner":{"id":372613683}},
+    {"full_name":"old/quiet","language":"Rust","forks_count":0,"open_issues_count":0,"owner":{"id":34746579}}
+    ]}
+    """)
+    let (all, spam) = climbers_in(v, "", 373101134)
+    assert spam == 1
+    assert all.len() == 3 && all[0].repo == "new/forked"
+    // Without a newest account to compare with, nobody is called new.
+    let (every, none) = climbers_in(v, "", 0)
+    assert every.len() == 4 && none == 0
+}
+
+test "Hacker News links are read as repos, whatever hangs behind the name" {
+    let v = rl.V.of("{\"hits\":[{\"url\":\"https://github.com/a/b/blob/main/x.md\"},{\"url\":\"https://github.com/a/b\"},{\"url\":\"http://www.github.com/x\"},{\"url\":\"https://www.github.com/c/d.git?tab=readme\"},{\"url\":\"https://evil.example/github.com/e/f\"},{\"url\":\"https://github.com/\"},{}]}")
+    let found: Vec<Story> = posted_in(v)
+    assert found.len() == 2 && found[0].repo == "a/b" && found[1].repo == "c/d"
+}
+
+priv fn event(kind: str, id: u64, repo: str) -> str {
+    "{\"id\":\"62412345678\",\"type\":\"$kind\",\"actor\":{\"id\":$id,\"login\":\"someone\"},\"repo\":{\"id\":1,\"name\":\"$repo\"},\"payload\":{\"action\":\"started\"}}"
+}
+
+test "stars in an event file are counted per repo, across pieces" {
+    let t = Tally.new()
+    let text: str = "${event("WatchEvent", 50, "a/b")}\n${event("PushEvent", 99, "c/d")}\n${event("WatchEvent", 70, "e/f")}\nnot json\n${event("WatchEvent", 60, "e/f")}\n${event("WatchEvent", 60, "../f")}\n${event("Watch", 1, "z/z")}"
+    let bytes: [u8] = std.bytes.of_str(text)
+    let used: u64 = t.lines(bytes)
+    assert std.text.from_utf8_lossy(bytes[used..bytes.len()]) == event("Watch", 1, "z/z")
+    assert t.best(10) == ["e/f", "a/b"]
+    assert t.best(1) == ["e/f"]
+    assert t.newest == 70
+}
+
+test "the star history is read by day, up to now" {
+    // Newest week first, like GitHub sends it. Friday and Saturday are still to come.
+    let v = rl.V.of("[{\"week\":1797724800,\"total\":100,\"days\":[1,2,3,40,30,0,0]},{\"week\":1797120000,\"total\":70,\"days\":[10,10,10,10,10,10,10]}]")
+    let p: Pace = pace_from(v, NOON, 0)
+    assert p.read
+    assert p.today == 30 && p.yesterday == 40
+    // Oldest first, today last.
+    assert p.days == [10u64, 10, 10, 10, 10, 10, 10, 1, 2, 3, 40, 30]
+    // 1 + 2 + 3 + 70 over 14 days
+    assert p.usual == 5
+    assert p.most == 40
+    // Half of yesterday still counts at noon.
+    assert last_day(p, NOON) == 50
+    // Made on Sunday: only Sunday to Tuesday are ordinary days, and the first one doesn't count in full.
+    assert pace_from(v, NOON, NOON - 4 * DAY).usual == 25
+    assert !pace_from(rl.V.of("{}"), NOON, 0).read
+    assert !pace_from(rl.V.of("[]"), NOON, 0).read
+}
+
+priv fn watch(minutes_ago: u64, id: u64, kind: str) -> str {
+    "{\"type\":\"$kind\",\"actor\":{\"id\":$id},\"created_at\":\"${rl.iso_from_ms((NOON - minutes_ago * 60).to_f64() * 1000.0)}\"}"
+}
+
+test "the last three hours are counted, and stretched when GitHub's hundred events don't reach that far" {
+    let few = rl.V.of("[${watch(10, 9000000, "WatchEvent")},${watch(100, 500, "WatchEvent")},${watch(170, 1, "ForkEvent")},${watch(300, 600, "WatchEvent")}]")
+    assert newest_in(few) == 9000000
+    let r: Rush = rush_from(few, NOON, 9000000)
+    assert r.read && r.stars == 2 && r.seen == 3 && r.fresh == 1 && r.others == 1
+    let many: Vec<str> = []
+    for i in 0..100u64 {
+        many.push(watch(i * 60 / 99, 5, "WatchEvent"))
+    }
+    // A hundred in one hour is three hundred in three.
+    assert rush_from(rl.V.of("[${std.text.join(many, ",")}]"), NOON, 9000000).stars == 300
+    assert !rush_from(rl.V.of("{}"), NOON, 0).read
+}
+
+test "bought stars show" {
+    assert looks_bought(Rush { read: true, seen: 40, fresh: 10, others: 30 })
+    assert looks_bought(Rush { read: true, seen: 100, fresh: 1, others: 0 })
+    assert !looks_bought(Rush { read: true, seen: 40, fresh: 4, others: 1 })
+    assert !looks_bought(Rush { read: true, seen: 19, fresh: 4, others: 0 })
+    assert !looks_bought(Rush { read: true, seen: 99, fresh: 8, others: 1 })
+    assert !looks_bought(Rush { read: true, seen: 3, fresh: 3, others: 0 })
+}
+
+test "small repos get most of the closer looks" {
+    let cs: Vec<Climber> = [climber("a/hot", 5000, 10), climber("a/hotter", 9000, 10), climber("a/new", 90, 3), climber("a/old", 4000, 2000), climber("a/waking", 4000, 2000), climber("a/newer", 200, 4)]
+    cs[4].sampled = 3
+    assert shortlist(cs, NOON, 4) == [4, 5, 2, 1]
+    // A repo nobody has starred lately isn't asked about.
+    assert shortlist(cs, NOON, 100) == [4, 5, 2, 1, 0]
+    // Forty stars in the first hours say more than ninety in three days.
+    assert shortlist([climber("a/new", 90, 3), climber("a/today", 40, 0)], NOON, 1) == [1]
+    // A real gain counts for more than the average since it was made.
+    cs[3].since = 43200
+    cs[3].gained = 40
+    assert shortlist(cs, NOON, 1) == [3]
+}
+
+priv fn moving(repo: str, today: u64, most: u64, recent: u64) -> Climber {
+    let c: Climber = climber(repo, 300, 40)
+    c.pace = Pace { read: true, today, yesterday: 0, usual: 2, most }
+    c.rush = Rush { read: true, stars: recent, seen: recent, fresh: 0, others: 5 }
+    c
+}
+
+test "the last three hours decide, and junk, cold and unread ones stay out" {
+    let cs: Vec<Climber> = [moving("a/steady", 60, 50, 4), moving("a/rush", 40, 50, 20), moving("a/famous", 400, 300, 50), moving("a/cold", 40, 50, 0), moving("a/bought", 80, 10, 60), moving("a/unread", 80, 10, 60), moving("a/usual", 2, 50, 1), moving("a/over", 90, 50, 2)]
+    cs[4].rush.fresh = 60
+    cs[5].rush = Rush {}
+    let names: Vec<str> = []
+    for c in hottest(cs, NOON, true) {
+        names.push(c.repo.clone())
+    }
+    assert names == ["a/rush", "a/steady"]
+    let loud: Vec<Climber> = hottest(cs, NOON, false)
+    assert loud.len() == 1 && loud[0].repo == "a/famous"
+    assert busiest(cs, NOON, true, 2) == [7, 4]
+    assert busiest(cs, NOON, false, 9) == [2]
+}
+
+test "the next look measures what a repo gained" {
+    let cs: Vec<Climber> = [climber("a/B", 150, 400), climber("c/d", 80, 400), climber("e/f", 10, 400)]
+    let looks: Vec<Look> = looks_from(rl.V.of(rl.json_parse(looks_json([Look { repo: "a/b", stars: 100, at: NOON - 86400 }, Look { repo: "c/d", stars: 90, at: NOON - 7200 }, Look { repo: "g/h", stars: 5, at: NOON - 90000 }, Look { repo: "i/j", stars: 5, at: NOON - 1300000 }])) ?? "{}"))
+    assert looks.len() == 4
+    measure(mut cs, looks, NOON)
+    assert cs[0].gained == 50 && cs[0].since == 86400
+    // Lost stars are no gain.
+    assert cs[1].gained == 0 && cs[1].since == 7200
+    assert cs[2].since == 0
+    let next: Vec<Look> = next_looks(cs, looks, NOON, 10)
+    let rows: Vec<str> = []
+    for l in next {
+        rows.push("${l.repo} ${l.stars} ${NOON - l.at}")
+    }
+    // A day old: measured from now on. Two hours old: kept. Not seen this time: kept for two weeks.
+    assert rows == ["a/B 150 0", "c/d 90 7200", "e/f 10 0", "g/h 5 90000"]
+    assert next_looks(cs, looks, NOON, 1).len() == 1
+}
+
+test "the reason is given in numbers" {
+    let c: Climber = moving("a/rush", 40, 50, 20)
+    assert reason(c, NOON) == "20 stars in the last 3 hours, 40 in the last day; a normal day is 2"
+    c.gained = 1200
+    c.since = 172800
+    assert reason(c, NOON).ends_with(". Up 1,200 since you looked 2 days ago")
+    let text: str = rising_text([c], [], NOON, 900, 40, 1, [])
+    assert text.contains("a/rush  ·  300 stars  ·  Rust  ·  made 5 weeks ago")
+    assert text.contains("Went through 900 repos, checked 40 closely, left out 1 that looks like spam or bought stars.")
+    assert rising_text([], [], NOON, 0, 0, 0, ["No connection."]).contains("Nothing is climbing")
+    assert age_text(climber("a/b", 1, 0), NOON) == "made today"
+    assert age_text(climber("a/b", 1, 1), NOON) == "made 1 day ago"
+    assert age_text(climber("a/b", 1, 100), NOON) == "made 3 months ago"
+    assert age_text(climber("a/b", 1, 1500), NOON) == "made 4 years ago"
+}
+
+priv fn work(hours_ago: u64, id: u64, who: str, kind: str) -> str {
+    "{\"type\":\"$kind\",\"actor\":{\"id\":$id,\"login\":\"$who\"},\"created_at\":\"${rl.iso_from_ms((NOON - hours_ago * 3600).to_f64() * 1000.0)}\"}"
+}
+
+test "a row says what else speaks for the repo" {
+    let v = rl.V.of("[${work(1, 1, "ann", "PushEvent")},${work(2, 1, "ann", "PullRequestEvent")},${work(3, 2, "bo", "PullRequestEvent")},${work(4, 3, "dependabot[bot]", "PushEvent")},${work(5, 9, "ann", "ReleaseEvent")},${work(30, 9, "ann", "ReleaseEvent")},${work(60, 4, "cy", "PushEvent")},${work(6, 5, "di", "IssuesEvent")}]")
+    let r: Rush = rush_from(v, NOON, 0)
+    assert r.hands == 2 && r.released == 5 * 3600 && r.others == 8
+    let c: Climber = climber("a/b", 90, 3)
+    assert signs(c) == ""
+    c.rush = r
+    c.posted = true
+    c.points = 62
+    assert signs(c) == "released 5 hours ago  ·  2 people working on it  ·  on Hacker News with 62 points"
+    assert rush_from(rl.V.of("[${work(200, 9, "ann", "ReleaseEvent")}]"), NOON, 0).released == 0
+}
+
+test "a repo's best Hacker News story counts" {
+    let v = rl.V.of("{\"hits\":[{\"url\":\"https://github.com/a/b\",\"points\":4},{\"url\":\"https://github.com/a/b/issues\",\"points\":90},{\"url\":\"https://github.com/a/b\",\"points\":7}]}")
+    let s: Vec<Story> = posted_in(v)
+    assert s.len() == 1 && s[0].points == 90
+}

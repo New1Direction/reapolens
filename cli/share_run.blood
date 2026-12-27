@@ -1,0 +1,62 @@
+namespace repolen
+
+// Giving a build to somebody, and opening one somebody gave. It's a file and nothing else: ReapoLens never sends it
+// anywhere, and opening one only reads it. Getting its parts and running it are clicks of their own.
+
+/// A shared build is small: its parts are named in it, not copied.
+const BIGGEST_PARCEL: u64 = 2000000
+
+/// Where shared builds are put, next to the user's projects.
+pub fn shared_home(projects: str) -> str { "$projects/Shared builds" }
+
+/// Writes a build into a file for others. Gives back the file, and what was left out because it's private.
+pub fn share_build(f: workshop.Flow, shelf: Vec<Shelved>, projects: str, dir: str, token: str) -> (str, Vec<str>) needs { http.Client, std.sys.Clock, std.sys.Fs } fails { rl.Thrown } {
+    let versions: Vec<(str, str)> = []
+    for s in shelf { versions.push((s.teardown.repo.clone(), s.teardown.commit.clone())) }
+    let from: Vec<str> = []
+    for b in f.bricks { if !b.repo.is_empty() && !from.contains(b.repo) { from.push(b.repo.clone()) } }
+    let _ = settle_sights(dir, from, token)
+    let p: workshop.Parcel = workshop.parcel(f, versions, read_openly(dir))?
+    let name: str = project_name(workshop.flow_title(f), [])
+    let home: str = make_folder(shared_home(projects))?
+    let out: str = "$home/$name.${workshop.SHARED_END}"
+    let n: u64 = 2
+    while (std.sys.Fs.exists(out) ?? true) && (std.sys.Fs.read_text(out) ?? "") != p.text && n < 200 {
+        out = "$home/$name-$n.${workshop.SHARED_END}"
+        n += 1
+    }
+    try { std.sys.Fs.write_atomic(out, std.bytes.of_str(p.text))? } catch { e => fail thrown("could not write $out: ${e.kind.message()}") }
+    (out, p.left_out)
+}
+
+/// Reads a build somebody shared, or one that was written down by hand.
+pub fn read_shared(path: str, parts: Vec<workshop.Part>) -> workshop.Flow needs { std.sys.Fs } fails { rl.Thrown } {
+    let name: str = workshop.file_name(path)
+    let .Ok(s) = try std.sys.Fs.stat(path) else { fail thrown("could not read $name") }
+    if s.kind != .File || s.len > BIGGEST_PARCEL { fail thrown("$name isn't a build from ReapoLens") }
+    let text: str = std.sys.Fs.read_text(path) catch { _ => fail thrown("$name isn't a build from ReapoLens") }
+    let v = rl.V.of(rl.json_parse(text) catch { _ => fail thrown("$name isn't a build from ReapoLens") })
+    workshop.unpack(v, parts)?
+}
+
+/// Takes apart what a build's parts come from, in the version it was made with. Repos the shelf has already stay as they are.
+pub fn get_parts(lacks: Vec<(str, str, Vec<str>)>, shelf: Vec<Shelved>, dir: str, token: str) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { rl.Thrown } {
+    for l in lacks {
+        if !workshop.github_name(l.0) { fail thrown("can't get ${rl.one_line(l.0, 80)}: it isn't on GitHub") }
+        for s in shelf { if s.teardown.repo == l.0 { fail thrown("your shelf has another version of ${l.0}, without that part. Swap the brick, or take ${l.0} off your shelf first") } }
+        let _ = shelve(l.0, dir, token, true, l.1, l.2)?
+    }
+}
+
+/// `repolen share build.json`
+pub fn share_command(path: str, dir: str, token: str) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { rl.Thrown } {
+    let bad: Vec<str> = []
+    let shelf: Vec<Shelved> = read_shelf(dir, mut bad)
+    let text: str = std.sys.Fs.read_text(path) catch { _ => fail thrown("could not read $path") }
+    let json: str = rl.json_parse(text) catch { _ => fail thrown("$path isn't a build: it has to be JSON") }
+    let v = rl.V.of(json)
+    // The app keeps a build with the time it was changed around it.
+    let f: workshop.Flow = workshop.flow_from(if v.get("build").is_obj() { v.get("build") } else { v }, all_parts(shelf))?
+    let (out, left) = share_build(f, shelf, projects_home(), dir, token)?
+    "$out\n${if left.is_empty() { "" } else { "left out, because it's yours: ${std.text.join(left, ", ")}\n" }}"
+}

@@ -1,0 +1,55 @@
+namespace spec
+
+// Pure core unit tests for `repolen forge` prompt isolation, code extraction,
+// test-lock hash integrity, and shippable PROOF_BUNDLE.md rendering.
+
+test "forge_test_author_words strictly hides DEC-* and IMPL-* implementation internals" {
+    let s: SpecSuite = clean_suite()
+    s.decisions[0].approach = "SECRET_INTERNAL_DESIGN_APPROACH_999"
+    s.implementations[0].artifact = "src/secret_internal_module.py"
+    let test_prompt: str = forge_test_author_words(s, "python3 <tool> <trace.jsonl> --json")
+    assert test_prompt.contains("EV-001") && test_prompt.contains("REQ-1") && test_prompt.contains("AC-1")
+    assert !test_prompt.contains("SECRET_INTERNAL_DESIGN_APPROACH_999") && !test_prompt.contains("secret_internal_module.py")
+
+    let build_prompt: str = forge_builder_words(s, "python3 <tool> <trace.jsonl> --json", ["click#Option: CLI parsing"])
+    assert build_prompt.contains("SECRET_INTERNAL_DESIGN_APPROACH_999") && build_prompt.contains("click#Option") && build_prompt.contains("fallback event")
+}
+
+test "extract_python_code extracts fenced or raw python cleanly and verify_test_lock catches tampering" {
+    let fenced: str = "Here is the code:\n```python\n#!/usr/bin/env python3\nprint('ok')\n```\nDone."
+    let code: str = extract_python_code(fenced)
+    assert code.starts_with("#!/usr/bin/env python3") && code.contains("print('ok')") && !code.contains("Here is the code")
+    let raw: str = "#!/usr/bin/env python3\nimport sys\n"
+    assert extract_python_code(raw).contains("import sys")
+
+    assert verify_test_lock("abc123", "abc123")
+    assert !verify_test_lock("abc123", "tampered999")
+    assert !verify_test_lock("", "")
+}
+
+test "render_proof_bundle preserves experimental override banner, verbatim quotes, and traceability" {
+    let s: SpecSuite = clean_suite()
+    let a: SpecAudit = validate_suite(s)
+    let out = ForgeOutcome {
+        spec_id: s.id.clone(), title: s.title.clone(), out_dir: "/tmp/out",
+        tool_path: "/tmp/out/tool.py", test_path: "/tmp/out/verify_locked.py",
+        test_hash: "deadbeef12345678", lock_intact: true, trial: true, passed: true,
+        rounds: 1, latency_ms: 24, peak_rss_kb: 18432, hardware: "Apple M4 (Mac16,10), 16 GB",
+        test_summary: "SUMMARY: 8/8 passed", diff_summary: "speedup=2.40x",
+    }
+    let md: str = render_proof_bundle(s, a, out)
+    assert md.contains(research.TRIAL) && md.contains("INTACT") && md.contains("EV-001") && md.contains("speedup=2.40x")
+    assert md.contains("Requires human evaluation")
+
+    let rt: str = forge_redteam_words(s, "python3 <tool> <in> --json", ["invert-ge (line 12): boundary gap"], "SUMMARY: 8/8 passed")
+    assert rt.contains("REQ-1") && rt.contains("invert-ge (line 12)") && !rt.contains(s.decisions[0].approach)
+
+    let pkg: str = python_pkg_name("Env-Guard 2")
+    assert pkg == "env_guard_2"
+    let toml: str = render_pyproject_toml("env-guard", pkg, "Env Guard")
+    assert toml.contains("env-guard = \"env_guard_2.cli:main\"")
+    let wrap: str = render_pkg_cli_wrapper(pkg)
+    assert wrap.contains("runpy.run_path") && wrap.contains("vendor")
+    let (used, unused) = check_vendor_usage("import sys\nfrom vendor import helper\nhelper(x)\n", ["org/repo#helper", "org/repo#ignored"])
+    assert used == ["org/repo#helper"] && unused == ["org/repo#ignored"]
+}

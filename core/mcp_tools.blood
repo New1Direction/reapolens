@@ -1,0 +1,992 @@
+namespace rl
+
+// The tools the MCP server offers. The first six are RepoLens's, word for word, with the evidence
+// verdict added to their results. `check_dependency` is new.
+
+const MCP_TOOLS: str = """
+[
+  {
+    "name": "scan_repo",
+    "description": "Read a GitHub/GitLab/npm/PyPI repo and return RepoLens's verdict-first analysis: overall fit, a health score, pros, cons, red flags, and capabilities. Use this when the user wants a structured read on whether to use a repository, not its README pitch.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "description": "owner/name, platform:name, or a GitHub/GitLab/npm/PyPI URL"
+        },
+        "report": {
+          "type": "boolean",
+          "description": "Write a local HTML report. Default: true."
+        },
+        "openReport": {
+          "type": "boolean",
+          "description": "Open the local HTML report in the browser. Default: true."
+        }
+      },
+      "required": [
+        "repo"
+      ],
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "repoId": {
+          "type": "string"
+        },
+        "platform": {
+          "type": "string"
+        },
+        "language": {
+          "type": "string"
+        },
+        "license": {
+          "type": "string"
+        },
+        "stars": {
+          "type": "number"
+        },
+        "description": {
+          "type": "string"
+        },
+        "fit": {
+          "type": "object",
+          "description": "Overall fit verdict, derived from health score, red flags, and pros/cons.",
+          "properties": {
+            "level": {
+              "type": "string",
+              "enum": [
+                "strong",
+                "solid",
+                "care",
+                "risky"
+              ]
+            },
+            "label": {
+              "type": "string"
+            },
+            "why": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "level",
+            "label"
+          ]
+        },
+        "bottom_line": {
+          "type": "string",
+          "description": "One-line takeaway."
+        },
+        "health": {
+          "type": "object",
+          "description": "health score + signals"
+        },
+        "pros": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "cons": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "red_flags": {
+          "type": "array"
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "report": {
+          "type": "object",
+          "description": "Local HTML report path/url opened for the user.",
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            },
+            "opened": {
+              "type": "boolean"
+            }
+          }
+        },
+        "evidence_verdict": {
+          "type": "object",
+          "description": "Verdict from fixed rules over public evidence (activity, maintainers, releases, registry, OSV advisories, license), with no AI involved.",
+          "properties": {
+            "call": {
+              "type": "string",
+              "enum": [
+                "use",
+                "caution",
+                "avoid",
+                "unknown"
+              ]
+            },
+            "risk_score": {
+              "type": "number",
+              "description": "0 to 100, lower is better. It ranks risk; it is not a probability."
+            },
+            "why": {
+              "type": "string"
+            },
+            "hazards": {
+              "type": "array",
+              "description": "Risk score per hazard: abandonment, security, legal, immaturity, obsolescence."
+            },
+            "evidence": {
+              "type": "array",
+              "description": "Every signal used, with the hazard it bears on and its weight."
+            },
+            "check_first": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Missing evidence that could change the call."
+            },
+            "expected_loss": {
+              "type": "object",
+              "description": "What each action is expected to cost. The call is the cheapest."
+            }
+          },
+          "required": [
+            "call",
+            "why"
+          ]
+        }
+      },
+      "required": [
+        "repoId",
+        "fit"
+      ]
+    }
+  },
+  {
+    "name": "blueprint_scene",
+    "description": "Map how a GitHub repo is built and return a laid-out graph: nodes (its key parts) and edges (how they relate), with positions. Use this to visualize a repository as a dependency / architecture diagram. Heavier than scan_repo (reads source, two model calls).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "description": "owner/name, platform:name, or a GitHub/GitLab/npm/PyPI URL"
+        },
+        "report": {
+          "type": "boolean",
+          "description": "Write a local HTML report. Default: true."
+        },
+        "openReport": {
+          "type": "boolean",
+          "description": "Open the local HTML report in the browser. Default: true."
+        }
+      },
+      "required": [
+        "repo"
+      ],
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "repoId": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "nodes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "description": "subsystem|module|concept|entrypoint|data"
+              },
+              "layer": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "x": {
+                "type": "number"
+              },
+              "y": {
+                "type": "number"
+              },
+              "pinned": {
+                "type": "boolean"
+              },
+              "ref": {
+                "type": "object",
+                "description": "root = lineage root (load-bearing); plus purpose + files",
+                "properties": {
+                  "root": {
+                    "type": "boolean"
+                  },
+                  "purpose": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "files": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            },
+            "required": [
+              "id",
+              "label",
+              "kind",
+              "x",
+              "y"
+            ]
+          }
+        },
+        "edges": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "from": {
+                "type": "string"
+              },
+              "to": {
+                "type": "string"
+              },
+              "rel": {
+                "type": "string",
+                "description": "depends-on|enables|triggers|derives-from"
+              },
+              "note": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "userDrawn": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "from",
+              "to",
+              "rel"
+            ]
+          }
+        },
+        "annotations": {
+          "type": "array"
+        },
+        "camera": {
+          "type": "object",
+          "properties": {
+            "x": {
+              "type": "number"
+            },
+            "y": {
+              "type": "number"
+            },
+            "zoom": {
+              "type": "number"
+            }
+          }
+        },
+        "source": {
+          "type": "object",
+          "description": "lens + timestamps"
+        },
+        "report": {
+          "type": "object",
+          "description": "Local HTML report path/url opened for the user.",
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            },
+            "opened": {
+              "type": "boolean"
+            }
+          }
+        }
+      },
+      "required": [
+        "id",
+        "nodes",
+        "edges"
+      ]
+    }
+  },
+  {
+    "name": "deep_dive",
+    "description": "Explain how a GitHub repo actually works, in plain language, with its weak spots named. Returns a from-scratch explanation, the gaps/assumptions behind it, self-test questions, per-claim confidence, and the underlying atoms + causal lineage. Use this when the user wants to *understand* a codebase, not just judge it. Heaviest tool (reads source, three model calls).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "description": "owner/name, platform:name, or a GitHub/GitLab/npm/PyPI URL"
+        },
+        "report": {
+          "type": "boolean",
+          "description": "Write a local HTML report. Default: true."
+        },
+        "openReport": {
+          "type": "boolean",
+          "description": "Open the local HTML report in the browser. Default: true."
+        }
+      },
+      "required": [
+        "repo"
+      ],
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "repoId": {
+          "type": "string"
+        },
+        "degraded": {
+          "type": "boolean",
+          "description": "true when no source tree was available (README-only read)"
+        },
+        "explanation": {
+          "type": "string",
+          "description": "Plain-language explanation from scratch."
+        },
+        "gaps": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Where the explanation is weakest."
+        },
+        "assumptions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Inferred, not directly verified."
+        },
+        "questions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "q": {
+                "type": "string"
+              },
+              "a": {
+                "type": "string"
+              }
+            }
+          },
+          "description": "Self-test questions with answers."
+        },
+        "confidence": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "claim": {
+                "type": "string"
+              },
+              "level": {
+                "type": "string",
+                "enum": [
+                  "high",
+                  "medium",
+                  "low"
+                ]
+              },
+              "note": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "atoms": {
+          "type": "array",
+          "description": "The atomic units the explanation is built from."
+        },
+        "lineage": {
+          "type": "object",
+          "description": "Causal links + roots/leaves between atoms."
+        },
+        "report": {
+          "type": "object",
+          "description": "Local HTML report path/url opened for the user.",
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            },
+            "opened": {
+              "type": "boolean"
+            }
+          }
+        }
+      },
+      "required": [
+        "repoId",
+        "explanation"
+      ]
+    }
+  },
+  {
+    "name": "compare_repos",
+    "description": "Compare 2-5 GitHub/GitLab/npm/PyPI repos or packages for a concrete use case. Returns a winner, ranking, tradeoff matrix, choose-if guidance, and risk comparison. Use this before an agent installs or recommends a dependency.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "repos": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 5,
+          "items": {
+            "type": "string"
+          },
+          "description": "Repos/packages to compare: owner/name, platform:name, or GitHub/GitLab/npm/PyPI URLs."
+        },
+        "useCase": {
+          "type": "string",
+          "description": "The specific job/constraints to compare against, e.g. edge API on Cloudflare Workers."
+        },
+        "report": {
+          "type": "boolean",
+          "description": "Write a local HTML comparison report. Default: true."
+        },
+        "openReport": {
+          "type": "boolean",
+          "description": "Open the local HTML comparison report in the browser. Default: true."
+        }
+      },
+      "required": [
+        "repos"
+      ],
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "useCase": {
+          "type": "string"
+        },
+        "bottom_line": {
+          "type": "string"
+        },
+        "winner": {
+          "type": "object",
+          "properties": {
+            "repoId": {
+              "type": "string"
+            },
+            "rationale": {
+              "type": "string"
+            }
+          }
+        },
+        "ranking": {
+          "type": "array"
+        },
+        "matrix": {
+          "type": "array"
+        },
+        "choose_if": {
+          "type": "array"
+        },
+        "risks": {
+          "type": "array"
+        },
+        "repos": {
+          "type": "array",
+          "description": "The scan of each repo, with its evidence_verdict."
+        },
+        "report": {
+          "type": "object",
+          "description": "Local HTML report path/url opened for the user.",
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            },
+            "opened": {
+              "type": "boolean"
+            }
+          }
+        }
+      },
+      "required": [
+        "winner",
+        "ranking",
+        "repos"
+      ]
+    }
+  },
+  {
+    "name": "evaluate_for_goal",
+    "description": "Evaluate a GitHub/GitLab/npm/PyPI repo against a concrete engineering goal and explicit constraints. Returns a decision, fit score, blockers, integration/replacement cost, dependency risk, evidence, and a short trial plan.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "description": "owner/name, platform:name, or GitHub/GitLab/npm/PyPI URL"
+        },
+        "goal": {
+          "type": "string",
+          "description": "Concrete engineering goal this repo must satisfy."
+        },
+        "constraints": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 20
+        },
+        "report": {
+          "type": "boolean",
+          "description": "Write a local HTML report. Default: true."
+        },
+        "openReport": {
+          "type": "boolean",
+          "description": "Open the local HTML report. Default: true."
+        }
+      },
+      "required": [
+        "repo",
+        "goal"
+      ],
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "repoId": {
+          "type": "string"
+        },
+        "platform": {
+          "type": "string"
+        },
+        "goal": {
+          "type": "string"
+        },
+        "constraints": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "decision": {
+          "type": "string",
+          "enum": [
+            "adopt",
+            "trial",
+            "hold",
+            "reject"
+          ]
+        },
+        "fit_score": {
+          "type": "number"
+        },
+        "confidence": {
+          "type": "string",
+          "enum": [
+            "high",
+            "medium",
+            "low"
+          ]
+        },
+        "bottom_line": {
+          "type": "string"
+        },
+        "blockers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "integration_cost": {
+          "type": "string",
+          "enum": [
+            "low",
+            "medium",
+            "high",
+            "unknown"
+          ]
+        },
+        "replacement_cost": {
+          "type": "string",
+          "enum": [
+            "low",
+            "medium",
+            "high",
+            "unknown"
+          ]
+        },
+        "dependency_risk": {
+          "type": "string",
+          "enum": [
+            "low",
+            "medium",
+            "high",
+            "unknown"
+          ]
+        },
+        "evidence": {
+          "type": "array"
+        },
+        "trial_plan": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "base_scan": {
+          "type": "object"
+        },
+        "report": {
+          "type": "object"
+        },
+        "evidence_verdict": {
+          "type": "object",
+          "description": "Verdict from fixed rules over public evidence (activity, maintainers, releases, registry, OSV advisories, license), with no AI involved.",
+          "properties": {
+            "call": {
+              "type": "string",
+              "enum": [
+                "use",
+                "caution",
+                "avoid",
+                "unknown"
+              ]
+            },
+            "risk_score": {
+              "type": "number",
+              "description": "0 to 100, lower is better. It ranks risk; it is not a probability."
+            },
+            "why": {
+              "type": "string"
+            },
+            "hazards": {
+              "type": "array",
+              "description": "Risk score per hazard: abandonment, security, legal, immaturity, obsolescence."
+            },
+            "evidence": {
+              "type": "array",
+              "description": "Every signal used, with the hazard it bears on and its weight."
+            },
+            "check_first": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Missing evidence that could change the call."
+            },
+            "expected_loss": {
+              "type": "object",
+              "description": "What each action is expected to cost. The call is the cheapest."
+            }
+          },
+          "required": [
+            "call",
+            "why"
+          ]
+        }
+      },
+      "required": [
+        "repoId",
+        "goal",
+        "decision",
+        "fit_score",
+        "bottom_line"
+      ]
+    }
+  },
+  {
+    "name": "analyze_product",
+    "description": "Analyze a deployed software product from a public URL. Extracts product claims, core loops, dependencies, critical systems, failure modes, and a claim/evidence verification map. Use this when the thing to inspect is a live product or website rather than a repository.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "description": "Public http(s) product URL."
+        },
+        "goal": {
+          "type": "string",
+          "description": "Optional question or evaluation goal."
+        },
+        "report": {
+          "type": "boolean",
+          "description": "Write a local HTML report. Default: true."
+        },
+        "openReport": {
+          "type": "boolean",
+          "description": "Open the local HTML report. Default: true."
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "product_model": {
+          "type": "string"
+        },
+        "core_loop": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "dependencies": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "strengths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "critical_systems": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "failure_modes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "claims": {
+          "type": "array"
+        },
+        "verdict": {
+          "type": "string"
+        },
+        "confidence": {
+          "type": "string",
+          "enum": [
+            "high",
+            "medium",
+            "low"
+          ]
+        },
+        "source_scope": {
+          "type": "string"
+        },
+        "report": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "url",
+        "product_model",
+        "claims",
+        "verdict"
+      ]
+    }
+  },
+  {
+    "name": "check_dependency",
+    "description": "Check a dependency before installing or recommending it. Returns use, caution or avoid from public evidence (activity, maintainers, releases, registry deprecation, OSV advisories and malware reports, license), every reason behind the call, and what to check first. Fast, repeatable, and needs no AI key.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "description": "npm:package, pypi:package, owner/name, or a GitHub/npm/PyPI URL"
+        },
+        "profile": {
+          "type": "string",
+          "enum": [
+            "production",
+            "prototype"
+          ],
+          "description": "What it is for. A prototype tolerates more risk, but never malware. Default: production."
+        }
+      },
+      "required": [
+        "repo"
+      ],
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "repoId": {
+          "type": "string"
+        },
+        "platform": {
+          "type": "string"
+        },
+        "bottom_line": {
+          "type": "string"
+        },
+        "evidence_verdict": {
+          "type": "object",
+          "description": "Verdict from fixed rules over public evidence (activity, maintainers, releases, registry, OSV advisories, license), with no AI involved.",
+          "properties": {
+            "call": {
+              "type": "string",
+              "enum": [
+                "use",
+                "caution",
+                "avoid",
+                "unknown"
+              ]
+            },
+            "risk_score": {
+              "type": "number",
+              "description": "0 to 100, lower is better. It ranks risk; it is not a probability."
+            },
+            "why": {
+              "type": "string"
+            },
+            "hazards": {
+              "type": "array",
+              "description": "Risk score per hazard: abandonment, security, legal, immaturity, obsolescence."
+            },
+            "evidence": {
+              "type": "array",
+              "description": "Every signal used, with the hazard it bears on and its weight."
+            },
+            "check_first": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Missing evidence that could change the call."
+            },
+            "expected_loss": {
+              "type": "object",
+              "description": "What each action is expected to cost. The call is the cheapest."
+            }
+          },
+          "required": [
+            "call",
+            "why"
+          ]
+        }
+      },
+      "required": [
+        "repoId",
+        "evidence_verdict"
+      ]
+    }
+  }
+]
+"""
+
+/// The `tools` of a tools/list answer.
+pub fn mcp_tools() -> str {
+    try { json_canon(MCP_TOOLS)? } catch { Thrown { .. } => "[]" }
+}
+
+/// Everything the MCP server computes, for tests that compare it with RepoLens's.
+pub fn mcp_call(f: str, a: V) -> Option<str> fails { Thrown } {
+    match f {
+        "tools" => .Some(mcp_tools()),
+        "parseRepoInput" => {
+            let r: RepoRef = parse_repo_input(a.at(0))?
+            .Some("{\"platform\":${jstr(r.platform)},\"repoId\":${jstr(r.id)}}")
+        },
+        "checkRepoRef" => {
+            check_repo_ref(RepoRef { platform: a.at(0).text(), id: a.at(1).text() })?
+            .Some("true")
+        },
+        "pickModelProvider" => {
+            let env: V = a.at(0)
+            let keyed: Vec<bool> = []
+            for h in model_hosts() {
+                keyed.push(env.get(h.key_env).truthy())
+            }
+            let i: u64 = pick_model_host(env.get("REPOLENS_MCP_PROVIDER").or(""), keyed)?
+            let h: Vec<ModelHost> = model_hosts()
+            let o = Obj.new()
+            o.text("id", h[i].id)
+            o.text("key", env.get(h[i].key_env).show())
+            o.text("model", env.get(h[i].model_env).or(h[i].model))
+            .Some(o.done())
+        },
+        "modelReply" => .Some(jstr(model_reply(a.at(0).text(), a.at(1).text(), a.at(2).num0().to_u64(), a.at(3).text())?)),
+        "buildScanResult" => .Some(mcp_scan_result(a.at(0).text(), a.at(1), a.at(2))),
+        "buildDeepDiveResult" => .Some(mcp_deep_dive_result(a.at(0).text(), a.at(1), a.at(2), a.at(3), a.at(4))),
+        "buildGoalPrompt" => .Some(jstr(goal_prompt(a.at(0).json(), a.at(1).show(), a.at(2).strs()))),
+        "parseGoalResponse" => .Some(parse_goal(a.at(0).or(""))?),
+        "validateCompareArgs" => {
+            let (repos, use_case) = mcp_compare_args(a.at(0))?
+            .Some("{\"repos\":${json_list(repos)},\"useCase\":${jstr(use_case)}}")
+        },
+        "buildComparePrompt" => .Some(jstr(compare_prompt(a.at(0), a.at(1).or("")))),
+        "parseComparisonResponse" => .Some(parse_comparison(a.at(0).or(""), a.at(1), a.at(2).or(""))?),
+        "buildProductPrompt" => {
+            let p: V = a.at(0)
+            .Some(jstr(product_prompt(p.get("finalUrl").show(), p.get("title").show(), p.get("text").show(), a.at(1).or(""))))
+        },
+        "parseProductResponse" => .Some(parse_product(a.at(0).or(""))?),
+        "pageText" => .Some(jstr(page_text(a.at(0).or("")))),
+        "pageTitle" => .Some(jstr(page_title(a.at(0).or(""), a.at(1).text()))),
+        "productHost" => .Some(jstr(product_host(a.at(0))?)),
+        "buildReportHtml" => {
+            let r: V = a.at(0)
+            .Some(jstr(report_html(if r.get("kind").undef() { "scan" } else { r.get("kind").text() }, if r.get("title").undef() { "RepoLens MCP report" } else { r.get("title").text() }, r.get("data"), a.at(1).text())))
+        },
+        "slug" => .Some(jstr(report_slug(a.at(0).or("repo")))),
+        _ => .None,
+    }
+}

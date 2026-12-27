@@ -1,0 +1,268 @@
+namespace repolen
+
+// Where a repo is going: gets the evidence from GitHub, keeps forecasts beside the shelf, and looks up
+// how old ones turned out. GitHub is only asked when the user or their agent wants something.
+
+/// Evidence is good for an hour, so looking twice costs nothing.
+const SIGNALS_KEEP: u64 = 3600
+
+/// How many repos' evidence is kept.
+const MOST_SIGNALS: u64 = 8
+
+/// An answer from GitHub: its status and text.
+priv fn ask_all_of(urls: Vec<str>, token: str) -> Vec<(u16, str)> needs { http.Client } {
+    let reqs: Vec<http.ClientRequest> = []
+    for u in urls { reqs.push(github_get(u, token, "application/vnd.github+json") ?? http.ClientRequest.get(u)) }
+    let out: Vec<(u16, str)> = []
+    for r in http.Client.execute_all(reqs, 4) {
+        if r is .Ok(resp) {
+            out.push((resp.status, if resp.status == 200 { rl.json_parse(std.text.from_utf8_lossy(resp.bytes())) ?? "" } else { "" }))
+        } else {
+            out.push((0, ""))
+        }
+    }
+    out
+}
+
+const LIMIT: str = "GitHub's hourly limit is reached"
+
+/// The repo as GitHub has it now, also when it was renamed. `None` when there is none.
+priv fn repo_now(slug: str, token: str) -> Option<workshop.Repo> needs { http.Client } fails { rl.Thrown } {
+    let resp: http.ClientResponse = try { send(github_get("https://api.github.com/repos/$slug", token, "application/vnd.github+json")?)? } catch { _ => fail thrown("GitHub could not be reached") }
+    match resp.status {
+        200 => {
+            let r: workshop.Repo = workshop.repo_github(rl.V.of(rl.json_parse(std.text.from_utf8_lossy(resp.bytes())) ?? "{}"))
+            if workshop.repo_meant(r.name).is_empty() { fail thrown("GitHub's answer about $slug made no sense") }
+            .Some(r)
+        },
+        // 451: taken down for legal reasons.
+        404 | 451 => .None,
+        403 | 429 => fail thrown(LIMIT),
+        _ => fail thrown("GitHub answered HTTP ${resp.status}"),
+    }
+}
+
+priv fn signals_path(shelf: str) -> str { "${workshop.folder_of(shelf)}/app-signals.json" }
+
+/// What GitHub measured about a repo. Costs five of its answers, unless they're here from the last hour.
+pub fn look_at_signals(typed: str, set: Settings) -> workshop.Signals needs { http.Client, std.sys.Clock, std.sys.Fs } fails { rl.Thrown } {
+    let slug: str = workshop.repo_meant(typed)
+    if slug.is_empty() {
+        fail thrown("repo must be owner/name or a GitHub address")
+    }
+    let now: u64 = now_seconds()
+    let kept: Vec<workshop.Signals> = []
+    for v in rl.V.of(rl.json_parse(std.sys.Fs.read_text(signals_path(set.shelf)) ?? "") ?? "[]").list() {
+        if workshop.signals_kept(v) is .Some(s) && s.at + SIGNALS_KEEP > now && s.at <= now { kept.push(s) }
+    }
+    for s in kept {
+        if std.text.ascii_lower_str(s.repo.name) == std.text.ascii_lower_str(slug) {
+            return s.clone()
+        }
+    }
+    let Some(repo) = repo_now(slug, set.github_token)? else { fail thrown("GitHub has no public repo called $slug") }
+    let base: str = "https://api.github.com/repos/${repo.name}"
+    let a: Vec<(u16, str)> = ask_all_of(["$base/stargazers/history?per_page=100", "$base/releases?per_page=30", "$base/contributors?per_page=100&anon=1", "$base/commits?per_page=100"], set.github_token)
+    if a[0].0 == 403 || a[0].0 == 429 {
+        fail thrown(LIMIT)
+    }
+    // 409: nothing was ever committed.
+    if a[3].0 == 409 { a[3].1 = "[]" }
+    let s: workshop.Signals = workshop.signals_from(repo, now, a[0].1, a[1].1, a[2].1, a[3].1)
+    if s.missing.is_empty() {
+        let rows: Vec<str> = [s.keep_json()]
+        for k in kept { if rows.len() < MOST_SIGNALS { rows.push(k.keep_json()) } }
+        try { write_whole(signals_path(set.shelf), rl.json_arr(rows))? } catch { rl.Thrown { .. } => {} }
+    }
+    s
+}
+
+// ---- Keeping forecasts ----
+
+pub fn forecasts_dir(shelf: str) -> str { "${workshop.folder_of(shelf)}/forecasts" }
+
+/// All forecasts, the newest first.
+pub fn read_forecasts(shelf: str) -> Vec<workshop.Forecast> needs { std.sys.Fs } {
+    let out: Vec<workshop.Forecast> = []
+    let dir: str = forecasts_dir(shelf)
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return out }
+    for e in entries {
+        if e.kind == .File && e.name.ends_with(".json") {
+            let v = rl.V.of(rl.json_parse(std.sys.Fs.read_text("$dir/${e.name}") ?? "") ?? "{}")
+            // A copy under another name would count twice.
+            if workshop.forecast_from(v) is .Some(f) && f.file() == e.name { out.push(f) }
+        }
+    }
+    out.sort_by { a, b => if a.made == b.made { a.repo.cmp(b.repo) } else { b.made.cmp(a.made) } }
+    out
+}
+
+priv fn keep_forecast(shelf: str, f: workshop.Forecast) needs { std.sys.Fs } fails { rl.Thrown } {
+    write_whole("${forecasts_dir(shelf)}/${f.file()}", workshop.forecast_json(f))?
+}
+
+/// Takes a forecast off the list. It's kept in a folder of its own, in case that was a mistake.
+/// What people will get stuck on next, for a round that an AI gets to read. Only from projects that are known to be public.
+pub fn ahead_shown(shelf: str, most: u64, mode: workshop.Mode) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let open: workshop.Openly = read_openly(shelf)
+    let some: Vec<workshop.Forecast> = read_forecasts(shelf)
+    if mode != .Personal { some.retain { f => open.has(f.repo) } }
+    workshop.stuck_next(some, most)
+}
+
+pub fn put_forecast_away(shelf: str, file: str) needs { std.sys.Fs } fails { rl.Thrown } {
+    let dir: str = forecasts_dir(shelf)
+    for f in read_forecasts(shelf) {
+        if f.file() == file {
+            try {
+                std.sys.Fs.make_dir_all("$dir/removed")?
+                std.sys.Fs.rename("$dir/$file", "$dir/removed/$file")?
+            } catch { e => fail thrown("could not remove it: ${e.kind.message()}") }
+        }
+    }
+}
+
+// ---- How they turned out ----
+
+/// More repos than this are never asked about at once: without a token GitHub gives 60 answers an hour.
+const MOST_CHECKS: u64 = 15
+
+/// GitHub's star history comes in pages of 30 weeks.
+const PAGE_DAYS: u64 = 210
+
+/// Asks GitHub how open predictions turned out, those whose day comes first at the head. `only` is a repo,
+/// or "" for all. Gives how many forecasts it looked at, and what kept it from the rest.
+pub fn check_forecasts(shelf: str, only: str, token: str) -> (u64, str) needs { http.Client, std.sys.Clock, std.sys.Fs } fails { rl.Thrown } {
+    let now: u64 = now_seconds()
+    let want: str = std.text.ascii_lower_str(only)
+    let open: Vec<workshop.Forecast> = []
+    for f in read_forecasts(shelf) {
+        if f.is_open() && (want.is_empty() || std.text.ascii_lower_str(f.repo) == want) { open.push(f.clone()) }
+    }
+    open.sort_by { a, b => a.next_day().cmp(b.next_day()) }
+    let repos: Vec<str> = []
+    for f in open { if !repos.contains(f.repo) { repos.push(f.repo.clone()) } }
+    let done: u64 = 0
+    for i in 0..repos.len() {
+        if i >= MOST_CHECKS {
+            return (done, "That was the first $MOST_CHECKS repos. Check again for the other ${repos.len() - i}")
+        }
+        let mine: Vec<workshop.Forecast> = []
+        for f in open { if f.repo == repos[i] { mine.push(f.clone()) } }
+        try {
+            let k: workshop.Check = look_back(repos[i], mine, now, token)?
+            for f in mine {
+                let x: workshop.Forecast = f.clone()
+                x.settle(k, now)
+                // It may have been taken off the list meanwhile.
+                if std.sys.Fs.exists("${forecasts_dir(shelf)}/${x.file()}") ?? false { keep_forecast(shelf, x)? }
+                done += 1
+            }
+        } catch {
+            rl.Thrown { msg } => return (done, msg),
+        }
+    }
+    (done, "")
+}
+
+/// Everything these forecasts about one repo need to be settled, and no more than that.
+priv fn look_back(slug: str, fs: Vec<workshop.Forecast>, now: u64, token: str) -> workshop.Check needs { http.Client } fails { rl.Thrown } {
+    let Some(repo) = repo_now(slug, token)? else { return workshop.Check { gone: true } }
+    let k = workshop.Check { stars: repo.stars, pushed: repo.pushed }
+    let base: str = "https://api.github.com/repos/${repo.name}"
+    let back: u64 = 0
+    let releases: bool = false
+    let days: Vec<u64> = []
+    for f in fs {
+        back = std.num.max(back, f.wants_history(repo.stars, now))
+        releases = releases || f.wants_releases()
+        for d in f.wants_commits(repo.pushed, now) { if !days.contains(d) { days.push(d) } }
+    }
+    let urls: Vec<str> = []
+    let pages: u64 = if back == 0 { 0 } else { std.num.min((back + 7) / PAGE_DAYS + 1, 8) }
+    for p in 0..pages { urls.push("$base/stargazers/history?per_page=100&page=${p + 1}") }
+    if releases { urls.push("$base/releases?per_page=100") }
+    for d in days { urls.push("$base/commits?per_page=100&since=${iso(d - 30 * 86400)}&until=${iso(d)}") }
+    let n: u64 = 0
+    for a in ask_all_of(urls, token) {
+        // Half an answer would settle something wrongly.
+        if a.0 == 403 || a.0 == 429 {
+            fail thrown(LIMIT)
+        }
+        if a.1.is_empty() {
+            fail thrown("GitHub didn't answer everything about $slug. Try again in a while")
+        }
+        let v = rl.V.of(a.1)
+        if n < pages {
+            for d in workshop.star_days(v) { k.days.push(d) }
+        } else if releases && n == pages {
+            for r in workshop.release_times(v) { k.releases.push(r.0) }
+        } else {
+            k.worked.push((days[n - pages - (if releases { 1u64 } else { 0 })], workshop.by_people(v)))
+        }
+        n += 1
+    }
+    k
+}
+
+priv fn iso(at: u64) -> str { "${rl.iso_from_ms(at.to_f64() * 1000.0)[0..19]}Z" }
+
+// ---- For the agent ----
+
+priv fn signals_tool(args: rl.V, set: Settings) -> str needs { http.Client, std.sys.Clock, std.sys.Fs } fails { rl.Thrown } {
+    let s: workshop.Signals = look_at_signals(args.get("repo").text(), set)?
+    let v = rl.V.of(workshop.signals_json(s, now_seconds()))
+    let o = rl.Obj.new()
+    for k in v.keys() { o.raw(k, v.get(k).json()) }
+    let record: str = workshop.record_of(read_forecasts(set.shelf)).words()
+    if !record.is_empty() { o.text("howYourForecastsDid", record) }
+    o.text("howToRead", "whatUsuallyHappens is counted, so start there and move away from it only for a reason you can name. It knows stars, code and releases, not what the project is. $STRANGERS")
+    o.done()
+}
+
+/// Forecasts about one repo within this time are the same one, thought over again.
+const SAME_FORECAST: u64 = 3600
+
+priv fn save_forecast(args: rl.V, set: Settings) -> str needs { http.Client, std.sys.Clock, std.sys.Fs } fails { rl.Thrown } {
+    let s: workshop.Signals = look_at_signals(args.get("repo").text(), set)?
+    if s.missing.contains("star history") {
+        fail thrown("GitHub didn't give the star history of ${s.repo.name}, so there's nothing to measure a forecast by. Try again in a while")
+    }
+    let now: u64 = now_seconds()
+    let f: workshop.Forecast = workshop.forecast_said(args, s, now)?
+    for old in read_forecasts(set.shelf) {
+        if old.repo == f.repo && old.made + SAME_FORECAST > now && old.checked == 0 { put_forecast_away(set.shelf, old.file())? }
+    }
+    keep_forecast(set.shelf, f)?
+    note_open(set.shelf, f.repo, set.github_token)
+    let o = rl.Obj.new()
+    o.raw("forecast", workshop.forecast_json(f))
+    let bold: Vec<str> = f.bold()
+    if !bold.is_empty() {
+        o.raw("farFromTheOdds", rl.json_list(bold))
+        o.text("then", "Tell the user what you know that such repos usually don't have. If you have no such reason, save the forecast again with a chance nearer to the odds; it replaces this one.")
+    }
+    o.text("window", "The user sees the predictions with their chances as a card, and on the Forecasts page. ReapoLens settles them from GitHub's numbers when the user checks.")
+    o.done()
+}
+
+const MOST_TOLD: u64 = 20
+
+priv fn forecasts_tool(args: rl.V, set: Settings) -> str needs { http.Client, std.sys.Clock, std.sys.Fs } fails { rl.Thrown } {
+    let only: str = workshop.repo_meant(args.get("repo").text())
+    let o = rl.Obj.new()
+    if args.get("check").truthy() {
+        let (n, why) = check_forecasts(set.shelf, only, set.github_token)?
+        o.int("checkedNow", n)
+        if !why.is_empty() { o.text("notAll", why) }
+    }
+    let all: Vec<workshop.Forecast> = read_forecasts(set.shelf)
+    let rows: Vec<str> = []
+    for f in all {
+        if rows.len() < MOST_TOLD && (only.is_empty() || std.text.ascii_lower_str(f.repo) == std.text.ascii_lower_str(only)) { rows.push(workshop.forecast_json(f)) }
+    }
+    let r: workshop.Record = workshop.record_of(all)
+    o.text("record", if r.settled == 0 { "Nothing is settled yet; ${workshop.count(r.open, "prediction")} open." } else { "${r.words()}. ${workshop.count(r.open, "prediction")} open." })
+    o.raw("forecasts", rl.json_arr(rows))
+    o.done()
+}

@@ -1,0 +1,204 @@
+namespace rl
+
+// Port of verdict.js: the one-glance verdict from an existing analysis.
+
+pub fn verdict_call(f: str, args: std.json.Cursor) -> Option<str> {
+    let d: Option<std.json.Cursor> = arg(args, 0)
+    if f == "firstSentence" {
+        return .Some(as_text(first_sentence(arg(args, 0))))
+    }
+    if f == "deriveFit" {
+        let fit = derive_fit(d)
+        return .Some("{\"level\":${jstr(fit.level)},\"label\":${jstr(fit.label)},\"why\":${jstr(fit.why)}}")
+    }
+    if f == "verdictCopyText" {
+        return .Some(as_text(verdict_copy_text(d)))
+    }
+    .None
+}
+
+@derive(std.Eq, std.Show)
+pub struct Fit {
+    pub level: str,
+    pub label: str,
+    pub why: str,
+}
+
+/// The first sentence of a blob (for the one-line "what it is"); "" when empty.
+/// Mirrors `/^.*?[.!?](\s|$)/`: the shortest run without line breaks ending in . ! or ?
+/// followed by whitespace or the end.
+pub fn first_sentence(v: Option<std.json.Cursor>) -> str {
+    let t: str = js_trim(if truthy(v) { tpl(v) } else { "" })
+    if t.is_empty() {
+        return ""
+    }
+    let i: u64 = 0
+    while i < t.len() {
+        let d = std.text.decode_char(t, i)
+        if is_line_term(d.c) {
+            break
+        }
+        let next: u64 = i + d.len
+        if d.c == 46 || d.c == 33 || d.c == 63 {
+            if next >= t.len() {
+                return js_trim(t[0..next].clone())
+            }
+            let after = std.text.decode_char(t, next)
+            if is_js_space(after.c) {
+                return js_trim(t[0..next + after.len].clone())
+            }
+        }
+        i = next
+    }
+    t
+}
+
+/// Fit level from health score, red-flag count and pros/cons balance.
+pub fn derive_fit(d: Option<std.json.Cursor>) -> Fit {
+    let score_v: Option<std.json.Cursor> = get(get(d, "health"), "score")
+    let score: f64 = num(if truthy(get(d, "health")) { score_v } else { get(d, "health") }) ?? -1.0
+    let has_score: bool = score > 0.0
+    let warns: u64 = count_warnings(get(d, "red_flags"))
+    let pros: u64 = len_of(get(d, "pros"))
+    let cons: u64 = len_of(get(d, "cons"))
+
+    let level: str = if has_score {
+        if score >= 85.0 && warns == 0 {
+            "strong"
+        } else if score >= 70.0 && warns <= 1 {
+            "solid"
+        } else if score >= 50.0 && warns <= 3 {
+            "care"
+        } else {
+            "risky"
+        }
+    } else if warns == 0 && pros >= cons {
+        "solid"
+    } else if warns <= 2 {
+        "care"
+    } else {
+        "risky"
+    }
+
+    let label: str = if level == "strong" {
+        "Strong fit"
+    } else if level == "solid" {
+        "Solid"
+    } else if level == "care" {
+        "Use with care"
+    } else {
+        "Risky"
+    }
+    let bits: Vec<str> = []
+    if has_score {
+        bits.push("Health ${num_str(score)}")
+    }
+    bits.push("$warns flag${if warns == 1 { "" } else { "s" }}")
+    if pros > 0 || cons > 0 {
+        bits.push("$pros pros / $cons cons")
+    }
+    Fit { level, label, why: std.text.join(bits, " · ") }
+}
+
+/// `flags.filter(f => f && f.severity !== 'ok')`.
+pub fn warning_flags(flags: Option<std.json.Cursor>) -> Vec<std.json.Cursor> {
+    let out: Vec<std.json.Cursor> = []
+    for f in items(flags) {
+        if !truthy(.Some(f)) {
+            continue
+        }
+        let sev: Option<std.json.Cursor> = get(.Some(f), "severity")
+        let is_ok: bool = kind_of(sev) == .Some(.Str) && text(sev) == "ok"
+        if !is_ok {
+            out.push(f.clone())
+        }
+    }
+    out
+}
+
+pub fn count_warnings(flags: Option<std.json.Cursor>) -> u64 {
+    warning_flags(flags).len()
+}
+
+/// A plain-text verdict summary for the clipboard.
+pub fn verdict_copy_text(d: Option<std.json.Cursor>) -> str {
+    let fit = derive_fit(d)
+    let desc: Option<std.json.Cursor> = get(d, "description")
+    let what: str = if truthy(desc) { tpl(desc) } else { first_sentence(get(d, "eli5")) }
+    let score: Option<std.json.Cursor> = get(get(d, "health"), "score")
+    let star_str: Option<str> = format_stars(get(d, "stars"))
+
+    let repo_id: Option<std.json.Cursor> = get(d, "repoId")
+    let name: Option<std.json.Cursor> = get(d, "name")
+    let title: str = if truthy(repo_id) { tpl(repo_id) } else if truthy(name) { tpl(name) } else { "Repository" }
+    let lines: Vec<str> = ["$title — ${fit.label}"]
+
+    let meta: Vec<str> = []
+    if !is_nullish(score) {
+        meta.push("Health ${tpl(score)}/100")
+    }
+    if star_str is .Some(s) {
+        meta.push("$s ★")
+    }
+    let license: Option<std.json.Cursor> = get(d, "license")
+    if truthy(license) && !(kind_of(license) == .Some(.Str) && text(license) == "Unknown") {
+        meta.push(tpl(license))
+    }
+    if !meta.is_empty() {
+        lines.push(std.text.join(meta, " · "))
+    }
+
+    if !what.is_empty() {
+        lines.push("")
+        lines.push(what)
+    }
+    let bottom: Option<std.json.Cursor> = get(d, "bottom_line")
+    if truthy(bottom) {
+        lines.push("")
+        lines.push(tpl(bottom))
+    }
+    let action: V = V { c: get(d, "recommendation") }
+    if action.get("title").truthy() || action.get("next").truthy() {
+        lines.push("")
+        lines.push("Next action:")
+        if action.get("title").truthy() {
+            lines.push("→ ${action.get("title").show()}")
+        }
+        if action.get("next").truthy() {
+            lines.push(action.get("next").show())
+        }
+    }
+    let steps: Vec<V> = V { c: get(get(d, "action_plan"), "steps") }.list()
+    if !steps.is_empty() {
+        lines.push("")
+        lines.push("30-minute trial plan:")
+        for i in 0..std.num.min(3u64, steps.len()) {
+            let s: V = steps[i]
+            let time: str = if s.get("time").truthy() { "${s.get("time").show()}: " } else { "" }
+            lines.push(js_trim("- $time${s.get("title").or("Step")} — ${s.get("action").or("")}"))
+        }
+    }
+
+    let pros: Vec<std.json.Cursor> = items(get(d, "pros"))
+    let cons: Vec<std.json.Cursor> = items(get(d, "cons"))
+    if !pros.is_empty() || !cons.is_empty() {
+        lines.push("")
+        for i in 0..std.num.min(2u64, pros.len()) {
+            lines.push("+ ${tpl(.Some(pros[i]))}")
+        }
+        for i in 0..std.num.min(2u64, cons.len()) {
+            lines.push("- ${tpl(.Some(cons[i]))}")
+        }
+    }
+
+    let warns = warning_flags(get(d, "red_flags"))
+    if !warns.is_empty() {
+        lines.push("")
+        lines.push("Flags:")
+        for i in 0..std.num.min(3u64, warns.len()) {
+            let f: Option<std.json.Cursor> = .Some(warns[i])
+            lines.push("⚠ ${tpl(get(f, "title"))}: ${tpl(get(f, "text"))}")
+        }
+    }
+    js_trim(std.text.join(lines, "\n"))
+}

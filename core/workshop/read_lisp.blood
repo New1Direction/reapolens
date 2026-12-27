@@ -1,0 +1,590 @@
+namespace workshop
+
+// Reads Clojure, Common Lisp, Emacs Lisp, Scheme, Racket, Fennel and Janet, and shell scripts.
+
+fn read_lisp(c: Code, t: Tongue, mut f: FileFacts) {
+    let shown: Set<str> = Set.new()
+    let told: bool = false
+    lisp_forms(c, t, 0, c.toks.len(), mut shown, mut told, mut f)
+    // What isn't on the list of a file that has one is its own business.
+    if told { f.gives.retain { g => shown.contains(g.name) } }
+    hollow_types(mut f)
+}
+
+priv fn opens(c: Code, i: u64) -> bool { c.sym(i, 40) || c.sym(i, 91) || c.sym(i, 123) }
+
+priv fn lisp_forms(c: Code, t: Tongue, from: u64, to: u64, mut shown: Set<str>, mut told: bool, mut f: FileFacts) {
+    let i: u64 = from
+    while i < to {
+        if !c.sym(i, 40) {
+            i += 1
+            continue
+        }
+        let end: u64 = std.num.min(c.past(i), to)
+        let word: str = c.text(i + 1)
+        let low: str = std.text.ascii_lower_str(word)
+        let doc: str = c.doc(i)
+        match low {
+            "ns" | "define-library" | "library" | "defpackage" | "define-module" => {
+                let k: u64 = i + 2
+                // `^{:doc "…"} my.ns`
+                while c.sym(k, 94) || c.sym(k, 123) { k = if c.sym(k, 123) { c.past(k) } else { k + 1 } }
+                if f.space.is_empty() { f.space = if c.sym(k, 40) { c.slice(k + 1, c.past(k) - 1).replace(" ", "/") } else { bare_name(c.text(k)) } }
+                f.defines.push(f.space.clone())
+                if c.is_str(k + 1) && f.doc.is_empty() { f.doc = first_sentence("// ${c.text(k + 1).trim().replace("\n", "\n// ")}") }
+                for x in k..end {
+                    if !c.sym(x, 40) || x == k { continue }
+                    let part: str = bare_name(std.text.ascii_lower_str(c.text(x + 1)))
+                    if part == "require" || part == "use" || part == "import" || part == "require-macros" || part == "local-nicknames" { needs_in(c, t, x + 2, c.past(x) - 1, mut f) }
+                    if part == "export" {
+                        told = true
+                        for q in x + 2..c.past(x) { if c.is_word(q) { let _ = shown.insert(bare_name(std.text.ascii_lower_str(c.text(q)))) } }
+                    }
+                    if part == "begin" { lisp_forms(c, t, x + 2, c.past(x) - 1, mut shown, mut told, mut f) }
+                }
+                // The rest of a library stands inside it.
+                if low == "library" { lisp_forms(c, t, k + 1, end - 1, mut shown, mut told, mut f) }
+            },
+            "module" => {
+                if t.name == "Racket" { lisp_forms(c, t, i + 3, end - 1, mut shown, mut told, mut f) }
+            },
+            "provide" => {
+                if t.name != "Emacs Lisp" {
+                    told = true
+                    provided(c, i + 2, end - 1, mut shown, mut told, f.path)
+                } else if f.space.is_empty() {
+                    f.space = bare_name(c.text(if c.is_word(i + 2) { i + 2 } else { i + 3 }))
+                    f.defines.push(f.space.clone())
+                }
+            },
+            "require" | "import" | "use-modules" | "load" | "use" => needs_in(c, t, i + 2, end - 1, mut f),
+            "begin" | "eval-when" | "progn" | "eval-and-compile" | "eval-when-compile" | "do" => lisp_forms(c, t, i + 2, end - 1, mut shown, mut told, mut f),
+            "local" | "import-macros" => {
+                // `(local ring (require :ring))`
+                for x in i + 2..end { if c.sym(x, 40) && c.word(x + 1, "require") { needs_in(c, t, x + 2, c.past(x) - 1, mut f) } }
+            },
+            _ => lisp_def(c, t, i, end, low, doc, mut f),
+        }
+        i = std.num.max(end, i + 1)
+    }
+    // Fennel hands over a table at the end: `{: push :pop pop}`.
+    if from == 0 && t.name == "Fennel" && f.path.ends_with(".fnl") && to > 1 && c.sym(to - 1, 125) {
+        let k: u64 = to - 1
+        while k > 0 && c.past(k) != to { k -= 1 }
+        told = true
+        for x in k..to { if c.is_word(x) { let _ = shown.insert(bare_name(c.text(x))) } }
+    }
+}
+
+/// `:push` and `#:push` without the marks.
+priv fn bare_name(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && (s.byte(i) == 58 || s.byte(i) == 35 || s.byte(i) == 39) { i += 1 }
+    s[i..s.len()].clone()
+}
+
+/// The names in `(provide push (struct-out ring) (contract-out [pop (-> ring? any)]))`.
+priv fn provided(c: Code, from: u64, to: u64, mut shown: Set<str>, mut told: bool, path: str) {
+    let i: u64 = from
+    while i < to {
+        if c.is_word(i) { let _ = shown.insert(c.text(i)) }
+        if opens(c, i) {
+            let w: str = c.text(i + 1)
+            if w == "all-defined-out" { told = false }
+            if w == "struct-out" { let _ = shown.insert(c.text(i + 2)) }
+            if w == "contract-out" || w == "rename-out" || w == "for-syntax" {
+                let k: u64 = i + 2
+                while k < c.past(i) - 1 {
+                    if opens(c, k) {
+                        let _ = shown.insert(c.text(if w == "rename-out" || c.word(k + 1, "struct") { k + 2 } else { k + 1 }))
+                        k = c.past(k)
+                    } else { k += 1 }
+                }
+            }
+            i = c.past(i)
+            continue
+        }
+        i += 1
+    }
+    let _ = path
+}
+
+/// What `(:require [a.b :as b] c.d)`, `(require "x.rkt" racket/list)` and `(require 'x)` bring in.
+priv fn needs_in(c: Code, t: Tongue, from: u64, to: u64, mut f: FileFacts) {
+    let i: u64 = from
+    while i < to {
+        if c.is_str(i) {
+            bring_in(mut f, c.text(i), [], true, false)
+            i += 1
+            continue
+        }
+        if opens(c, i) {
+            let end: u64 = c.past(i)
+            let k: u64 = i + 1
+            if one_of(c.text(k), ["only-in", "except-in", "prefix-in", "rename-in", "for-syntax", "only", "except", "prefix", "rename"]) {
+                if c.word(k, "prefix-in") { k += 1 }
+                needs_in(c, t, k + 1, if c.word(k, "for-syntax") { end - 1 } else { std.num.min(if opens(c, k + 1) { c.past(k + 1) } else { k + 2 }, end - 1) }, mut f)
+            } else if t.name == "Clojure" || t.name == "Common Lisp" || t.name == "Emacs Lisp" {
+                // `[clojure.string :as str]`, and the older `(java.util Date UUID)`.
+                if c.is_word(k) { bring_in(mut f, bare_name(if t.name == "Common Lisp" { c.text(k + 1) } else { c.text(k) }), [], true, false) } else if c.is_str(k) { bring_in(mut f, c.text(k), [], true, false) }
+            } else if c.sym(i, 40) {
+                // `(scheme base)`, `(ice-9 match)`
+                let path: str = ""
+                for x in k..end - 1 { if c.is_word(x) {
+                    if !path.is_empty() { path.push("/") }
+                    path.push(c.text(x))
+                } else { break } }
+                if opens(c, k) { needs_in(c, t, k, k + 1 + (c.past(k) - k - 1), mut f) } else { bring_in(mut f, path, [], true, false) }
+            }
+            i = end
+            continue
+        }
+        if c.is_word(i) {
+            let w: str = bare_name(c.text(i))
+            if !c.text(i).starts_with(":") || t.name == "Fennel" { if !w.is_empty() { bring_in(mut f, w, [], true, false) } }
+            if t.name == "Emacs Lisp" { return }
+        }
+        i += 1
+    }
+}
+
+/// `(defn push "doc" [ring x] …)` and what the others call it.
+priv fn lisp_def(c: Code, t: Tongue, i: u64, end: u64, low: str, above: str, mut f: FileFacts) {
+    let hidden: bool = low.ends_with("-") || low == "define-private"
+    let line: u64 = c.toks[i].line
+    let k: u64 = i + 2
+    // `^:private`, `^{:a 1}`, `^String`
+    while c.is_word(k) && c.text(k).starts_with("^") || c.sym(k, 94) {
+        hidden = hidden || c.text(k).contains("private") || c.text(k + 1).contains(":private")
+        let alone: bool = c.sym(k, 94) || c.text(k) == "^"
+        k += 1
+        if c.sym(k, 123) { k = c.past(k) } else if alone { k += 1 }
+    }
+    if one_of(low, ["defrecord", "deftype", "defprotocol", "defstruct", "defclass", "struct", "define-struct", "define-record-type", "defprototype", "cl-defstruct", "define-class", "definterface"]) {
+        let at: u64 = if c.sym(k, 40) { k + 1 } else { k }
+        let name: str = c.text(at).replace("<", "").replace(">", "")
+        if !c.is_word(at) { return }
+        f.defines.push(name.clone())
+        let kind: str = if low == "defprotocol" || low == "definterface" { "type" } else { "class" }
+        add_class(mut f, name, "(${c.text(i + 1)} $name", line, doc_in(c, at + 1, end, above))
+        let x: u64 = if at > k { c.past(k) } else { k + 1 }
+        // Scheme: `(make-ring size) ring?` before the fields.
+        if low == "define-record-type" && c.sym(x, 40) { x = std.num.min(x, end) }
+        if low == "defclass" && c.sym(x, 40) { x = c.past(x) }
+        if opens(c, x) && kind == "class" {
+            let ps: Vec<Port> = []
+            let q: u64 = x + (if low == "define-record-type" { 2 } else { 1 })
+            while q < c.past(x) - 1 && ps.len() < 12 {
+                if c.is_word(q) && !c.text(q).starts_with(":") && !c.text(q).starts_with("#") { ps.push(Port.of(c.text(q), "")) }
+                if opens(c, q) {
+                    if c.is_word(q + 1) { ps.push(Port.of(c.text(q + 1), "")) }
+                    q = c.past(q)
+                } else { q += 1 }
+            }
+            built_from(mut f, name, ps)
+        }
+        if kind == "type" { for g in mut f.gives { if g.name == name {
+            let q: u64 = k + 1
+            while q < end && g.ways.len() < 24 {
+                if c.sym(q, 40) {
+                    if c.is_word(q + 1) { g.ways.push(Way { name: c.text(q + 1), takes: args_in(c, t, q + 2, true), gives: Port.of("", "") }) }
+                    q = c.past(q)
+                } else { q += 1 }
+            }
+            g.kind = "type"
+        } } }
+        return
+    }
+    let name: str = ""
+    let args: u64 = 0
+    let value: bool = false
+    if low.starts_with("define") && c.sym(k, 40) {
+        // `(define (push ring x) …)`, curried too: `(define ((scale k) x)`.
+        let at: u64 = k
+        while c.sym(at + 1, 40) { at += 1 }
+        name = c.text(at + 1)
+        args = at
+    } else if one_of(low, ["defn", "defn-", "defmacro", "defmacro-", "defun", "defmethod", "defgeneric", "define-inline", "defsubst", "cl-defun", "cl-defmethod", "cl-defgeneric", "cl-defmacro", "fn", "lambda", "λ", "macro", "varfn", "defmulti", "define", "define-public", "define*", "define/contract", "def", "defonce", "define-syntax", "define-syntax-rule", "varfn-"]) {
+        if !c.is_word(k) { return }
+        name = c.text(k)
+        // `(define push (lambda (ring x) …))`
+        let x: u64 = k + 1
+        if low.starts_with("define") || low == "def" {
+            while x < end && !c.sym(x, 40) { x += 1 }
+            if c.sym(x, 40) && one_of(c.text(x + 1), ["lambda", "λ", "case-lambda", "fn"]) { args = x + 2 } else { value = true }
+        } else {
+            while x < end && !opens(c, x) && !(low == "defmulti") { x += 1 }
+            // `(defn push ([ring x] …) ([ring] …))`
+            if c.sym(x, 123) { x = c.past(x) }
+            if c.sym(x, 40) && c.sym(x + 1, 91) { x += 1 }
+            if opens(c, x) { args = x }
+        }
+    } else { return }
+    if name.is_empty() { return }
+    name = bare_name(name)
+    let private: bool = hidden || name.contains("--") || name.starts_with("-") || name.starts_with("%") || low == "define-syntax" && false
+    let g: Give = give(name, name, if value { "value" } else { "function" }, "(${c.text(i + 1)} $name${if args > 0 && opens(c, args) { " ${c.slice(args, c.past(args))}" } else { "" }}", line, doc_in(c, if args > 0 { std.num.min(k + 1, args) } else { k + 1 }, end, above))
+    if args > 0 && opens(c, args) { g.takes = args_in(c, t, args, false) }
+    if low.starts_with("define") && c.sym(k, 40) && !g.takes.is_empty() { if g.takes[0].name == name { g.takes = without_first(g.takes) } }
+    if name.ends_with("?") || name.ends_with("-p") { g.gives.ty = "bool" }
+    if value && name.len() < 3 { return }
+    put_fn(mut f, Within {}, g, !private && !(value && low.contains("syntax")), false)
+}
+
+/// The text in quotes near the start of a definition, else the comment above it.
+priv fn doc_in(c: Code, from: u64, end: u64, above: str) -> str {
+    let i: u64 = from
+    let steps: u64 = 0
+    while i + 1 < end && steps < 4 {
+        if c.is_str(i) && c.toks[i].b > c.toks[i].a + 3 { return "// ${c.text(i).trim().replace("\n", "\n// ")}" }
+        i = if opens(c, i) { c.past(i) } else { i + 1 }
+        steps += 1
+    }
+    above.clone()
+}
+
+/// `[ring & xs]`, `(ring x &optional (n 3) &key size)`, `[{:keys [a b]} opts]`
+priv fn args_in(c: Code, t: Tongue, open: u64, of: bool) -> Vec<Port> {
+    let out: Vec<Port> = []
+    if !opens(c, open) { return out }
+    let end: u64 = c.past(open) - 1
+    let i: u64 = open + 1
+    let (free, rest): (bool, bool) = (false, false)
+    while i < end && out.len() < 20 {
+        let w: str = c.text(i)
+        if c.sym(i, 38) {
+            // `&optional` in two tokens, or a lone `&`.
+            if c.is_word(i + 1) && c.toks[i + 1].a == c.toks[i].b { w = "&${c.text(i + 1)}" } else { w = "&" }
+            if w.len() > 1 { i += 1 }
+        }
+        if w.starts_with("&") || w == "." || w == "#!optional" || w == "#:optional" || w == "..." {
+            free = true
+            rest = w == "&" || w == "&rest" || w == "&body" || w == "." || w == "..."
+            i += 1
+            continue
+        }
+        if opens(c, i) {
+            let p: Port = Port.of(if c.sym(i, 40) && c.is_word(i + 1) { c.text(i + 1) } else if c.sym(i, 91) && (t.name == "Racket" || t.name == "Scheme") { c.text(i + 1) } else { "options" }, "")
+            p.free = free || c.sym(i, 91)
+            out.push(p)
+            i = c.past(i)
+            continue
+        }
+        if c.is_word(i) && !w.starts_with("^") && !w.starts_with("#:") && w != "_" {
+            // Fennel says with `?` that it can be left out.
+            let p: Port = Port.of(if w.starts_with("?") { w[1..w.len()].clone() } else { w.clone() }, "")
+            p.free = free || w.starts_with("?")
+            p.rest = rest
+            if !(of && out.is_empty() && one_of(w, ["this", "self"])) { out.push(p) }
+        }
+        i += 1
+    }
+    out
+}
+
+// ---- Shell ----
+
+fn read_shell(c: Code, t: Tongue, mut f: FileFacts) {
+    let n: u64 = c.toks.len()
+    let i: u64 = 0
+    let bare: u64 = 0
+    while i < n {
+        if !c.toks[i].first {
+            i += 1
+            continue
+        }
+        // `. ./lib.sh`, `source "$DIR/lib.sh"`
+        if c.word(i, "source") || (c.sym(i, 46) && i + 1 < n && !c.toks[i + 1].first && c.toks[i + 1].a > c.toks[i].b) {
+            let e: u64 = i + 1
+            while e < n && !c.toks[e].first && !c.sym(e, 59) && !c.sym(e, 38) { e += 1 }
+            let spec: str = if c.is_str(i + 1) { c.text(i + 1) } else { c.src[c.toks[i + 1].a..c.toks[e - 1].b].clone() }
+            bring_in(mut f, past_hole(spec), [], true, false)
+            i = e
+            continue
+        }
+        let k: u64 = if c.word(i, "function") { i + 1 } else { i }
+        if c.is_word(k) && ((c.sym(k + 1, 40) && c.sym(k + 2, 41)) || (k > i && c.sym(k + 1, 123))) {
+            let name: str = c.text(k)
+            let b: u64 = if c.sym(k + 1, 40) { k + 3 } else { k + 1 }
+            let e: u64 = if opens(c, b) { c.past(b) } else { b + 1 }
+            let g: Give = give(name, name, "function", "$name()", c.toks[i].line, c.doc(i))
+            g.takes = shell_ports(c, t, b, e)
+            if name != "main" { put_fn(mut f, Within {}, g, !name.starts_with("_"), false) } else { f.starts = true }
+            i = std.num.max(e, i + 1)
+            continue
+        }
+        bare += 1
+        i += 1
+    }
+    // A script that does things by itself is a program.
+    if bare > 6 { f.starts = true }
+}
+
+/// `/lib.sh` of `$DIR/lib.sh` and `$(dirname "$0")/lib.sh`.
+priv fn past_hole(s: str) -> str {
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 41 || s.byte(i) == 125 { from = i + 1 }
+        if s.byte(i) == 36 {
+            let j: u64 = i + 1
+            while j < s.len() && is_word_byte(s.byte(j)) { j += 1 }
+            from = std.num.max(from, j)
+        }
+        i += 1
+    }
+    let out: str = s[from..s.len()].clone()
+    if from > 0 { while out.starts_with("/") || out.starts_with("\"") { out = out[1..out.len()].clone() } }
+    out
+}
+
+/// `local file="$1"` and `n=${2:-10}` name what a function takes.
+priv fn shell_ports(c: Code, t: Tongue, from: u64, to: u64) -> Vec<Port> {
+    let out: Vec<Port> = []
+    for i in from..to {
+        if !c.is_word(i) || !c.sym(i + 1, 61) { continue }
+        let v: str = c.text(i + 2)
+        let at: u64 = if v.starts_with(r"${") { 2 } else if v.starts_with("$") { 1 } else { continue }
+        if v.len() <= at { continue }
+        let d: u8 = v.byte(at)
+        if d < 49 || d > 57 || (v.len() > at + 1 && v.byte(at + 1) >= 48 && v.byte(at + 1) <= 57) { continue }
+        let nth: u64 = d.to_u64() - 49
+        if nth != out.len() { continue }
+        out.push(Port { free: v.contains(":-") || v.contains("-}"), ..Port.of(c.text(i), "") })
+    }
+    let _ = t
+    out
+}
+
+// ---- Pages and notebooks ----
+
+/// The code of a page, with everything around it blanked, so that the lines stay where they are.
+fn page_code(src: str, name: str) -> str {
+    let keep: Vec<(u64, u64)> = []
+    if name == "Astro" {
+        if src.trim_start().starts_with("---") {
+            let a: u64 = (src.find("---") ?? 0) + 3
+            keep.push((a, src.find_from("\n---", a) ?? src.len()))
+        }
+    }
+    let i: u64 = 0
+    while name != "Astro" && i < src.len() {
+        let a: u64 = src.find_from("<script", i) ?? break
+        let open: u64 = src.find_from(">", a) ?? break
+        let end: u64 = src.find_from("</script", open) ?? src.len()
+        keep.push((open + 1, end))
+        i = end + 1
+    }
+    let out: str = ""
+    let at: u64 = 0
+    for k in keep {
+        out.push(blank_out(src, at, k.0))
+        out.push(src[k.0..std.num.max(k.1, k.0)])
+        // Two scripts in one page are one after the other.
+        out.push(if k.1 < src.len() { "\n" } else { "" })
+        at = std.num.min(std.num.max(k.1, k.0) + (if k.1 < src.len() && src.byte(k.1) == 10 { 1 } else { 0 }), src.len())
+    }
+    out
+}
+
+priv fn blank_out(s: str, a: u64, b: u64) -> str {
+    let out: str = ""
+    for i in a..std.num.min(b, s.len()) { if s.byte(i) == 10 { out.push("\n") } }
+    out
+}
+
+/// A page is one thing for whoever uses it: an element, made from its props.
+fn read_page(c: Code, path: str, name: str, mut f: FileFacts) {
+    let called: str = page_name(path)
+    let doc: str = f.doc.clone()
+    let ps: Vec<Port> = []
+    for i in 0..c.toks.len() {
+        // Svelte: `export let size: number = 3`
+        if name == "Svelte" && c.word(i, "export") && c.word(i + 1, "let") && c.is_word(i + 2) {
+            let p: Port = Port.of(c.text(i + 2), "")
+            let e: u64 = i + 3
+            if c.sym(e, 58) {
+                let z: u64 = e + 1
+                while z < c.toks.len() && !c.sym(z, 61) && !c.sym(z, 59) && !c.toks[z].first { z += 1 }
+                p.ty = c.slice(e + 1, z)
+                e = z
+            }
+            p.free = c.sym(e, 61)
+            ps.push(p)
+        }
+        // `let { size = 3, label }: Props = $props()`, `const { title } = Astro.props`, `const { a } = defineProps<…>()`
+        if c.any(i, ["let", "const"]) && c.sym(i + 1, 123) && ps.is_empty() {
+            let e: u64 = c.past(i + 1)
+            let z: u64 = e
+            while z < c.toks.len() && !c.sym(z, 61) && z < e + 40 { z += 1 }
+            if c.any(z + 1, ["$$props", "Astro", "defineProps", "withDefaults"]) { for p in names_in_braces(c, i + 1) { ps.push(p.clone()) } }
+        }
+        if name == "Vue" && c.word(i, "defineProps") {
+            if c.sym(i + 1, 60) && c.sym(i + 2, 123) { ps = fields_in(c, i + 2) } else if c.sym(i + 1, 40) && c.sym(i + 2, 123) { ps = fields_in(c, i + 2) } else if c.sym(i + 1, 40) && c.sym(i + 2, 91) { ps = strings_in(c, i + 2) } else if c.sym(i + 1, 60) && c.is_word(i + 2) { ps = fields_of(c, c.text(i + 2)) }
+        }
+        if name == "Vue" && c.word(i, "props") && c.sym(i + 1, 58) && ps.is_empty() { ps = if c.sym(i + 2, 91) { strings_in(c, i + 2) } else if c.sym(i + 2, 123) { fields_in(c, i + 2) } else { [] } }
+    }
+    if name == "Astro" && ps.is_empty() { ps = fields_of(c, "Props") }
+    // Types of the props, said apart from them.
+    let said: Vec<Port> = fields_of(c, "Props")
+    for p in mut ps { for q in said { if q.name == p.name && p.ty.is_empty() {
+        p.ty = q.ty.clone()
+        p.free = p.free || q.free
+    } } }
+    f.gives.clear()
+    f.defines.push(called.clone())
+    let g: Give = give(called, "default", "function", "<$called${prop_list(ps)} />", 1, if doc.is_empty() { "" } else { "// $doc" })
+    g.takes = move ps
+    g.gives.ty = "ReactElement"
+    f.gives.push(move g)
+}
+
+priv fn prop_list(ps: Vec<Port>) -> str {
+    let out: str = ""
+    for p in ps { if out.len() < 120 { out.push(" ${p.name}") } }
+    out
+}
+
+/// `RingChart` of `ring-chart.vue`, and `Settings` of `settings/+page.svelte`.
+fn page_name(path: str) -> str {
+    let stem: str = stem_of(file_name(path))
+    if stem.starts_with("+") || stem == "index" || stem.starts_with("[") { stem = if folder_of(path).is_empty() { "Page" } else { "${file_name(folder_of(path)).replace("[", "").replace("]", "").replace("(", "").replace(")", "")}-${if stem.starts_with("[") || stem == "index" { "page" } else { stem.replace("+", "") }}" } }
+    let out: str = ""
+    for w in words_of(stem) { out.push(std.text.ascii_upper_str(w[0..w.floor_char_boundary(1)].clone())); out.push(w[w.floor_char_boundary(1)..w.len()]) }
+    if out.is_empty() { stem } else { out }
+}
+
+priv fn names_in_braces(c: Code, open: u64) -> Vec<Port> {
+    let out: Vec<Port> = []
+    let end: u64 = c.past(open) - 1
+    let i: u64 = open + 1
+    while i < end {
+        let rest: bool = c.sym(i, 46)
+        while c.sym(i, 46) { i += 1 }
+        if c.is_word(i) && !rest {
+            let e: u64 = i + 1
+            while e < end && !c.sym(e, 44) && !c.sym(e, 61) { e += 1 }
+            out.push(Port { free: c.sym(e, 61) && e < end, ..Port.of(c.text(i), "") })
+        }
+        while i < end && !c.sym(i, 44) { i = if opens(c, i) { c.past(i) } else { i + 1 } }
+        i += 1
+    }
+    out
+}
+
+/// `{ size?: number; label: String, on: { type: Boolean, default: true } }`
+priv fn fields_in(c: Code, open: u64) -> Vec<Port> {
+    let out: Vec<Port> = []
+    let end: u64 = c.past(open) - 1
+    let i: u64 = open + 1
+    while i < end && out.len() < 30 {
+        if c.is_word(i) || c.is_str(i) {
+            let p: Port = Port.of(c.text(i), "")
+            let e: u64 = i + 1
+            if c.sym(e, 63) {
+                p.free = true
+                e += 1
+            }
+            if c.sym(e, 58) {
+                let z: u64 = e + 1
+                while z < end && !c.sym(z, 44) && !c.sym(z, 59) && !(c.toks[z].first && z > e + 1 && !c.sym(z, 124)) { z = if opens(c, z) || c.sym(z, 40) { c.past(z) } else if c.sym(z, 60) { std.num.max(past_angles(c, z), z + 1) } else { z + 1 } }
+                if c.sym(e + 1, 123) {
+                    for q in e + 1..z {
+                        if c.word(q, "type") && c.sym(q + 1, 58) { p.ty = c.text(q + 2) }
+                        if c.word(q, "default") { p.free = true }
+                    }
+                } else { p.ty = c.slice(e + 1, z) }
+                out.push(p)
+                i = z
+                continue
+            }
+        }
+        i = if opens(c, i) { c.past(i) } else { i + 1 }
+    }
+    out
+}
+
+priv fn strings_in(c: Code, open: u64) -> Vec<Port> {
+    let out: Vec<Port> = []
+    for i in open + 1..c.past(open) { if c.is_str(i) && out.len() < 30 { out.push(Port.of(c.text(i), "")) } }
+    out
+}
+
+/// The fields of `interface Props { … }` or `type Props = { … }`.
+priv fn fields_of(c: Code, name: str) -> Vec<Port> {
+    for i in 0..c.toks.len() {
+        if c.any(i, ["interface", "type"]) && c.word(i + 1, name) {
+            let e: u64 = i + 2
+            while e < c.toks.len() && !c.sym(e, 123) && e < i + 12 { e += 1 }
+            if c.sym(e, 123) { return fields_in(c, e) }
+        }
+    }
+    []
+}
+
+/// The code cells of a notebook, each on the lines it has in the file. Commands for the notebook itself stay out.
+fn notebook_code(src: str) -> str {
+    let out: str = ""
+    let (code, inside, skip): (bool, bool, bool) = (false, false, false)
+    let python: bool = !src.contains("\"language\": \"R\"") && !src.contains("\"language\": \"julia\"")
+    for raw in src.lines() {
+        let l: str = raw.trim()
+        if inside {
+            if l.starts_with("]") {
+                inside = false
+                skip = false
+                out.push("\n")
+                continue
+            }
+            if !code || !python {
+                out.push("\n")
+                continue
+            }
+            let a: u64 = l.find("\"") ?? l.len()
+            let b: u64 = l.len()
+            if l.ends_with(",") { b -= 1 }
+            if b > a + 1 && l.byte(b - 1) == 34 { b -= 1 }
+            let text: str = if a + 1 < b { unescaped(l[a + 1..b].clone()) } else { "" }
+            while text.ends_with("\n") { text = text[0..text.len() - 1].clone() }
+            let t: str = text.trim_start().clone()
+            // `%%bash` turns the whole cell into something else.
+            if t.starts_with("%%") && !t.starts_with("%%time") && !t.starts_with("%%capture") { skip = true }
+            if skip || t.starts_with("%") || t.starts_with("!") || t.starts_with("?") { text = "" }
+            // `# pip install graphviz` says nothing about the code below it.
+            if t.starts_with("#") { for w in ["pip install", "brew install", "conda install", "apt-get", "apt install"] { if t.contains(w) { text = "" } } }
+            out.push(text.replace("\n", " "))
+            out.push("\n")
+            if l.ends_with("]") && !l.ends_with(",") && l.len() > 1 && l.byte(l.len() - 2) == 34 { inside = false }
+            continue
+        }
+        if l.starts_with("\"cell_type\"") { code = l.contains("\"code\"") }
+        if l.starts_with("\"source\"") && l.ends_with("[") { inside = true }
+        out.push("\n")
+    }
+    out
+}
+
+/// A JSON string as text. Characters written as numbers don't matter to code, they become `?`.
+priv fn unescaped(s: str) -> str {
+    let out: str = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != 92 || i + 1 >= s.len() {
+            i += 1
+            continue
+        }
+        out.push(s[from..i])
+        let x: u8 = s.byte(i + 1)
+        if x == 117 {
+            out.push("?")
+            i = std.num.min(i + 6, s.len())
+        } else {
+            out.push(if x == 110 { "\n" } else if x == 116 { "    " } else if x == 34 { "\"" } else if x == 92 { "\\" } else if x == 47 { "/" } else { "" })
+            i += 2
+        }
+        from = i
+    }
+    out.push(s[std.num.min(from, s.len())..s.len()])
+    out
+}

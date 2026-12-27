@@ -1,0 +1,561 @@
+namespace rl
+
+// Ports of heuristics.js, versus.js, synergies.js, stack-prompt.js, fits-stack.js,
+// compare-repos.js, combinator-prompt.js and tag-prompt.js: one prompt and one parser each.
+
+pub const HEURISTICS: str = """
+[{"key":"pareto","label":"Pareto (80/20)","blurb":"The 20% causing 80% of the friction."},
+{"key":"eisenhower","label":"Eisenhower Matrix","blurb":"Urgent × Important — do, plan, delegate, drop."}]
+"""
+
+pub fn heuristics_call(f: str, a: V) -> Option<str> fails { Thrown } {
+    if f == "HEURISTICS_FRAMEWORKS" {
+        return .Some(HEURISTICS)
+    }
+    if f == "isHeuristicFramework" {
+        return .Some(jbool(a.at(0).is("pareto") || a.at(0).is("eisenhower")))
+    }
+    if f == "buildHeuristicsPrompt" {
+        return .Some(as_text(build_heuristics_prompt(a.at(0), a.at(1), a.at(2))))
+    }
+    if f == "parseHeuristics" {
+        return .Some(parse_heuristics(a.at(0), a.at(1))?)
+    }
+    .None
+}
+
+/// The repo header, file tree and key files shared by the framework lenses.
+pub fn source_context(repo: V, source: V) -> str {
+    fenced("""
+Repository: ${repo.get("repoId").show()}
+Description: ${repo.get("description").or("—")}
+Language: ${repo.get("language").or("Unknown")}
+
+${tree_block(source, "(no file tree — work from the README + description)")}
+
+Key source files:
+${files_block(source)}
+""")
+}
+
+pub fn build_heuristics_prompt(framework: V, repo: V, source: V) -> str {
+    let ctx: str = source_context(repo, source)
+    if framework.is("eisenhower") {
+        return """
+$ctx
+
+Apply the EISENHOWER MATRIX to the work facing anyone building on or maintaining this project. Sort concrete tasks/concerns into four quadrants by Urgency and Importance. Remember: many urgent things are not important, and the most important work (architecture, hardening) is rarely urgent.
+
+Return ONLY valid JSON, no markdown fences:
+{
+  "do": ["Important AND urgent — do now."],
+  "schedule": ["Important, NOT urgent — plan it in."],
+  "delegate": ["Urgent, NOT important — delegate or automate."],
+  "eliminate": ["Neither — drop it."]
+}
+"""
+    }
+    """
+$ctx
+
+Apply the PARETO PRINCIPLE (80/20) to this project. Identify the roughly 20% of factors — modules, dependencies, decisions, or issues — responsible for roughly 80% of the friction, risk, or value. Rank that vital few, and say what the long-tail 80% is that can safely be deprioritized.
+
+Return ONLY valid JSON, no markdown fences:
+{
+  "vital_few": [ { "factor": "The high-leverage factor.", "impact": "The ~80% outcome it drives.", "share": "e.g. ~50% of the complexity" } ],
+  "trivial_many": "What the remaining ~80% of factors are, and why they can wait."
+}
+"""
+}
+
+pub fn parse_heuristics(framework: V, raw: V) -> str fails { Thrown } {
+    let t: str = extract_json(raw)?
+    let d: V = V.of(t)
+    let o = Obj.new()
+    if framework.is("eisenhower") {
+        o.raw("do", d.get("do").json_strs())
+        o.raw("schedule", d.get("schedule").json_strs())
+        o.raw("delegate", d.get("delegate").json_strs())
+        o.raw("eliminate", d.get("eliminate").json_strs())
+    } else {
+        o.raw("vital_few", pick_all(d.get("vital_few"), [("factor", ""), ("impact", ""), ("share", "")]))
+        o.raw("trivial_many", d.get("trivial_many").json_or("\"\""))
+    }
+    o.done()
+}
+
+pub fn versus_call(f: str, a: V) -> Option<str> fails { Thrown } {
+    if f == "buildVersusPrompt" {
+        return .Some(as_text(build_versus_prompt(a.at(0), a.at(1))))
+    }
+    if f == "parseVersus" {
+        return .Some(parse_versus(a.at(0))?)
+    }
+    .None
+}
+
+priv fn versus_block(r: V) -> str {
+    let stars: V = r.get("stars")
+"""
+${r.get("repoId").show()}
+Description: ${r.get("description").or("—")} · Language: ${r.get("language").or("Unknown")} · Stars: ${if stars.nullish() { "?" } else { stars.show() }}
+README (excerpt):
+${slice16(r.get("readme").or("(none)"), 2000)}
+"""
+}
+
+pub fn build_versus_prompt(a: V, b: V) -> str {
+"""
+Compare these two repositories HEAD-TO-HEAD for a developer deciding between them. Be honest and specific — no "it depends" cop-outs.
+
+=== Repo A ===
+${fenced(versus_block(a))}
+
+=== Repo B ===
+${fenced(versus_block(b))}
+
+Compare across 4–6 decision dimensions (e.g. maturity, ecosystem, performance, learning curve, flexibility, ideal fit). For each dimension give A's position, B's position, and who wins it (a / b / tie). Then say when to pick each, and a final verdict that names the single deciding factor.
+
+Return ONLY valid JSON, no markdown fences:
+{
+  "summary_a": "One line characterizing A.",
+  "summary_b": "One line characterizing B.",
+  "dimensions": [ { "label": "Maturity", "a": "A's position.", "b": "B's position.", "winner": "a|b|tie" } ],
+  "pick_a_when": ["A concrete reason to choose A."],
+  "pick_b_when": ["A concrete reason to choose B."],
+  "verdict": "Overall recommendation and the deciding factor."
+}
+"""
+}
+
+/// `['a', 'b', 'tie'].includes(v) ? v : 'tie'`
+priv fn winner(v: V) -> str { if v.is("a") || v.is("b") { v.text() } else { "tie" } }
+
+pub fn parse_versus(raw: V) -> str fails { Thrown } {
+    let t: str = extract_json(raw)?
+    let d: V = V.of(t)
+    let dims: Vec<str> = []
+    for x in d.get("dimensions").list() {
+        let o = Obj.new()
+        o.raw("label", x.get("label").json_or("\"\""))
+        o.raw("a", x.get("a").json_or("\"\""))
+        o.raw("b", x.get("b").json_or("\"\""))
+        o.text("winner", winner(x.get("winner")))
+        dims.push(o.done())
+    }
+    let o = Obj.new()
+    o.raw("summary_a", d.get("summary_a").json_or("\"\""))
+    o.raw("summary_b", d.get("summary_b").json_or("\"\""))
+    o.raw("dimensions", json_arr(dims))
+    o.raw("pick_a_when", d.get("pick_a_when").json_strs())
+    o.raw("pick_b_when", d.get("pick_b_when").json_strs())
+    o.raw("verdict", d.get("verdict").json_or("\"\""))
+    o.done()
+}
+
+pub fn synergies_call(f: str, a: V) -> Option<str> fails { Thrown } {
+    if f == "buildSynergiesPrompt" {
+        return .Some(as_text(build_synergies_prompt(a.at(0), a.at(1))))
+    }
+    if f == "parseSynergies" {
+        return .Some(parse_synergies(a.at(0))?)
+    }
+    .None
+}
+
+pub fn build_synergies_prompt(repo: V, candidates: V) -> str {
+    let lib: Vec<str> = []
+    for c in candidates.list() {
+        let cat: V = c.get("category")
+        lib.push("- ${c.get("repoId").show()}${if cat.truthy() { " (${cat.show()})" } else { "" }}: ${c.get("eli5").or("")}")
+    }
+    let data: str = """
+Target repo: ${repo.get("repoId").show()}
+What it is: ${repo.get("eli5").or(repo.get("description").or("—"))}
+Category: ${repo.get("category").or("?")} · Language: ${repo.get("language").or("?")}
+
+Repos already in the user's saved library (prefer these where they genuinely pair):
+${if lib.is_empty() { "(the user has not saved many repos yet)" } else { std.text.join(lib, "\n") }}
+"""
+"""
+Find COMPLEMENTARY repositories that work WELL TOGETHER with ${named(repo.get("repoId"))} — tools you'd reach for ALONGSIDE it, not alternatives that replace it.
+
+${fenced(data)}
+
+Identify 4–8 synergies. For each: the repo (use a library repoId when it fits, otherwise suggest a well-known complementary tool), its role/category, how it pairs with the target (the synergy — what the combination unlocks), and whether it's already in the user's library.
+
+Return ONLY valid JSON, no markdown fences:
+{
+  "synergies": [
+    { "repoId": "owner/name or tool name", "category": "e.g. State management", "synergy": "How they pair and what the combo unlocks.", "in_library": true }
+  ]
+}
+"""
+}
+
+pub fn parse_synergies(raw: V) -> str fails { Thrown } {
+    let t: str = extract_json(raw)?
+    let out: Vec<str> = []
+    for s in V.of(t).get("synergies").list() {
+        let o = Obj.new()
+        o.raw("repoId", s.get("repoId").json_or("\"\""))
+        o.raw("category", s.get("category").json_or("\"\""))
+        o.raw("synergy", s.get("synergy").json_or("\"\""))
+        o.bool("in_library", s.get("in_library").json() == "true")
+        out.push(o.done())
+    }
+    "{\"synergies\":${json_arr(out)}}"
+}
+
+const STACK_LAYERS: str = "frontend backend data infra testing tooling"
+
+pub fn stack_prompt_call(f: str, a: V) -> Option<str> {
+    if f == "STACK_LAYERS" {
+        return .Some(json_list(STACK_LAYERS.split(" ")))
+    }
+    if f == "buildStackPrompt" {
+        return .Some(as_text(build_stack_prompt(a.at(0))))
+    }
+    if f == "parseStack" {
+        return .Some(parse_stack(a.at(0)) ?? "null")
+    }
+    .None
+}
+
+pub fn build_stack_prompt(repos: V) -> str {
+    if !repos.is_list() || repos.len() < 2 {
+        return ""
+    }
+    let blocks: Vec<str> = []
+    for r in repos.list() {
+        let lines: Vec<str> = ["${blocks.len() + 1}. ${r.get("repoId").show()}"]
+        if r.get("eli5").truthy() {
+            lines.push("   What: ${slice16(r.get("eli5").show(), 100)}")
+        }
+        if r.get("capabilities").len() > 0 {
+            lines.push("   Capabilities: ${r.get("capabilities").join(", ", 5)}")
+        }
+        if r.get("category").truthy() {
+            lines.push("   Category: ${r.get("category").show()}")
+        }
+        if r.get("language").truthy() {
+            lines.push("   Language: ${r.get("language").show()}")
+        }
+        blocks.push(std.text.join(lines, "\n"))
+    }
+"""
+You are a software architect designing a cohesive tech stack from a hand-picked set of repos.
+
+The developer has selected these ${repos.len()} repos:
+
+${fenced(std.text.join(blocks, "\n\n"))}
+
+Design the complete tech stack: roles, integrations, gaps, and adoption order.
+
+Return a single JSON object:
+{
+  "title": "Short evocative stack name (e.g. 'Full-Stack Data Pipeline')",
+  "roles": [
+    { "repoId": "owner/repo", "role": "primary role in this stack", "layer": "frontend|backend|data|infra|testing|tooling" }
+  ],
+  "integrations": [
+    { "from": "owner/repo1", "to": "owner/repo2", "glue": "how they connect or integrate" }
+  ],
+  "gaps": ["missing capability or concern not covered by these repos"],
+  "order": ["owner/repo (adopt first)", "owner/repo (adopt second)"],
+  "summary": "2-3 sentence overview of this stack and what it enables"
+}
+"""
+}
+
+/// `String(rawText).match(/\{[\s\S]*\}/)` then JSON.parse; `.None` when either fails.
+priv fn loose_json(raw: V) -> Option<str> {
+    if !raw.truthy() {
+        return .None
+    }
+    let .Some(t) = brace_span(raw.show()) else { return .None }
+    let .Ok(j) = try json_parse(t) else { return .None }
+    .Some(j)
+}
+
+/// `String(v || '').trim()` as JSON.
+priv fn trimmed(v: V) -> str { jstr(js_trim(v.or(""))) }
+
+pub fn parse_stack(raw: V) -> Option<str> {
+    let .Some(t) = loose_json(raw) else { return .None }
+    let r: V = V.of(t)
+    let roles: Vec<str> = []
+    // v3 rejects the whole plan when an entry is null.
+    if r.get("roles").has_null() || r.get("integrations").has_null() {
+        return .None
+    }
+    for x in r.get("roles").list() {
+        let layer: V = x.get("layer")
+        let o = Obj.new()
+        o.text("repoId", x.get("repoId").or(""))
+        o.text("role", x.get("role").or(""))
+        o.text("layer", if layer.is_str() && STACK_LAYERS.split(" ").contains(layer.text()) { layer.text() } else { "tooling" })
+        roles.push(o.done())
+    }
+    let links: Vec<str> = []
+    for x in r.get("integrations").list() {
+        let o = Obj.new()
+        o.text("from", x.get("from").or(""))
+        o.text("to", x.get("to").or(""))
+        o.text("glue", x.get("glue").or(""))
+        links.push(o.done())
+    }
+    let o = Obj.new()
+    o.text("title", js_trim(r.get("title").or("Custom Stack")))
+    o.raw("roles", json_arr(roles))
+    o.raw("integrations", json_arr(links))
+    o.raw("gaps", r.get("gaps").json_strs())
+    o.raw("order", r.get("order").json_strs())
+    o.raw("summary", trimmed(r.get("summary")))
+    .Some(o.done())
+}
+
+pub fn fits_stack_call(f: str, a: V) -> Option<str> {
+    if f == "FITS_VERDICTS" {
+        return .Some("[\"slots-in\",\"new-paradigm\",\"conflict\"]")
+    }
+    if f == "buildFitsStackPrompt" {
+        return .Some(as_text(build_fits_prompt(a.at(0), a.at(1))))
+    }
+    if f == "parseFitsStack" {
+        return .Some(parse_fits(a.at(0)) ?? "null")
+    }
+    .None
+}
+
+/// `v ? label + v : ''`
+pub fn line_if(label: str, v: V) -> str { if v.truthy() { "$label${v.show()}" } else { "" } }
+
+pub fn build_fits_prompt(repo: V, nearest: V) -> str {
+    if !repo.get("repoId").truthy() || !nearest.is_list() || nearest.len() == 0 {
+        return ""
+    }
+    let caps: V = repo.get("capabilities")
+    let block: str = join_filled([
+        "Repo being evaluated: ${repo.get("repoId").show()}",
+        line_if("What it does: ", repo.get("description")),
+        line_if("Language: ", repo.get("language")),
+        line_if("Category: ", repo.get("category")),
+        if caps.len() > 0 { "Capabilities: ${caps.join(", ")}" } else { "" },
+    ], "\n")
+    let lib: Vec<str> = []
+    for r in nearest.list() {
+        let eli5: V = r.get("eli5")
+        let rc: V = r.get("capabilities")
+        lib.push("- ${r.get("repoId").show()}${if eli5.truthy() { ": ${slice16(eli5.show(), 100)}" } else { "" }}${if rc.len() > 0 { " [${rc.join(", ", 4)}]" } else { "" }}")
+    }
+"""
+You are a senior software architect helping a developer decide whether a new repo fits their existing tech stack.
+
+${fenced("$block\n\nTheir current stack (most relevant repos):\n${std.text.join(lib, "\n")}")}
+
+Assess whether this repo:
+- slots-in: fills a gap and is complementary to the existing tools
+- new-paradigm: could replace something or requires a significant mental model shift
+- conflict: creates conceptual or practical friction with what they already use
+
+Return a single JSON object:
+{
+  "verdict": "slots-in" | "new-paradigm" | "conflict",
+  "summary": "2-3 sentence explanation",
+  "integrations": ["how it interacts with existing tool"],
+  "risks": ["friction or concern"],
+  "recommendation": "One clear action sentence"
+}
+"""
+}
+
+pub fn parse_fits(raw: V) -> Option<str> {
+    let .Some(t) = loose_json(raw) else { return .None }
+    let r: V = V.of(t)
+    let v: V = r.get("verdict")
+    let o = Obj.new()
+    o.text("verdict", if v.is("slots-in") || v.is("conflict") { v.text() } else { "new-paradigm" })
+    o.raw("summary", trimmed(r.get("summary")))
+    o.raw("integrations", r.get("integrations").json_strs())
+    o.raw("risks", r.get("risks").json_strs())
+    o.raw("recommendation", trimmed(r.get("recommendation")))
+    .Some(o.done())
+}
+
+pub fn compare_repos_call(f: str, a: V) -> Option<str> {
+    if f == "buildComparePrompt" {
+        return .Some(as_text(build_compare_prompt(a.at(0), a.at(1))))
+    }
+    if f == "parseCompareResult" {
+        return .Some(parse_compare(a.at(0)) ?? "null")
+    }
+    .None
+}
+
+/// `Array.isArray(v) && v.length ? label + v.slice(0, max).join(sep) : ''`
+pub fn list_line(label: str, v: V, sep: str, max: u64) -> str {
+    if v.is_list() && v.len() > 0 { "$label${v.join(sep, max)}" } else { "" }
+}
+
+const ALL: u64 = 18446744073709551615
+
+/// `v ? label + Number(v).toLocaleString() : ''`
+pub fn stars_line(v: V) -> str {
+    if v.truthy() { "Stars: ${locale_num(v.num())}" } else { "" }
+}
+
+priv fn compare_section(label: str, a: V) -> str {
+    let score: V = a.get("health").get("score")
+    let health: V = if score.nullish() { a.get("health") } else { score }
+    let desc: V = a.get("description")
+    join_filled([
+        "## $label: ${a.get("repoId").show()}",
+        if desc.truthy() { "Description: ${truncate(desc, 200)}" } else { "" },
+        line_if("Language: ", a.get("language")),
+        line_if("License: ", a.get("license")),
+        stars_line(a.get("stars")),
+        line_if("Category: ", a.get("category")),
+        if health.truthy() { "Health: ${health.show()}/100" } else { "" },
+        list_line("Capabilities: ", a.get("capabilities"), ", ", ALL),
+        list_line("Pros: ", a.get("pros"), "; ", 4),
+        list_line("Cons: ", a.get("cons"), "; ", 3),
+        if a.get("eli5").truthy() { "Summary: ${truncate(a.get("eli5"), 200)}" } else { "" },
+    ], "\n")
+}
+
+pub fn build_compare_prompt(a: V, b: V) -> str {
+    if !a.get("repoId").truthy() || !b.get("repoId").truthy() {
+        return ""
+    }
+    """
+You are RepoLens comparing two open-source repositories head-to-head.
+Use ONLY the data below — do not guess or hallucinate.
+
+${fenced(compare_section("A", a))}
+
+${fenced(compare_section("B", b))}
+
+Compare these two repositories. Return valid JSON (no markdown fences) with exactly these fields:
+{
+  "winner": "a" | "b" | "tie",
+  "reason": "one sentence explaining why the winner wins, or why it is a tie",
+  "verdict": "2–3 sentence overall comparison",
+  "pickA": "who should choose A — one short phrase (e.g. 'teams that need X')",
+  "pickB": "who should choose B — one short phrase",
+  "tradeoffs": ["key tradeoff 1", "key tradeoff 2", "key tradeoff 3"]
+}
+"""
+}
+
+pub fn parse_compare(raw: V) -> Option<str> {
+    let .Ok(t) = try json_parse(strip_fences(raw.or(""))) else { return .None }
+    let d: V = V.of(t)
+    if !d.is_obj() && !d.is_list() {
+        return .None
+    }
+    let trade: Vec<str> = []
+    for x in d.get("tradeoffs").list() {
+        let s: str = js_trim(x.show())
+        if !s.is_empty() {
+            trade.push(s)
+        }
+    }
+    let o = Obj.new()
+    o.text("winner", winner(d.get("winner")))
+    o.raw("reason", trimmed(d.get("reason")))
+    o.raw("verdict", trimmed(d.get("verdict")))
+    o.raw("pickA", trimmed(d.get("pickA")))
+    o.raw("pickB", trimmed(d.get("pickB")))
+    o.raw("tradeoffs", json_list(trade))
+    .Some(o.done())
+}
+
+pub fn combinator_prompt_call(f: str, a: V) -> Option<str> fails { Thrown } {
+    if f == "buildCombinatorPrompt" {
+        return .Some(as_text(build_combinator_prompt(a.at(0))))
+    }
+    if f == "parseCombinator" {
+        return .Some(parse_combinator(a.at(0), a.at(1))?)
+    }
+    .None
+}
+
+pub fn build_combinator_prompt(repos: V) -> str {
+    let out: Vec<str> = []
+    for r in repos.list() {
+        out.push("- ${r.get("repoId").show()} [${r.get("capabilities").join(", ")}]: ${r.get("eli5").or("")}")
+    }
+"""
+Invent ONE concrete project that fuses these repositories into something none of them is alone. Be specific and buildable — name what each one actually contributes. Reward genuine novelty, but stay grounded: it should be something a capable team could start this week.
+
+${fenced(std.text.join(out, "\n"))}
+
+Return ONLY a valid JSON object. No markdown fences, no explanation — raw JSON only.
+{
+  "title": "Short, memorable product name.",
+  "pitch": "One vivid sentence: what you'd build and why this combination is new.",
+  "contributions": [ { "repoId": "owner/name", "role": "What this repo provides in the combo." } ],
+  "novelty": 0,
+  "feasibility": 0,
+  "first_step": "The single most concrete first thing to build."
+}
+"""
+}
+
+/// `Math.max(0, Math.min(5, Math.round(Number(n) || 0)))`
+priv fn clamp5(v: V) -> f64 { std.num.clamp(js_round(v.num0()), 0.0, 5.0) }
+
+pub fn parse_combinator(raw: V, ids: V) -> str fails { Thrown } {
+    let .Some(span) = brace_span(strip_fences(raw.show())) else { fail Thrown { msg: "No JSON object found in combinator response" } }
+    let t: str = json_parse(span)?
+    let d: V = V.of(t)
+    let parts: Vec<str> = []
+    for c in d.get("contributions").list() {
+        if c.get("repoId").is_str() && ids.has(c.get("repoId").text()) {
+            let o = Obj.new()
+            o.val("repoId", c.get("repoId"))
+            o.text("role", c.get("role").text())
+            parts.push(o.done())
+        }
+    }
+    let o = Obj.new()
+    o.text("title", d.get("title").text())
+    o.text("pitch", d.get("pitch").text())
+    o.raw("contributions", json_arr(parts))
+    o.num("novelty", clamp5(d.get("novelty")))
+    o.num("feasibility", clamp5(d.get("feasibility")))
+    o.text("first_step", d.get("first_step").text())
+    o.done()
+}
+
+pub fn tag_prompt_call(f: str, a: V) -> Option<str> {
+    if f == "buildTagPrompt" {
+        return .Some(as_text(build_tag_prompt(a.at(0))))
+    }
+    if f == "parseTags" {
+        return .Some(json_list(parse_tags(a.at(0))))
+    }
+    .None
+}
+
+pub fn build_tag_prompt(meta: V) -> str {
+    let data: str = """
+Project: ${meta.get("repoId").or("")}
+Category: ${meta.get("category").or("—")}
+What it is: ${meta.get("eli5").or(meta.get("compare_hooks").or("—"))}
+"""
+"""
+Tag what this software project DOES with 2–5 capability labels chosen ONLY from this list (use the closest fits, "other" if none apply): ${std.text.join(all_tags(), ", ")}.
+
+${fenced(data)}
+
+Return ONLY a JSON object, no prose: { "capabilities": ["tag", "tag"] }
+"""
+}
+
+pub fn parse_tags(raw: V) -> Vec<str> {
+    let .Some(span) = brace_span(strip_fences(raw.show())) else { return [] }
+    let .Ok(t) = try json_parse(span) else { return [] }
+    normalize_capabilities(V.of(t).get("capabilities"), 5.0)
+}

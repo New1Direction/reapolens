@@ -1,0 +1,545 @@
+namespace workshop
+
+// Cutting a part out cleanly. Every statement of the repo, and every single name an import brings in, is
+// something that can be taken or left; each knows what it can't do without. A part is then what it offers and
+// everything that reaches, and nothing else: a file is copied with only the statements that are needed.
+
+/// One thing that can be taken or left.
+@derive(Copy)
+pub struct Node {
+    pub file: u64,
+    /// Which statement; NONE for the file as a whole.
+    pub bit: u64,
+    /// Which of the names it brings in; NONE for the statement itself.
+    pub entry: u64,
+}
+
+const NONE: u64 = 4000000000
+
+pub struct Cuts {
+    pub nodes: Vec<Node>,
+    /// The node of each file as a whole, and those of its statements.
+    base: Vec<u64>,
+    spots: Vec<Vec<u64>>,
+    /// What has to come along for it to run, and which types it mentions.
+    need: Vec<Vec<u64>>,
+    want: Vec<Vec<u64>>,
+    /// Only there for its type.
+    soft: Vec<bool>,
+    /// For a name that stands for a whole file: which one.
+    module: Vec<Option<u64>>,
+    /// Most statements have none of these, so only those that do are listed.
+    packs: Map<u64, Vec<str>>,
+    touches: Map<u64, Vec<str>>,
+    assets: Map<u64, Vec<str>>,
+    /// What each file does as soon as it's loaded.
+    always: Vec<Vec<u64>>,
+    /// Files that pass on everything of another, by the node that does so.
+    stars: Vec<Vec<u64>>,
+    /// What each file calls its own names, and what others can ask it for.
+    here: Vec<Map<str, Vec<u64>>>,
+    outs: Vec<Map<str, Vec<u64>>>,
+    /// Files that ask for something that isn't in the repo.
+    pub unbuilt: Set<u64>,
+    /// How many files use it.
+    pub users: Vec<u64>,
+    /// The tests that use it by name, and what they are called.
+    pub tests: Map<u64, Vec<str>>,
+    pub titles: Map<u64, Vec<str>>,
+}
+
+priv fn add_node(mut m: Map<str, Vec<u64>>, name: str, x: u64) {
+    let had: Vec<u64> = m.lookup(name) ?? []
+    if !had.contains(x) { had.push(x) }
+    m.insert(name.clone(), had)
+}
+
+/// Adds what isn't listed yet, up to `most`.
+priv fn note_down(mut m: Map<u64, Vec<str>>, at: u64, what: str, most: u64) {
+    let had: Vec<str> = m.lookup(at) ?? []
+    if had.contains(what) || had.len() >= most { return }
+    had.push(what.clone())
+    m.insert(at, had)
+}
+
+priv fn Cuts.add(mut c: Cuts, file: u64, bit: u64, entry: u64) -> u64 {
+    c.nodes.push(Node { file, bit, entry })
+    c.need.push([])
+    c.want.push([])
+    c.soft.push(false)
+    c.module.push(.None)
+    c.users.push(0)
+    c.nodes.len() - 1
+}
+
+/// Whether a file can be cut at all.
+pub fn Yard.splits(y: Yard, file: u64) -> bool { !y.files[file].bits.is_empty() && (y.files[file].lang == .Js || y.files[file].lang == .Python) }
+
+pub fn Cuts.none() -> Cuts { Cuts { nodes: [], base: [], spots: [], need: [], want: [], soft: [], module: [], packs: Map.new(), touches: Map.new(), assets: Map.new(), always: [], stars: [], here: [], outs: [], unbuilt: Set.new(), users: [], tests: Map.new(), titles: Map.new() } }
+
+pub fn Cuts.open(y: Yard, finder: Finder) -> Cuts {
+    let c: Cuts = Cuts.none()
+    // What there is, and by which name.
+    for i in 0..y.files.len() {
+        c.base.push(c.add(i, NONE, NONE))
+        let spots: Vec<u64> = []
+        let here: Map<str, Vec<u64>> = Map.new()
+        let outs: Map<str, Vec<u64>> = Map.new()
+        let stars: Vec<u64> = []
+        let py: bool = y.files[i].lang == .Python
+        if y.splits(i) {
+            for k in 0..y.files[i].bits.len() {
+                let b: view Bit = y.files[i].bits[k]
+                let me: u64 = c.add(i, k, NONE)
+                spots.push(me)
+                c.soft[me] = b.kind == .Type
+                for n in b.names { add_node(mut here, n.clone(), me) }
+                if b.kind != .Import && b.kind != .Names { continue }
+                for e in 0..b.entries.len() {
+                    let x: view Entry = b.entries[e]
+                    let one: u64 = c.add(i, k, e)
+                    c.soft[one] = x.soft
+                    if x.local == "*" {
+                        stars.push(one)
+                    } else if b.kind == .Names || b.again {
+                        add_node(mut outs, x.local.clone(), one)
+                    } else if !x.local.is_empty() {
+                        add_node(mut here, x.local.clone(), one)
+                    }
+                }
+            }
+            for b in y.files[i].bits { for o in b.outs { for n in here.lookup(o.1) ?? [] { add_node(mut outs, o.0.clone(), n) } } }
+        }
+        c.spots.push(move spots)
+        c.stars.push(move stars)
+        c.outs.push(if py { here.clone() } else { move outs })
+        c.here.push(move here)
+        c.always.push([])
+    }
+    // Where each name leads. First whole files, since others are found through them.
+    let hits: Vec<Vec<(str, u64)>> = []
+    for n in 0..c.nodes.len() {
+        let at: Node = c.nodes[n]
+        if at.entry == NONE {
+            hits.push([])
+            continue
+        }
+        let x: view Entry = y.files[at.file].bits[at.bit].entries[at.entry]
+        if x.spec.is_empty() {
+            hits.push([])
+            continue
+        }
+        let got: Vec<(str, u64)> = c.go_to(y, finder, at.file, x, n)
+        if !x.soft && finder.unbuilt(y, y.files[at.file], x.spec, x.name) {
+            note_down(mut c.touches, n, UNBUILT, 200)
+            let _ = c.unbuilt.insert(at.file)
+        }
+        for h in got { if h.0.is_empty() { c.module[n] = .Some(h.1) } }
+        hits.push(move got)
+    }
+    for n in 0..c.nodes.len() {
+        let at: Node = c.nodes[n]
+        if at.entry == NONE { continue }
+        let x: view Entry = y.files[at.file].bits[at.bit].entries[at.entry]
+        let to: Vec<u64> = []
+        if x.spec.is_empty() { for t in c.here[at.file].lookup(x.name) ?? [] { put(mut to, t, n) } }
+        for h in hits[n] { if !h.0.is_empty() { c.lead(y, h.1, h.0, mut to) } }
+        c.need[n] = move to
+    }
+    // A name that only leads to types is one itself.
+    for _ in 0..6 {
+        let moved: bool = false
+        for n in 0..c.nodes.len() {
+            if c.nodes[n].entry == NONE || c.soft[n] || c.need[n].is_empty() { continue }
+            let all: bool = true
+            for t in c.need[n] { all = all && c.soft[t] }
+            if all {
+                c.soft[n] = true
+                moved = true
+            }
+        }
+        if !moved { break }
+    }
+    let met: Set<u64> = Set.new()
+    for i in 0..y.files.len() {
+        if !y.splits(i) {
+            c.link_whole(y, i, mut met)
+            continue
+        }
+        for k in 0..y.files[i].bits.len() { c.link_bit(y, finder, i, k, mut met) }
+        // Taking all of a file is taking everything in it.
+        let all: u64 = c.base[i]
+        let py: bool = y.files[i].lang == .Python
+        for k in 0..y.files[i].bits.len() {
+            let b: view Bit = y.files[i].bits[k]
+            let me: u64 = c.spots[i][k]
+            if b.kind == .Never { continue }
+            if b.kind == .Decl || b.kind == .Loose { c.need[all].push(me) }
+            if b.kind == .Type { c.want[all].push(me) }
+            if b.kind == .Import || b.kind == .Names {
+                for e in 0..b.entries.len() {
+                    let one: u64 = me + 1 + e
+                    if c.soft[one] { c.want[all].push(one) } else { c.need[all].push(one) }
+                    // `from . import setup` with nobody using `setup`: it's there for what it does.
+                    let idle: bool = py && !b.entries[e].local.is_empty() && !uses_name(y.files[i], b.entries[e].local)
+                    if (b.again || idle) && c.module[one] is .Some(f) { if c.soft[one] { c.want[all].push(c.base[f]) } else { c.need[all].push(c.base[f]) } }
+                }
+            }
+        }
+    }
+    c
+}
+
+/// What a part touches when a file it needs isn't in the repo.
+pub const UNBUILT: str = "build step"
+
+priv fn uses_name(f: FileFacts, name: str) -> bool {
+    for b in f.bits { for u in b.uses { if u.0 == name { return true } } }
+    false
+}
+
+/// Where one name of an import leads: (name asked for, file). What's outside the repo is noted on node `n`.
+priv fn Cuts.go_to(mut c: Cuts, y: Yard, finder: Finder, file: u64, x: Entry, n: u64) -> Vec<(str, u64)> {
+    let m = Import { spec: x.spec.clone(), names: if x.name.is_empty() { [] } else { [x.name.clone()] }, star: x.name.is_empty(), again: false, outs: [], never: x.soft }
+    let assets: Vec<str> = []
+    let packs: Vec<str> = []
+    let got: Vec<(str, u64)> = finder.find(y, y.files[file], m, mut assets, mut packs)
+    for a in assets { note_down(mut c.assets, n, a, 200) }
+    for p in packs { note_down(mut c.packs, n, p, 200) }
+    if !x.soft && y.tables.modules.lookup(x.spec) is .Some(w) { note_down(mut c.touches, n, w, 200) }
+    got
+}
+
+/// The nodes behind `name` in a file, those that pass it on included. All of the file when it has no such name.
+priv fn Cuts.lead(c: Cuts, y: Yard, file: u64, name: str, mut out: Vec<u64>) {
+    if !c.seek(y, file, name, 0, mut out) { put(mut out, c.base[file], NONE) }
+}
+
+priv fn Cuts.seek(c: Cuts, y: Yard, file: u64, name: str, depth: u64, mut out: Vec<u64>) -> bool {
+    if !y.splits(file) || name.is_empty() {
+        put(mut out, c.base[file], NONE)
+        return true
+    }
+    if c.outs[file].lookup(name) is .Some(ns) {
+        for n in ns { put(mut out, n, NONE) }
+        return true
+    }
+    if depth > 12 { return false }
+    for s in c.stars[file] {
+        let .Some(to) = c.module[s] else { continue }
+        // A file that can't be cut only counts when it really has the name.
+        if !y.splits(to) && !gives_slot(y.files[to], name) { continue }
+        let sub: Vec<u64> = []
+        if c.seek(y, to, name, depth + 1, mut sub) {
+            put(mut out, s, NONE)
+            for n in sub { put(mut out, n, NONE) }
+            return true
+        }
+    }
+    false
+}
+
+/// Notes that file `from` uses what `to` leads to.
+priv fn Cuts.used(mut c: Cuts, from: u64, to: u64, mut met: Set<u64>, depth: u64) {
+    let at: Node = c.nodes[to]
+    if at.entry != NONE && depth < 8 {
+        for t in c.need[to].clone() { c.used(from, t, mut met, depth + 1) }
+        return
+    }
+    if at.file != from && met.insert(from * 8000000 + to) { c.users[to] += 1 }
+}
+
+priv fn Cuts.link_whole(mut c: Cuts, y: Yard, i: u64, mut met: Set<u64>) {
+    let all: u64 = c.base[i]
+    let to: Vec<u64> = []
+    if y.files[i].lang == .Js || y.files[i].lang == .Python {
+        for k in 0..y.files[i].imports.len() {
+            if y.files[i].imports[k].never { continue }
+            for h in y.hits[i][k] { c.lead(y, h.1, h.0, mut to) }
+        }
+    } else {
+        for x in y.run[i] { put(mut to, c.base[x], all) }
+        for x in y.soft[i] { put(mut c.want[all], c.base[x], all) }
+    }
+    for t in to { c.used(i, t, mut met, 0) }
+    c.need[all] = move to
+    if !y.packs[i].is_empty() { c.packs.insert(all, y.packs[i].clone()) }
+    if !y.assets[i].is_empty() { c.assets.insert(all, y.assets[i].clone()) }
+    if !y.files[i].touches.is_empty() { c.touches.insert(all, y.files[i].touches.clone()) }
+}
+
+priv fn Cuts.link_bit(mut c: Cuts, y: Yard, finder: Finder, i: u64, k: u64, mut met: Set<u64>) {
+    let b: view Bit = y.files[i].bits[k]
+    let me: u64 = c.spots[i][k]
+    if b.kind == .Never { return }
+    if b.kind == .Import || b.kind == .Names {
+        for e in 0..b.entries.len() {
+            let x: view Entry = b.entries[e]
+            // `import './setup'` and `from x import *` do something without being asked for by name.
+            let plain: bool = x.local.is_empty() || (x.local == "*" && !b.again) || x.spec == "__future__"
+            if b.kind == .Import && plain {
+                c.always[i].push(me + 1 + e)
+                if c.module[me + 1 + e] is .Some(f) { put(mut c.need[me + 1 + e], c.base[f], NONE) }
+            }
+        }
+        return
+    }
+    let to: Vec<u64> = []
+    let own: bool = false
+    for u in b.uses {
+        for t in c.here[i].lookup(u.0) ?? [] {
+            if t == me { continue }
+            put(mut to, t, me)
+            own = own || c.nodes[t].entry == NONE
+            let .Some(f) = c.module[t] else { continue }
+            if u.1.is_empty() { put(mut to, c.base[f], me) } else { c.lead(y, f, u.1, mut to) }
+        }
+    }
+    if b.kind != .Type {
+        for x in b.entries {
+            for h in c.go_to(y, finder, i, x, me) { c.lead(y, h.1, h.0, mut to) }
+        }
+    }
+    for t in b.touches { note_down(mut c.touches, me, t.clone(), 200) }
+    for n in b.reads { if y.data_at(y.files[i].path, n.clone()) is .Some(p) { note_down(mut c.assets, me, p, 200) } }
+    for t in to {
+        if b.kind == .Type || c.soft[t] { put(mut c.want[me], t, me) } else { put(mut c.need[me], t, me) }
+        if c.nodes[t].file != i || c.nodes[t].entry != NONE { c.used(i, t, mut met, 0) }
+    }
+    if !b.onto.is_empty() {
+        for t in c.here[i].lookup(b.onto) ?? [] { if c.nodes[t].entry == NONE { put(mut c.need[t], me, t) } }
+    }
+    if b.kind == .Loose && !own { c.always[i].push(me) }
+}
+
+/// Notes what a test file says about what it uses.
+pub fn Cuts.hear_tests(mut c: Cuts, y: Yard, finder: Finder, t: FileFacts) {
+    let to: Map<str, Vec<u64>> = Map.new()
+    let no_assets: Vec<str> = []
+    let no_packs: Vec<str> = []
+    for m in t.imports {
+        for h in finder.find(y, t, m, mut no_assets, mut no_packs) {
+            if h.0.is_empty() || !y.splits(h.1) { continue }
+            let ns: Vec<u64> = []
+            if !c.seek(y, h.1, h.0, 0, mut ns) { continue }
+            let ends: Vec<u64> = []
+            for n in ns { c.behind(n, mut ends, 0) }
+            for n in ends { note_down(mut c.tests, n, t.path, 6) }
+            to.insert(h.0.clone(), ends)
+        }
+    }
+    for x in t.titles {
+        for n in x.1 { for k in to.lookup(n) ?? [] { note_down(mut c.titles, k, x.0, 12) } }
+    }
+}
+
+/// The statements a passed-on name leads to in the end.
+priv fn Cuts.behind(c: Cuts, n: u64, mut out: Vec<u64>, depth: u64) {
+    if c.nodes[n].entry == NONE {
+        if c.nodes[n].bit != NONE { put(mut out, n, NONE) }
+        return
+    }
+    if depth < 8 { for t in c.need[n] { c.behind(t, mut out, depth + 1) } }
+}
+
+/// What was taken: the files, and which nodes of them.
+pub struct Slice {
+    pub files: Vec<u64>,
+    kept: Set<u64>,
+    order: Vec<u64>,
+}
+
+/// Everything `from` can't do without. With `types`, also the types that are mentioned. Stops at `most` nodes.
+pub fn Cuts.reach(c: Cuts, y: Yard, from: Vec<u64>, types: bool, most: u64) -> Slice {
+    let s = Slice { files: [], kept: Set.new(), order: [] }
+    let seen: Set<u64> = Set.new()
+    for x in from { if s.kept.insert(x) { s.order.push(x) } }
+    let i: u64 = 0
+    let checked: u64 = 0
+    loop {
+        while i < s.order.len() && i < most {
+            let at: u64 = s.order[i]
+            let f: u64 = c.nodes[at].file
+            if seen.insert(f) {
+                s.files.push(f)
+                for x in c.always[f] { if s.kept.insert(x) { s.order.push(x) } }
+            }
+            for x in c.need[at] { if s.kept.insert(x) { s.order.push(x) } }
+            if types { for x in c.want[at] { if s.kept.insert(x) { s.order.push(x) } } }
+            i += 1
+        }
+        if i >= most || checked == s.order.len() { break }
+        checked = s.order.len()
+        // `table.add(a, b)` comes along once everything of its own file that it's about is there.
+        for f in s.files {
+            for k in 0..c.spots[f].len() {
+                let b: view Bit = y.files[f].bits[k]
+                if b.kind != .Loose || !b.onto.is_empty() || s.kept.contains(c.spots[f][k]) { continue }
+                let all: bool = true
+                for u in b.uses { for t in c.here[f].lookup(u.0) ?? [] { if c.nodes[t].entry == NONE && !s.kept.contains(t) { all = false } } }
+                if all && s.kept.insert(c.spots[f][k]) { s.order.push(c.spots[f][k]) }
+            }
+        }
+    }
+    s
+}
+
+/// What a part has to bring: what runs, and the types it mentions as long as they don't outgrow it.
+pub fn Cuts.take(c: Cuts, y: Yard, from: Vec<u64>) -> Slice {
+    let bare: Slice = c.reach(y, from, false, NONE)
+    let full: Slice = c.reach(y, from, true, 20000)
+    let (a, b): (u64, u64) = (0, 0)
+    for f in bare.files { a += c.lines_of(y, bare, f) }
+    for f in full.files { b += c.lines_of(y, full, f) }
+    if full.order.len() < 20000 && b <= a * 2 + 200 { full } else { bare }
+}
+
+/// The nodes behind what a file offers as `slot`.
+pub fn Cuts.offer(c: Cuts, y: Yard, file: u64, slot: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    c.lead(y, file, slot, mut out)
+    out
+}
+
+/// The statements behind what a file offers as `slot`; none when there are no such.
+pub fn Cuts.offer_behind(c: Cuts, y: Yard, file: u64, slot: str, mut out: Vec<u64>) {
+    let ns: Vec<u64> = []
+    if c.seek(y, file, slot, 0, mut ns) { for n in ns { c.behind(n, mut out, 0) } }
+}
+
+pub fn Cuts.need_of(c: Cuts, n: u64) -> Vec<u64> { c.need[n].clone() }
+
+/// Whether `a` mentions the type `b`.
+pub fn Cuts.mentions(c: Cuts, a: u64, b: u64) -> bool { c.want[a].contains(b) }
+
+/// Everything an index file offers to the outside.
+pub fn Cuts.passed_on(c: Cuts) -> Vec<u64> {
+    let out: Set<u64> = Set.new()
+    let list: Vec<u64> = []
+    for f in 0..c.outs.len() {
+        for ns in c.outs[f].values() {
+            for n in ns {
+                if c.nodes[n].entry == NONE { continue }
+                let to: Vec<u64> = []
+                c.behind(n, mut to, 0)
+                for t in to { if c.nodes[t].file != f && out.insert(t) { list.push(t) } }
+            }
+        }
+    }
+    list
+}
+
+pub fn Cuts.all_of(c: Cuts, file: u64) -> u64 { c.base[file] }
+
+pub fn Cuts.whole(c: Cuts, y: Yard, s: Slice, file: u64) -> bool { !y.splits(file) || s.kept.contains(c.base[file]) }
+
+/// How many lines of code of a file come along.
+pub fn Cuts.lines_of(c: Cuts, y: Yard, s: Slice, file: u64) -> u64 {
+    if c.whole(y, s, file) { return y.files[file].lines }
+    let n: u64 = 0
+    for k in 0..c.spots[file].len() {
+        let b: view Bit = y.files[file].bits[k]
+        let me: u64 = c.spots[file][k]
+        if b.kind == .Import || b.kind == .Names {
+            let any: bool = false
+            for e in 0..b.entries.len() { any = any || s.kept.contains(me + 1 + e) }
+            if any { n += 1 }
+        } else if s.kept.contains(me) {
+            n += b.lines
+        }
+    }
+    n
+}
+
+/// The outside packages, the outside world and the data files a slice needs.
+pub fn Cuts.bill_of(c: Cuts, y: Yard, s: Slice, file: u64) -> (Vec<str>, Vec<str>, Vec<str>) {
+    let (packs, touches, assets): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
+    for n in s.order {
+        if c.nodes[n].file != file { continue }
+        for x in c.packs.lookup(n) ?? [] { if !packs.contains(x) { packs.push(x.clone()) } }
+        for x in c.touches.lookup(n) ?? [] { if !touches.contains(x) { touches.push(x.clone()) } }
+        for x in c.assets.lookup(n) ?? [] { if !assets.contains(x) { assets.push(x.clone()) } }
+    }
+    (packs, touches, assets)
+}
+
+pub fn is_legal(note: str) -> bool {
+    let low: str = std.text.ascii_lower_str(note)
+    low.contains("copyright") || low.contains("licen") || low.contains("spdx") || low.contains("(c) ")
+}
+
+/// A file with only the statements that come along. Its license note always does.
+pub fn Cuts.text(c: Cuts, y: Yard, s: Slice, file: u64, src: str, repo: str) -> str {
+    if c.whole(y, s, file) { return src.clone() }
+    let f: view FileFacts = y.files[file]
+    // Nothing to leave out: it stays as its author wrote it.
+    let all: bool = true
+    for k in 0..f.bits.len() {
+        let me: u64 = c.spots[file][k]
+        if f.bits[k].kind == .Import || f.bits[k].kind == .Names {
+            for e in 0..f.bits[k].entries.len() { all = all && s.kept.contains(me + 1 + e) }
+        } else {
+            all = all && s.kept.contains(me)
+        }
+    }
+    if all { return src.clone() }
+    let py: bool = f.lang == .Python
+    let mark: str = if py { "#" } else { "//" }
+    let out: str = "$mark Cut down by ReapoLens from ${f.path} in $repo: only what is needed came along.\n"
+    let top: str = src[0..f.bits[0].from].clone()
+    let legal: bool = is_legal(top)
+    if legal {
+        if top.starts_with("#!") { top = top[line_end(top, 0)..top.len()].clone() }
+        out.push("${top.trim()}\n")
+    }
+    let end: u64 = 0
+    for k in 0..f.bits.len() {
+        let b: view Bit = f.bits[k]
+        let me: u64 = c.spots[file][k]
+        let text: str = ""
+        if b.kind == .Import || b.kind == .Names {
+            let have: Vec<u64> = []
+            for e in 0..b.entries.len() { if s.kept.contains(me + 1 + e) { have.push(e) } }
+            if have.is_empty() { continue }
+            text = if have.len() == b.entries.len() { src[b.from..b.b].clone() } else { fewer(b, have, py) }
+        } else {
+            if !s.kept.contains(me) { continue }
+            text = src[(if k == 0 && legal { b.from } else { b.a })..b.b].clone()
+        }
+        if b.kind == .Decl || b.kind == .Type || b.a > end + 1 { out.push("\n") }
+        out.push(text.trim_end())
+        out.push("\n")
+        end = b.b
+    }
+    out
+}
+
+/// An import with only some of its names.
+priv fn fewer(b: Bit, have: Vec<u64>, py: bool) -> str {
+    let named: Vec<str> = []
+    let out: str = ""
+    let spec: str = b.entries[have[0]].spec.clone()
+    let main: str = ""
+    for e in have {
+        let x: view Entry = b.entries[e]
+        if py && x.name.is_empty() {
+            out.push(if x.local == x.spec || x.spec.starts_with("${x.local}.") { "import ${x.spec}\n" } else { "import ${x.spec} as ${x.local}\n" })
+            continue
+        }
+        if x.name == "default" && b.kind == .Import && !b.again {
+            main = x.local.clone()
+            continue
+        }
+        if x.name.is_empty() {
+            named.push("* as ${x.local}")
+            continue
+        }
+        let kind: str = if x.soft && !py { "type " } else { "" }
+        named.push(if x.name == x.local { "$kind${x.name}" } else { "$kind${x.name} as ${x.local}" })
+    }
+    if py { return if named.is_empty() { out } else { "${out}from $spec import ${std.text.join(named, ", ")}" } }
+    let list: str = if named.is_empty() { "" } else if named[0].starts_with("* as ") { named[0].clone() } else { "{ ${std.text.join(named, ", ")} }" }
+    if b.kind == .Names { return "export $list;" }
+    if b.again { return "export $list from ${rl.jstr(spec)};" }
+    "import $main${if !main.is_empty() && !list.is_empty() { ", " } else { "" }}$list from ${rl.jstr(spec)};"
+}

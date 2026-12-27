@@ -1,0 +1,532 @@
+namespace repolen
+
+// The workshop commands: teardown first, then the shelf, the bench, ideas and builds.
+
+pub const MOST_PARTS: u64 = 400
+
+/// What the user typed as a repo: a GitHub slug, or a folder.
+pub enum Place {
+    GitHub { slug: str },
+    Folder { path: str },
+}
+
+pub fn place_of(typed: str) -> Place fails { rl.Thrown } {
+    if typed.starts_with(".") || typed.starts_with("/") || typed.starts_with("~") {
+        return .Folder { path: if typed.len() > 1 && typed.ends_with("/") { typed[0..typed.len() - 1].clone() } else { typed.clone() } }
+    }
+    let r: rl.RepoRef = rl.parse_repo_input(rl.V.of(rl.jstr(typed)))?
+    rl.check_repo_ref(r)?
+    if r.platform != "github" {
+        fail thrown("the workshop takes GitHub repos and folders; ${r.platform} packages can't be taken apart yet")
+    }
+    .GitHub { slug: r.id.clone() }
+}
+
+/// Opens a repo and lays it out.
+pub fn open_place(p: Place, commit: str, token: str, also: Vec<str>) -> Opened needs { http.Client, std.sys.Fs } fails { rl.Thrown } {
+    match p {
+        .GitHub { slug } => open_github(slug, commit, token, also)?,
+        .Folder { path } => {
+            // `.` has no name of its own.
+            let full: str = std.sys.Fs.resolve(path) catch { e => fail thrown("could not open $path: ${e.kind.message()}") }
+            open_folder(full, folder_name(full), also)?
+        },
+    }
+}
+
+/// ReapoLens's own verdict on the project, kept with its parts.
+pub fn inspect(slug: str, mut t: workshop.Teardown, token: str) needs { http.Client, std.sys.Clock } {
+    let d: decision.Dossier = investigate(decision.Case { platform: "github", id: slug.clone(), day: std.time.wall_ns() / 86400000000000 }, token)
+    let .Some(a) = d.judge(decision.profile_named("production")) else {
+        t.verdict_why = if d.gap.is_empty() { "GitHub didn't answer." } else { d.gap.clone() }
+        return
+    }
+    t.verdict = a.label(d.gap)
+    let v = rl.V.of(d.verdict("production"))
+    t.verdict_why = v.get("why").text()
+}
+
+/// Where this program is, or just "repolen" when the shell found it.
+pub fn own_path() -> str needs { std.sys.Fs, std.sys.Env } {
+    let .Some(b) = std.os.argv0_bytes() else { return "repolen" }
+    let typed: str = std.text.from_utf8_lossy(b)
+    if typed.contains("/") { std.sys.Fs.resolve(typed) ?? typed.clone() } else { "repolen" }
+}
+
+/// How to start this program from any folder, ready to paste into a terminal.
+priv fn own_command() -> str needs { std.sys.Fs, std.sys.Env } {
+    let path: str = own_path()
+    for c in path.chars() {
+        if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45 || c == 46 || c == 47 || c == 95) {
+            return "'${path.replace("'", "'\\''")}'"
+        }
+    }
+    path
+}
+
+/// Asks GitHub who has put the same projects together before.
+pub fn look_around(xs: Vec<workshop.Spark>, token: str, shelf: str, me: Vec<str>) -> Vec<workshop.Spark> needs { http.Client, std.sys.Fs } {
+    let out: Vec<workshop.Spark> = []
+    let g: workshop.Guard = own_guard(shelf, me)
+    for x in xs {
+        let s: workshop.Spark = x.clone()
+        // The name of a private project never goes into a public search.
+        if g.stops(s.look_up) { s.seen = "not looked up, because a project in it isn't known to be public"; out.push(move s); continue }
+        // Unsigned searches are limited to ten a minute.
+        if out.len() < 10 {
+            let url: str = "https://api.github.com/search/repositories?per_page=3&q=${rl.encode_uri(s.look_up)}+in:name,description,readme"
+            let said: str = try { ask_github(url, token)? } catch { _ => "{}" }
+            s.seen = workshop.seen_text(s, rl.V.of(rl.json_parse(said) ?? "{}"))
+        }
+        out.push(move s)
+    }
+    out
+}
+
+priv fn ask_github(url: str, token: str) -> str needs { http.Client } fails { FetchError } {
+    let resp: http.ClientResponse = send(github_get(url, token, "application/vnd.github+json")?)?
+    if resp.status == 200 { std.text.from_utf8_lossy(resp.bytes()) } else { "{}" }
+}
+
+/// A folder's parts are filed under `local/<its name>`.
+priv fn folder_name(path: str) -> str {
+    let name: str = workshop.file_name(path)
+    let safe: str = ""
+    for c in name.chars() {
+        let ok: bool = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 || c == 46
+        safe.push_char(if ok { c } else { std.text.Char(45) })
+    }
+    if words_only(safe) { "local/$safe" } else { "local/folder" }
+}
+
+priv fn words_only(s: str) -> bool { !s.is_empty() && !s.starts_with(".") }
+
+pub fn lay_out(o: Opened) -> workshop.Yard { workshop.Yard.open(o.sources, o.papers, o.all) }
+
+pub fn take_apart(o: Opened, y: workshop.Yard, max: u64, want: Vec<str> = []) -> workshop.Teardown fails { rl.Thrown } {
+    let about = workshop.About { repo: o.repo.clone(), commit: o.commit.clone(), license: o.license.clone(), text: o.about.clone() }
+    let t: workshop.Teardown = workshop.tear_down(y, about, max, want)
+    workshop.note_words(mut t, y, o.sources)
+    t.unread = o.unread.clone()
+    if t.parts.is_empty() {
+        let langs: Vec<str> = []
+        for u in o.unread {
+            langs.push(".${u.0}")
+        }
+        // Groovy's example repo is nothing but tests.
+        let tests: bool = false
+        for s in o.sources { tests = tests || workshop.role_of(s.path) == .Test }
+        if tests { fail thrown("${o.repo} has only tests in it, and no code of its own to take apart") }
+        fail thrown(if langs.is_empty() { "found no code to take apart in ${o.repo}" } else { "${o.repo} is written in ${std.text.join(langs, ", ")} files, and the workshop can't read those" })
+    }
+    t
+}
+
+// ---- The shelf on disk ----
+
+/// Where teardowns are kept: `~/.repolen/shelf`, or `shelf` inside REPOLEN_HOME.
+pub fn shelf_dir() -> str needs { std.sys.Env } fails { rl.Thrown } {
+    let own: str = std.sys.Env.var("REPOLEN_HOME") ?? ""
+    if !own.is_empty() {
+        return "$own/shelf"
+    }
+    let home: str = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() {
+        fail thrown("don't know where to keep the shelf; set REPOLEN_HOME")
+    }
+    "$home/.repolen/shelf"
+}
+
+/// `owner/name` -> `owner__name.json`. Both halves are checked names, so the file stays in the folder.
+pub fn shelf_file(repo: str) -> str { "${repo.replace("/", "__")}.json" }
+
+/// Writes a file in one go: a half-written one never replaces a good one.
+pub fn write_whole(path: str, text: str) needs { std.sys.Fs } fails { rl.Thrown } {
+    try {
+        std.sys.Fs.make_dir_all(workshop.folder_of(path))?
+        std.sys.write_text("$path.new", text)?
+        std.sys.Fs.rename("$path.new", path)?
+    } catch {
+        e => fail thrown("could not write $path: ${e.kind.message()}"),
+    }
+}
+
+pub fn put_on_shelf(dir: str, t: workshop.Teardown, source: str) needs { std.sys.Fs } fails { rl.Thrown } {
+    // How the parts did when they were tried is kept in a file of its own.
+    let plain: workshop.Teardown = t.clone()
+    for i in 0..plain.parts.len() { plain.parts[i].fared = .None }
+    write_whole("$dir/${shelf_file(t.repo)}", workshop.teardown_json(plain, source))?
+}
+
+/// Takes one repo or folder apart, inspects it when it's on GitHub, and puts it on the shelf.
+/// `commit`: a certain version, or "" for how it is now. `want`: offers that have to be among the parts.
+pub fn shelve(typed: str, dir: str, token: str, check: bool, commit: str = "", want: Vec<str> = []) -> Shelved needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { rl.Thrown } {
+    let place: Place = place_of(typed)?
+    std.sys.Stdio.eprintln("repolen: taking $typed apart ...")
+    let opened: Opened = open_place(place, commit, token, [])?
+    let t: workshop.Teardown = take_apart(opened, lay_out(opened), MOST_PARTS, want)?
+    if place is .GitHub { slug } && check {
+        inspect(slug, mut t, token)
+    }
+    let source: str = if place is .Folder { path } { std.sys.Fs.resolve(path) ?? path.clone() } else { "" }
+    put_on_shelf(dir, t, source)?
+    if source.is_empty() { note_open(dir, t.repo, token) }
+    drop_old_tries(dir, t.repo)
+    Shelved { teardown: t, source }
+}
+
+pub struct Shelved {
+    pub teardown: workshop.Teardown,
+    /// The folder a local repo came from; "" for GitHub.
+    pub source: str,
+}
+
+/// Everything on the shelf, by name. Files it can't read are left out and named in `bad`. To find a few parts, ask
+/// `find_on_shelf`: that doesn't read all of it.
+pub fn read_shelf(dir: str, mut bad: Vec<str>) -> Vec<Shelved> needs { std.sys.Fs } {
+    let out: Vec<Shelved> = []
+    let bricks: Vec<workshop.Rewrite> = read_rewrites(dir)
+    for n in shelf_files(dir) {
+        let .Some((t, source)) = workshop.read_teardown(std.sys.Fs.read_text("$dir/$n") ?? "") else {
+            bad.push(n.clone())
+            continue
+        }
+        let s = Shelved { teardown: t, source }
+        mark_up(mut s.teardown.parts, dir, n, s.teardown.repo, s.teardown.commit, bricks)
+        out.push(move s)
+    }
+    out
+}
+
+/// The user's own projects first, then what they took apart, then the daily finds, newest first.
+pub fn by_interest(shelf: Vec<Shelved>) -> Vec<Shelved> {
+    let out: Vec<Shelved> = shelf.clone()
+    out.sort_by { a, b => rank_of(a).cmp(rank_of(b)) }
+    out
+}
+
+priv fn rank_of(s: Shelved) -> u64 {
+    if !s.source.is_empty() {
+        0
+    } else if s.teardown.found.is_empty() {
+        1
+    } else {
+        1000000 - std.num.min(s.teardown.day, 900000)
+    }
+}
+
+pub fn all_parts(shelf: Vec<Shelved>) -> Vec<workshop.Part> {
+    let out: Vec<workshop.Part> = []
+    for s in shelf {
+        for p in s.teardown.parts {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+/// The parts someone typed, by id or by name.
+pub fn pick_parts(parts: Vec<workshop.Part>, ids: Vec<str>) -> Vec<u64> fails { rl.Thrown } {
+    let out: Vec<u64> = []
+    for id in ids {
+        let i: u64 = workshop.part_named(parts, id) ?? {
+            let near: Vec<str> = []
+            for x in workshop.search(parts, id, 4) {
+                near.push(parts[x].id.clone())
+            }
+            fail thrown(if near.is_empty() { "no part called $id on the shelf" } else { "$id could be more than one part, or none. Close: ${std.text.join(near, "  ")}" })
+        }
+        if !out.contains(i) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+// ---- Commands ----
+
+const EMPTY: str = "the shelf is empty. Take something apart first: repolen teardown rough-stuff/rough"
+
+/// A folder and package name: small letters, digits and dashes.
+pub fn project_name(asked: str, picked: Vec<workshop.Part>) -> str {
+    let from: str = asked.clone()
+    if from.is_empty() {
+        for p in picked.slice(0, std.num.min(picked.len(), 2)) {
+            from.push(" ${p.name}")
+        }
+    }
+    let safe: str = ""
+    for c in from.chars() {
+        let ok: bool = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        safe.push_char(if ok { c } else { std.text.Char(32) })
+    }
+    let name: str = workshop.slug_of(safe)
+    if name.is_empty() { "new-project" } else { name }
+}
+
+pub const WORKSHOP_COMMANDS: [str; 32] = ["problems", "research", "radar", "probe", "challenge", "spec", "workshop", "forge", "ship", "auto", "diff", "explain", "duel", "who", "teardown", "recut", "try", "map", "run", "share", "shelf", "bench", "ideas", "invent", "memory", "hard", "web", "lab", "build", "shop", "daily", "rising"]
+
+/// Runs a workshop command and turns a failure into one line and an exit status.
+pub fn workshop_command(args: Vec<str>) -> u8 needs { std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, http.HostLookup } {
+    let text: str = try { run_workshop(args)? } catch {
+        rl.Thrown { msg } => {
+            std.sys.Stdio.eprintln("repolen: ${printable(msg)}")
+            return 1
+        },
+    }
+    try { std.sys.Stdio.write_out(std.bytes.of_str(printable(text)))? } catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+/// `--name value` or `--name=value`; "" when it isn't there.
+pub fn option(args: Vec<str>, name: str) -> str {
+    for i in 0..args.len() {
+        if args[i] == name && i + 1 < args.len() {
+            return args[i + 1].clone()
+        }
+        if args[i].starts_with("$name=") {
+            return args[i][name.len() + 1..args[i].len()].clone()
+        }
+    }
+    ""
+}
+
+/// The words that aren't options or their values.
+priv fn plain(args: Vec<str>, with_value: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let skip: bool = false
+    for i in 1..args.len() {
+        if skip {
+            skip = false
+        } else if args[i].starts_with("--") {
+            skip = workshop.one_of(args[i], with_value)
+        } else {
+            out.push(args[i].clone())
+        }
+    }
+    out
+}
+
+/// A project with its map: from the shelf when it's there, else taken apart now.
+pub fn with_map(typed: str, dir: str, token: str) -> workshop.Teardown needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { rl.Thrown } {
+    let bad: Vec<str> = []
+    for s in read_shelf(dir, mut bad) {
+        if (s.teardown.repo == typed || s.teardown.repo.ends_with("/$typed")) && !s.teardown.map.homes.is_empty() {
+            return s.teardown.clone()
+        }
+    }
+    shelve(typed, dir, token, false)?.teardown
+}
+
+priv fn run_workshop(args: Vec<str>) -> str needs { std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, http.HostLookup } fails { rl.Thrown } {
+    let dir: str = shelf_dir()?
+    let token: str = resolve_github_token()
+    let words: Vec<str> = plain(args, ["--strategy", "--again", "--count", "--wish", "--out", "--with", "--name", "--mode", "--forget", "--export", "--to", "--for", "--take", "--from", "--complexity", "--impact", "--adapter", "--candidate", "--rival", "--rival-cmd", "--input", "--runs", "--spec", "--cli", "--tests", "--redteam-tests", "--impl", "--max-repairs", "--local-model", "--top", "--cmd", "--expect", "--lacks", "--expect-exit", "--study", "--need", "--with-parts", "--min-kill", "--min-mutation-kill", "--topic", "--max-topics", "--budget-tokens", "--max-minutes", "--max-requests", "--resume", "--bin-dir"])
+    let bad: Vec<str> = []
+    match args[0] {
+        "teardown" => {
+            if words.is_empty() {
+                fail thrown("which repo? try: repolen teardown rough-stuff/rough")
+            }
+            let o: str = ""
+            for w in words {
+                let t: workshop.Teardown = shelve(w, dir, token, !args.contains("--no-check"))?.teardown
+                o.push(workshop.teardown_text(t, if args.contains("--all") { MOST_PARTS } else { 15 }))
+            }
+            o
+        },
+        "recut" => recut_command(if words.is_empty() { "" } else { words[0].clone() }, dir, token)?,
+        "run" => {
+            if words.is_empty() { fail thrown("which build? try: repolen run build.json") }
+            run_command(words[0], dir, token, args.contains("--online"), args.contains("--packages"), args.contains("--parts"), option(args, "--out"), option(args, "--with"))?
+        },
+        "share" => {
+            if words.is_empty() { fail thrown("which build? try: repolen share build.json") }
+            share_command(words[0], dir, token)?
+        },
+        "try" => try_command(if words.is_empty() { "" } else { words[0].clone() }, dir, token, !args.contains("--offline"))?,
+        "explain" => {
+            if words.is_empty() { fail thrown("which repo? try: repolen explain Thysrael/Horizon") }
+            let t: workshop.Teardown = with_map(words[0], dir, token)?
+            let bad: Vec<str> = []
+            for s in read_shelf(dir, mut bad) { if s.teardown.repo == t.repo && s.teardown.parts.len() >= t.parts.len() { t.parts = s.teardown.parts.clone() } }
+            workshop.heart_text(t)
+        },
+        "map" => {
+            if words.is_empty() {
+                fail thrown("which repo? try: repolen map rough-stuff/rough")
+            }
+            let t: workshop.Teardown = with_map(words[0], dir, token)?
+            workshop.repo_map_text(t.repo, t.map)
+        },
+        "shelf" => {
+            // For whoever works on ReapoLens: how long a large shelf takes.
+            if args.contains("--bench-scale") { return bench_scale(args)? }
+            let asked: str = std.text.join(words, " ")
+            let found = OnShelf { parts: [], fits: false, of: 0, bad: [] }
+            let shelf: Vec<Shelved> = []
+            if words.is_empty() { shelf = read_shelf(dir, mut bad) } else {
+                found = find_on_shelf(dir, [asked.clone()], 12)
+                bad = found.bad.clone()
+            }
+            for b in bad {
+                std.sys.Stdio.eprintln("repolen: could not read $dir/$b")
+            }
+            if shelf.is_empty() && found.of == 0 {
+                fail thrown(EMPTY)
+            }
+            if words.is_empty() {
+                return shelf_text(by_interest(shelf))
+            }
+            if found.parts.is_empty() {
+                fail thrown("nothing on the shelf answers to \"$asked\"")
+            }
+            let o: str = if found.fits { "\n" } else { "\n  nothing on the shelf does all of that. These come closest:\n\n" }
+            for p in found.parts {
+                o.push(workshop.part_text(p))
+                o.push("\n")
+            }
+            o
+        },
+        "bench" => {
+            let parts: Vec<workshop.Part> = shelf_parts(dir)?
+            if words.len() < 2 {
+                fail thrown("the bench needs two or more parts: repolen bench <part> <part> ...")
+            }
+            let picked: Vec<workshop.Part> = []
+            for i in pick_parts(parts, words)? {
+                picked.push(parts[i].clone())
+            }
+            workshop.bench_text(picked, parts, workshop.lay_bench(picked, parts, args.contains("--keep-order")))
+        },
+        "memory" => memory_command(args, dir)?,
+        "hard" => hard_command(args, words, read_settings())?,
+        "problems" => problems_command(args, words, read_settings())?,
+        "research" => research_command(args, words, read_settings())?,
+        "who" => who_command(args, words, read_settings())?,
+        "duel" => duel_command(args, words, read_settings())?,
+        "web" => web_command(args, words, shelf_parts(dir)?, dir)?,
+        "lab" => lab_command(args, words, shelf_parts(dir)?)?,
+        "invent" => invent_command(args, words, shelf_parts(dir)?, dir)?,
+        "ideas" => {
+            let parts: Vec<workshop.Part> = shelf_parts(dir)?
+            let how: str = option(args, "--strategy")
+            if !how.is_empty() && workshop.strategy_named(how).is_none() {
+                let ids: Vec<str> = []
+                for s in workshop.strategies() {
+                    ids.push(s.id.clone())
+                }
+                fail thrown("no strategy called $how. There are: ${std.text.join(ids, ", ")}")
+            }
+            let seed: u64 = std.num.parse_u64(option(args, "--again")) ?? (std.time.wall_ns() / 86400000000000).to_u64()
+            let n: u64 = std.num.clamp(std.num.parse_u64(option(args, "--count")) ?? 9, 1, 40)
+            let xs: Vec<workshop.Spark> = workshop.sparks(parts, how, pick_parts(parts, words)?, seed, n)
+            if xs.is_empty() {
+                fail thrown("not enough on the shelf for that yet. Take apart two or three projects from different worlds")
+            }
+            if args.contains("--look") {
+                xs = look_around(xs, token, dir, user_names())
+            }
+            // Matching plugs says what fits, not what is worth building. That takes a mind.
+            let keyed: bool = false
+            for k in read_settings().keys {
+                keyed = keyed || !k.is_empty()
+            }
+            if args.contains("--ai") || (keyed && !args.contains("--no-ai")) {
+                std.sys.Stdio.eprintln("repolen: thinking ... (this sends the names and descriptions of your parts to the AI model)")
+                return "\n${invent(parts, xs, option(args, "--wish"))?}"
+            }
+            let o: str = workshop.sparks_text(parts, xs)
+            if !args.contains("--no-ai") {
+                o.push("  These are only sparks: parts that plug together, with a question. Nobody has checked if they're worth building.\n  For real ideas let an AI think them through: set ANTHROPIC_API_KEY, or connect Claude Code, which needs no key:\n    claude mcp add repolen -- ${own_command()} mcp\n\n")
+            }
+            o
+        },
+        "build" => {
+            if words.is_empty() {
+                fail thrown("which parts? try: repolen build <part> <part> --name my-idea --prove")
+            }
+            let shelf: Vec<Shelved> = read_shelf(dir, mut bad)
+            let parts: Vec<workshop.Part> = all_parts(shelf)
+            if parts.is_empty() {
+                fail thrown(EMPTY)
+            }
+            let picked: Vec<workshop.Part> = []
+            for i in pick_parts(parts, words)? {
+                picked.push(parts[i].clone())
+            }
+            let name: str = project_name(option(args, "--name"), picked)
+            let out: str = option(args, "--out")
+            std.sys.Stdio.eprintln("repolen: building $name ...")
+            let b: Built = build_project(shelf, picked, args.contains("--keep-order"), name, if out.is_empty() { name } else { out }, token)?
+            if args.contains("--prove") {
+                std.sys.Stdio.eprintln("repolen: trying it in a sandbox ...")
+                let r: Proof = prove_project(b.dir, b.kind, ways())?
+                b.proof = r.said.clone()
+                b.broken = r.broken
+            }
+            built_text(b)
+        },
+        "shop" => {
+            let shelf: Vec<Shelved> = read_shelf(dir, mut bad)
+            if shelf.is_empty() {
+                fail thrown(EMPTY)
+            }
+            let ts: Vec<workshop.Teardown> = []
+            for s in shelf {
+                ts.push(s.teardown.clone())
+            }
+            let page: str = workshop.shop_page(ts, (std.time.wall_ns() / 86400000000000).to_u64(), own_command())
+            let path: str = "${workshop.folder_of(dir)}/shop.html"
+            try { std.sys.write_text(path, page)? } catch { e => fail thrown("could not write $path: ${e.kind.message()}") }
+            let opened: bool = !args.contains("--no-open") && open_file(rl.file_url(path))
+            "\n  Your shop is at $path${if opened { "" } else { " (open it in a browser)" }}\n\n"
+        },
+        "daily" => daily(args, dir, token)?,
+        "rising" => rising(args, dir, token)?,
+        "challenge" => challenge_command(args, words, read_settings_cli())?,
+        "spec" => spec_command(args, words, read_settings_cli())?,
+        "workshop" => workshop_pipeline_command(args, words, read_settings_cli())?,
+        "forge" => forge_command(args, words, read_settings_cli())?,
+        "ship" => ship_command(args, words, read_settings_cli())?,
+        "auto" => auto_command(args, words, read_settings_cli())?,
+        "diff" => diff_command(args, read_settings_cli())?,
+        "radar" => radar_command(args, words, read_settings_cli())?,
+        "probe" => probe_command(args, words, read_settings_cli())?,
+        _ => fail thrown("not a workshop command: ${args[0]}"),
+    }
+}
+
+priv fn shelf_parts(dir: str) -> Vec<workshop.Part> needs { std.sys.Fs } fails { rl.Thrown } {
+    let bad: Vec<str> = []
+    let parts: Vec<workshop.Part> = all_parts(by_interest(read_shelf(dir, mut bad)))
+    if parts.is_empty() {
+        fail thrown(EMPTY)
+    }
+    parts
+}
+
+priv fn shelf_text(shelf: Vec<Shelved>) -> str {
+    let o: str = "\n"
+    let total: u64 = 0
+    for s in shelf {
+        let t: view workshop.Teardown = s.teardown
+        total += t.parts.len()
+        let names: Vec<str> = []
+        for p in t.parts {
+            if names.len() < 8 {
+                names.push(p.name.clone())
+            }
+        }
+        o.push("  ${t.repo}  ·  ${workshop.count(t.parts.len(), "part")}${if t.field.is_empty() { "" } else { "  ·  ${t.field}" }}${if t.found.is_empty() { "" } else { "  ·  ${t.found}, ${workshop.day_text(t.day)}" }}\n    ${std.text.join(names, ", ")}${if t.parts.len() > 8 { " …" } else { "" }}\n")
+    }
+    o.push("\n  ${workshop.count(total, "part")} from ${workshop.count(shelf.len(), "project")}. Find one: repolen shelf \"something that draws\"\n\n")
+    o
+}
+
+/// Asks Claude to turn sparks into ideas.
+priv fn invent(parts: Vec<workshop.Part>, xs: Vec<workshop.Spark>, wish: str) -> str needs { http.Client, std.sys.Env, std.sys.Fs } fails { rl.Thrown } {
+    let set: Settings = read_settings()
+    let reply: str = call_model(workshop.ideas_prompt(parts, xs, wish, workshop.stuck_next(read_forecasts(shelf_dir() ?? ""), 12)), set)?
+    workshop.ideas_text(rl.V.of(rl.extract_json(rl.V.of(rl.jstr(reply)))?))
+}

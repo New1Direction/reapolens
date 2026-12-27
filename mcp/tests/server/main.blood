@@ -1,0 +1,93 @@
+namespace mcptest
+
+// The MCP server for tests. Every request goes to a local relay instead of the internet, with
+// the address it was meant for in `x-relay-url`, so tests can play GitHub, OSV and the models.
+
+/// Sends each request to `base`, whatever its address.
+layer Relay(base: str): http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        http.Client.open(relayed(req, base))?
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+    fn close_body(move handle: http.BodyHandle) -> () fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let out: Vec<http.ClientRequest> = []
+        for r in reqs {
+            out.push(relayed(r, base))
+        }
+        http.Client.execute_all(out, max_in_flight)
+    }
+}
+
+fn relayed(req: http.ClientRequest, base: str) -> http.ClientRequest {
+    let to: http.ClientRequest = req.clone()
+    to.url = base.clone()
+    let kept: http.ClientRequest = to.clone()
+    to.with_header("x-relay-url", rl.encode_uri(req.url)) ?? kept
+}
+
+/// Names a test can use: `*.private.test` is on a private network, `*.gone.test` doesn't exist.
+layer TestNames: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if host == "127.0.0.1" {
+            return ["127.0.0.1"]
+        }
+        if host.ends_with(".private.test") {
+            return ["93.184.216.34", "10.0.0.7"]
+        }
+        if host.ends_with(".gone.test") {
+            return []
+        }
+        ["93.184.216.34"]
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    let what: str = if args.len() == 0 { "" } else { args[0].clone() }
+    let set: repolen.Settings = repolen.read_settings()
+    if what == "settings" {
+        let o = rl.Obj.new()
+        o.text("githubToken", set.github_token)
+        o.text("provider", set.provider)
+        o.num("timeoutMs", set.model_timeout_ms.to_f64())
+        o.text("reportDir", set.report_dir)
+        o.bool("openReports", set.open_reports)
+        return say(o.done())
+    }
+    let base: str = std.sys.Env.var("RELAY_URL") ?? ""
+    let open = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { TestNames, http.ClientFetch(open), Relay(base), std.tasks.PoolTasks } {
+        if what == "mcp" {
+            return repolen.serve_mcp(set)
+        }
+        let got_in: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(16777216) ?? std.bytes.Bytes.new()
+        let input: str = std.text.from_utf8_lossy(got_in.view_of())
+        let v: rl.V = rl.V.of(input)
+        let got = if what == "call-model" {
+            try answer_model(v.text(), set)
+        } else {
+            try repolen.attach_report(v.get("kind").text(), v.get("id").text(), v.get("data").json(), v.get("args"), set)
+        }
+        match got {
+            .Ok(json) => say(json),
+            .Err(e) => {
+                std.sys.Stdio.eprintln(e.msg)
+                1
+            },
+        }
+    }
+}
+
+fn answer_model(prompt: str, set: repolen.Settings) -> str needs { http.Client } fails { rl.Thrown } {
+    rl.jstr(repolen.call_model(prompt, set)?)
+}
+
+fn say(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str(text)) ?? return 1
+    0
+}

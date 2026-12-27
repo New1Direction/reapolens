@@ -1,0 +1,280 @@
+namespace workshop
+
+/// A part in C++, as it stands on a shelf.
+priv fn pilot_part(id: str = "px/pilot#hysteresis") -> Part {
+    let p: Part = toy(id, "class", "bool", "", "BSD-3-Clause", .Cpp, "robots", "limit")
+    p.files = [PartFile { path: "src/hysteresis.h", lines: 60 }, PartFile { path: "src/hysteresis.cpp", lines: 50 }]
+    p.about = "Hysteresis of a boolean value."
+    p.packs = []
+    p.tests = ["src/HysteresisTest.cpp"]
+    p
+}
+
+const HELD: str = "export default function heldLongEnough(samples, wait = 0) {\n  return samples.filter((s) => s >= wait);\n}\n"
+
+/// What an agent hands in, with `more` in front of the checks.
+priv fn handed(checks: str, code: str = HELD, more: str = "") -> str {
+    "{\"language\":\"JavaScript\",\"name\":\"heldLongEnough\",\"about\":\"Ignores a signal that flickers until it has been steady.\",\"takes\":\"samples:list,wait:number?=0\",\"gives\":\"list\",$more\"code\":${rl.jstr(code)},\"checks\":[$checks]}"
+}
+
+const THREE: str = "{\"in\":{\"samples\":[1,2,3],\"wait\":2},\"out\":[2,3]},{\"in\":{\"samples\":[5],\"wait\":9},\"out\":[]},{\"in\":{\"samples\":[1]},\"out\":[1]}"
+
+priv fn taken(json: str, p: Part, commit: str = "") -> Rewrite fails { rl.Thrown } { rewrite_said(rl.V.of(json), p, commit)? }
+
+/// Why it was turned down; "" when it wasn't.
+priv fn turned_down(json: str, p: Part) -> str { match try taken(json, p) { .Ok(_) => "", .Err(e) => e.msg.clone() } }
+
+priv fn snake(code: str) -> str { "{\"language\":\"Python\",\"name\":\"held\",\"about\":\"Ignores a flickering signal.\",\"takes\":\"samples:list\",\"gives\":\"list\",\"code\":${rl.jstr(code)},\"checks\":[]}" }
+
+/// A check that quotes the original's test.
+priv fn quoting(out: str, lines: str, more: str = "") -> str { handed("{\"in\":{\"samples\":[6000]},\"out\":$out$more,\"from\":{\"file\":\"src/HysteresisTest.cpp\",\"lines\":${rl.jstr(lines)}}}") }
+
+/// What's thin about these checks, for a part that has tests.
+priv fn weak(checks: str, more: str) -> str { match try taken(handed(checks, HELD, more), pilot_part()) { .Ok(r) => r.thin(true), .Err(e) => e.msg.clone() } }
+
+test "a part can be a brick when it has a license, is small, and builds can't run it already" {
+    assert cant_brick(pilot_part()).is_empty()
+    let bare: Part = pilot_part()
+    bare.license = ""
+    assert cant_brick(bare).contains("no license")
+    // What's in the owner's own folder is theirs.
+    let mine: Part = pilot_part("local/thing#a")
+    mine.license = ""
+    assert cant_brick(mine).is_empty()
+    let big: Part = pilot_part()
+    big.files[0].lines = 1200
+    assert cant_brick(big).contains("1,250 lines")
+    // One piece of it is fine, once somebody said which: that's what the chat is for.
+    assert may_not_brick(big).is_empty() && !may_not_brick(bare).is_empty()
+    assert !cant_brick(toy("a/b#c", "function", "string", "string", "MIT", .Js, "text", "parse")).is_empty()
+    assert license_travels("GPL-3.0-only") && license_travels("AGPL-3.0") && !license_travels("MIT") && !license_travels("MPL-2.0")
+}
+
+test "what the agent hands in is read whole, and what's wrong with it is said" {
+    let p: Part = pilot_part()
+    let r: Rewrite = taken(handed(THREE), p, "0123456789")?
+    assert r.part == p.id && r.repo == "px/pilot" && r.commit == "0123456789" && r.license == "BSD-3-Clause" && r.file == "src/hysteresis.h" && r.files == 2
+    assert r.takes.len() == 2 && r.takes[1].free && r.takes[1].base == "0" && r.gives == .List && r.lang == .Js
+    assert r.checks.len() == 3 && r.checks[0].ins == ["[1,2,3]", "2"] && r.checks[0].out == "[2,3]" && r.checks[2].ins == ["[1]", ""]
+
+    let bad: Vec<(str, str)> = [
+        (handed("{\"in\":{\"wait\":2},\"out\":[]}"), "nothing for “samples”"),
+        (handed("{\"in\":{\"samples\":[],\"hold\":2},\"out\":[]}"), "no plug “hold”"),
+        (handed("{\"in\":{\"samples\":[]}}"), "doesn't say what has to come out"),
+        (handed("{\"in\":[1],\"out\":[]}"), "a value for each plug"),
+        (handed(THREE, "function heldLongEnough() {}"), "export default"),
+        (handed(THREE, "import { get } from 'lodash';\nexport default (x) => get(x);\n"), "lodash"),
+        (handed(THREE, "import fs from 'node:fs';\nexport default (x) => fs.readFileSync(x);\n"), "node:fs"),
+        (handed(THREE, "export default (x) => require('child_process');\n"), "child_process"),
+    ]
+    for b in bad {
+        let why: str = turned_down(b.0, p)
+        if !why.contains(b.1) { fail rl.Thrown { msg: "want ${b.1}, got $why" } }
+    }
+    assert turned_down(handed(THREE, "import { createHash } from 'node:crypto';\nexport default (x) => createHash('md5').update(x).digest('hex');\n"), p).is_empty()
+}
+
+test "a Python brick keeps to Python's own" {
+    let p: Part = pilot_part()
+    assert turned_down(snake("import math\nfrom collections import deque\n\ndef held(samples):\n    return samples\n"), p).is_empty()
+    assert turned_down(snake("import numpy as np\n\ndef held(samples):\n    return samples\n"), p).contains("numpy")
+    assert turned_down(snake("import os\n\ndef held(samples):\n    return samples\n"), p).contains("“os”")
+    assert turned_down(snake("def other(samples):\n    return samples\n"), p).contains("def held(")
+}
+
+const ITS_TEST: str = "TEST(Hysteresis, Zero)\n{\n\tHysteresis h(false);\n\th.update(4000);\n\tEXPECT_FALSE(h.get_state());\n\n\th.update(6000);\n\tEXPECT_TRUE(h.get_state());\n\tEXPECT_NEAR(h.rate(), 12.5, 0.75);\n}\n"
+
+test "a quoted test has to be there, and has to say what's expected" {
+    let p: Part = pilot_part()
+    let texts: Vec<(str, str)> = [("src/HysteresisTest.cpp", ITS_TEST.clone())]
+    let r: Rewrite = taken(quoting("true", "h.update(6000);\nEXPECT_TRUE(h.get_state());"), p)?
+    assert r.look_up(texts)?.is_empty() && r.proven() == 1
+    // The lines are there, but nothing in them is what the check expects.
+    let off: Rewrite = taken(quoting("[77]", "h.update(6000);"), p)?
+    assert off.look_up(texts)?.len() == 1 && off.proven() == 0 && off.checks[0].quote.is_empty()
+    // Made up.
+    let lie: Rewrite = taken(quoting("true", "EXPECT_TRUE(h.update(9));"), p)?
+    let caught = try lie.look_up(texts)
+    assert caught is .Err(e) && e.msg.contains("aren't in src/HysteresisTest.cpp")
+    let elsewhere: Rewrite = taken(quoting("true", "EXPECT_TRUE(h.get_state());"), p)?
+    let gone = try elsewhere.look_up([])
+    assert gone is .Err(_)
+    // As much room as the test itself gives, and no more.
+    let near: Rewrite = taken(quoting("12.5", "EXPECT_NEAR(h.rate(), 12.5, 0.75);", ",\"within\":0.75"), p)?
+    assert near.look_up(texts)?.is_empty() && near.proven() == 1
+    let wide: Rewrite = taken(quoting("12.5", "EXPECT_NEAR(h.rate(), 12.5, 0.75);", ",\"within\":3"), p)?
+    let too = try wide.look_up(texts)
+    assert too is .Err(e2) && e2.msg.contains("so wide")
+}
+
+test "a number only counts as quoted when it stands there by itself" {
+    assert has_value("expect(5)", "5") && !has_value("expect(15)", "5") && !has_value("expect(52)", "5") && !has_value("x = 1.5", "5") && has_value("15, 5", "5") && has_value("say \"ab\"", "ab")
+    assert really_in("a  =  1;\n  b = 2;", "x\n\ta = 1;\n\tb = 2;\n") && !really_in("a = 1;", "a = 1;") && !really_in("a = 1; c = 3;", "a = 1; b = 2;")
+}
+
+test "checks that couldn't tell a wrong brick from a right one don't count" {
+    let why: str = "\"whyNoneFromTests\":\"They only run on a drone.\","
+    assert weak(THREE, "").contains("none of the checks is from them") && weak(THREE, why).is_empty()
+    assert weak("{\"in\":{\"samples\":[1]},\"out\":[1]}", why).contains("at least 3")
+    // Three times the same is one.
+    assert weak("{\"in\":{\"samples\":[1]},\"out\":[2]},{\"in\":{\"samples\":[1]},\"out\":[2]},{\"in\":{\"samples\":[1]},\"out\":[3]}", why).contains("at least 3")
+    assert weak("{\"in\":{\"samples\":[1]},\"out\":[]},{\"in\":{\"samples\":[2]},\"out\":[]},{\"in\":{\"samples\":[3]},\"out\":[]}", why).contains("the same comes out")
+    assert weak("{\"in\":{\"samples\":[1]},\"out\":[1]},{\"in\":{\"samples\":[2]},\"out\":[2]},{\"in\":{\"samples\":[3]},\"out\":[3]}", why).contains("gives back what it got")
+}
+
+priv fn alike(a: str, b: str, within: f64 = 0.0) -> bool { same(rl.V.of(a), rl.V.of(b), within) }
+
+test "results are held against each other the way data is" {
+    assert alike("[1,{\"a\":\"x\"},null,true]", "[1, {\"a\": \"x\"}, null, true]")
+    assert alike("0.1", "0.10000000149") && !alike("0.1", "0.1001") && alike("0.1", "0.1001", 0.001) && alike("0", "1e-17")
+    assert alike("5", "5.0") && !alike("5", "\"5\"") && !alike("1", "true") && !alike("null", "0") && !alike("\"\"", "null") && !alike("false", "0")
+    // A whole number is right or wrong, however big it is.
+    assert !alike("1700000000", "1700000001") && alike("1558359616134000", "1558359616134000")
+    assert !alike("[1,2]", "[1,2,3]") && !alike("{\"a\":1}", "{\"a\":1,\"b\":2}") && !alike("{\"a\":1,\"c\":2}", "{\"a\":1,\"b\":2}")
+    assert alike("\"NaN\"", "\"NaN\"") && !alike("-3", "3")
+}
+
+test "only the values that go in are told to the code" {
+    let r: Rewrite = taken(handed("{\"in\":{\"samples\":[1,2]},\"out\":[\"the-answer\"]}"), pilot_part())?
+    assert r.inputs() == "{\"name\":\"heldLongEnough\",\"plugs\":[\"samples\",\"wait\"],\"rows\":[[\"[1,2]\",null]]}" && !r.inputs().contains("the-answer")
+}
+
+test "one wrong answer is enough to turn a brick down" {
+    let r: Rewrite = taken(handed("$THREE,{\"in\":{\"samples\":[0],\"wait\":-1},\"fails\":true}"), pilot_part())?
+    let m: str = "k7"
+    let good: str = "${m}{\"now\":0}\n${m}{\"n\":0,\"got\":\"[2,3]\"}\nsomething it printed\n${m}{\"n\":1,\"got\":\"[]\"}\n${m}{\"n\":2,\"got\":\"[1]\"}\n${m}{\"n\":3,\"why\":\"no\"}\n${m}{\"done\":true}\n"
+    assert r.misses(hear_checks(good, m)).is_empty()
+    let wrong: Vec<Miss> = r.misses(hear_checks(good.replace("[2,3]", "[3]").replace("\"why\":\"no\"", "\"got\":\"[0]\""), m))
+    assert wrong.len() == 2 && wrong[0].n == 1 && wrong[0].why == "should give [2,3], but gave [3]" && wrong[1].why.contains("should fail")
+    assert r.misses(hear_checks(good.replace("\"got\":\"[]\"", "\"got\":\"[]\",\"shaky\":true"), m))[0].why.contains("second time")
+    assert r.misses(hear_checks(good.replace("\"got\":\"[]\"", "\"got\":\"[]\",\"changed\":true"), m))[0].why.contains("changes what's put in")
+    // It hung on the second one.
+    let hung: Vec<Miss> = r.misses(hear_checks("${m}{\"now\":0}\n${m}{\"n\":0,\"got\":\"[2,3]\"}\n${m}{\"now\":1}\n", m))
+    assert hung.len() == 3 && hung[0].n == 2 && hung[0].why.contains("never ends") && hung[1].why.contains("wasn't tried")
+    assert r.misses(hear_checks("${m}{\"trouble\":\"Unexpected token\"}\n", m))[0].why.contains("Unexpected token")
+    // Lines without the mark are the code's own, and count for nothing.
+    assert !r.misses(hear_checks("{\"n\":0,\"got\":\"[2,3]\"}\n{\"done\":true}\n", m)).is_empty()
+}
+
+priv fn bricked() -> Part fails { rl.Thrown } {
+    let p: Part = pilot_part()
+    let r: Rewrite = taken(handed(THREE), p, "8fe762a4514b410efb20b5c9d3b86a7601638aaf")?
+    r.paper = "Copyright (c) 2019 The Pilots"
+    let all: Vec<Part> = [p]
+    hang_bricks(mut all, [r])
+    all[0].clone()
+}
+
+test "a rewritten part is a brick like any other" {
+    assert bricks_of(pilot_part()).is_empty() && !pilot_part().runs()
+    let p: Part = bricked()?
+    assert p.runs()
+    let b: Brick = bricks_of(p)[0].clone()
+    assert b.kind == .Own && b.tried == "runs" && b.origin() == p.id && b.lang == .Some(Lang.Js) && ready_brick(p, b)
+    // Found by what it's for, though the original's words say nothing about that.
+    assert look_up([pilot_part()], "ignore until steady", 5).0.is_empty() && look_up([p.clone()], "ignore until steady", 5).0 == [0]
+    let next: Vec<Choice> = next_bricks(Flow {}, [p.clone()], .None, .None, "steady", 5)
+    assert next.len() == 1 && next[0].brick.from == p.id
+    assert menu([p.clone()], 2000).contains("- #hysteresis heldLongEnough(samples: list, wait?: number) -> list: Ignores a signal")
+    // A build in the other language can use it, too: it runs next to the rest.
+    let py = Flow {}
+    let _ = py.snap(own_brick("x", "", .Python, [], .List, "def x():\n    return []\n")?, 0)
+    assert next_bricks(py, [p], .None, .None, "flicker", 5).len() == 1
+}
+
+test "a build takes it by its part, keeps where it's from, and needs no shelf after that" {
+    let p: Part = bricked()?
+    let f: Flow = flow_from(rl.V.of("{\"name\":\"Steady\",\"bricks\":[{\"id\":1,\"plain\":\"text\",\"in\":{\"text\":\"a\"}},{\"id\":2,\"brick\":\"px/pilot#hysteresis\",\"in\":{\"samples\":\"[1,2]\"}}]}"), [p.clone()])?
+    assert f.bricks[1].kind == .Own && f.bricks[1].code == HELD && f.parts().is_empty() && f.origins() == ["px/pilot#hysteresis"]
+    let again: Flow = flow_from(rl.V.of(flow_json(f)), [])?
+    let b: view Brick = again.bricks[1]
+    assert b.from == p.id && b.repo == "px/pilot" && b.license == "BSD-3-Clause" && b.paper == "Copyright (c) 2019 The Pilots" && b.commit.starts_with("8fe762a") && b.tried.is_empty() && b.code == HELD
+    // Without a rewrite there's nothing to snap in, and that's said.
+    let none = try flow_from(rl.V.of("{\"bricks\":[{\"brick\":\"px/pilot#hysteresis\"}]}"), [pilot_part()])
+    assert none is .Err(e) && e.msg.contains("which builds can't run")
+}
+
+test "saying that a piece is from a part doesn't make it one that ran" {
+    let p: Part = bricked()?
+    let f: Flow = flow_from(rl.V.of("{\"bricks\":[{\"id\":1,\"own\":\"heldLongEnough\",\"name\":\"heldLongEnough\",\"language\":\"JavaScript\",\"takes\":\"samples:list\",\"gives\":\"list\",\"code\":\"export default (x) => x;\",\"from\":\"px/pilot#hysteresis\",\"in\":{\"samples\":\"[1]\"}}]}"), [p.clone()])?
+    assert f.bricks[0].tried.is_empty() && unfit(f, [p]).contains("no part from the shelf")
+}
+
+test "a project says where a rewritten brick is from, and brings the license along" {
+    let p: Part = bricked()?
+    let f = Flow { name: "Steady" }
+    let b: Brick = bricks_of(p)[0].clone()
+    b.holes[0].value = "[1]"
+    let _ = f.snap(b, 0)
+    let files: Vec<Source> = flow_files(f, Kit { py: false, license: "yours: there's nobody else's code in it" })?
+    let code: str = text_at(files, "src/bricks/heldLongEnough.js")
+    assert code.starts_with("// Written again in JavaScript with ReapoLens, from px/pilot, version 8fe762a: src/hysteresis.h.\n// License: BSD-3-Clause.") && code.contains("export default function heldLongEnough")
+    assert text_at(files, "src/bricks/NOTICE.md").contains("Copyright (c) 2019 The Pilots") && text_at(files, "src/bricks/NOTICE.md").contains("https://github.com/px/pilot/blob/8fe762a4514b410efb20b5c9d3b86a7601638aaf/src/hysteresis.h")
+    let readme: str = text_at(files, "README.md")
+    assert readme.contains("written again from px/pilot (BSD-3-Clause)") && readme.contains("**your choice**") && !readme.contains("`NOTICE.md`.\n") && readme.contains("src/bricks/NOTICE.md")
+}
+
+test "a license that spreads comes along with a rewrite" {
+    let p: Part = bricked()?
+    let f = Flow {}
+    let b: Brick = bricks_of(p)[0].clone()
+    b.license = "GPL-3.0-only"
+    let _ = f.snap(b, 0)
+    assert whole_license("your choice", f) == "GPL-3.0-only" && whole_license("AGPL-3.0", f) == "AGPL-3.0" && whole_license("unclear", f) == "unclear"
+    assert whole_license("your choice", Flow {}) == "your choice"
+}
+
+test "two different pieces with one name both get into the project" {
+    let f = Flow {}
+    let a: u64 = f.snap(own_brick("cut", "", .Js, [], .Text, "export default () => 'one';\n")?, 0)
+    let _ = f.snap(own_brick("cut", "", .Js, [], .Text, "export default () => 'two';\n")?, a)
+    let files: Vec<Source> = flow_files(f, Kit {})?
+    let codes: str = ""
+    for x in files { if x.path.starts_with("src/bricks/") { codes.push("${x.path}: ${x.text}") } }
+    assert codes.contains("src/bricks/cut.js: export default () => 'one'") && codes.contains("src/bricks/cut2.js: export default () => 'two'")
+}
+
+test "a shared build keeps the origin of a rewritten brick, unless it's a folder on this Mac" {
+    let p: Part = bricked()?
+    let f = Flow { name: "Steady" }
+    let _ = f.snap(bricks_of(p)[0].clone(), 0)
+    let out: Flow = unpack(rl.V.of(parcel(f, [], open_repos(["a/news", "px/pilot"]))?.text), [])?
+    assert out.bricks[0].from == p.id && out.bricks[0].paper.contains("The Pilots") && out.lacks([]).is_empty() && out.bricks[0].tried.is_empty()
+    let mine: Flow = f.clone()
+    mine.bricks[0].repo = "local/secret-plans"
+    mine.bricks[0].from = "local/secret-plans#hysteresis"
+    assert !parcel(mine, [], open_repos(["a/news", "px/pilot"]))?.text.contains("secret-plans")
+    let forged = try unpack(rl.V.of(parcel(f, [], open_repos(["a/news", "px/pilot"]))?.text.replace("\"repo\":\"px/pilot\"", "\"repo\":\"someone/else\"")), [])
+    assert forged is .Err(_)
+}
+
+test "a rewrite is the same after it was written down" {
+    let p: Part = bricked()?
+    let r: view Rewrite = p.bricks[0]
+    let again: Rewrite = rewrite_from(rl.V.of(rewrite_json(r))) ?? fail rl.Thrown { msg: "lost" }
+    assert rewrite_json(again) == rewrite_json(r) && again.checks[2].ins == ["[1]", ""] && again.takes[1].base == "0"
+    assert rewrite_from(rl.V.of("{}")).is_none()
+}
+
+test "how sure one can be of it is said as it is" {
+    let r: Rewrite = bricked()?.bricks[0].clone()
+    assert r.sure() == "Passes 3 checks that the AI wrote"
+    r.checks[0].quote = "EXPECT_EQ(2, x);"
+    assert r.sure() == "Passes 3 checks, 1 of them from the original's own tests"
+    let (call, gave): (str, str) = r.sample()
+    assert call == "heldLongEnough(samples: [1])" && gave == "[1]"
+    // Nothing in, nothing out says the least, however short it is.
+    let more: Rewrite = Rewrite { name: "f", takes: r.takes.clone(), checks: [Probe { ins: ["[]"], out: "[]" }, Probe { ins: ["[{\"at\":0,\"a,b\":true},{\"at\":1}]", "", "5"], out: "[true,false]" }], ..r.clone() }
+    more.takes = [Port { name: "samples", ty: "", shape: .List, guess: false }, Port { name: "rise", ty: "", shape: .Number, guess: false }, Port { name: "fall", ty: "", shape: .Number, guess: false }]
+    let (long, out): (str, str) = more.sample()
+    assert long == "f(samples: [{\"at\": 0, \"a,b\": true}, {\"at\": 1}], fall: 5)" && out == "[true, false]"
+}
+
+test "the license note at the top of a file is found, and one in the file itself is enough" {
+    let bsd: str = "/****\n *\n *   Copyright (c) 2019 The Pilots. All rights reserved.\n *\n * Redistribution and use in source and binary forms\n ****/\n\n#pragma once\nclass A {};\n"
+    let got: str = license_paper(bsd, "the LICENSE file", "https://example.com/LICENSE")
+    assert got.starts_with("Copyright (c) 2019 The Pilots") && got.contains("Redistribution and use") && !got.contains("LICENSE") && !got.contains("class A") && !got.contains("*")
+    assert license_paper("// Copyright 2020 Ann\n// SPDX-License-Identifier: MIT\n\nfn a() {}\n", "MIT License text", "") == "Copyright 2020 Ann\nSPDX-License-Identifier: MIT\n\nMIT License text"
+    assert license_paper("// Does a thing.\nfn a() {}\n", "MIT License text", "") == "MIT License text"
+    assert license_paper("fn a() {}\n", "x".repeat(20000), "https://example.com/LICENSE") == "The license: https://example.com/LICENSE"
+}

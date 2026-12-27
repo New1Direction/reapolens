@@ -1,0 +1,796 @@
+namespace rl
+
+// The Library page (library.js), part two: comparisons, the Tech Radar, exports, discovery,
+// ready-made filters and the command palette's entries.
+
+pub fn library_tables_call(f: str, a: V) -> Option<str> {
+    if f == "compareTable" {
+        return .Some(as_text(compare_table(a.at(0), Shelf.new(a.at(1), 0.0))))
+    }
+    if f == "comparePanel" {
+        return .Some(as_text(compare_panel(a.at(0), a.at(1), a.at(2))))
+    }
+    if f == "verdict" {
+        return .Some(as_text(compare_verdict(a.at(0), a.at(1).show(), a.at(2).show())))
+    }
+    if f == "radar" {
+        return .Some(radar(a.at(0), a.at(1)))
+    }
+    if f == "file" {
+        // The text of a download: { name, type, text }.
+        let s = Shelf.new(a.at(2), 0.0)
+        let day: str = a.at(4).show()
+        return match a.at(0).show() {
+            "compare-csv" => .Some(file("repolens-compare-$day.csv", "text/csv", compare_csv(a.at(1), s))),
+            "compare-md" => .Some(file("repolens-compare-$day.md", "text/markdown", compare_md(a.at(1), s, day))),
+            "matrix-csv" => .Some(file("repolens-matrix-$day.csv", "text/csv", matrix_csv(a.at(1), s))),
+            "matrix-md" => .Some(file("repolens-matrix-$day.md", "text/markdown", matrix_md(a.at(1), s, day))),
+            "digest-csv" => .Some(file("repolens-digest-$day.csv", "text/csv", digest_csv(a.at(1)))),
+            "digest-json" => .Some(file("repolens-digest-$day.json", "application/json", digest_json(a.at(1)))),
+            "digest-md" => .Some(file("repolens-library-$day.md", "text/markdown", digest_md(a.at(1), s, day))),
+            "filtered-md" => .Some(file("repolens-filtered-$day.md", "text/markdown", filtered_md(a.at(1), s, day, a.at(3), a.at(2)))),
+            _ => .None,
+        }
+    }
+    if f == "cardMarkdown" {
+        return .Some(as_text(card_markdown(a.at(0), a.at(1), a.at(2), a.at(3).text())))
+    }
+    if f == "discoverQuery" {
+        return .Some(discover_query(a.at(0), a.at(1)))
+    }
+    if f == "searchUrl" {
+        return .Some(as_text("https://api.github.com/search/repositories?q=${encode_uri(a.at(0).show())}&sort=stars&order=desc&per_page=12"))
+    }
+    if f == "discoverCards" {
+        return .Some(as_text(discover_cards(a.at(0), id_set(a.at(1)), a.at(2))))
+    }
+    if f == "preset" {
+        return .Some(preset(a.at(0).show(), a.at(1), a.at(2), a.at(3).num0()))
+    }
+    if f == "staleUrls" {
+        let urls: Vec<str> = []
+        for r in a.at(0).list() {
+            if is_stale(r, a.at(1).num0()) {
+                urls.push(row_url(r))
+            }
+        }
+        return .Some(json_list(urls))
+    }
+    if f == "languageGroups" {
+        return .Some(language_groups(a.at(0)))
+    }
+    if f == "languages" {
+        return .Some(json_list(languages_of(a.at(0))))
+    }
+    if f == "suggestions" {
+        let known = by_key(a.at(1))
+        let out: Vec<str> = []
+        for r in a.at(0).list() {
+            let d: str = fit_decision(r.get("fit").get("level").text())
+            if !d.is_empty() && !known.contains(r.get("repoId").text()) {
+                out.push("{\"repoId\":${r.get("repoId").json()},\"decision\":${jstr(d)}}")
+            }
+        }
+        return .Some(json_arr(out))
+    }
+    if f == "decisionLabel" {
+        return .Some(as_text(if a.at(0).truthy() { decision_name(a.at(0).show()) } else { "cleared" }))
+    }
+    if f == "openUrl" {
+        // A pasted repo address, with or without https://, opens instead of searching.
+        let t: str = a.at(0).show()
+        let hit = detect_platform(if t.starts_with("http") { t } else { "https://$t" })
+        return .Some(if hit is .Some(p) { jstr(source_url(p.platform, p.repo_id)) } else { "null" })
+    }
+    if f == "commands" {
+        return .Some(commands(a.at(0)))
+    }
+    .None
+}
+
+priv fn file(name: str, kind: str, text: str) -> str { "{\"name\":${jstr(name)},\"type\":${jstr(kind)},\"text\":${jstr(text)}}" }
+
+/// The repo's page on its own platform.
+pub fn row_url(r: V) -> str { source_url(r.get("platform").text(), r.get("repoId").text()) }
+
+priv fn first_lang(r: V) -> str { r.get("languages").at(0).get("name").text() }
+
+/// The digest also knows the scan's own language field, for repos without a breakdown.
+priv fn digest_lang(r: V) -> str {
+    let l: str = first_lang(r)
+    if l.is_empty() { r.get("language").text() } else { l }
+}
+
+priv fn or_dash(s: str) -> str { if s.is_empty() { "—" } else { s.clone() } }
+
+priv fn note16(s: Shelf, id: str, n: u64) -> str { slice16(s.note(id), n) }
+
+/// `"…"` with quotes doubled.
+priv fn csv(s: str) -> str { "\"${s.replace("\"", "\"\"")}\"" }
+
+priv fn iso_day(v: V) -> str {
+    if v.truthy() && parse_iso(v.show()) is .Some(ms) { iso_from_ms(ms)[0..10].clone() } else { "" }
+}
+
+/// The repo's average score, or "".
+priv fn score_text(s: Shelf, id: str, digits: u64) -> str {
+    if compute_score(s.eval(id), s.rubric) is .Some(x) { to_fixed(x, digits) } else { "" }
+}
+
+/// A repo's score for one criterion as text; empty when there is none.
+priv fn criterion(s: Shelf, id: str, crit: V) -> str { s.eval(id).get("scores").get(crit.get("id").show()).text() }
+
+priv fn compare_table(rows: V, s: Shelf) -> str {
+    let repos: Vec<V> = rows.list()
+    let head: str = ""
+    let fit: str = ""
+    let delta: str = ""
+    let health: str = ""
+    let stars: str = ""
+    let lang: str = ""
+    let decided: str = ""
+    let score: str = ""
+    let caps: str = ""
+    let notes: str = ""
+    for r in repos {
+        let id: str = r.get("repoId").text()
+        head.push("<th><a href=\"${esc(row_url(r))}\" target=\"_blank\" rel=\"noopener\" class=\"cmp2-name\">${esc(r.get("name").text())}</a><br><span class=\"cmp2-id\">${esc(id)}</span></th>")
+        fit.push(td("<span class=\"lc-chip fit-${esc(r.get("fit").get("level").or("unrated"))}\">${esc(r.get("fit").get("label").or("—"))}</span>"))
+        let m: V = r.get("fitDelta")
+        let up: bool = fit_rank(m.get("to").text()) < fit_rank(m.get("from").text())
+        delta.push(td(if m.truthy() { "<span class=\"lc-fit-delta ${if up { "up" } else { "down" }}\">${esc(m.get("from").show())} → ${esc(m.get("to").show())}</span>" } else { "—" }))
+        health.push(td(if r.get("health").nullish() { "—" } else { "${esc(r.get("health").show())}%" }))
+        stars.push(td(if r.get("stars").nullish() { "—" } else { esc(stars_text(r)) }))
+        lang.push(td(esc(or_dash(first_lang(r)))))
+        decided.push(td(if s.decision(id).truthy() { decision_chip(s.decision(id)) } else { "—" }))
+        let x: str = score_text(s, id, 1)
+        score.push(td(if x.is_empty() { "—" } else { "$x/5" }))
+        let tags: Vec<str> = []
+        for c in r.get("capabilities").strs() {
+            if tags.len() < 5 {
+                tags.push("<span class=\"cap-tag\">${esc(c)}</span>")
+            }
+        }
+        caps.push(td(or_dash(std.text.join(tags, " "))))
+        notes.push(td(or_dash(esc(note16(s, id, 80)))))
+    }
+    let body: str = ""
+    for row in [("Fit", fit), ("Fit delta", delta), ("Health", health), ("Stars", stars), ("Language", lang), ("Decision", decided), ("Eval score", score)] {
+        body.push(tr(row.0, row.1))
+    }
+    for crit in s.rubric.list() {
+        let cells: str = ""
+        for r in repos {
+            let v: str = criterion(s, r.get("repoId").text(), crit)
+            cells.push(td(if v.is_empty() { "—" } else { star_row(std.num.parse_f64(v) ?? 0.0) }))
+        }
+        body.push(tr(crit.get("name").text(), cells))
+    }
+    body.push(tr("Capabilities", caps))
+    body.push(tr("Note", notes))
+    """
+
+    <div class="cmp2-inner">
+      <div class="cmp2-bar">
+        <span class="cmp2-title">Comparing ${repos.len()} repos</span>
+        <div class="cmp2-btns">
+          <button class="lib-btn" id="cmp2-md">↓ Markdown</button>
+          <button class="lib-btn" id="cmp2-csv">↓ CSV</button>
+          <button class="lib-btn" id="cmp2-close" aria-label="Close">✕</button>
+        </div>
+      </div>
+      <div class="cmp2-scroll">
+        <table class="cmp2-table">
+          <thead><tr><th class="cmp2-label-col"></th>${head}</tr></thead>
+          <tbody>${body}</tbody>
+        </table>
+      </div>
+    </div>
+"""
+}
+
+priv fn td(html: str) -> str { "<td>$html</td>" }
+
+priv fn tr(label: str, cells: str) -> str { "<tr><th class=\"cmp2-label\">${esc(label)}</th>$cells</tr>" }
+
+/// ★★★☆☆
+priv fn star_row(n: f64) -> str {
+    let out: str = ""
+    for i in 1..6 {
+        out.push(if i.to_f64() <= n { "★" } else { "☆" })
+    }
+    out
+}
+
+/// What the compare and matrix tables print for a repo's plain columns.
+priv fn md_cells(r: V, s: Shelf) -> str {
+    let id: str = r.get("repoId").text()
+    let d: V = s.decision(id)
+    let row: str = "| [$id](${row_url(r)}) | ${r.get("fit").get("label").or("—")} | ${r.get("health").or("0")} | ${r.get("stars").or("0")} | ${or_dash(first_lang(r))} | ${if d.truthy() { decision_label(d) } else { "—" }} | ${or_dash(score_text(s, id, 1))} |"
+    for crit in s.rubric.list() {
+        row.push(" ${or_dash(criterion(s, id, crit))} |")
+    }
+    row
+}
+
+priv fn md_head(rubric: V) -> str {
+    let names: str = ""
+    let rule: str = ""
+    for c in rubric.list() {
+        names.push(" ${c.get("name").text()} |")
+        rule.push("---|")
+    }
+    "| Repo | Fit | Health | Stars | Language | Decision | Eval |$names Note |\n|---|---|---|---|---|---|---|$rule---|"
+}
+
+priv fn compare_md(rows: V, s: Shelf, day: str) -> str {
+    let names: Vec<str> = []
+    let lines: Vec<str> = []
+    for r in rows.list() {
+        names.push(r.get("name").text())
+        lines.push("${md_cells(r, s)} ${note16(s, r.get("repoId").text(), 80).replace("|", "\\|")} |")
+    }
+    "# Compare: ${std.text.join(names, " · ")} — $day\n\n${md_head(s.rubric)}\n${std.text.join(lines, "\n")}\n"
+}
+
+priv fn compare_csv(rows: V, s: Shelf) -> str {
+    let head: str = "repoId,fit,health,stars,language,decision,evalScore"
+    for c in s.rubric.list() {
+        head.push(",${c.get("name").text()}")
+    }
+    let lines: Vec<str> = ["$head,note"]
+    for r in rows.list() {
+        let id: str = r.get("repoId").text()
+        let d: V = s.decision(id)
+        let line: str = "${csv(id)},${csv(r.get("fit").get("label").or("—"))},${r.get("health").or("0")},${r.get("stars").or("0")},${csv(or_dash(first_lang(r)))},${csv(if d.truthy() { decision_label(d) } else { "—" })},${or_dash(score_text(s, id, 1))}"
+        for crit in s.rubric.list() {
+            line.push(",${or_dash(criterion(s, id, crit))}")
+        }
+        line.push(",${csv(note16(s, id, 80))}")
+        lines.push(line)
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn matrix_csv(rows: V, s: Shelf) -> str {
+    let head: str = "repoId,name,platform,fit,health,stars,language,decision,decisionDate,evalScore"
+    for c in s.rubric.list() {
+        head.push(",${csv(c.get("name").text())}")
+    }
+    let lines: Vec<str> = ["$head,evalNote,note,savedAt"]
+    for r in rows.list() {
+        let id: str = r.get("repoId").text()
+        let d: V = s.decision(id)
+        let line: str = "${csv(id)},${csv(r.get("name").text())},${csv(r.get("platform").text())},${r.get("fit").get("level").text()},${r.get("health").text()},${r.get("stars").text()},${csv(first_lang(r))},${d.get("decision").text()},${iso_day(d.get("savedAt"))},${score_text(s, id, 2)}"
+        for crit in s.rubric.list() {
+            line.push(",${criterion(s, id, crit)}")
+        }
+        line.push(",${csv(s.eval(id).get("note").text())},${csv(s.note(id))},${iso_day(r.get("savedAt"))}")
+        lines.push(line)
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn matrix_md(rows: V, s: Shelf, day: str) -> str {
+    let lines: Vec<str> = []
+    for r in rows.list() {
+        let id: str = r.get("repoId").text()
+        let mine: str = s.note(id)
+        let note: str = if mine.is_empty() { s.eval(id).get("note").or("") } else { mine }
+        lines.push("${md_cells(r, s)} ${slice16(note, 60).replace("|", "\\|")} |")
+    }
+    "# RepoLens Decision Matrix — $day\n\n_${rows.len()} repos · Generated by RepoLens_\n\n${md_head(s.rubric)}\n${std.text.join(lines, "\n")}\n"
+}
+
+priv fn digest_csv(rows: V) -> str {
+    let lines: Vec<str> = ["repoId,fit,stars,language,license,blurb,savedAt"]
+    for r in rows.list() {
+        let saved: str = if age(r.get("savedAt"), 0.0) is .Some(ms) { iso_from_ms(0.0 - ms) } else { "" }
+        lines.push("${r.get("repoId").text()},${r.get("fit").get("level").text()},${r.get("stars").text()},${digest_lang(r)},${r.get("license").text()},${csv(slice16(r.get("blurb").text(), 200))},$saved")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Pretty-printed like `JSON.stringify(data, null, 2)`.
+priv fn digest_json(rows: V) -> str {
+    let out: Vec<str> = []
+    for r in rows.list() {
+        let caps: Vec<str> = []
+        for c in r.get("capabilities").strs() {
+            caps.push("      ${jstr(c)}")
+        }
+        let lang: str = digest_lang(r)
+        let fields: Vec<str> = [
+            "    \"repoId\": ${r.get("repoId").json()}",
+            "    \"fit\": ${r.get("fit").get("level").json()}",
+            "    \"fitLabel\": ${r.get("fit").get("label").json()}",
+            "    \"stars\": ${r.get("stars").json()}",
+            "    \"language\": ${if lang.is_empty() { "null" } else { jstr(lang) }}",
+            "    \"license\": ${if r.get("license").truthy() { r.get("license").json() } else { "null" }}",
+            "    \"blurb\": ${r.get("blurb").json_nn("\"\"")}",
+            "    \"capabilities\": ${if caps.is_empty() { "[]" } else { "[\n${std.text.join(caps, ",\n")}\n    ]" }}",
+            "    \"savedAt\": ${r.get("savedAt").json()}",
+        ]
+        out.push("  {\n${std.text.join(fields, ",\n")}\n  }")
+    }
+    if out.is_empty() { "[]" } else { "[\n${std.text.join(out, ",\n")}\n]" }
+}
+
+/// One repo of a Markdown report.
+priv fn repo_line(r: V, s: Shelf) -> str {
+    let id: str = r.get("repoId").text()
+    let d: V = s.decision(id)
+    let decided: str = if d.truthy() { " · **${decision_label(d)}**" } else { "" }
+    let meta: str = join_filled([
+        if r.get("health").truthy() { "♥ ${r.get("health").show()}" } else { "" },
+        if r.get("stars").num0() >= 1.0 { "${stars_text(r)}★" } else { "" },
+        first_lang(r),
+    ], " · ")
+    let note: str = if s.note(id).is_empty() { "" } else { "\n  > ${s.note(id).replace("\n", "\n  > ")}" }
+    "- **${repo_md_link(r)}**$decided${if meta.is_empty() { "" } else { " — $meta" }}\n  ${slice16(r.get("blurb").or(""), 120)}$note"
+}
+
+priv fn digest_md(rows: V, s: Shelf, day: str) -> str {
+    let sections: Vec<str> = []
+    let all: Vec<V> = rows.list()
+    let titles: Vec<str> = ["Strong fit", "Solid fit", "Needs care", "Risky", "Unrated"]
+    for g in 0..titles.len() {
+        let lines: Vec<str> = []
+        for r in all {
+            let k: u64 = fit_rank(r.get("fit").get("level").text())
+            if k == g || (k > 4 && g == 4) {
+                lines.push(repo_line(r, s))
+            }
+        }
+        if !lines.is_empty() {
+            sections.push("## ${titles[g]} (${lines.len()})\n\n${std.text.join(lines, "\n\n")}")
+        }
+    }
+    "# RepoLens Library — $day\n\n_${all.len()} repos · Generated by [RepoLens](https://github.com/New1Direction/repolens)_\n\n---\n\n${std.text.join(sections, "\n\n---\n\n")}\n"
+}
+
+priv fn filtered_md(rows: V, s: Shelf, day: str, state: V, ctx: V) -> str {
+    let lines: Vec<str> = []
+    for r in rows.list() {
+        lines.push(repo_line(r, s))
+    }
+    let board: V = state.get("collection")
+    let name: str = board.text()
+    for c in ctx.get("collections").list() {
+        if board.truthy() && c.get("id").is(board.text()) {
+            name = c.get("name").or(name)
+        }
+    }
+    let asked: V = ctx.get("nlFilter").get("question")
+    let on: str = join_filled([
+        if state.get("query").truthy() { "query: \"${state.get("query").show()}\"" } else { "" },
+        if state.get("capability").truthy() { "capability: ${state.get("capability").show()}" } else { "" },
+        if board.truthy() { "collection: $name" } else { "" },
+        if state.get("decision").truthy() { "decision: ${state.get("decision").show()}" } else { "" },
+        if state.get("lang").truthy() { "language: ${state.get("lang").show()}" } else { "" },
+        if asked.truthy() { "AI filter: \"${asked.show()}\"" } else { "" },
+    ], ", ")
+    "# RepoLens — Filtered Export ($day)\n\n_${lines.len()} repos${if on.is_empty() { "" } else { " · Filters: $on" }} · Generated by RepoLens_\n\n---\n\n${std.text.join(lines, "\n\n")}\n"
+}
+
+/// The 📋 button: one repo's summary.
+priv fn card_markdown(r: V, full: V, d: V, note: str) -> str {
+    let id: str = r.get("repoId").text()
+    let score: V = full.get("health").get("score")
+    let facts: str = join_filled([
+        if score.truthy() { "**Health:** ${score.show()}/100" } else { "" },
+        if r.get("stars").num0() >= 1.0 { "**Stars:** ${stars_text(r)}" } else { "" },
+        if r.get("fit").get("label").truthy() { "**Fit:** ${r.get("fit").get("label").show()}" } else { "" },
+        if d.truthy() { "**Decision:** ${decision_label(d)}" } else { "" },
+    ], " · ")
+    let about: str = r.get("blurb").or(full.get("description").or(slice16(full.get("eli5").or(""), 120)))
+    let pros: str = if full.get("pros").len() > 0 { "\n**Pros:** ${full.get("pros").join("; ", 3)}" } else { "" }
+    let cons: str = if full.get("cons").len() > 0 { "**Cons:** ${full.get("cons").join("; ", 2)}" } else { "" }
+    let quote: str = if note.is_empty() { "" } else { "\n> $note" }
+    js_trim("## [$id](${row_url(r)})\n\n$about\n\n$facts\n$pros\n$cons\n$quote\n\n_via RepoLens_")
+}
+
+/// The two-repo compare panel under the toolbar.
+priv fn compare_panel(a: V, b: V, decisions: V) -> str {
+    let none: str = "<span class=\"cmp-none\">—</span>"
+    let top_health: f64 = max3(a.get("health").num0(), b.get("health").num0(), 1.0)
+    let top_stars: f64 = max3(a.get("stars").num0(), b.get("stars").num0(), 1.0)
+    let known = by_key(decisions)
+    let cols: Vec<Vec<str>> = []
+    for r in [a, b] {
+        let fit: V = r.get("fit")
+        let langs: str = ""
+        for l in r.get("languages").list() {
+            langs.push(lang_dot(l.get("name")))
+        }
+        let d: V = known.lookup(r.get("repoId").text()) ?? V { c: .None }
+        cols.push([
+            "<span class=\"lc-chip fit-${esc(fit.get("level").show())}\" style=\"margin:0\"${why_title(fit)}>${esc(fit.get("label").show())}</span>",
+            if r.get("health").truthy() { "${esc(r.get("health").show())}% ${cmp_bar(r.get("health").num0(), top_health)}" } else { "" },
+            if r.get("stars").truthy() { "${esc(stars_text(r))} ${cmp_bar(r.get("stars").num0(), top_stars)}" } else { "" },
+            esc(r.get("category").or("")),
+            langs,
+            if d.truthy() { decision_chip(d) } else { "" },
+        ])
+    }
+    let labels: Vec<str> = ["Fit", "Health", "Stars", "Category", "Languages", "Decision"]
+    let rows: str = ""
+    for i in 0..labels.len() {
+        rows.push("""
+<div class="cmp-row">
+      <div class="cmp-label">${labels[i]}</div>
+      <div class="cmp-cell lc-langs">${if cols[0][i].is_empty() { none } else { cols[0][i] }}</div>
+      <div class="cmp-cell lc-langs">${if cols[1][i].is_empty() { none } else { cols[1][i] }}</div>
+    </div>
+"""
+        )
+    }
+    let caps: str = ""
+    let mine: Vec<Map<str, bool>> = [id_set(a.get("capabilities")), id_set(b.get("capabilities"))]
+    let all: Vec<str> = capabilities_of(V.of("[${a.json()},${b.json()}]"))
+    for i in 0..all.len() {
+        if i == 0 {
+            caps.push("<div class=\"cmp-row cmp-caps-header\"><div class=\"cmp-label\">Capabilities</div><div class=\"cmp-cell\"></div><div class=\"cmp-cell\"></div></div>")
+        }
+        if i >= 20 {
+            break
+        }
+        let x: bool = mine[0].contains(all[i])
+        let y: bool = mine[1].contains(all[i])
+        caps.push("""
+<div class="cmp-row cmp-cap-row">
+          <div class="cmp-label cmp-cap-name">${esc(all[i])}</div>
+          <div class="cmp-cell ${if x { "cmp-yes" } else { "cmp-no" }}">${if x { "✓" } else { "✗" }}</div>
+          <div class="cmp-cell ${if y { "cmp-yes" } else { "cmp-no" }}">${if y { "✓" } else { "✗" }}</div>
+        </div>
+"""
+        )
+    }
+    """
+
+    <div class="cmp-header">
+      <span class="cmp-title">Compare</span>
+      <div class="cmp-col-heads">
+        <div class="cmp-col-head"><span class="cmp-repo-name">${esc(a.get("name").text())}</span><span class="cmp-repo-id">${esc(a.get("repoId").text())}</span></div>
+        <div class="cmp-col-head"><span class="cmp-repo-name">${esc(b.get("name").text())}</span><span class="cmp-repo-id">${esc(b.get("repoId").text())}</span></div>
+      </div>
+      <button class="lib-btn cmp-ai-btn" id="cmp-ai" title="Ask AI which repo to pick">✦ Ask AI</button>
+      <button class="lib-btn" id="cmp-close" title="Close compare panel">✕</button>
+    </div>
+    <div id="cmp-verdict"></div>
+    <div class="cmp-body">${rows}${caps}</div>
+"""
+}
+
+priv fn max3(a: f64, b: f64, c: f64) -> f64 {
+    let m: f64 = if a > b { a } else { b }
+    if m > c { m } else { c }
+}
+
+priv fn cmp_bar(v: f64, max: f64) -> str {
+    "<div class=\"cmp-bar-track\"><div class=\"cmp-bar-fill\" style=\"width:${num_str(js_round(v / max * 100.0))}%\"></div></div>"
+}
+
+/// The AI's answer to "which of these two?".
+priv fn compare_verdict(r: V, name_a: str, name_b: str) -> str {
+    let win: str = if r.get("winner").is("a") { name_a } else if r.get("winner").is("b") { name_b } else { "" }
+    let pick_a: str = cmp_pick(name_a, r.get("pickA"))
+    let pick_b: str = cmp_pick(name_b, r.get("pickB"))
+    let picks: str = if pick_a.is_empty() && pick_b.is_empty() { "" } else {
+        """
+
+    <div class="cmp-pick-row">
+      ${pick_a}
+      ${pick_b}
+    </div>
+"""
+    }
+    let costs: str = ""
+    for t in r.get("tradeoffs").strs() {
+        costs.push("<li>${esc(t)}</li>")
+    }
+    """
+
+    <div class="cmp-verdict">
+      <div class="cmp-verdict-top">${if win.is_empty() { "<span class=\"cmp-winner-badge cmp-tie\">⇄ Tie</span>" } else { "<span class=\"cmp-winner-badge\">✓ ${esc(win)}</span>" }}<span class="cmp-verdict-reason">${esc(r.get("reason").text())}</span></div>
+      ${if r.get("verdict").truthy() { "<p class=\"cmp-verdict-text\">${esc(r.get("verdict").show())}</p>" } else { "" }}
+      ${picks}
+      ${if costs.is_empty() { "" } else { "<ul class=\"cmp-tradeoffs\">$costs</ul>" }}
+    </div>
+"""
+}
+
+priv fn cmp_pick(name: str, when: V) -> str {
+    if when.truthy() { "<div class=\"cmp-pick\"><span class=\"cmp-pick-label\">${esc(name)}</span>${esc(when.show())}</div>" } else { "" }
+}
+
+const RADAR_ICONS: [str; 4] = ["✅", "🔬", "⏸", "🚫"]
+
+/// Repos by decision, as { html, md }.
+priv fn radar(rows: V, decisions: V) -> str {
+    let by_id: Map<str, V> = Map.new()
+    for r in rows.list() {
+        let id: str = r.get("repoId").text()
+        if !by_id.contains(id) {
+            let _ = by_id.put(id, r.clone())
+        }
+    }
+    let known = by_key(decisions)
+    let cols: str = ""
+    let md: Vec<str> = ["# Tech Radar", "_Generated by RepoLens_", ""]
+    let any: bool = false
+    for i in 0..4 {
+        let key: str = DECISION_KEYS[i].clone()
+        let meta: V = V.of(DECISION_META).get(key)
+        let chips: str = ""
+        let lines: Vec<str> = []
+        for id in decisions.keys() {
+            let d: V = known.lookup(id) ?? V { c: .None }
+            if !d.get("decision").is(key) {
+                continue
+            }
+            let .Some(r) = by_id.lookup(id) else { continue }
+            let parts: Vec<str> = id.split("/")
+            let blurb: str = if r.get("blurb").truthy() { ": ${esc(r.get("blurb").show())}" } else { "" }
+            chips.push("<button class=\"radar-chip\" data-repo=\"${esc(id)}\" title=\"${esc(id)}$blurb\">${esc(if parts.len() > 1 { parts[1] } else { id })}</button>")
+            lines.push("| [$id](${row_url(r)}) | ${d.get("note").or("—").replace("\n", " ").replace("|", "\\|")} |")
+        }
+        any = any || !lines.is_empty()
+        cols.push("""
+<div class="radar-col">
+      <div class="radar-col-head" style="color:${meta.get("color").show()};border-bottom-color:${meta.get("border").show()}">
+        <span>${RADAR_ICONS[i]}</span> ${meta.get("label").show()} <span class="radar-col-n">${lines.len()}</span>
+      </div>
+      <div class="radar-chips">${if chips.is_empty() { "<span class=\"radar-empty-col\">—</span>" } else { chips }}</div>
+    </div>
+"""
+        )
+        md.push("## ${RADAR_ICONS[i]} ${meta.get("label").show()} (${lines.len()})")
+        if lines.is_empty() {
+            md.push("_None_")
+        } else {
+            md.push("| Repo | Note |\n|------|------|")
+            md.push(std.text.join(lines, "\n"))
+        }
+        md.push("")
+    }
+    let html: str = if any {
+        """
+
+    <div class="radar-toolbar">
+      <button class="lib-btn" id="radar-copy-md" title="Copy Tech Radar as Markdown">⧉ Copy as Markdown</button>
+    </div>
+    <div class="radar-grid">${cols}</div>
+"""
+    } else {
+        "<p class=\"radar-empty-msg\">No decisions recorded yet.<br>Open a repo analysis and use the <strong>Decision Log</strong> on the Verdict tab to record Adopt, Trial, Hold, or Reject.</p>"
+    }
+    "{\"html\":${jstr(html)},\"md\":${jstr(js_trim(std.text.join(md, "\n")))}}"
+}
+
+/// How often each name occurs, in order of first appearance.
+priv fn tally(names: Vec<str>) -> Vec<(str, u64)> {
+    let at: Map<str, u64> = Map.new()
+    let out: Vec<(str, u64)> = []
+    for n in names {
+        if at.lookup(n) is .Some(i) {
+            out[i].1 += 1
+        } else {
+            let _ = at.put(n.clone(), out.len())
+            out.push((n.clone(), 1))
+        }
+    }
+    out
+}
+
+/// A GitHub search built from what the user adopted: { n, query }.
+priv fn discover_query(rows: V, decisions: V) -> str {
+    let known = by_key(decisions)
+    let caps: Vec<str> = []
+    let langs: Vec<str> = []
+    let n: u64 = 0
+    for r in rows.list() {
+        let d: V = (known.lookup(r.get("repoId").text()) ?? V { c: .None }).get("decision")
+        if !d.is("adopt") && !d.is("trial") {
+            continue
+        }
+        n += 1
+        for c in r.get("capabilities").strs() {
+            caps.push(c.clone())
+        }
+        if !first_lang(r).is_empty() {
+            langs.push(first_lang(r))
+        }
+    }
+    let top: Vec<(str, u64)> = tally(caps)
+    top.sort_by { x, y => y.1.cmp(x.1) }
+    let words: Vec<str> = []
+    for t in top {
+        if words.len() < 2 {
+            words.push(t.0.clone())
+        }
+    }
+    let lang: Vec<(str, u64)> = tally(langs)
+    lang.sort_by { x, y => y.1.cmp(x.1) }
+    if !lang.is_empty() {
+        words.push("language:${if lang[0].0.contains(" ") { "\"${lang[0].0}\"" } else { lang[0].0 }}")
+    }
+    "{\"n\":$n,\"query\":${jstr(if words.is_empty() { "developer tools" } else { std.text.join(words, " ") })}}"
+}
+
+priv fn discover_cards(items: V, mine: Map<str, bool>, heading: V) -> str {
+    let cards: str = ""
+    for it in items.list() {
+        if mine.contains(it.get("full_name").text()) {
+            continue
+        }
+        let n: f64 = it.get("stargazers_count").num0()
+        cards.push("""
+
+    <div class="dc-card">
+      <div class="dc-card-top">
+        <span class="dc-name">${esc(it.get("name").text())}</span>
+        <span class="dc-meta">${if n >= 1000.0 { "${to_fixed(n / 1000.0, 1)}k★" } else { "${num_str(n)}★" }}</span>
+        ${if it.get("language").truthy() { "<span class=\"dc-lang\">${esc(it.get("language").show())}</span>" } else { "" }}
+      </div>
+      <p class="dc-desc">${esc(slice16(it.get("description").or(""), 120))}</p>
+      <div class="dc-foot">
+        <button class="lib-btn dc-open" data-url="${esc(it.get("html_url").text())}">Open &amp; Scan ↗</button>
+        <span class="dc-id">${esc(it.get("full_name").text())}</span>
+      </div>
+    </div>
+"""
+        )
+    }
+    if cards.is_empty() {
+        return "<p class=\"dc-empty\">No new repos found — all results are already in your library.</p>"
+    }
+    if heading.truthy() { "<div class=\"dc-heading\">${esc(heading.show())}</div>$cards" } else { cards }
+}
+
+/// A ready-made filter from the command palette, shaped like the AI filter: { question, ids, error? }.
+priv fn preset(kind: str, rows: V, ctx: V, now: f64) -> str {
+    let decided = by_key(ctx.get("decisions"))
+    let scored = by_key(ctx.get("evals"))
+    let ids: Vec<str> = []
+    for r in rows.list() {
+        let id: str = r.get("repoId").text()
+        let fit: str = r.get("fit").get("level").text()
+        let hit: bool = match kind {
+            "wins" => (fit == "strong" || fit == "solid") && !decided.contains(id),
+            "attention" => (fit == "risky" || fit == "care") && !decided.contains(id),
+            "delta" => r.get("fitDelta").truthy(),
+            "evaluated" => scored.contains(id),
+            _ => is_stale(r, now),
+        }
+        if hit {
+            ids.push(id)
+        }
+    }
+    let n: u64 = ids.len()
+    let words: (str, str, str) = match kind {
+        "wins" => ("✦ Quick wins ($n strong/solid, undecided)", "Quick wins", "No quick wins found — all strong/solid repos already have a decision."),
+        "attention" => ("Needs attention ($n risky/care, undecided)", "Needs attention", "All risky/care repos already have a decision — great triage!"),
+        "delta" => ("Fit changed since last scan", "Fit changed since last scan", "No fit changes yet — re-scan repos to track deltas"),
+        "evaluated" => ("Evaluated ($n repos)", "Evaluated repos", "No evaluations yet — press e on a focused card to score a repo"),
+        _ => ("Stale (not scanned in 30 days)", "Stale repos", "No stale repos — all scans are under 30 days old"),
+    }
+    if n == 0 { "{\"question\":${jstr(words.1)},\"ids\":[],\"error\":${jstr(words.2)}}" } else { "{\"question\":${jstr(words.0)},\"ids\":${json_list(ids)}}" }
+}
+
+/// Repos sharing a main language, two or more each: [{ language, repoIds }].
+priv fn language_groups(rows: V) -> str {
+    let names: Vec<str> = []
+    let ids: Map<str, Vec<str>> = Map.new()
+    for r in rows.list() {
+        let l: str = first_lang(r)
+        if l.is_empty() {
+            continue
+        }
+        let group: Vec<str> = ids.lookup(l) ?? []
+        if group.is_empty() {
+            names.push(l.clone())
+        }
+        group.push(r.get("repoId").json())
+        let _ = ids.put(l, group)
+    }
+    let out: Vec<str> = []
+    for l in names {
+        let group: Vec<str> = ids.lookup(l) ?? []
+        if group.len() > 1 {
+            out.push("{\"language\":${jstr(l)},\"repoIds\":${json_arr(group)}}")
+        }
+    }
+    json_arr(out)
+}
+
+/// Main languages, most common first.
+priv fn languages_of(rows: V) -> Vec<str> {
+    let langs: Vec<str> = []
+    for r in rows.list() {
+        if !first_lang(r).is_empty() {
+            langs.push(first_lang(r))
+        }
+    }
+    let counted: Vec<(str, u64)> = tally(langs)
+    counted.sort_by { x, y => if x.1 == y.1 { locale_cmp(x.0, y.0) } else { y.1.cmp(x.1) } }
+    let out: Vec<str> = []
+    for c in counted {
+        out.push(c.0.clone())
+    }
+    out
+}
+
+/// The palette's entries. `run` names the action on the JS side and `arg` is what it gets.
+/// Saved filters go in where the `saved` marker stands.
+const COMMANDS: str = """
+[{"section":"Filter by decision","name":"Show: All decisions","run":"decision","arg":""},
+{"name":"Show: Adopt only","run":"decision","arg":"adopt"},
+{"name":"Show: Trial only","run":"decision","arg":"trial"},
+{"name":"Show: Hold only","run":"decision","arg":"hold"},
+{"name":"Show: Rejected only","run":"decision","arg":"reject"},
+{"name":"Show: Undecided only","run":"decision","arg":"undecided"},
+{"name":"✦ Quick wins — strong/solid fit, no decision","description":"Surface your easiest triage calls first","run":"quickWins"},
+{"name":"⚠ Needs attention — risky/care, no decision","description":"Repos with poor fit that still need a Hold or Reject decision","run":"preset","arg":"attention"},
+{"name":"↕ Show: Fit changed since last scan","description":"Repos whose fit verdict improved or regressed after a re-scan","run":"preset","arg":"delta"},
+{"section":"Sort","name":"Sort: Best fit","run":"sort","arg":"fit"},
+{"name":"Sort: Health","run":"sort","arg":"health"},
+{"name":"Sort: Recently scanned","run":"sort","arg":"recent"},
+{"name":"Sort: Stars","run":"sort","arg":"stars"},
+{"name":"Sort: Name","run":"sort","arg":"name"},
+{"name":"Sort: Recently decided","run":"sort","arg":"decided"},
+{"name":"Sort: Fit changed","description":"Repos with fit delta (improved or regressed) at the top","run":"sort","arg":"delta"},
+{"name":"Sort: Eval score","description":"Repos with highest evaluation score at the top","run":"sort","arg":"eval"},
+{"section":"Evaluations","name":"▣ Evaluate focused repo","description":"Open the scoring panel for the focused card (or press e)","run":"evaluate"},
+{"name":"▣ Edit rubric criteria","description":"Change the scoring criteria used by the Evaluations Workbench","run":"rubric"},
+{"name":"▣ Show: Evaluated repos only","description":"Filter to repos with at least one eval score","run":"preset","arg":"evaluated"},
+{"section":"View","name":"Tech Radar","description":"Organize repos by Adopt/Trial/Hold/Reject decision","run":"view","arg":"radar"},
+{"name":"Corkboard","description":"A red-string board of your library","run":"view","arg":"corkboard"},
+{"name":"List view","description":"Default card grid","run":"view","arg":"list"},
+{"section":"Pins","name":"Unpin all","description":"Remove all pinned repos from the top section","run":"unpin"},
+{"section":"Actions","name":"Auto-organize by language","description":"Group repos into language collections","run":"organize"},
+{"name":"Re-scan all stale (30+ days)","description":"Open Batch Scan pre-filled with repos not scanned in 30 days","run":"refreshStale"},
+{"name":"⟳ Show: Stale only","description":"Filter to repos not scanned in 30 days","run":"preset","arg":"stale"},
+{"name":"Batch Scan","description":"Scan multiple repos at once","run":"batch"},
+{"name":"Export visible repos (Markdown)","description":"Download only the currently filtered repos as Markdown","run":"exportVisible"},
+{"name":"Export Library (Markdown)","description":"Download library as a readable Markdown report","run":"digest","arg":"md"},
+{"name":"Export Digest (JSON)","description":"Download library as JSON","run":"digest","arg":"json"},
+{"name":"Export Digest (CSV)","description":"Download library as CSV","run":"digest","arg":"csv"},
+{"name":"⊞ Export Decision Matrix (CSV)","description":"Full matrix: fit, health, decision, eval score, rubric criteria, notes","run":"matrix","arg":"csv"},
+{"name":"⊞ Export Decision Matrix (Markdown)","description":"Same as CSV but formatted as a Markdown table","run":"matrix","arg":"md"},
+{"name":"Export Backup","description":"Full library backup","run":"backup"},
+{"name":"🔍 Discover repos","description":"Search GitHub and get recommendations based on your library","run":"discover"},
+{"name":"Import Backup","description":"Restore from a backup file","run":"import"},
+{"saved":true},
+{"section":"Saved filters","name":"★ Save current filter…","description":"Bookmark this filter combo by name","run":"saveFilter"},
+{"name":"Select mode","description":"Select repos for bulk actions","run":"select"},
+{"section":"Vee","name":"✦ Auto-decide all undecided (Vee)","description":"Apply Vee's fit-based suggestion to every undecided rated repo","run":"suggest"},
+{"name":"Take the tour","description":"Replay the Vee walkthrough","run":"tour"},
+{"name":"Open Settings","run":"settings"}]
+"""
+
+priv fn commands(saved: V) -> str {
+    let out: Vec<str> = []
+    for c in V.of(COMMANDS).list() {
+        if !c.get("saved").truthy() {
+            out.push(c.json())
+            continue
+        }
+        let removals: Vec<str> = []
+        for f in saved.list() {
+            let s: V = f.get("snapshot")
+            let about: str = join_filled([
+                if s.get("decision").truthy() { "decision: ${s.get("decision").show()}" } else { "" },
+                if s.get("lang").truthy() { "lang: ${s.get("lang").show()}" } else { "" },
+                if s.get("query").truthy() { "\"${s.get("query").show()}\"" } else { "" },
+            ], " · ")
+            let name: str = f.get("name").show()
+            out.push("{\"name\":${jstr("★ $name")},\"description\":${jstr(if about.is_empty() { "saved filter" } else { about })},\"run\":\"applyFilter\",\"arg\":${jstr(name)}}")
+            removals.push("{\"name\":${jstr("Delete saved filter: $name")},\"run\":\"deleteFilter\",\"arg\":${jstr(name)}}")
+        }
+        for r in removals {
+            out.push(r.clone())
+        }
+    }
+    json_arr(out)
+}

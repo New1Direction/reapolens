@@ -1,0 +1,776 @@
+namespace app
+
+// The front page: a conversation with the agent of the shop. What it does shows up as it happens, and
+// the parts it talks about can be picked up right here.
+
+/// How wide the conversation is at most.
+const TALK_W: f32 = 720.0
+
+/// One line in the message box.
+const LINE_H: f32 = 21.0
+
+const MOST_LINES: u64 = 8
+
+const PAD_X: f32 = 18.0
+
+const PAD_Y: f32 = 15.0
+
+/// What the send button takes from the message box's width.
+const SEND_W: f32 = 46.0
+
+/// Above the first job, and where the window is dragged.
+const TOP_H: f32 = 16.0
+
+const FOOT_H: f32 = 34.0
+
+/// How far a sheet's words are from its edge.
+const SHEET_X: f32 = 26.0
+
+/// The labels on a sheet stand in a column of their own.
+const LABEL_W: f32 = 112.0
+
+priv fn words_font() -> ui.Font { ui.Font.sized(14.5, ui.FACE_REGULAR) }
+
+/// Where the keyboard goes when a message can be written. The box keeps its place on the page, so it keeps its name.
+pub fn box_id() -> ui.Id { ui.Id.root().child("root").child("page").child("in").child("line").child("ask") }
+
+pub fn chat_view(s: State, mut v: ui.View<Msg>, w: f32, h: f32) needs { Skin } {
+    let page: ui.Box = page_box(mut v)
+    let wide: f32 = std.num.min(TALK_W, w - 56.0)
+    let shown: str = s.draft.drawn()
+    let steps: Vec<f32> = widths(mut v, shown)
+    let rows: Vec<Row> = rows_of(shown, steps, wide - 2.0 * PAD_X - 4.0 - SEND_W)
+    let seen: u64 = std.num.min(rows.len(), MOST_LINES)
+    let tall: f32 = seen.to_f32() * LINE_H + 2.0 * PAD_Y + tags_h(s)
+    // With repos picked and nothing typed yet, the questions are a click away.
+    let offer: bool = !s.picks.is_empty() && shown.is_empty() && no_answer_now(s).is_empty()
+    let asks: Vec<Vec<u64>> = if offer { question_lines(mut v, s.picks.len(), wide) } else { [] }
+    let asks_h: f32 = if offer { asks.len().to_f32() * 37.0 + 6.0 } else { 0.0 }
+    let first: bool = s.chat.turns.is_empty()
+    v.stack("page", page) { mut v =>
+        v.canvas_static("pegs", ui.Size { w, h }) { mut c => pegboard(mut c, w, h) }
+        v.decorative()
+        v.col("in", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+            if first { welcome(mut v, wide, h) } else {
+                v.spacer("top", .Fill, .Fixed(TOP_H))
+                talk(s, mut v, w, wide, h - TOP_H - tall - FOOT_H - asks_h)
+            }
+            if offer && !first {
+                v.col("offer", ui.Box { w: .Fixed(wide), h: .Fixed(asks_h) }) { mut v => questions(mut v, asks) }
+            }
+            v.row("line", ui.Box { w: .Fill, justify: .Center }) { mut v =>
+                composer(s, mut v, shown, steps, rows, wide, tall)
+            }
+            if first { below(s, mut v, w, wide, asks, offer) } else {
+                v.row("foot", ui.Box { w: .Fill, h: .Fixed(FOOT_H), align: .Center, justify: .Center }) { mut v =>
+                    if s.back.is_some() { push(mut v, "end", "Back to the newest", .Bare, .Latest) } else { v.text("w", foot_words(s), say(mut v, 11.5, ui.FACE_REGULAR, faint_ink())) }
+                }
+            }
+        }
+    }
+}
+
+/// How much taller the message box is with repos in it.
+priv fn tags_h(s: State) -> f32 { if s.picks.is_empty() { 0.0 } else { 38.0 } }
+
+/// Only what the user has to know now.
+priv fn foot_words(s: State) -> str {
+    if s.loaded && s.ai.is_none() { "Answers need an AI. Connect one in Settings." } else if !s.talker.is_empty() && s.talker != s.chat.id { "Still busy with another chat." } else { "" }
+}
+
+// ---- Before the first message ----
+
+/// What to try: a label, and the message it starts.
+const STARTS: [(str, str); 3] = [
+    ("Find repos", "Find me GitHub repos for this, also small ones most people haven't seen: "),
+    ("Give me an idea", "Look at my whole shelf and give me up to three ideas that solve a real problem. No toys."),
+    ("Can I trust it?", "Should I depend on this one: "),
+]
+
+priv fn welcome(mut v: ui.View<Msg>, wide: f32, h: f32) needs { Skin } {
+    v.col("hello", ui.Box { w: .Fixed(wide), align: .Center, gap: 14.0, pad: ui.Insets { left: 0.0, right: 0.0, top: std.num.clamp(h * 0.17, 40.0, 170.0), bottom: 26.0 } }) { mut v =>
+        v.canvas_static("mark", ui.Size { w: 104.0, h: 104.0 }) { mut c => reaper(mut c, 104.0) }
+        v.decorative()
+        head(mut v, "t", "What should we take apart?", 40.0)
+    }
+}
+
+priv fn below(s: State, mut v: ui.View<Msg>, w: f32, wide: f32, asks: Vec<Vec<u64>>, offer: bool) needs { Skin } {
+    let side: f32 = std.num.max((w - wide) / 2.0, 0.0)
+    v.scroll("below", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: side, right: side, top: 14.0, bottom: 20.0 } }) { mut v =>
+        v.col("in", ui.Box { w: .Fixed(wide), gap: 10.0 }) { mut v =>
+            if s.guided() { guide_card(s, mut v); return }
+            if s.loaded && s.ai.is_none() {
+                v.row("none", ui.Box { w: .Fill, h: .Fixed(34.0), align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+                    v.text("w", "Paste a repo and it comes apart. To ask about it too, connect an AI in Settings.", say(mut v, 12.5, ui.FACE_REGULAR, soft_ink()))
+                    push(mut v, "set", "Set up", .Quiet, .Go(.Settings))
+                }
+            }
+            if offer { questions(mut v, asks) } else {
+                v.row("starts", ui.Box { w: .Fill, h: .Fixed(30.0), gap: 8.0, justify: .Center }) { mut v =>
+                    for x in STARTS { chip(mut v, x.0, x.0, false, .Say(x.1.clone())) }
+                }
+            }
+            v.spacer("tg", .Fill, .Fixed(26.0))
+            front_trend(s, mut v, wide)
+        }
+    }
+}
+
+/// The top of the last trending list that was read, one click from the message box. Nothing is fetched for it.
+priv fn front_trend(s: State, mut v: ui.View<Msg>, wide: f32) needs { Skin } {
+    let .Some(i) = s.last_trend() else {
+        v.row("trend", ui.Box { w: .Fill, justify: .Center }) { mut v => push(mut v, "all", "See what's trending", .Quiet, .LastTrend) }
+        return
+    }
+    v.row("trend", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center }) { mut v =>
+        v.text("t", "Trending ${trend_name(s.trends[i])}", say(mut v, 12.0, ui.FACE_SEMIBOLD, faint_ink()))
+        v.space()
+        push(mut v, "all", "See all", .Bare, .LastTrend)
+    }
+    let n: u64 = std.num.min(s.trends[i].repos.len(), 4)
+    let each: f32 = (wide - 30.0) / 4.0
+    v.row("tiles", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+        for k in 0..n { trend_tile(s, mut v, k, s.trends[i].repos[k], each) }
+    }
+}
+
+priv fn trend_tile(s: State, mut v: ui.View<Msg>, k: u64, r: workshop.Repo, w: f32) needs { Skin } {
+    let on: bool = s.picked(r.name)
+    let st = v.style(ui.Style {
+        bg: .Some(card_ink()), hover_bg: .Some(lift_ink()), border_w: 1.0, border: .Some(if on { hot_ink() } else { line_ink() }), hover_border: .Some(if on { hot_ink() } else { faint_ink() }), radius: 11.0,
+        pad: ui.Insets.xy(13.0, 13.0), transition: .Curve(ui.motion.SWIFT.enter), clip_children: true,
+    })
+    v.col_ix(k, ui.Box { w: .Fixed(w), h: .Fixed(118.0), gap: 9.0, style: st }) { mut v =>
+        v.on_click(.Pick(r.clone()))
+        v.row("t", ui.Box { w: .Fill, align: .Center, gap: 9.0 }) { mut v =>
+            face(s, mut v, "face", r.name, 26.0)
+            one_line(mut v, "n", halves(r.name).1, 13.0, ui.FACE_SEMIBOLD, text_ink())
+        }
+        v.text_box("a", trimmed(r.about, w - 26.0, 11.8, 2), .Fill, .Fixed(32.0), say(mut v, 11.8, ui.FACE_REGULAR, soft_ink()))
+        v.text("up", if on { "In your message" } else if r.gained > 0 { "+${workshop.grouped(r.gained)} stars" } else { workshop.count(r.stars, "star") }, say(mut v, 11.5, ui.FACE_MEDIUM, if on { hot_ink() } else { good_ink() }))
+    }
+}
+
+// ---- The conversation: a job a sheet ----
+
+priv fn talk(s: State, mut v: ui.View<Msg>, w: f32, wide: f32, room: f32) needs { Skin } {
+    let clip = v.style(ui.Style { clip_children: true })
+    // While it follows, the end of the conversation sits on the message box and the rest is cut off above.
+    if s.back is .Some(at) {
+        v.list("talk", ui.Box { w: .Fill, h: .Fixed(room), style: clip }, ui.ListAt { first: 0, end: 1, anchor: 0, top: -at, sticky: .None, count: 1 }) { mut v =>
+            jobs(s, mut v, w, wide, room)
+            v.on_input(|move e| wheel(move e, room))
+        }
+    } else {
+        v.col("talk", ui.Box { w: .Fill, h: .Fixed(room), justify: .End, style: clip }) { mut v =>
+            jobs(s, mut v, w, wide, room)
+            v.on_input(|move e| wheel(move e, room))
+        }
+    }
+}
+
+priv fn wheel(move e: ui.InputEvent, room: f32) -> ui.Reply<Msg> {
+    match e.kind {
+        .Wheel { dx: _, dy, .. } => .Send(.Roll(dy, e.rect.h, room)),
+        _ => .Pass,
+    }
+}
+
+/// How many jobs at the end stay open. The ones before are a line each until they're clicked.
+const OPEN_JOBS: u64 = 2
+
+priv fn jobs(s: State, mut v: ui.View<Msg>, w: f32, wide: f32, room: f32) needs { Skin } {
+    let side: f32 = std.num.max((w - wide) / 2.0, 0.0)
+    // A job is what was asked and all that came after it.
+    let starts: Vec<u64> = []
+    for i in 0..s.chat.turns.len() {
+        if s.chat.turns[i].mine || i == 0 { starts.push(i) }
+    }
+    v.col("said", ui.Box { w: .Fill, min_h: room, gap: 8.0, pad: ui.Insets { left: side, right: side, top: 10.0, bottom: 18.0 } }) { mut v =>
+        for j in 0..starts.len() {
+            let from: u64 = starts[j]
+            let to: u64 = if j + 1 < starts.len() { starts[j + 1] } else { s.chat.turns.len() }
+            let old: bool = j + OPEN_JOBS < starts.len()
+            let key: str = "job$from"
+            if old && !s.unfolded.contains(key) {
+                folded_job(s, mut v, from, to, key, wide)
+                continue
+            }
+            v.col_ix(from, ui.Box { w: .Fill, gap: 11.0, pad: ui.Insets { left: 0.0, right: 0.0, top: if j == 0 { 0.0 } else { 14.0 }, bottom: 0.0 } }) { mut v =>
+                for i in from..to {
+                    let t: view Turn = s.chat.turns[i]
+                    if t.mine { asked_line(s, mut v, i, t, wide, if old { key } else { "" }) } else { sheet(s, mut v, i, t, wide) }
+                }
+            }
+        }
+    }
+}
+
+/// An older job: its headline, or what was asked when it has none.
+priv fn folded_job(s: State, mut v: ui.View<Msg>, from: u64, to: u64, key: str, wide: f32) needs { Skin } {
+    let asked: str = if s.chat.turns[from].mine { label_of(s.chat.turns[from].text()) } else { "" }
+    let title: str = ""
+    for i in from..to {
+        if !s.chat.turns[i].mine && title.is_empty() { title = sheet_of(answer_of(s.chat.turns[i])).head.clone() }
+    }
+    if !s.chat.turns[from].repos.is_empty() {
+        let names: Vec<str> = []
+        for r in s.chat.turns[from].repos { names.push(halves(r.name).1.clone()) }
+        asked = "${std.text.join(names, ", ")}: $asked"
+    }
+    let st = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(wall_ink(), card_ink(), 0.7)), hover_bg: .Some(card_ink()), radius: 9.0, pad: ui.Insets.xy(14.0, 0.0), transition: .Curve(ui.motion.SWIFT.enter) })
+    v.row_ix(from, ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center, gap: 10.0, style: st }) { mut v =>
+        v.on_click(.Fold(key.clone()))
+        sign(mut v, "s", "chevron.right", 9.0, faint_ink())
+        if title.is_empty() {
+            one_line(mut v, "a", asked, 13.0, ui.FACE_REGULAR, soft_ink())
+        } else {
+            v.text("t", trimmed(title, wide * 0.6, 13.0, 1), say(mut v, 13.0, ui.FACE_MEDIUM, soft_ink()))
+            one_line(mut v, "a", asked, 12.0, ui.FACE_REGULAR, faint_ink())
+        }
+    }
+}
+
+/// What the user asked for, above the sheet it led to.
+priv fn asked_line(s: State, mut v: ui.View<Msg>, i: u64, t: Turn, wide: f32, key: str) needs { Skin } {
+    v.col_ix(i, ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        if !t.repos.is_empty() { repo_links(s, mut v, t.repos, wide - 8.0) }
+        v.row("l", ui.Box { w: .Fill, gap: 9.0 }) { mut v =>
+            if !key.is_empty() {
+                v.on_click(.Fold(key.clone()))
+                v.col("c", ui.Box { w: .Hug, pad: ui.Insets { left: 0.0, right: 0.0, top: 2.0, bottom: 0.0 } }) { mut v => sign(mut v, "s", "chevron.down", 9.0, faint_ink()) }
+            }
+            v.text_box("w", label_of(t.text()), .Fill, .Hug, say(mut v, 14.5, ui.FACE_SEMIBOLD, glow_ink()))
+        }
+    }
+}
+
+/// Something the agent said on its way to the answer, like "Let me look at the code first".
+priv fn on_the_way(t: Turn, k: u64) -> bool {
+    let words: str = t.bits[k].words.trim().clone()
+    if words.len() > 260 || words.starts_with("# ") {
+        return false
+    }
+    for i in k + 1..t.bits.len() {
+        if t.bits[i].step.is_some() { return true }
+    }
+    false
+}
+
+/// The answer itself, without what was said on the way.
+pub fn answer_of(t: Turn) -> str {
+    let o: str = ""
+    for k in 0..t.bits.len() {
+        if t.bits[k].step.is_some() || t.bits[k].words.trim().is_empty() || on_the_way(t, k) { continue }
+        if !o.is_empty() { o.push("\n\n") }
+        o.push(t.bits[k].words)
+    }
+    o
+}
+
+/// The parts an answer names, each once.
+pub fn named_parts(s: State, answer: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for q in quoted_in(answer) { if s.part(q).is_some() && !out.contains(q) { out.push(q.clone()) } }
+    out
+}
+
+/// This many named parts are drawn as pieces. More would bury the answer, so they're small buttons then.
+const MOST_PIECES: u64 = 3
+
+priv fn sheet(s: State, mut v: ui.View<Msg>, i: u64, t: Turn, wide: f32) needs { Skin } {
+    let last: bool = i + 1 == s.chat.turns.len()
+    let going: bool = last && s.talker == s.chat.id && !s.talker.is_empty()
+    let x: Sheet = sheet_of(answer_of(t), going)
+    let room: f32 = wide - 2.0 * SHEET_X
+    let done: u64 = 0
+    let now: str = ""
+    for b in t.bits {
+        if b.step is .Some(k) { if k.ended { done += 1 } else { now = step_words(k) } }
+    }
+    let st = v.style(ui.Style { bg: .Some(card_ink()), border_w: 1.0, border: .Some(line_ink()), radius: 14.0, pad: ui.Insets { left: SHEET_X, right: SHEET_X, top: 22.0, bottom: 14.0 }, shadow_blur: 18.0, shadow_dy: 5.0, shadow_alpha: 0.28 })
+    v.col_ix(i, ui.Box { w: .Fill, gap: 14.0, style: st }) { mut v =>
+        if !x.head.is_empty() { v.text_box("head", x.head, .Fill, .Hug, say(mut v, 29.0, ui.FACE_USER, text_ink())) }
+        let named: Vec<str> = named_parts(s, answer_of(t))
+        let pieces: bool = !named.is_empty() && named.len() <= MOST_PIECES
+        for r in 0..x.rows.len() { sheet_row(s, mut v, i, r, x.rows[r], room, !pieces) }
+        if pieces && !going {
+            v.row("pieces", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+                for id in named { if s.part(id) is .Some(at) { part_card(mut v, at, s.parts[at], (room - 24.0) / 3.0, false, .SeePart(id.clone())) } }
+            }
+        }
+        made(s, mut v, t, room)
+        if going {
+            v.row("live", ui.Box { w: .Fill, min_h: 34.0, align: .Center, gap: 11.0 }) { mut v =>
+                looking_lens(mut v, "lens", 26.0)
+                v.text_box("w", trimmed(if !now.is_empty() { "$now…" } else if x.rows.is_empty() && x.head.is_empty() { "Having a look…" } else { "Writing it up…" }, room - 60.0, 13.5, 2), .Fill, .Hug, say(mut v, 13.5, ui.FACE_MEDIUM, soft_ink()))
+            }
+        }
+        if t.stopped { v.text("stopped", "You stopped this one.", say(mut v, 12.5, ui.FACE_REGULAR, faint_ink())) }
+        if !t.trouble.is_empty() { note(mut v, "trouble", t.trouble, false, true) }
+        if !going {
+            v.row("after", ui.Box { w: .Fill, h: .Fixed(26.0), align: .Center }) { mut v =>
+                if done > 0 {
+                    v.row("steps", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                        v.on_click(.Fold("steps$i"))
+                        sign(mut v, "s", if s.unfolded.contains("steps$i") { "chevron.down" } else { "chevron.right" }, 8.0, faint_ink())
+                        v.text("w", workshop.count(done, "step"), v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(faint_ink()), hover_color: .Some(soft_ink()) }))
+                    }
+                }
+                v.space()
+                if !t.text().is_empty() { small_button(mut v, "copy", if s.copied == i + 1 { "checkmark" } else { "doc.on.doc" }, "Copy", .CopyTurn(i)) }
+            }
+            // Below its arrow, so a second click closes it again.
+            if s.unfolded.contains("steps$i") { all_steps(mut v, t, room) }
+        }
+    }
+    if last && !going && !x.next.is_empty() && s.talker.is_empty() && s.ai.is_some() { next_moves(mut v, x.next, wide) }
+}
+
+/// What could come next, a click each.
+priv fn next_moves(mut v: ui.View<Msg>, all: Vec<str>, wide: f32) needs { Skin } {
+    let needs: Vec<f32> = []
+    for m in all { needs.push(v.measure_text(m, ui.Font.sized(12.5, ui.FACE_SEMIBOLD)) + 36.0) }
+    let lines: Vec<Vec<u64>> = wrapped(needs, wide)
+    v.col("next", ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
+        for l in 0..lines.len() {
+            v.row_ix(l, ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                for k in lines[l] { push(mut v, "m$k", all[k], if k == 0 { .Warm } else { .Quiet }, .SayNow(all[k].clone())) }
+            }
+        }
+    }
+}
+
+/// One row of a sheet: its label on the left, or above when that's long, and as much text as a glance takes.
+priv fn sheet_row(s: State, mut v: ui.View<Msg>, i: u64, r: u64, row: (str, str), room: f32, tags: bool) needs { Skin } {
+    let key: str = "row$i.$r"
+    let lone: bool = row.0.is_empty()
+    let beside: bool = !lone && room > 480.0 && v.measure_text(row.0, ui.Font.sized(13.0, ui.FACE_SEMIBOLD)) <= LABEL_W * 1.9
+    let whole: Vec<Block> = blocks(without_owners(s, row.1))
+    let (some, more) = first_blocks(whole, if lone { 520 } else { 260 })
+    let open: bool = s.unfolded.contains(key)
+    v.col_ix(1000 + r, ui.Box { w: .Fill, gap: 13.0 }) { mut v =>
+        if !lone { v.rect("line", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(line_ink()) }) }) }
+        if beside {
+            v.row("r", ui.Box { w: .Fill, gap: 18.0 }) { mut v =>
+                v.text_box("l", row.0, .Fixed(LABEL_W), .Hug, say(mut v, 13.0, ui.FACE_SEMIBOLD, glow_ink()))
+                v.col("w", ui.Box { w: .Fill, gap: 9.0 }) { mut v => row_words(s, mut v, key, row.1, if open { whole } else { some }, more, open, room - LABEL_W - 18.0, tags) }
+            }
+        } else {
+            v.col("w", ui.Box { w: .Fill, gap: 9.0 }) { mut v =>
+                if !lone { v.text_box("l", row.0, .Fill, .Hug, say(mut v, 14.0, ui.FACE_SEMIBOLD, glow_ink())) }
+                row_words(s, mut v, key, row.1, if open { whole } else { some }, more, open, room, tags)
+            }
+        }
+    }
+}
+
+priv fn row_words(s: State, mut v: ui.View<Msg>, key: str, raw: str, bs: Vec<Block>, more: bool, open: bool, room: f32, tags: bool) needs { Skin } {
+    drawn_blocks(mut v, bs, 14.0)
+    // The parts and repos it names, to pick up right here.
+    let named: Vec<str> = []
+    let repos: Vec<workshop.Repo> = []
+    for q in quoted_in(raw) {
+        if tags && named.len() < 6 && s.part(q).is_some() { named.push(q.clone()) }
+        if repos.len() < 6 && s.known_repo(q) is .Some(r) { repos.push(r) }
+    }
+    part_links(s, mut v, named, room)
+    repo_links(s, mut v, repos, room)
+    if more {
+        v.row("more", ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center, gap: 5.0 }) { mut v =>
+            v.on_click(.Fold(key.clone()))
+            v.text("w", if open { "Less" } else { "More" }, v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(faint_ink()), hover_color: .Some(text_ink()) }))
+        }
+    }
+}
+
+/// `owner/repo#part` reads as "part": a button with the whole name stands right under it.
+priv fn without_owners(s: State, words: str) -> str {
+    let o: str = words.clone()
+    for q in quoted_in(words) {
+        if s.part(q).is_some() {
+            let bits: Vec<str> = []
+            for b in q.split("#") { bits.push(b.clone()) }
+            o = o.replace("`$q`", "`${std.text.join(bits.slice(1, bits.len()), "#")}`").clone()
+        } else if s.known_repo(q).is_some() {
+            o = o.replace("`$q`", "`${halves(q).1}`").clone()
+        }
+    }
+    o
+}
+
+pub fn drawn_blocks(mut v: ui.View<Msg>, bs: Vec<Block>, pt: f32) needs { Skin } {
+    let font = ui.Font.sized(pt, ui.FACE_REGULAR)
+    let st = v.style(ui.Style { font, color: .Some(text_ink()) })
+    let n: u64 = 0
+    for b in bs {
+        n += 1
+        match b {
+            .Para(p) => v.text_box("p$n", p, .Fill, .Hug, st),
+            .Head(p) => v.col("h$n", ui.Box { w: .Fill, pad: ui.Insets { left: 0.0, right: 0.0, top: if n > 1 { 7.0 } else { 0.0 }, bottom: 0.0 } }) { mut v =>
+                v.text_box("w", p, .Fill, .Hug, say(mut v, pt + 1.5, ui.FACE_SEMIBOLD, text_ink()))
+            },
+            .Item(mark, p, deep) => v.row("i$n", ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets { left: 4.0 + deep.to_f32() * 18.0, right: 0.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+                v.text_box("m", mark, .Fixed(if mark == "•" { 10.0 } else { 20.0 }), .Hug, v.style(ui.Style { font, color: .Some(hot_ink()) }))
+                v.text_box("w", p, .Fill, .Hug, st)
+            },
+            .Code(p) => v.col("c$n", ui.Box { w: .Fill, style: v.style(ui.Style { bg: .Some(floor_ink()), border_w: 1.0, border: .Some(line_ink()), radius: 8.0, pad: ui.Insets.xy(13.0, 10.0) }) }) { mut v =>
+                v.text_box("w", p, .Fill, .Hug, say(mut v, pt - 2.0, ui.FACE_MONO, code_ink()))
+            },
+        }
+    }
+}
+
+/// Repos by name; a click opens them on the Discover page.
+priv fn repo_links(s: State, mut v: ui.View<Msg>, rs: Vec<workshop.Repo>, wide: f32) needs { Skin } {
+    if rs.is_empty() {
+        return
+    }
+    let needs: Vec<f32> = []
+    for r in rs { needs.push(v.measure_text(trimmed(halves(r.name).1, 200.0, 12.0, 1), ui.Font.sized(12.0, ui.FACE_MEDIUM)) + 50.0) }
+    let lines: Vec<Vec<u64>> = wrapped(needs, wide)
+    v.col("repos", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        for l in 0..lines.len() {
+            v.row_ix(l, ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                for i in lines[l] { repo_tag(s, mut v, rs[i]) }
+            }
+        }
+    }
+}
+
+priv fn repo_tag(s: State, mut v: ui.View<Msg>, r: workshop.Repo) needs { Skin } {
+    let st = v.style(ui.Style { bg: .Some(card_ink()), hover_bg: .Some(lift_ink()), border_w: 1.0, border: .Some(line_ink()), hover_border: .Some(faint_ink()), radius: 7.0, pad: ui.Insets { left: 5.0, right: 10.0, top: 0.0, bottom: 0.0 }, transition: .Curve(ui.motion.SWIFT.enter) })
+    v.row(r.name, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0, style: st }) { mut v =>
+        v.on_click(.Peek(r.clone()))
+        face(s, mut v, "face", r.name, 18.0)
+        v.text("n", trimmed(halves(r.name).1, 200.0, 12.0, 1), say(mut v, 12.0, ui.FACE_MEDIUM, text_ink()))
+    }
+}
+
+/// Parts by name, as many to a line as fit.
+priv fn part_links(s: State, mut v: ui.View<Msg>, ids: Vec<str>, wide: f32) needs { Skin } {
+    if ids.is_empty() {
+        return
+    }
+    let needs: Vec<f32> = []
+    for id in ids { needs.push(v.measure_text(short_name(id), ui.Font.sized(12.0, ui.FACE_MEDIUM)) + 32.0) }
+    let lines: Vec<Vec<u64>> = wrapped(needs, wide)
+    v.col("named", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        for l in 0..lines.len() {
+            v.row_ix(l, ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                for i in lines[l] { chip(mut v, ids[i], short_name(ids[i]), false, .SeePart(ids[i].clone())) }
+            }
+        }
+    }
+}
+
+/// "owner/repo#name" as "name · repo".
+priv fn short_name(id: str) -> str {
+    let bits: Vec<str> = []
+    for b in id.split("#") {
+        bits.push(b.clone())
+    }
+    if bits.len() < 2 {
+        return id.clone()
+    }
+    let name: str = std.text.join(bits.slice(1, bits.len()), "#")
+    let repo: str = halves(bits[0]).1
+    if name == repo { trimmed(name, 200.0, 12.0, 1) } else { "${trimmed(name, 200.0, 12.0, 1)} · ${trimmed(repo, 130.0, 12.0, 1)}" }
+}
+
+priv fn step_sign(tool: str) -> str {
+    match tool {
+        "take_apart" => "wrench.adjustable.fill",
+        "find_parts" => "magnifyingglass",
+        "read_part" => "doc.text.fill",
+        "lay_on_bench" => "wrench.and.screwdriver.fill",
+        "read_map" => "point.3.connected.trianglepath.dotted",
+        "explain_repo" => "atom",
+        "real_problems" => "person.wave.2.fill",
+        "find_bricks" => "puzzlepiece.fill",
+        "make_build" | "read_build" => "square.stack.3d.up.fill",
+        "make_brick" => "puzzlepiece.fill",
+        "run_build" => "play.fill",
+        "spark_ideas" => "lightbulb.fill",
+        "build_project" => "hammer.fill",
+        "rising" => "flame.fill",
+        "trending" => "chart.line.uptrend.xyaxis",
+        "search_github" => "magnifyingglass",
+        "read_repo" => "doc.text.fill",
+        "check_repo" => "checkmark.shield.fill",
+        "read_project" => "doc.text.fill",
+        "write_file" => "pencil",
+        "test_project" => "testtube.2",
+        "repo_signals" => "chart.bar.xaxis",
+        "save_forecast" | "my_forecasts" => "scope",
+        _ => "questionmark.circle",
+    }
+}
+
+/// Every step, for those who want to know.
+priv fn all_steps(mut v: ui.View<Msg>, t: Turn, room: f32) needs { Skin } {
+    v.col("all", ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
+        for k in 0..t.bits.len() {
+            if t.bits[k].step is .Some(x) {
+                v.row_ix(k, ui.Box { w: .Fill, gap: 9.0 }) { mut v =>
+                    sign(mut v, "s", if x.bad { "exclamationmark.triangle.fill" } else { step_sign(x.tool) }, 10.0, if x.bad { bad_ink() } else { faint_ink() })
+                    v.text_box("w", trimmed(if x.bad && !x.said.is_empty() { "${step_words(x)}: ${x.said}" } else { step_words(x) }, room - 30.0, 12.0, 3), .Fill, .Hug, say(mut v, 12.0, ui.FACE_REGULAR, if x.bad { bad_ink() } else { soft_ink() }))
+                }
+            }
+        }
+    }
+}
+
+/// What came out of an answer besides words: parts, repos, a build, a project, predictions. The last of each kind.
+priv fn made(s: State, mut v: ui.View<Msg>, t: Turn, room: f32) needs { Skin } {
+    let took: Vec<Step> = []
+    let found: Option<Step> = .None
+    let laid: Option<Step> = .None
+    let ran: Option<Step> = .None
+    let bricks: Vec<Step> = []
+    let built: Option<Step> = .None
+    let tried: Option<Step> = .None
+    let told: Vec<Step> = []
+    let asked_back: bool = false
+    for b in t.bits {
+        let .Some(x) = b.step else { continue }
+        if !x.ended || x.bad { continue }
+        match x.tool {
+            "take_apart" => if x.total > 0 && s.shelved(x.repo) { took.push(x.clone()) },
+            "search_github" | "trending" | "rising" => found = .Some(x.clone()),
+            // A run says nothing about what was laid after it.
+            "make_build" => { laid = .Some(x.clone()); ran = .None },
+            "run_build" => ran = .Some(x.clone()),
+            "build_project" => built = .Some(x.clone()),
+            "make_brick" => if x.works && !x.ids.is_empty() && s.part(x.ids[0]).is_some() && bricks.len() < 3 { bricks.push(x.clone()) },
+            "test_project" => tried = .Some(x.clone()),
+            "save_forecast" => if x.forecast.is_some() && told.len() < 3 { told.push(x.clone()) },
+            "my_forecasts" => asked_back = true,
+            _ => {},
+        }
+    }
+    for k in 0..took.len() {
+        if k + 3 < took.len() { continue }
+        let x: view Step = took[k]
+        thing(mut v, "took$k", "wrench.adjustable.fill", "${halves(x.repo).1}: ${workshop.count(x.total, "part")} on your shelf", "See how it works", .SeeMap(x.repo.clone()))
+    }
+    for k in 0..bricks.len() {
+        let x: view Step = bricks[k]
+        thing(mut v, "brick$k", "puzzlepiece.fill", "${short_name(x.ids[0])}: a brick now, ${x.said}", "See it", .SeePart(x.ids[0].clone()))
+    }
+    if found is .Some(x) {
+        let rs: Vec<workshop.Repo> = x.repos.clone()
+        // Only the names of rising repos are kept with the chat.
+        if x.tool == "rising" { for id in x.ids { rs.push(s.known_repo(id) ?? workshop.Repo { name: id.clone() }) } }
+        if !rs.is_empty() {
+            v.col("repos", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+                for k in 0..std.num.min(rs.len(), 4) { lean_row(s, mut v, k, rs[k], room) }
+                if rs.len() > 4 || x.total > 4 { v.row("all", ui.Box { w: .Fill, justify: .End }) { mut v => push(mut v, "go", "See all", .Bare, if x.tool == "rising" { .Tab(.Rising) } else { .SeeFound(x.clone()) }) } }
+            }
+        }
+    }
+    if laid is .Some(x) {
+        let how: str = if ran is .Some(r) && r.build == x.build { if r.works { ". It works" } else { ". It isn't done yet" } } else { "" }
+        thing(mut v, "laid", "square.stack.3d.up.fill", "${x.what}: ${workshop.count(x.total, "brick")}$how", "Open the build", .Craft(.Open { id: x.build.clone() }))
+    } else if ran is .Some(x) {
+        thing(mut v, "ran", "play.fill", "${x.what}${if x.works { " works" } else { " isn't done yet" }}", "Open the build", .Craft(.Open { id: x.build.clone() }))
+    }
+    if built is .Some(x) { thing(mut v, "built", "hammer.fill", "New project: ${last_of(x.folder)}", "Open the folder", .Open(x.folder.clone())) }
+    if tried is .Some(x) {
+        if built.is_none() && !x.folder.is_empty() { thing(mut v, "tried", "testtube.2", "${last_of(x.folder)}${if x.works { " works" } else { " isn't done yet" }}", "Open the folder", .Open(x.folder.clone())) }
+        tried_lines(mut v, x.rows, room)
+    } else if built is .Some(x) && !x.kind.is_empty() {
+        // Tested with a click, for as long as the window remembers.
+        v.col("test", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            if s.proof_of == x.folder && !s.proof.is_empty() {
+                let lines: Vec<str> = []
+                for l in s.proof.split("\n") { lines.push(l.clone()) }
+                tried_lines(mut v, lines, room)
+            }
+            v.row("do", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, gap: 8.0 }) { mut v =>
+                if s.proving == x.folder {
+                    turning(mut v, "turn", 14.0)
+                    v.text("w", "Testing it in a sandbox…", say(mut v, 12.5, ui.FACE_REGULAR, soft_ink()))
+                } else {
+                    push(mut v, "b", if s.proof_of == x.folder { "Test it again" } else { "Test it" }, .Quiet, .TestIt(x.clone()))
+                }
+            }
+        }
+    }
+    for k in 0..told.len() {
+        if told[k].forecast is .Some(f) {
+            // As it stands now, if it was checked since.
+            let now: workshop.Forecast = f.clone()
+            for z in s.forecasts { if z.file() == f.file() { now = z.clone() } }
+            v.col("told$k", ui.Box { w: .Fill }) { mut v => claim_rows(mut v, now, room) }
+        }
+    }
+    if asked_back || !told.is_empty() { v.row("fc", ui.Box { w: .Fill, justify: .End }) { mut v => push(mut v, "go", "All forecasts", .Bare, .Go(.Forecasts)) } }
+}
+
+/// One thing that was made, and the button that leads to it.
+priv fn thing(mut v: ui.View<Msg>, key: str, symbol: str, words: str, label: str, move msg: Msg) needs { Skin } {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, gap: 10.0, style: v.style(ui.Style { bg: .Some(wall_ink()), radius: 9.0, pad: ui.Insets { left: 14.0, right: 7.0, top: 0.0, bottom: 0.0 } }) }) { mut v =>
+        sign(mut v, "s", symbol, 12.0, hot_ink())
+        one_line(mut v, "w", words, 13.5, ui.FACE_MEDIUM, text_ink())
+        push(mut v, "go", label, .Quiet, move msg)
+    }
+}
+
+// ---- The message box ----
+
+/// The width of every letter, at its first byte.
+priv fn widths(mut v: ui.View<Msg>, s: str) -> Vec<f32> {
+    let known: Map<u32, f32> = Map.new()
+    let out: Vec<f32> = []
+    for c in s.chars() {
+        let n: u32 = c + 0
+        let w: f32 = known.lookup(n) ?? -1.0
+        if w < 0.0 {
+            let one: str = ""
+            one.push_char(c)
+            w = if n == 10 { 0.0 } else { v.measure_text(one, words_font()) }
+            known.insert(n, w)
+        }
+        out.push(w)
+        let more: u64 = if n < 128 { 0 } else if n < 2048 { 1 } else if n < 65536 { 2 } else { 3 }
+        for _ in 0..more { out.push(0.0) }
+    }
+    out
+}
+
+/// The first line that shows: the box follows the caret.
+priv fn first_row(rows: Vec<Row>, caret: u64) -> u64 {
+    let at: u64 = row_at(rows, caret)
+    if at >= MOST_LINES { at + 1 - MOST_LINES } else { 0 }
+}
+
+priv fn composer(s: State, mut v: ui.View<Msg>, shown: str, steps: Vec<f32>, rows: Vec<Row>, wide: f32, tall: f32) needs { Skin } {
+    let live: bool = s.writing
+    let st = v.style(ui.Style {
+        bg: .Some(field_ink()), border_w: if live { 1.4 } else { 1.0 }, border: .Some(if live { ui.Color.over_srgb(field_ink(), hot_ink(), 0.7) } else { edge_ink() }), hover_border: .Some(if live { hot_ink() } else { faint_ink() }), radius: 14.0,
+        shadow_blur: 16.0, shadow_dy: 4.0, shadow_alpha: 0.25, transition: .Curve(ui.motion.SWIFT.enter),
+    })
+    let caret: u64 = s.draft.caret + s.draft.half.len()
+    let first: u64 = first_row(rows, caret)
+    let last: u64 = std.num.min(first + MOST_LINES, rows.len())
+    let (a, b) = s.draft.span()
+    v.col("ask", ui.Box { w: .Fixed(wide), h: .Fixed(tall), style: st }) { mut v =>
+        if !s.picks.is_empty() {
+            v.row("tags", ui.Box { w: .Fill, h: .Fixed(tags_h(s)), align: .End, gap: 6.0, pad: ui.Insets { left: 11.0, right: 11.0, top: 0.0, bottom: 0.0 } }) { mut v => pick_tags(s, mut v, wide - 22.0) }
+        }
+        v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.stack("text", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let marks: Vec<(f32, f32, u64)> = []
+            for r in first..last {
+                if a != b && s.draft.half.is_empty() && rows[r].from <= b && rows[r].to >= a {
+                    let x0: f32 = v.measure_text(shown[rows[r].from..std.num.clamp(a, rows[r].from, rows[r].to)], words_font())
+                    let x1: f32 = v.measure_text(shown[rows[r].from..std.num.clamp(b, rows[r].from, rows[r].to)], words_font())
+                    // A selected line end shows as a bit of space.
+                    marks.push((x0, x1 + if b > rows[r].to { 5.0 } else { 0.0 }, r - first))
+                }
+            }
+            let at: u64 = row_at(rows, caret)
+            let cx: f32 = v.measure_text(shown[rows[at].from..std.num.clamp(caret, rows[at].from, rows[at].to)], words_font())
+            v.canvas_static("marks", ui.Size { w: wide - SEND_W, h: (last - first).to_f32() * LINE_H + 2.0 * PAD_Y }) { mut c =>
+                for m in marks {
+                    let y: f32 = PAD_Y + (m.2.to_f32() + 0.5) * LINE_H
+                    c.line(ui.canvas.Pt.new(PAD_X + m.0, y), ui.canvas.Pt.new(PAD_X + m.1, y), ui.canvas.StrokeStyle { width: LINE_H, ink: ui.Color.over_srgb(field_ink(), hot_ink(), 0.32) })
+                }
+                if live && a == b {
+                    let y: f32 = PAD_Y + (at - first).to_f32() * LINE_H
+                    c.line(ui.canvas.Pt.new(PAD_X + cx + 0.5, y + 2.0), ui.canvas.Pt.new(PAD_X + cx + 0.5, y + LINE_H - 2.0), ui.canvas.StrokeStyle { width: 1.8, ink: hot_ink(), caps: ui.CAP_ROUND })
+                }
+            }
+            v.decorative()
+            v.col("rows", ui.Box { w: .Fill, pad: ui.Insets { left: PAD_X, right: PAD_X, top: PAD_Y, bottom: 0.0 } }) { mut v =>
+                if shown.is_empty() {
+                    v.row("hint", ui.Box { w: .Fill, h: .Fixed(LINE_H), align: .Center }) { mut v => v.text("w", if !s.picks.is_empty() { "Ask about ${if s.picks.len() == 1 { "it" } else { "them" }}" } else if s.chat.turns.is_empty() { "Paste a repo, or ask for anything" } else { "Ask for more" }, v.style(ui.Style { font: words_font(), color: .Some(faint_ink()) })) }
+                } else {
+                    for r in first..last {
+                        v.row_ix(r, ui.Box { w: .Fill, h: .Fixed(LINE_H), align: .Center }) { mut v => v.text("w", shown[rows[r].from..rows[r].to], v.style(ui.Style { font: words_font(), color: .Some(text_ink()) })) }
+                    }
+                }
+            }
+        }
+        v.col("go", ui.Box { w: .Fixed(SEND_W), h: .Fill, justify: .End, pad: ui.Insets { left: 0.0, right: 0.0, top: 0.0, bottom: 9.0 } }) { mut v =>
+            if !s.talker.is_empty() && s.talker == s.chat.id { round_button(mut v, "stop", "stop.fill", "Stop", 33.0, .Quiet, .Hush) } else { round_button(mut v, "send", "arrow.up", "Send", 33.0, if s.can_send() { .Hot } else { .Off }, .Send) }
+        }
+        }
+    }
+    v.on_input(|move e| pen_for(s, move e, shown, steps, rows))
+    v.describe(0, if shown.is_empty() { "Message" } else { shown })
+}
+
+/// What a key or the mouse means in the message box.
+priv fn pen_for(s: State, move e: ui.InputEvent, shown: str, steps: Vec<f32>, rows: Vec<Row>) -> ui.Reply<Msg> {
+    let first: u64 = first_row(rows, s.draft.caret + s.draft.half.len())
+    match e.kind {
+        .Down { button, clicks } => {
+            if button != .Left {
+                return .Take
+            }
+            let at: u64 = spot(e.x, e.y - tags_h(s), shown, steps, rows, first)
+            .Send(.Press(if clicks == 2 { .Word(at) } else if clicks > 2 { .All } else { .At(at, e.mods.shift) }))
+        },
+        .Move => if s.pulling { .Send(.Write(.At(spot(e.x, e.y - tags_h(s), shown, steps, rows, first), true))) } else { .Pass },
+        .Up { .. } | .Cancel => if s.pulling { .Send(.Release) } else { .Pass },
+        .Text { text } => .Send(.Write(.Put(text.clone()))),
+        .Composing { text, .. } => .Send(.Write(.Half(text.clone()))),
+        .Focus => .Send(.Writing(true)),
+        .Blur => .Send(.Writing(false)),
+        .Key { key, .. } => key_for(s, key, e.mods, shown, steps, rows),
+        _ => .Pass,
+    }
+}
+
+/// The place in the text under the mouse.
+priv fn spot(x: f32, y: f32, shown: str, steps: Vec<f32>, rows: Vec<Row>, first: u64) -> u64 {
+    let down: f32 = std.num.max((y - PAD_Y) / LINE_H, 0.0)
+    let r: u64 = std.num.min(first + std.num.min(down, MOST_LINES.to_f32() - 1.0).to_u64(), rows.len() - 1)
+    byte_near(shown, steps, rows[r], x - PAD_X)
+}
+
+priv fn key_for(s: State, key: ui.KeyIn, m: ui.Mods, shown: str, steps: Vec<f32>, rows: Vec<Row>) -> ui.Reply<Msg> {
+    let reach: Reach = if m.cmd { .Line } else if m.opt { .Word } else { .Letter }
+    match key {
+        .Enter => if m.shift || m.opt { .Send(.Write(.Put("\n"))) } else { .Send(.Send) },
+        .Space => if m.cmd || m.ctrl { .Pass } else { .Send(.Write(.Put(" "))) },
+        .Backspace => .Send(.Write(.Rub(reach, true))),
+        .Delete => .Send(.Write(.Rub(reach, false))),
+        .Left => .Send(.Write(.Go(reach, true, m.shift))),
+        .Right => .Send(.Write(.Go(reach, false, m.shift))),
+        .Home => .Send(.Write(.Go(.Line, true, m.shift))),
+        .End => .Send(.Write(.Go(.Line, false, m.shift))),
+        .Up | .Down => {
+            let up: bool = key == .Up
+            if m.cmd {
+                return .Send(.Write(.Go(.All, up, m.shift)))
+            }
+            let at: u64 = row_at(rows, s.draft.caret)
+            if up && at == 0 {
+                return .Send(.Write(.Go(.All, true, m.shift)))
+            }
+            if !up && at + 1 >= rows.len() {
+                return .Send(.Write(.Go(.All, false, m.shift)))
+            }
+            let x: f32 = x_of(steps, rows[at], s.draft.caret)
+            .Send(.Write(.At(byte_near(shown, steps, rows[if up { at - 1 } else { at + 1 }], x), m.shift)))
+        },
+        .Char { ch } => {
+            if !m.cmd || m.ctrl || m.opt {
+                return .Pass
+            }
+            match ch {
+                97 => .Send(.Write(.All)),
+                99 => .Send(.Write(.Copy)),
+                118 => .Send(.Write(.Paste)),
+                120 => .Send(.Write(.Cut)),
+                122 => if m.shift { .Pass } else { .Send(.Write(.Undo)) },
+                _ => .Pass,
+            }
+        },
+        _ => .Pass,
+    }
+}

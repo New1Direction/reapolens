@@ -1,0 +1,65 @@
+namespace workshop
+
+priv fn some_part(repo: str) -> Part { Part { id: "$repo#x", repo: repo.clone(), name: "x", lang: .Js, about: "", does: [], field: "", license: "MIT", gives: [], files: [], carries: [], packs: [], touches: [], assets: [], tests: [], used_by: 0, removal: "easy", why: [] } }
+
+test "only a clear yes from GitHub makes a repo public" {
+    assert sight_in("{\"full_name\":\"a/b\",\"private\":false,\"visibility\":\"public\"}") == .Public
+    assert sight_in("{\"full_name\":\"a/b\",\"private\":false}") == .Public
+    assert sight_in("{\"full_name\":\"a/b\",\"private\":true}") == .Private
+    assert sight_in("{\"full_name\":\"a/b\",\"private\":false,\"visibility\":\"internal\"}") == .Private
+    // No answer, half an answer, and an answer about something else say nothing.
+    for bad in ["", "{}", "not json", "{\"full_name\":\"a/b\"}", "{\"private\":false}", "{\"full_name\":\"a/b\",\"private\":\"false\"}", "{\"full_name\":\"a/b\",\"private\":0}", "{\"message\":\"API rate limit exceeded\"}"] {
+        assert sight_in(bad) == .Unknown
+    }
+}
+
+test "what isn't known to be public counts as private" {
+    let o: Openly = openly_of([Sighting { repo: "a/open", sight: .Public, at: 1 }, Sighting { repo: "a/shut", sight: .Private, at: 1 }, Sighting { repo: "a/asked", sight: .Unknown, at: 1 }])
+    assert o.has("a/open") && o.has("A/Open#part")
+    for r in ["a/shut", "a/asked", "a/never", "local/mine", ""] { assert !o.has(r) }
+    // Not even a list that says so makes a folder on this Mac public.
+    assert !openly_of([Sighting { repo: "local/mine", sight: .Public, at: 1 }]).has("local/mine")
+    // An empty or a broken list makes nothing public.
+    for text in ["", "{}", "[]", "{\"repos\":[{\"repo\":\"a/open\",\"is\":\"open\"},{\"repo\":\"a/open\"}]}"] { assert !openly_of(sightings_from(text)).has("a/open") }
+    let parts: Vec<Part> = [some_part("a/open"), some_part("a/shut"), some_part("a/never"), some_part("local/mine")]
+    for m in all_modes() {
+        let shown: Vec<Part> = may_show(parts, m, o)
+        assert if m == .Personal { shown.len() == 4 } else { shown.len() == 1 && shown[0].repo == "a/open" }
+    }
+    assert may_mention(["a/open#x"], .Fast, o) && !may_mention(["a/open#x", "a/never#x"], .Fast, o) && !may_mention(["a/shut#x"], .Fast, no_one())
+}
+
+test "the last word about a repo counts, and is kept" {
+    let all: Vec<Sighting> = []
+    sighted(mut all, "A/B", .Public, 5)
+    assert openly_of(sightings_from(sightings_json(all))).has("a/b")
+    // It was made private since.
+    sighted(mut all, "a/b", .Private, 9)
+    let o: Openly = openly_of(sightings_from(sightings_json(all)))
+    assert all.len() == 1 && !o.has("a/b") && o.is_shut("a/b") && !o.is_shut("a/c")
+}
+
+test "no search has a private name, an address, a path or a key in it" {
+    let g: Guard = guard_for(["acme/secret-plans", "a/open", "local/my diary", "acme/x"], open_repos(["a/open"]), ["jane"])
+    assert (g.lets("check commit message format") ?? "") == "check commit message format"
+    // A public project may be named, and so may a word that's only a letter long somewhere.
+    assert (g.lets("open source x-ray viewer") ?? "") == "open source x-ray viewer"
+    for bad in [
+        "secret-plans alternative", "Secret Plans", "secretplans cli", "tools like SECRET_PLANS", "acme tools", "my diary app", "mydiary", "jane notes",
+        "mail me at someone@example.com", "~/code/thing", "/Users/jane/thing", "C:\\work", "https://example.com/x", "org:acme", "key=abc",
+        "ghp_aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW3xY5", "",
+    ] {
+        let got: Option<str> = g.lets(bad)
+        assert got.is_none() || !(got ?? "").contains("acme")
+        if !bad.starts_with("org:") { assert got.is_none() }
+    }
+    // Words of a search language don't change what's searched.
+    assert (g.lets("commit NOT checker OR linter in:readme \"exact\"") ?? "") == "commit checker linter exact"
+    assert (g.lets("one two three four five six seven eight") ?? "") == "one two three four five six"
+}
+
+test "a short name is kept as a whole, and a key or a place on this Mac stops a search too" {
+    let g: Guard = guard_for(["me/ml", "local/barn"], no_one(), [])
+    assert g.stops("tools like me/ml") && g.stops("me ml benchmark") && !g.stops("ml benchmark for beginners")
+    assert g.stops("/Volumes/ClientX/billing report") && g.stops("why does sk-ant-abc123def456ghi789 fail") && g.stops("barn door") && !g.stops("DeepSeek-R1-Distill-Qwen-32B")
+}

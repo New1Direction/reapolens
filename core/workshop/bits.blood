@@ -1,0 +1,609 @@
+namespace workshop
+
+// A source file as its top-level statements: what each one declares, which names it uses, and where it
+// stands in the file. A part takes only the statements it needs, so this is where a cut can be made.
+
+@derive(Copy, std.Eq, std.Show)
+pub enum BitKind {
+    /// Brings names in from another file, or passes them on.
+    Import,
+    /// Gives names of this file to the outside: `export { a, b as c }`.
+    Names,
+    /// Declares something that is there when the code runs.
+    Decl,
+    /// Only a type. It's gone when the code runs.
+    Type,
+    /// Does something as soon as the file is loaded.
+    Loose,
+    /// Only for running the file by itself, or a list of what's in it.
+    Never,
+}
+
+/// One name that comes in, or goes out.
+pub struct Entry {
+    /// The file or package, as written. "" for `export { a }`, which is about this file.
+    pub spec: str,
+    /// What it's called there; "" for all of it.
+    pub name: str,
+    /// What it's called here, or to the outside when it's passed on. "*" when nobody can tell which names.
+    pub local: str,
+    /// Only a type.
+    pub soft: bool = false,
+}
+
+pub struct Bit {
+    pub kind: BitKind,
+    /// Where it is in the text, the comment above it included.
+    pub a: u64,
+    pub b: u64,
+    /// Where it starts without that comment.
+    pub from: u64,
+    /// Its first line without that comment, and how many lines of code it has.
+    pub line: u64,
+    pub lines: u64,
+    pub names: Vec<str> = [],
+    /// What others import it by, and its name here.
+    pub outs: Vec<(str, str)> = [],
+    /// It passes on what it brings in.
+    pub again: bool = false,
+    pub entries: Vec<Entry> = [],
+    /// Names of this file it uses, and what it takes from them: `util.clean` is ("util", "clean").
+    pub uses: Vec<(str, str)> = [],
+    /// It finishes something declared elsewhere: `Foo.bar = 1`, or a Go method.
+    pub onto: str = "",
+    pub touches: Vec<str> = [],
+    pub reads: Vec<str> = [],
+}
+
+/// What an expression without a name is called: `export default { … }`.
+const NAMELESS: str = "*default*"
+
+/// Where the statements start, as token numbers.
+priv fn statements(c: Code) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let depth: u64 = 0
+    for i in 0..c.toks.len() {
+        let t: Tok = c.toks[i]
+        let b: u8 = if t.kind == .Sym { c.src.byte(t.a) } else { 0 }
+        if (b == 41 || b == 93 || b == 125) && depth > 0 {
+            depth -= 1
+            continue
+        }
+        if depth == 0 && t.first && t.col == 0 && opens_new(c, i, b, out) { out.push(i) }
+        if b == 40 || b == 91 || b == 123 { depth += 1 }
+    }
+    out
+}
+
+/// Whether token `i`, the first of its line, starts something new instead of going on with the last statement.
+priv fn opens_new(c: Code, i: u64, b: u8, had: Vec<u64>) -> bool {
+    if i == 0 { return true }
+    // Decorators belong to what follows.
+    let from: u64 = if had.is_empty() { 0 } else { had[had.len() - 1] }
+    if c.sym(from, 64) || (c.lang == .Rust && c.sym(from, 35)) {
+        let bare: bool = true
+        for k in from..i { bare = bare && !(c.toks[k].first && c.any(k, ["def", "class", "async", "export", "abstract", "fn", "pub", "struct", "enum", "impl", "mod", "use", "trait", "const", "static", "type", "extern", "unsafe"])) }
+        if bare { return false }
+    }
+    if c.lang == .Python { return !c.sym(i - 1, 92) && !c.any(i, ["else", "elif", "except", "finally"]) }
+    if c.any(i, ["else", "catch", "finally"]) { return false }
+    if c.toks[i].kind == .Sym && b != 64 && b != 35 { return (b == 40 || b == 91 || b == 123 || b == 33) && c.sym(i - 1, 59) }
+    if c.lang != .Js { return true }
+    if c.toks[i - 1].kind != .Sym { return true }
+    let p: u8 = c.src.byte(c.toks[i - 1].a)
+    // `i++` is an end, `a +` isn't.
+    if p == 43 || p == 45 { return c.sym(i - 2, p) }
+    if p == 62 { return !c.sym(i - 2, 61) }
+    !(p == 61 || p == 44 || p == 124 || p == 38 || p == 63 || p == 58 || p == 46 || p == 60)
+}
+
+/// The start of the line that byte `i` is on.
+priv fn line_start(s: str, i: u64) -> u64 {
+    let k: u64 = std.num.min(i, s.len())
+    while k > 0 && s.byte(k - 1) != 10 { k -= 1 }
+    k
+}
+
+/// Where the comment right above `from` begins; `least` is the end of what's before.
+priv fn with_note(s: str, from: u64, least: u64) -> u64 {
+    let at: u64 = from
+    while at > least {
+        let up: u64 = line_start(s, at - 1)
+        if up < least || s[up..at].trim().is_empty() || s[up..at].starts_with("#!") { break }
+        at = up
+    }
+    at
+}
+
+/// Splits a file. Empty when it can't be done safely: then the file only comes as a whole.
+pub fn split_up(c: Code, f: FileFacts, t: Tables) -> Vec<Bit> {
+    let starts: Vec<u64> = statements(c)
+    let out: Vec<Bit> = []
+    let spans: Vec<(u64, u64)> = []
+    let least: u64 = 0
+    for k in 0..starts.len() {
+        let i: u64 = starts[k]
+        let e: u64 = if k + 1 < starts.len() { starts[k + 1] } else { c.toks.len() }
+        if e <= i { continue }
+        let last: Tok = c.toks[e - 1]
+        let from: u64 = line_start(c.src, c.toks[i].a - (if c.toks[i].kind == .Str && c.toks[i].a > 0 { 1 } else { 0 }))
+        let b: Bit = Bit { kind: .Loose, a: with_note(c.src, from, least), b: line_end(c.src, last.b), from, line: c.toks[i].line, lines: 0 }
+        let row: u64 = 0
+        for x in i..e {
+            if c.toks[x].line != row { b.lines += 1 }
+            row = c.toks[x].line
+        }
+        least = b.b
+        let fine: bool = match c.lang {
+            .Js => js_bit(c, i, e, mut b),
+            .Python => py_bit(c, i, e, mut b),
+            _ => plain_bit(c, i, e, mut b),
+        }
+        if !fine { return [] }
+        out.push(move b)
+        spans.push((i, e))
+    }
+    // Everything the file is known to offer has to be found again, or it was misread.
+    for g in f.gives {
+        if g.kind == "type" || g.line == 0 { continue }
+        let there: bool = false
+        for b in out {
+            for o in b.outs { there = there || o.0 == g.slot }
+            for e in b.entries { there = there || (b.kind == .Names && e.local == g.slot) }
+            there = there || (c.lang != .Js && b.names.contains(g.slot))
+        }
+        if !there { return [] }
+    }
+    let known: Set<str> = Set.new()
+    for b in out {
+        for n in b.names { let _ = known.insert(n.clone()) }
+        if b.kind == .Import && !b.again { for e in b.entries { let _ = known.insert(e.local.clone()) } }
+    }
+    for k in 0..out.len() {
+        if out[k].kind == .Import || out[k].kind == .Names { continue }
+        let used: Vec<(str, str)> = used_in(c, spans[k].0, spans[k].1, known)
+        for u in used { if !out[k].names.contains(u.0) || !u.1.is_empty() { out[k].uses.push(u.clone()) } }
+        if c.lang == .Js { out[k].touches = touched_in(c, spans[k].0, spans[k].1, t) }
+        if (c.lang == .Js || c.lang == .Python) && !f.reads.is_empty() { out[k].reads = data_named(c.src[out[k].a..out[k].b]) }
+    }
+    out
+}
+
+/// The names in `known` that tokens `i..e` use.
+priv fn used_in(c: Code, i: u64, e: u64, known: Set<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let seen: Set<str> = Set.new()
+    let hidden: Set<u64> = if c.lang == .Python { py_hidden(c, i, e, known) } else { Set.new() }
+    for x in i..e {
+        if c.toks[x].kind == .Sym || hidden.contains(x) { continue }
+        if c.toks[x].kind == .Str {
+            for w in words_quoted(c, x) { if known.contains(w) && seen.insert("$w.") { out.push((w.clone(), "")) } }
+            continue
+        }
+        let after_dot: bool = x > 0 && c.sym(x - 1, 46) && !(x > 2 && c.sym(x - 2, 46) && c.sym(x - 3, 46))
+        if after_dot { continue }
+        // `{ name: 1 }` names a field.
+        if c.lang == .Js && x > 0 && c.sym(x + 1, 58) && (c.sym(x - 1, 123) || c.sym(x - 1, 44)) { continue }
+        let w: str = c.text(x)
+        if !known.contains(w) { continue }
+        let part: str = if c.sym(x + 1, 46) && c.is_word(x + 2) { c.text(x + 2) } else { "" }
+        if seen.insert("$w.$part") { out.push((w, part)) }
+    }
+    out
+}
+
+/// The words in `i..e` that mean something of the function they're in: a parameter or a variable of its own, and not
+/// what the file calls the same.
+priv fn py_hidden(c: Code, i: u64, e: u64, known: Set<str>) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for d in i..e {
+        if !c.word(d, "def") || !c.is_word(d + 1) || !c.sym(d + 2, 40) { continue }
+        let own: Set<str> = Set.new()
+        let shut: u64 = c.past(d + 2)
+        let depth: u64 = 0
+        for x in d + 2..std.num.min(shut, e) {
+            if (c.sym(x, 40) || c.sym(x, 91) || c.sym(x, 123)) { depth += 1 }
+            if (c.sym(x, 41) || c.sym(x, 93) || c.sym(x, 125)) { depth -= std.num.min(depth, 1) }
+            if depth == 1 && c.is_word(x) && (c.sym(x - 1, 40) || c.sym(x - 1, 44) || c.sym(x - 1, 42)) && (c.sym(x + 1, 44) || c.sym(x + 1, 58) || c.sym(x + 1, 61) || c.sym(x + 1, 41)) {
+                if known.contains(c.text(x)) { let _ = own.insert(c.text(x)) }
+                let _ = out.insert(x)
+            }
+        }
+        // It ends with the first line that's no deeper than its own.
+        let line: u64 = d
+        while line > i && !c.toks[line].first { line -= 1 }
+        let end: u64 = shut
+        while end < e && !(c.toks[end].first && c.toks[end].col <= c.toks[line].col) { end += 1 }
+        let shared: Set<str> = Set.new()
+        let deeper: Option<u64> = .None
+        for x in shut..end {
+            if !c.toks[x].first { continue }
+            if deeper is .Some(col) { if c.toks[x].col > col { continue } }
+            deeper = .None
+            if c.any(x, ["def", "class"]) || (c.word(x, "async") && c.word(x + 1, "def")) {
+                deeper = .Some(c.toks[x].col)
+                continue
+            }
+            if c.any(x, ["global", "nonlocal"]) {
+                let g: u64 = x + 1
+                while g < end && !c.toks[g].first {
+                    let _ = shared.insert(c.text(g))
+                    g += 1
+                }
+                continue
+            }
+            let mine: Vec<str> = []
+            py_assigned(c, x, end, mut mine)
+            if c.word(x, "for") {
+                let g: u64 = x + 1
+                while g < end && !c.word(g, "in") && !c.toks[g].first {
+                    if c.is_word(g) { mine.push(c.text(g)) }
+                    g += 1
+                }
+            }
+            for n in mine { if known.contains(n) { let _ = own.insert(n.clone()) } }
+        }
+        if own.is_empty() { continue }
+        for x in shut..end { if c.toks[x].kind == .Word && own.contains(c.text(x)) && !shared.contains(c.text(x)) { let _ = out.insert(x) } }
+    }
+    out
+}
+
+/// The words of code inside a string: `${name}`, f"{name}", and a type written in quotes.
+priv fn words_quoted(c: Code, x: u64) -> Vec<str> {
+    let s: str = c.text(x)
+    let out: Vec<str> = []
+    let a: u64 = c.toks[x].a
+    let holes: bool = s.contains("{") && ((c.lang == .Js && a > 0 && c.src.byte(a - 1) == 96) || c.lang == .Python || c.lang == .Blood)
+    let kind: bool = c.lang == .Python && !holes && s.len() < 80 && x > 0 && (c.sym(x - 1, 58) || c.sym(x - 1, 62) || c.sym(x - 1, 91) || c.sym(x - 1, 124))
+    if !holes && !kind { return out }
+    let depth: u64 = if kind { 1 } else { 0 }
+    let i: u64 = 0
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 123 { depth += 1 } else if b == 125 && depth > 0 { depth -= 1 }
+        if depth == 0 || !is_word_byte(b) || (b >= 48 && b <= 57) {
+            i += 1
+            continue
+        }
+        let e: u64 = i + 1
+        while e < s.len() && is_word_byte(s.byte(e)) { e += 1 }
+        if !(i > 0 && s.byte(i - 1) == 46) { out.push(s[i..e].clone()) }
+        i = e
+    }
+    out
+}
+
+priv fn touched_in(c: Code, i: u64, e: u64, t: Tables) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in i..e {
+        if c.toks[x].kind != .Word || (x > 0 && c.sym(x - 1, 46)) { continue }
+        let one: str = c.text(x)
+        let hits: Vec<str> = []
+        if t.words.lookup(one) is .Some(w) { hits.push(w) }
+        if c.sym(x + 1, 46) && t.words.lookup("$one.${c.text(x + 2)}") is .Some(w) { hits.push(w) }
+        if one == "Bun" && c.sym(x + 1, 46) { hits.push("Bun") }
+        for h in hits { if !out.contains(h) { out.push(h.clone()) } }
+    }
+    out
+}
+
+// ---- JavaScript and TypeScript ----
+
+/// Fills in what the statement in tokens `i..e` is. False when the file is of a kind that can't be cut.
+priv fn js_bit(c: Code, i: u64, e: u64, mut b: Bit) -> bool {
+    let j: u64 = i
+    while c.sym(j, 64) {
+        j += 2
+        while c.sym(j, 46) { j += 2 }
+        if c.sym(j, 40) { j = c.past(j) }
+    }
+    if c.word(j, "import") && !c.sym(j + 1, 40) && !c.sym(j + 1, 46) { return js_brings(c, j, e, mut b) }
+    // Files loaded from inside a function.
+    for x in j..e {
+        if (c.word(x, "import") || c.word(x, "require")) && c.sym(x + 1, 40) && c.is_str(x + 2) && !(x > 0 && c.sym(x - 1, 46)) {
+            b.entries.push(Entry { spec: c.text(x + 2), name: "", local: "" })
+        }
+    }
+    if c.word(j, "module") && c.sym(j + 1, 46) && c.word(j + 2, "exports") { return false }
+    if c.word(j, "exports") && c.sym(j + 1, 46) { return false }
+    let out: bool = c.word(j, "export")
+    let slot: str = ""
+    if out {
+        j += 1
+        let soft: bool = c.word(j, "type") && (c.sym(j + 1, 123) || c.sym(j + 1, 42))
+        if soft { j += 1 }
+        if c.sym(j, 61) { return false }
+        if c.sym(j, 42) {
+            b.kind = .Import
+            b.again = true
+            let local: str = "*"
+            if c.word(j + 1, "as") {
+                local = c.text(j + 2)
+                j += 2
+            }
+            if !c.word(j + 1, "from") || !c.is_str(j + 2) { return false }
+            b.entries.push(Entry { spec: c.text(j + 2), name: "", local, soft })
+            return true
+        }
+        if c.sym(j, 123) {
+            let z: u64 = c.past(j)
+            let from: bool = c.word(z, "from") && c.is_str(z + 1)
+            b.kind = if from { .Import } else { .Names }
+            b.again = from
+            for p in js_names(c, j, z) { b.entries.push(Entry { spec: if from { c.text(z + 1) } else { "" }, name: p.0.clone(), local: p.1.clone(), soft: soft || p.2 }) }
+            return true
+        }
+        if c.word(j, "default") {
+            slot = "default"
+            j += 1
+        }
+    }
+    // `const a = 1; const b = 2` on one line are two.
+    let any: bool = false
+    let soft: bool = true
+    let k: u64 = j
+    while k < e {
+        let got: Vec<str> = []
+        let kind: BitKind = js_declares(c, k, e, mut got)
+        if kind != .Loose {
+            any = true
+            soft = soft && kind == .Type
+            for n in got { if !b.names.contains(n) { b.names.push(n.clone()) } }
+        }
+        while k < e && !c.sym(k, 59) { k = if c.sym(k, 40) || c.sym(k, 91) || c.sym(k, 123) { std.num.max(c.past(k), k + 1) } else { k + 1 } }
+        k += 1
+    }
+    if !slot.is_empty() {
+        b.kind = if any && soft { .Type } else { .Decl }
+        if b.names.is_empty() { b.names.push(NAMELESS.clone()) }
+        b.outs.push(("default", b.names[0].clone()))
+        return true
+    }
+    if any {
+        b.kind = if soft { .Type } else { .Decl }
+        if out { for n in b.names { b.outs.push((n.clone(), n.clone())) } }
+        return true
+    }
+    if out { return false }
+    // `if (import.meta.main) run()` is for running the file by itself.
+    if c.word(j, "if") {
+        for x in j..std.num.min(e, j + 14) {
+            if c.word(x, "main") && x > 0 && c.sym(x - 1, 46) { b.kind = .Never }
+        }
+    }
+    if c.is_word(j) && (c.sym(j + 1, 46) || c.sym(j + 1, 91)) { b.onto = c.text(j) }
+    true
+}
+
+/// The names a declaration at `i` makes, and what kind it is; `.Loose` when it isn't one.
+priv fn js_declares(c: Code, i: u64, e: u64, mut names: Vec<str>) -> BitKind {
+    let j: u64 = i
+    let said: bool = false
+    while c.any(j, ["declare", "async", "abstract"]) && c.is_word(j + 1) {
+        said = said || c.word(j, "declare")
+        j += 1
+    }
+    if c.word(j, "function") {
+        j += if c.sym(j + 1, 42) { 2 } else { 1 }
+        if c.is_word(j) { names.push(c.text(j)) }
+        return if said { .Type } else { .Decl }
+    }
+    if c.word(j, "class") {
+        if c.is_word(j + 1) && !c.word(j + 1, "extends") { names.push(c.text(j + 1)) }
+        return if said { .Type } else { .Decl }
+    }
+    if c.any(j, ["interface", "type"]) && c.is_word(j + 1) {
+        names.push(c.text(j + 1))
+        return .Type
+    }
+    if c.any(j, ["enum", "namespace", "module", "global"]) && (c.is_word(j + 1) || c.is_str(j + 1) || said) {
+        if c.is_word(j + 1) { names.push(c.text(j + 1)) }
+        return if said { .Type } else { .Decl }
+    }
+    if !c.any(j, ["const", "let", "var"]) { return .Loose }
+    j += 1
+    if c.word(j, "enum") {
+        names.push(c.text(j + 1))
+        return if said { .Type } else { .Decl }
+    }
+    // `const a = 1, { b, c: d } = x`.
+    let head: bool = true
+    while j < e && !c.sym(j, 59) {
+        if head && c.is_word(j) {
+            names.push(c.text(j))
+            head = false
+        } else if head && (c.sym(j, 123) || c.sym(j, 91)) {
+            let z: u64 = c.past(j)
+            for x in j..z { if c.is_word(x) && !c.sym(x + 1, 58) { names.push(c.text(x)) } }
+            head = false
+            j = z
+            continue
+        } else if c.sym(j, 44) {
+            head = true
+        }
+        j = if c.sym(j, 40) || c.sym(j, 91) || c.sym(j, 123) { std.num.max(c.past(j), j + 1) } else { std.num.max(past_angles(c, j), j + 1) }
+    }
+    if said { .Type } else { .Decl }
+}
+
+/// `import a, { b as c } from 'x'`.
+priv fn js_brings(c: Code, i: u64, e: u64, mut b: Bit) -> bool {
+    b.kind = .Import
+    if c.is_str(i + 1) {
+        b.entries.push(Entry { spec: c.text(i + 1), name: "", local: "" })
+        return true
+    }
+    let j: u64 = i + 1
+    let soft: bool = c.word(j, "type") && !c.word(j + 1, "from") && !c.sym(j + 1, 44)
+    if soft { j += 1 }
+    let got: Vec<Entry> = []
+    while j < e {
+        if c.word(j, "from") && c.is_str(j + 1) {
+            for g in got { b.entries.push(Entry { spec: c.text(j + 1), ..g.clone() }) }
+            return !got.is_empty()
+        }
+        if c.sym(j, 42) {
+            got.push(Entry { spec: "", name: "", local: c.text(j + 2), soft })
+            j += 3
+            continue
+        }
+        if c.sym(j, 123) {
+            let z: u64 = c.past(j)
+            for p in js_names(c, j, z) { got.push(Entry { spec: "", name: p.0.clone(), local: p.1.clone(), soft: soft || p.2 }) }
+            j = z
+            continue
+        }
+        if c.is_word(j) { got.push(Entry { spec: "", name: "default", local: c.text(j), soft }) } else if !c.sym(j, 44) { return false }
+        j += 1
+    }
+    false
+}
+
+// ---- Python ----
+
+priv fn py_bit(c: Code, i: u64, e: u64, mut b: Bit) -> bool {
+    let j: u64 = i
+    while c.sym(j, 64) {
+        j += 1
+        while j < e && !(c.toks[j].first && c.toks[j].col == 0) { j += 1 }
+    }
+    if c.any(j, ["import", "from"]) {
+        b.kind = .Import
+        py_brings(c, j, e, mut b.entries)
+        return true
+    }
+    // What a function or a `try` imports for itself.
+    for x in j..e { if c.toks[x].first && c.toks[x].col > 0 && c.any(x, ["import", "from"]) { py_brings(c, x, e, mut b.entries) } }
+    let d: u64 = if c.word(j, "async") { j + 1 } else { j }
+    if c.any(d, ["def", "class"]) && c.is_word(d + 1) {
+        b.kind = .Decl
+        b.names.push(c.text(d + 1))
+        return true
+    }
+    if c.any(j, ["if", "try", "with", "for", "while", "async"]) {
+        for x in j..std.num.min(e, j + 8) {
+            if c.word(x, "__name__") { b.kind = .Never }
+            if c.word(x, "TYPE_CHECKING") { b.kind = .Type }
+        }
+        if b.kind == .Never { return true }
+        for n in b.entries { if !n.local.is_empty() && !b.names.contains(n.local) { b.names.push(n.local.clone()) } }
+        // Only what the block itself declares, not what's inside a function in it.
+        let inner: u64 = 0
+        for x in j + 1..e { if c.toks[x].first && c.toks[x].col > 0 && (inner == 0 || c.toks[x].col < inner) { inner = c.toks[x].col } }
+        for x in j + 1..e {
+            if !c.toks[x].first || c.toks[x].col != inner || inner == 0 { continue }
+            let q: u64 = if c.word(x, "async") { x + 1 } else { x }
+            if c.any(q, ["def", "class"]) && c.is_word(q + 1) { b.names.push(c.text(q + 1)) } else { py_assigned(c, x, e, mut b.names) }
+        }
+        if b.kind == .Loose && !b.names.is_empty() { b.kind = .Decl }
+        return true
+    }
+    if c.word(j, "__all__") {
+        b.kind = .Never
+        return true
+    }
+    py_assigned(c, j, e, mut b.names)
+    if !b.names.is_empty() { b.kind = .Decl } else if c.is_word(j) && (c.sym(j + 1, 46) || c.sym(j + 1, 91)) { b.onto = c.text(j) }
+    true
+}
+
+/// The names in `a, b = …` and `a: int = …` at `i`.
+priv fn py_assigned(c: Code, i: u64, e: u64, mut names: Vec<str>) {
+    let j: u64 = i
+    let got: Vec<str> = []
+    while j < e && (j == i || !c.toks[j].first) {
+        if c.sym(j, 61) {
+            if c.sym(j + 1, 61) { return }
+            for g in got { if !names.contains(g) { names.push(g.clone()) } }
+            return
+        }
+        if c.sym(j, 58) && got.len() == 1 && j == i + 1 {
+            if !names.contains(got[0]) { names.push(got[0].clone()) }
+            return
+        }
+        if c.is_word(j) && !c.any(j, ["return", "assert", "raise", "del", "global", "if", "for", "while", "not", "and", "or", "in", "is", "lambda", "pass", "else", "elif", "except", "with", "await", "yield"]) && !c.sym(j + 1, 46) && !c.sym(j + 1, 91) && !c.sym(j + 1, 40) {
+            got.push(c.text(j))
+        } else if !c.sym(j, 44) && !c.sym(j, 40) && !c.sym(j, 41) {
+            return
+        }
+        j += 1
+    }
+}
+
+/// `import a.b as c, d` and `from .x import y as z` at `i`.
+priv fn py_brings(c: Code, i: u64, e: u64, mut out: Vec<Entry>) {
+    let j: u64 = i + 1
+    if c.word(i, "import") {
+        while j < e && !c.toks[j].first {
+            let z: u64 = py_dotted_end(c, j)
+            if z == j {
+                j += 1
+                continue
+            }
+            let spec: str = c.slice(j, z).replace(" ", "").clone()
+            let as_: bool = c.word(z, "as")
+            out.push(Entry { spec, name: "", local: if as_ { c.text(z + 1) } else { c.text(j) } })
+            j = if as_ { z + 2 } else { z }
+        }
+        return
+    }
+    while c.sym(j, 46) { j += 1 }
+    let z: u64 = py_dotted_end(c, j)
+    if !c.word(z, "import") { return }
+    let spec: str = c.slice(i + 1, z).replace(" ", "").clone()
+    let k: u64 = z + 1
+    let stop: u64 = if c.sym(k, 40) { c.past(k) } else { e }
+    let boxed: bool = c.sym(k, 40)
+    while k < stop && (boxed || !c.toks[k].first) {
+        if c.sym(k, 42) { out.push(Entry { spec: spec.clone(), name: "", local: "*" }) }
+        if c.is_word(k) {
+            let as_: bool = c.word(k + 1, "as")
+            out.push(Entry { spec: spec.clone(), name: c.text(k), local: if as_ { c.text(k + 2) } else { c.text(k) } })
+            if as_ { k += 2 }
+        }
+        k += 1
+    }
+}
+
+// ---- Rust, Go and Blood: only what is where, since these files come whole ----
+
+priv fn plain_bit(c: Code, i: u64, e: u64, mut b: Bit) -> bool {
+    for x in i..std.num.min(e, i + 60) {
+        if c.lang == .Go && c.word(x, "func") && c.sym(x + 1, 40) {
+            // `func (r *Ring) Push(…)`: the last word in the brackets, or the one before `[`.
+            let z: u64 = c.past(x + 1)
+            for k in x + 2..z { if c.is_word(k) && (c.sym(k + 1, 41) || c.sym(k + 1, 91)) && b.onto.is_empty() { b.onto = c.text(k) } }
+            b.kind = .Decl
+            return true
+        }
+        if c.lang == .Rust && c.word(x, "impl") {
+            let k: u64 = past_angles(c, x + 1)
+            let name: str = c.text(k)
+            while k < e && !c.sym(k, 123) {
+                if c.word(k, "for") && c.is_word(k + 1) { name = c.text(k + 1) }
+                k += 1
+            }
+            b.onto = name
+            b.kind = .Decl
+            return true
+        }
+        if c.any(x, ["func", "fn", "struct", "enum", "trait", "type", "const", "static", "var", "mod", "union", "alias", "service"]) && c.is_word(x + 1) && !c.any(x + 1, ["fn", "mut", "unsafe", "extern"]) {
+            // `fn Ring.push(…)` in Blood finishes Ring.
+            if c.lang == .Blood && c.word(x, "fn") && c.sym(x + 2, 46) { b.onto = c.text(x + 1) } else { b.names.push(c.text(x + 1)) }
+            b.kind = .Decl
+            return true
+        }
+        if c.any(x, ["type", "const", "var"]) && c.sym(x + 1, 40) {
+            for k in x + 2..e { if c.toks[k].first && c.is_word(k) && c.toks[k].col > 0 { b.names.push(c.text(k)) } }
+            b.kind = .Decl
+            return true
+        }
+        if c.any(x, ["use", "import", "package", "namespace"]) {
+            b.kind = .Import
+            return true
+        }
+        if c.sym(x, 123) { return true }
+    }
+    true
+}

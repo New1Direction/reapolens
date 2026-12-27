@@ -1,0 +1,385 @@
+namespace workshop
+
+// Tries what a JavaScript part offers, one thing after the other, with example input made from its own types.
+
+const JS_TRY: str = r#"
+import { EventEmitter } from 'node:events';
+import { existsSync, readFileSync, readdirSync, statSync, writeSync } from 'node:fs';
+import { IncomingMessage, ServerResponse } from 'node:http';
+import * as nodeModule from 'node:module';
+import { BlockList, Socket } from 'node:net';
+import { PassThrough, Readable } from 'node:stream';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { Worker } from 'node:worker_threads';
+
+const from = Number(process.argv.find((x) => x.startsWith('--from='))?.slice(7) ?? 0);
+@LOADER@
+
+@TROUBLE@
+
+@KIND@
+
+const { gives } = JSON.parse(readFileSync(root + 'try.json', 'utf8'));
+const quit = process.kill.bind(process, process.pid, 'SIGKILL');
+process.exit = process.abort = process.reallyExit = () => {
+  throw new Error('it tried to end the program');
+};
+process.stdout.write = process.stderr.write = () => true;
+process.on('uncaughtException', () => {});
+process.on('unhandledRejection', () => {});
+
+// ---- The types, as the code has them ----
+
+const walk = (dir) => (existsSync(root + dir) ? readdirSync(root + dir, { withFileTypes: true }) : [])
+  .flatMap((e) => (e.isDirectory() ? walk(`${dir}${e.name}/`) : /\.m?tsx?$/.test(e.name) ? [dir + e.name] : []));
+const DEFS = new Map();
+for (const file of walk('parts/')) {
+  const text = readFileSync(root + file, 'utf8').replace(/\/\*[\s\S]*?\*\/|(^|\s)\/\/.*$/gm, '$1');
+  for (const m of text.matchAll(/\b(interface|type)\s+(\w+)\s*(<[^={]*>)?\s*(extends\s+[^{]+)?(\{|=)/g)) {
+    if ((m[1] === 'type') !== (m[5] === '=')) continue;
+    const body = m[1] === 'type' ? text.slice(m.index + m[0].length, m.index + m[0].length + 6000) : text.slice(m.index + m[0].length - 1, m.index + m[0].length + 6000);
+    const more = (m[4] ?? '').replace(/^extends\s+/, '').trim();
+    if (!DEFS.has(m[2])) DEFS.set(m[2], { body, more: more && more.replace(/,(?![^<]*>)/g, '&'), vars: [...(m[3] ?? '').matchAll(/[<,]\s*(\w+)/g)].map((x) => x[1]) });
+  }
+}
+// `enum Kind { Text = 'text', Glob }`
+const ENUMS = new Map();
+for (const file of walk('parts/')) {
+  for (const m of readFileSync(root + file, 'utf8').matchAll(/\benum\s+(\w+)\s*\{([^}]*)\}/g)) {
+    let n = 0;
+    const rows = m[2].replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, '').split(',').map((x) => x.trim()).filter(Boolean).map((x) => {
+      const [name, value] = x.split(/\s*=\s*/);
+      if (value === undefined) return [name, n++];
+      if (/^['"]/.test(value)) return [name, value.slice(1, -1)];
+      n = Number(value) + 1;
+      return [name, Number(value)];
+    });
+    if (rows.length && rows.every((r) => typeof r[1] === 'string' || Number.isFinite(r[1]))) ENUMS.set(m[1], rows);
+  }
+}
+
+// `const KINDS = ['a', 'b'] as const`, and the names in `const LABELS = { a: … }`.
+const CONSTS = new Map();
+for (const file of walk('parts/')) {
+  for (const m of readFileSync(root + file, 'utf8').matchAll(/\bconst\s+(\w+)\s*(?::[^=\n]+)?=\s*(\[[^\[\]{}]*\]|\{[^{}]*\})/g)) {
+    const bare = m[2].replace(/\/\*[\s\S]*?\*\/|(^|\s)\/\/.*$/gm, '$1');
+    if (bare[0] === '[') {
+      const all = [...bare.matchAll(/'([^']*)'|"([^"]*)"|(-?\d+(?:\.\d+)?)/g)].map((x) => x[1] ?? x[2] ?? Number(x[3]));
+      if (all.length && !/[A-Za-z_$]/.test(bare.replace(/'[^']*'|"[^"]*"/g, ''))) CONSTS.set(m[1], all);
+    } else {
+      const all = [...bare.matchAll(/[{,]\s*(?:'([^']+)'|"([^"]+)"|(\w+))\s*:/g)].map((x) => [x[1] ?? x[2] ?? x[3], 1]);
+      if (all.length) CONSTS.set(m[1], Object.fromEntries(all));
+    }
+  }
+}
+
+class Unmade extends Error {}
+const lack = (name) => ({ make: () => { throw new Unmade(name); }, own: name });
+const just = (...all) => ({ make: (k) => { const v = all[Math.min(k, all.length - 1)]; return typeof v === 'function' ? v() : v; } });
+
+const textsFor = (name) => {
+  const n = String(name).replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase();
+  const first = /\b(url|href|link|uri)s?\b/.test(n) ? 'https://example.com/a/b?c=1'
+    : /\b(dir|folder|cwd|root|directory)s?\b/.test(n) ? 'example'
+    : /\b(path|file|filename)s?\b/.test(n) ? (n.includes('json') ? 'example.json' : 'example.txt')
+    : /\bjson\b/.test(n) ? '{"a":1}'
+    : /\b(date|time|iso|timestamp|at)\b/.test(n) ? '2026-01-02T03:04:05.000Z'
+    : /\bmail\b/.test(n) ? 'ann@example.com'
+    : /\bversion\b/.test(n) ? '1.2.3'
+    : /\b(html|svg|xml)\b/.test(n) ? '<p class="a">Hello</p>'
+    : /\b(markdown|md)\b/.test(n) ? '# Title\n\nHello **world**'
+    : /\b(color|colour|hex)\b/.test(n) ? '#ff8800'
+    : /\b(host|hostname|domain)\b/.test(n) ? 'example.com'
+    : /\b(command|cmd|argv)\b/.test(n) ? 'ls -la /a'
+    : /\b(repo|repository|slug)\b/.test(n) ? 'ann/engine'
+    : /\b(diff|patch)\b/.test(n) ? '--- a/x.txt\n+++ b/x.txt\n@@ -1 +1 @@\n-one\n+two\n'
+    : /\b(id|key|name|label)\b/.test(n) ? 'abc-1'
+    : 'Hello world';
+  // These are really there, in the folder the test runs in.
+  if (/^example(\.\w+)?$/.test(first) && !first.endsWith('.com')) return [first, root + first, '/a/b/c.txt', 'Hello world'];
+  return [...new Set([first, 'Hello world', '{"a":1,"b":[1,2]}', '2026-01-02', '1'])];
+};
+const numbersFor = (name) => (/time|date|\bms\b|now|At$/.test(name) ? [1767323045000, 3, 1] : /port/i.test(name) ? [8080, 3, 1] : [3, 1, 0]);
+
+const PLAIN = {
+  string: (name) => just(...textsFor(name)),
+  number: (name) => just(...numbersFor(name)),
+  bigint: () => just(3n),
+  boolean: () => just(true, false),
+  true: () => just(true),
+  false: () => just(false),
+  null: () => just(null),
+  undefined: () => just(undefined),
+  void: () => just(undefined),
+  unknown: (name) => just(() => ({ a: 1 }), ...textsFor(name).slice(0, 2), 3),
+  any: (name) => just(() => ({ a: 1 }), ...textsFor(name).slice(0, 2), 3),
+  object: () => just(() => ({ a: 1 })),
+  Date: () => just(() => new Date('2026-01-02T03:04:05Z')),
+  URL: () => just(() => new URL('https://example.com/a/b?c=1')),
+  RegExp: () => just(() => /l+/g),
+  Error: () => just(() => new Error('something broke')),
+  Uint8Array: () => just(() => new Uint8Array([72, 101, 108, 108, 111])),
+  ArrayBuffer: () => just(() => new Uint8Array([72, 101, 108, 108, 111]).buffer),
+  Buffer: () => just(() => Buffer.from('Hello')),
+  AbortSignal: () => just(() => new AbortController().signal),
+  AbortController: () => just(() => new AbortController()),
+  Function: () => just(() => (x) => x),
+  Request: () => just(() => new Request('https://example.com/a')),
+  Response: () => just(() => new Response('{"a":1}')),
+  Headers: () => just(() => new Headers({ a: 'b' })),
+  URLSearchParams: () => just(() => new URLSearchParams('a=1')),
+  IncomingHttpHeaders: () => just(() => ({ host: 'example.com', 'content-type': 'text/plain' })),
+  OutgoingHttpHeaders: () => just(() => ({ 'content-type': 'text/plain' })),
+  Duplex: () => just(() => new PassThrough()),
+  Readable: () => just(() => Readable.from(['Hello', ' world'])),
+  Writable: () => just(() => new PassThrough()),
+  PassThrough: () => just(() => new PassThrough()),
+  Socket: () => just(() => new Socket()),
+  BlockList: () => just(() => new BlockList()),
+  EventEmitter: () => just(() => new EventEmitter()),
+  IncomingMessage: () => just(() => Object.assign(new IncomingMessage(new Socket()), { method: 'GET', url: '/a?b=1', headers: { host: 'example.com' } })),
+  ServerResponse: () => just(() => new ServerResponse(new IncomingMessage(new Socket()))),
+  Blob: () => just(() => new Blob(['Hello'])),
+  File: () => just(() => new File(['Hello'], 'example.txt')),
+  'NodeJS.ProcessEnv': () => just(() => ({ HOME: '/a', PATH: '/bin' })),
+  'NodeJS.Platform': () => just('darwin', 'linux'),
+};
+const listOf = (x) => ({ own: x.own, make: (k) => (k === 3 ? [] : [x.make(k), x.make(k + 1)]) });
+
+// Reads a type out of the front of a text. What it can't read, or can't find, stays a type of the project's own.
+const typeAt = (text, name, vars = {}, deep = 0) => {
+  const TOKEN = /\s*(=>|\.\.\.|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|`[^`]*`|-?\d[\w.]*|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*|[^\s])/y;
+  let i = 0;
+  const peek = () => { TOKEN.lastIndex = i; return TOKEN.exec(text)?.[1] ?? ''; };
+  const next = () => { TOKEN.lastIndex = i; const m = TOKEN.exec(text); if (!m) return ''; i = TOKEN.lastIndex; return m[1]; };
+  const skipTo = (open, close) => { let n = 1; while (n > 0) { const t = next(); if (!t) return; if (t === open) n += 1; else if (t === close) n -= 1; } };
+  const union = (name) => {
+    if (peek() === '|') next();
+    const all = [inter(name)];
+    while (peek() === '|') { next(); all.push(inter(name)); }
+    if (all.length === 1) return all[0];
+    const real = all.filter((x) => !x.own && !x.empty);
+    if (!real.length) return all.find((x) => x.own) ?? all[0];
+    return { make: (k) => real[k % real.length].make(Math.floor(k / real.length)) };
+  };
+  const inter = (name) => {
+    if (peek() === '&') next();
+    const all = [post(name)];
+    while (peek() === '&') { next(); all.push(post(name)); }
+    if (all.length === 1) return all[0];
+    return { own: all.find((x) => x.own)?.own, make: (k) => { const v = all.map((x) => x.make(k)); return v.every((x) => x && typeof x === 'object') ? Object.assign({}, ...v) : v[0]; } };
+  };
+  const post = (name) => {
+    let x = primary(name);
+    while (peek() === '[') {
+      next();
+      if (peek() === ']') { next(); x = listOf(x); continue; }
+      // `Row['name']` and `(typeof KINDS)[number]`.
+      const key = next();
+      const whole = x;
+      if (peek() === ']' && /^['"]/.test(key)) { next(); x = { own: whole.own, make: (k) => whole.make(k)?.[key.slice(1, -1)] }; }
+      else if (peek() === ']' && key === 'number') { next(); x = { own: whole.own, make: (k) => { const all = whole.make(0); return Array.isArray(all) ? all[k % all.length] : undefined; } }; }
+      else { skipTo('[', ']'); x = lack('part of a type'); }
+    }
+    return x;
+  };
+  const args = () => {
+    const out = [];
+    if (peek() !== '<') return out;
+    next();
+    while (peek() && peek() !== '>') { out.push(union(name)); if (peek() === ',') next(); else break; }
+    if (peek() === '>') next();
+    return out;
+  };
+  const primary = (name) => {
+    const t = next();
+    if (t === 'readonly') return post(name);
+    if (t === '(') {
+      const start = i;
+      skipTo('(', ')');
+      if (peek() === '=>') { next(); const back = union(name); return just(() => (x) => { try { return back.make(0); } catch { return x; } }); }
+      const inner = typeAt(text.slice(start, i - 1), name, vars, deep + 1);
+      return inner;
+    }
+    if (t === '{') return table();
+    if (t === '[') { const all = []; while (peek() && peek() !== ']') { if (peek() === '...') next(); all.push(union(name)); if (peek() === ',') next(); else break; } if (peek() === ']') next(); return { own: all.find((x) => x.own)?.own, make: (k) => all.map((x) => x.make(k)) }; }
+    if (/^['"`]/.test(t)) return just(t.slice(1, -1));
+    if (/^-?\d/.test(t)) return just(Number(t));
+    if (t === 'typeof' && CONSTS.has(peek())) { const v = CONSTS.get(next()); return just(() => (Array.isArray(v) ? [...v] : { ...v })); }
+    if (t === 'keyof' && peek() === 'typeof') { next(); const v = CONSTS.get(next()); if (v && !Array.isArray(v)) return just(...Object.keys(v)); return lack('a type ReapoLens can\'t work out'); }
+    if (t === 'keyof' || t === 'typeof' || t === 'infer' || t === 'unique') { post(name); return lack(`a type ReapoLens can't work out`); }
+    if (t === 'new' || t === 'abstract') { union(name); return lack('a class'); }
+    if (!/^[A-Za-z_$]/.test(t)) return lack('a type ReapoLens can\'t work out');
+    const inside = args();
+    if (Object.hasOwn(vars, t)) return vars[t];
+    if (/^(Array|ReadonlyArray|Iterable|ArrayLike)$/.test(t)) return listOf(inside[0] ?? PLAIN.unknown(name));
+    if (/^(Set|ReadonlySet)$/.test(t)) { const x = listOf(inside[0] ?? PLAIN.unknown(name)); return { own: x.own, make: (k) => new Set(x.make(k)) }; }
+    if (/^(Map|ReadonlyMap)$/.test(t)) { const [a, b] = [inside[0] ?? PLAIN.string('key'), inside[1] ?? PLAIN.unknown(name)]; return { own: a.own ?? b.own, make: (k) => new Map([[a.make(0), b.make(k)]]) }; }
+    if (t === 'Record') { const [a, b] = [inside[0] ?? PLAIN.string('key'), inside[1] ?? PLAIN.unknown(name)]; return { own: a.own ?? b.own, make: (k) => ({ [a.make(0)]: b.make(k) }) }; }
+    if (/^(Partial|Required|Readonly|NonNullable|Awaited|Pick|Omit|Exclude|Extract)$/.test(t)) return inside[0] ?? lack(t);
+    if (/^(Promise|PromiseLike)$/.test(t)) { const x = inside[0] ?? PLAIN.unknown(name); return { own: x.own, make: async (k) => x.make(k) }; }
+    if (Object.hasOwn(PLAIN, t)) return Object.assign(PLAIN[t](name), { empty: t === 'null' || t === 'undefined' || t === 'void' });
+    const [kind, one] = t.split('.');
+    if (ENUMS.has(kind)) { const rows = ENUMS.get(kind).filter((r) => !one || r[0] === one); if (rows.length) return just(...rows.map((r) => r[1])); }
+    if (t === 'Generator' || t === 'Iterator' || t === 'IterableIterator') { const x = listOf(inside[0] ?? PLAIN.unknown(name)); return { own: x.own, make: (k) => x.make(k)[Symbol.iterator]() }; }
+    const def = DEFS.get(t);
+    if (!def || deep > 7) return lack(t);
+    const mine = Object.fromEntries(def.vars.map((v, n) => [v, inside[n] ?? PLAIN.unknown(name)]));
+    const body = typeAt(def.body, name, mine, deep + 1);
+    if (!def.more) return Object.assign(body, body.own ? { own: body.own } : {});
+    const base = typeAt(def.more, name, mine, deep + 1);
+    return { own: base.own ?? body.own, make: (k) => Object.assign({}, base.make(k), body.make(k)) };
+  };
+  const table = () => {
+    const rows = [];
+    while (peek() && peek() !== '}') {
+      let key = next();
+      while (/^(readonly|get|set|static|public)$/.test(key) && /^[\w$'"\[]/.test(peek())) key = next();
+      if (key === '[') { skipTo('[', ']'); if (peek() === '?') next(); if (peek() === ':') next(); rows.push(['a', union('a'), false]); }
+      else {
+        const free = peek() === '?';
+        if (free) next();
+        key = key.replace(/^['"]|['"]$/g, '');
+        if (peek() === '(' || peek() === '<') { if (peek() === '<') args(); next(); skipTo('(', ')'); if (peek() === ':') next(); const back = union(key); rows.push([key, just(() => () => { try { return back.make(0); } catch { return undefined; } }), free]); }
+        else if (peek() === ':') { next(); rows.push([key, union(key), free]); }
+        else break;
+      }
+      while (peek() === ';' || peek() === ',') next();
+    }
+    if (peek() === '}') next(); else skipTo('{', '}');
+    return {
+      own: rows.find((r) => !r[2] && r[1].own)?.[1].own,
+      make: (k) => Object.fromEntries(rows.filter((r) => (r[2] ? !r[1].own && k % 2 === 0 : true)).map((r) => [r[0], r[1].make(k)])),
+    };
+  };
+  return union(name);
+};
+
+// ---- Example input ----
+
+const BY_SHAPE = {
+  text: (n) => just(...textsFor(n)),
+  number: (n) => just(...numbersFor(n)),
+  'yes/no': () => just(true, false),
+  list: () => just(() => ['b', 'a', 'c'], () => [3, 1, 2], () => [{ id: 'a', name: 'b' }]),
+  table: () => just(() => ({ a: 1, name: 'b' })),
+  settings: () => just(() => ({})),
+  function: () => just(() => (x) => x),
+  time: () => PLAIN.Date(),
+  bytes: () => PLAIN.Uint8Array(),
+  address: (n) => just(...textsFor(/path|file|dir/i.test(n) ? n : 'url')),
+  unknown: (n) => just(textsFor(n)[0], 3, () => ['b', 'a'], () => ({ a: 1, name: 'b' }), 'Hello world'),
+};
+// `<T extends { id: string }, K>` of the function that's being tried.
+let OPEN = {};
+const opened = (sig) => {
+  const out = {};
+  if (!sig) return out;
+  let depth = 0, end = 0;
+  for (; end < sig.length; end += 1) { if ('<{(['.includes(sig[end])) depth += 1; if ('})]'.includes(sig[end]) || (sig[end] === '>' && sig[end - 1] !== '=')) { depth -= 1; if (!depth) break; } }
+  let from = 1;
+  depth = 0;
+  for (let i = 1; i <= end; i += 1) {
+    if ('<{(['.includes(sig[i])) depth += 1;
+    if (i === end || (sig[i] === ',' && !depth)) {
+      const m = /^\s*(?:const\s+)?(\w+)(?:\s+extends\s+([\s\S]+?))?(?:\s*=\s*[\s\S]*)?$/.exec(sig.slice(from, i));
+      if (m) { const made = m[2] ? typeAt(m[2], m[1], out) : null; out[m[1]] = made && !made.own ? made : PLAIN.unknown(m[1]); }
+      from = i + 1;
+    }
+    if ('})]'.includes(sig[i]) || (sig[i] === '>' && sig[i - 1] !== '=')) depth -= 1;
+  }
+  return out;
+};
+const inputFor = (p) => {
+  const n = p.name.replace(/[^\w$]/g, '') || 'input';
+  if (p.type?.startsWith('something')) return lack(p.type);
+  if (p.type) {
+    const x = typeAt(p.type, n, OPEN);
+    if (x.own && p.shape in BY_SHAPE && !['settings', 'unknown'].includes(p.shape) && !/[A-Z]\w+/.test(p.type.replace(/\b(Array|ReadonlyArray|Record|Map|Set|Promise|Readonly|Partial)\b/g, ''))) return BY_SHAPE[p.shape](n);
+    return x;
+  }
+  return BY_SHAPE[p.shape]?.(n) ?? lack(p.shape);
+};
+
+const SOON = 1500;
+const settled = async (v) => {
+  if (!v || typeof v.then !== 'function') return v;
+  let timer;
+  const late = new Promise((_, no) => { timer = setTimeout(() => no(new Error('it waits for something that never comes')), SOON); });
+  try { return await Promise.race([v, late]); } finally { clearTimeout(timer); }
+};
+const short = (v) => {
+  try { return (typeof v === 'string' ? v : JSON.stringify(v, (_, x) => (typeof x === 'bigint' ? String(x) : typeof x === 'function' ? '[function]' : x instanceof Map ? Object.fromEntries(x) : x instanceof Set ? [...x] : x)) ?? '').replaceAll(root, '').replace(/\s+/g, ' ').slice(0, 160); } catch { return ''; }
+};
+
+// Calls it with one set of examples after the other, until something comes out.
+const attempt = async (takes, call) => {
+  const needed = takes.filter((p) => !p.optional && !p.rest);
+  const inputs = needed.map(inputFor);
+  const lost = inputs.find((x) => x.own);
+  if (lost) return { how: '~', why: `needs ${/^(a|something) /.test(lost.own) ? lost.own : `its own \`${lost.own}\``}`, wants: lost.own };
+  let quiet = null, why = null;
+  for (let k = 0; k < (inputs.length ? 6 : 1); k += 1) {
+    allow(5);
+    let given = [];
+    try {
+      given = inputs.map((x, n) => x.make(needed[n].name === 'at' ? 0 : k));
+      const got = await settled(call(...given));
+      const out = { how: '+', gave: kind(got), made: kind(got) === 'own type' ? got.constructor?.name ?? '' : '', given: short(given), got: short(got), value: got };
+      if (out.gave !== 'nothing') return out;
+      quiet ??= { ...out, how: '.' };
+    } catch (e) {
+      if (e instanceof Unmade) return { how: '~', why: `needs its own \`${e.message}\``, wants: e.message };
+      why ??= trouble(e, false);
+    }
+  }
+  return quiet ?? { how: why[0] === '?' ? '?' : '~', why: why[1] };
+};
+
+const say = (n, way, got) => {
+  const { value, ...rest } = got;
+  tell({ n, way, ...rest });
+};
+for (let n = from; n < gives.length; n += 1) {
+  const g = gives[n];
+  OPEN = opened(g.open);
+  allow(20);
+  tell({ now: n });
+  let all;
+  try {
+    all = await import(at(g.path));
+  } catch (e) {
+    const [how, why] = trouble(e, false);
+    tell({ n, way: '', how, why, load: true });
+    continue;
+  }
+  const thing = all[g.slot] ?? all.default?.[g.slot];
+  if (thing === undefined) { tell({ n, way: '', how: 'x', why: `isn't in ${g.path.split('/').pop()}` }); continue; }
+  if (typeof thing !== 'function') { say(n, '', { how: '+', gave: kind(thing), given: '', got: short(thing) }); continue; }
+  if (g.kind !== 'class') { say(n, '', await attempt(g.takes, (...a) => thing(...a))); continue; }
+  const made = await attempt(g.takes, (...a) => new thing(...a));
+  say(n, '', made);
+  let one = made.how === '+' ? made.value : undefined;
+  // What's called on the class itself comes first: it may be the only way to get one.
+  for (const w of g.ways) {
+    if (!w.direct) continue;
+    tell({ now: n, way: w.name });
+    try {
+      const got = await attempt(w.takes, (...a) => thing[w.name](...a));
+      say(n, w.name, got);
+      if (one === undefined && got.how === '+' && got.value instanceof thing) one = got.value;
+    } catch (e) { tell({ n, way: w.name, how: '~', why: trouble(e, false)[1] }); }
+  }
+  if (one === undefined) continue;
+  for (const w of g.ways) {
+    if (w.direct) continue;
+    tell({ now: n, way: w.name });
+    try {
+      if (w.field) { const v = one[w.name]; say(n, w.name, { how: v === undefined ? '.' : '+', gave: kind(v), given: '', got: short(v) }); continue; }
+      say(n, w.name, await attempt(w.takes, (...a) => one[w.name](...a)));
+    } catch (e) { tell({ n, way: w.name, how: '~', why: trouble(e, false)[1] }); }
+  }
+}
+tell({ done: true });
+quit();
+"#

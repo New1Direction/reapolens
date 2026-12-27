@@ -1,0 +1,215 @@
+namespace decision
+
+// From a published package back to its repository, so `npm:react` can be judged like
+// `facebook/react`.
+
+/// A package as its registry describes it.
+@derive(std.Eq, std.Show)
+pub struct Package {
+    /// "npm", "PyPI" or "crates.io", as OSV spells them.
+    pub ecosystem: str,
+    pub name: str,
+    pub version: str,
+    pub deprecated: str,
+    pub license: str,
+    /// Where in the repository the package lives, for repos that publish several.
+    pub folder: str,
+    /// npm holds a signed record that this repository's own workflow built the package.
+    pub signed: bool = false,
+    /// What else its entry says: dates, dependencies, withdrawn or not.
+    pub entry: Registry = Registry { version: "", deprecated: "", links_repo: false },
+}
+
+/// The package in npm's `/<pkg>/latest` or PyPI's `/pypi/<pkg>/json`.
+pub fn parse_package(ecosystem: str, name: str, json: str) -> Package fails { std.json.Bad } {
+    let r: Registry = parse_registry(ecosystem, json, "")?
+    let v: rl.V = rl.V.of(json)
+    let terms: rl.V = if ecosystem == "npm" { v.get("license") } else { v.get("info").get("license") }
+    let license: str = if ecosystem == "npm" { terms.text() } else { v.get("info").get("license_expression").or(terms.or(classified_license(v.get("info").get("classifiers")))) }
+    Package {
+        ecosystem: ecosystem.clone(),
+        name: name.clone(),
+        version: r.version.clone(),
+        deprecated: r.deprecated.clone(),
+        // Some projects paste the whole license text here.
+        license: rl.one_line(rl.js_trim(first_line(license)), 60),
+        folder: if ecosystem == "npm" { v.get("repository").get("directory").text() } else { "" },
+        // npm refuses the record when `repository` names another place, but it doesn't check the
+        // homepage, which is the next place ReapoLens looks for a link.
+        signed: ecosystem == "npm" && v.get("dist").get("attestations").get("provenance").get("predicateType").text().starts_with("https://slsa.dev/provenance/") && github_link(npm_repository(v)).is_some(),
+        entry: r,
+    }
+}
+
+/// `License :: OSI Approved :: MIT License` → `MIT License`
+priv fn classified_license(v: rl.V) -> str {
+    for c in v.strs() {
+        if c.starts_with("License :: ") {
+            let parts: Vec<str> = c.split(" :: ")
+            return parts[parts.len() - 1].clone()
+        }
+    }
+    ""
+}
+
+/// Where the package's manifest can be in its repository. Empty when the folder isn't a plain
+/// path: the registry's text is the publisher's, and `..` could point at somebody else's repo.
+pub fn manifest_paths(p: Package) -> Vec<str> {
+    let folder: str = ""
+    for part in p.folder.split("/") {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if part == ".." || part.contains("%") || part.contains("\\") || part.contains("?") || part.contains("#") {
+            return []
+        }
+        folder.push(rl.encode_uri(part))
+        folder.push("/")
+    }
+    if p.ecosystem != "npm" {
+        return ["${folder}pyproject.toml", "${folder}setup.cfg", "${folder}setup.py"]
+    }
+    let out: Vec<str> = ["${folder}package.json"]
+    if folder.is_empty() {
+        // Where repositories with several packages usually keep them.
+        let short: str = rl.encode_uri(if p.name.starts_with("@") { p.name.split("/")[1].clone() } else { p.name })
+        out.push("packages/$short/package.json")
+        out.push("npm/$short/package.json")
+    }
+    out
+}
+
+/// Whether the file at `path` in the repository names the package. A repository that merely has
+/// the same name proves nothing: anyone can register a name that a project never published.
+pub fn repo_confirms(p: Package, path: str, text: str) -> bool {
+    let named: str = if path.ends_with("setup.py") || path.ends_with("setup.cfg") { setup_name(text) } else { manifest_name(if p.ecosystem == "npm" { "package.json" } else { "pyproject.toml" }, text) }
+    same_package(p, named)
+}
+
+/// Whether a README's install command (`npm i x`, `pip install x`) is for this package. Only the
+/// first package of a command counts: the others are often somebody else's.
+pub fn readme_installs(p: Package, readme: str) -> bool {
+    let npm: bool = p.ecosystem == "npm"
+    let tools: Vec<str> = if npm { ["npm", "pnpm", "yarn", "bun"] } else { ["pip", "pip3", "pipx", "uv", "poetry", "tool"] }
+    for raw in readme.lines() {
+        if !raw.contains(" install ") && !raw.contains(" add ") && !raw.contains(" i ") {
+            continue
+        }
+        let last: str = ""
+        let open: bool = false
+        for word in raw.replace("`", " ` ").replace("\"", " ").replace("'", " ").split(" ") {
+            if word.is_empty() || (open && word.starts_with("-")) {
+                continue
+            }
+            if open && same_package(p, bare_name(word, npm)) {
+                return true
+            }
+            open = (word == "install" || word == "add" || word == "i") && tools.contains(last)
+            last = word.clone()
+        }
+    }
+    false
+}
+
+/// `x@1.2` → `x`, `x[extra]>=2` → `x`
+priv fn bare_name(word: str, npm: bool) -> str {
+    let end: u64 = 0
+    for i in 0..word.len() {
+        let b: u8 = word.byte(i)
+        let part: bool = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46 || (npm && (b == 47 || (b == 64 && i == 0)))
+        if !part {
+            break
+        }
+        end = i + 1
+    }
+    // A full stop after a command ends the sentence.
+    let name: str = word[0..end].clone()
+    if name.ends_with(".") { name[0..name.len() - 1].clone() } else { name }
+}
+
+/// npm tells `socket.io` from `socket-io`; PyPI doesn't.
+priv fn same_package(p: Package, name: str) -> bool {
+    !name.is_empty() && (if p.ecosystem == "npm" { name == p.name } else { plain(name) == plain(p.name) })
+}
+
+/// The first `name = x` or `name="x"` line of a setup.py or setup.cfg. Read as text, never run.
+pub fn setup_name(text: str) -> str {
+    for raw in text.lines() {
+        let line: str = std.text.ascii_lower_str(raw.trim().replace("setup(", "").replace(" ", ""))
+        if !line.starts_with("name=") {
+            continue
+        }
+        let v: str = line.replace("name=", "").replace("\"", "").replace("'", "")
+        return v[0..v.find(",") ?? v.len()].clone()
+    }
+    ""
+}
+
+/// PyPI treats `-`, `_`, `.` and case as the same.
+priv fn plain(name: str) -> str { std.text.ascii_lower_str(name).replace("_", "-").replace(".", "-").clone() }
+
+priv fn npm_repository(v: rl.V) -> str {
+    let r: rl.V = v.get("repository")
+    if r.is_str() { r.text() } else { r.get("url").text() }
+}
+
+/// The GitHub repository a package says it comes from. The registry doesn't verify the claim.
+pub fn package_repo(ecosystem: str, json: str) -> Option<Target> {
+    let v: rl.V = rl.V.of(json)
+    let links: Vec<str> = []
+    if ecosystem == "npm" {
+        links.push(npm_repository(v))
+        links.push(v.get("homepage").text())
+        links.push(v.get("bugs").get("url").text())
+    } else {
+        let info: rl.V = v.get("info")
+        let urls: rl.V = info.get("project_urls")
+        for want in ["source", "repository", "code", "github", "homepage"] {
+            for k in urls.keys() {
+                if std.text.ascii_lower_str(k).contains(want) {
+                    links.push(urls.get(k).text())
+                }
+            }
+        }
+        links.push(info.get("home_page").text())
+        for k in urls.keys() {
+            links.push(urls.get(k).text())
+        }
+    }
+    for l in links {
+        if github_link(l) is .Some(t) {
+            return .Some(t)
+        }
+    }
+    .None
+}
+
+/// `git+https://github.com/o/r.git`, `git@github.com:o/r.git`, `github:o/r`, `o/r` and web links.
+pub fn github_link(link: str) -> Option<Target> {
+    let s: str = link.trim()
+    let low: str = std.text.ascii_lower_str(s)
+    let from: u64 = 0
+    if (try low.find("github.com")) is .Ok(at) {
+        from = at + 10
+        if from >= s.len() || !(s.byte(from) == 47 || s.byte(from) == 58) || (at > 0 && !(s.byte(at - 1) == 47 || s.byte(at - 1) == 64 || s.byte(at - 1) == 46)) {
+            return .None
+        }
+        from += 1
+    } else if low.starts_with("github:") {
+        from = 7
+    } else if low.contains(":") || s.split("/").len() != 2 {
+        return .None
+    }
+    let rest: str = s[from..s.len()].clone()
+    if std.text.ascii_lower_str(rest).starts_with("sponsors/") {
+        return .None
+    }
+    .Some(parse_target(rest) ?? return .None)
+}
+
+priv fn first_line(s: str) -> str {
+    for l in s.lines() {
+        return l.clone()
+    }
+    ""
+}

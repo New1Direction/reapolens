@@ -1,0 +1,683 @@
+namespace workshop
+
+// C and C++: what a header offers, what a source file finishes for one, and what both need. Macros can hide
+// anything, so this never trusts what it can't make sense of: it skips to the next `;` or `}` and goes on.
+
+/// Whether files with this name are only declared in and finished elsewhere.
+pub fn is_header(path: str) -> bool { one_of(extension(path), ["h", "hpp", "hh", "hxx", "h++", "inl", "ipp", "tpp"]) }
+
+/// `logger-inl.h` and `ring.tpp`: headers that hold the code of another one.
+pub fn is_tail(path: str) -> bool { one_of(extension(path), ["inl", "ipp", "tpp"]) || own_stem(path) != stem_of(file_name(path)) }
+
+/// `logger` of `src/logger-inl.h`.
+fn own_stem(path: str) -> str {
+    let s: str = stem_of(file_name(path))
+    if !is_header(path) { return s }
+    for e in ["-inl", "_inl", ".inl", "-impl", "_impl", ".impl", "_inline", "-inline"] { if s.len() > e.len() && s.ends_with(e) { return s[0..s.len() - e.len()].clone() } }
+    s
+}
+
+fn cpp_facts(c: Code, mut f: FileFacts) {
+    f.header = is_header(f.path) && !is_tail(f.path)
+    for p in c.pulls { f.imports.push(Import { spec: if p.angle { "<${p.path}>" } else { p.path.clone() }, names: [], star: true, again: false, outs: [], never: p.maybe }) }
+    cpp_scope(c, 0, c.toks.len(), false, mut f)
+    // A macro is whole where it's defined: no source has to finish it.
+    for m in c.macros { f.said.push((m.clone(), "", 0)) }
+    f.uses = names_used(c, 0)
+    for g in mut f.gives { if only_names(g.doc, g.name) { g.doc = "" } }
+    if only_names(f.doc, own_stem(f.path)) { f.doc = "" }
+    for m in c.macros { if !f.defines.contains(m) && !m.ends_with("_H") && !m.ends_with("_H_") && !m.ends_with("_HPP") && !m.ends_with("_HPP_") { f.defines.push(m.clone()) } }
+}
+
+/// Words in front of a declaration that say how, not what.
+const CPP_BEFORE: [str; 23] = [
+    "static", "inline", "constexpr", "consteval", "constinit", "virtual", "explicit", "extern", "friend", "mutable", "thread_local", "register", "typename", "__inline", "__inline__", "__forceinline",
+    "_Noreturn", "__extension__", "__restrict", "restrict", "volatile", "_Thread_local", "noinline",
+]
+
+/// Words that look like a call but belong to a type or an attribute.
+const CPP_WRAPS: [str; 9] = ["__attribute__", "__declspec", "alignas", "_Alignas", "decltype", "typeof", "__typeof__", "noexcept", "_Atomic"]
+
+/// Words that are a type, or a part of one, and never the name of an input.
+const CPP_TYPES: [str; 21] = [
+    "void", "bool", "char", "short", "int", "long", "float", "double", "signed", "unsigned", "auto", "const", "volatile", "struct", "class", "enum", "union", "typename", "size_t", "wchar_t", "_Bool",
+]
+
+/// `EXPORT_API`: a macro by the way it's written.
+priv fn is_shout(s: str) -> bool {
+    if s.len() < 3 { return false }
+    let letters: u64 = 0
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 97 && b <= 122 { return false }
+        if b >= 65 && b <= 90 { letters += 1 }
+    }
+    letters > 1
+}
+
+/// The token after the next `;` that isn't inside brackets.
+priv fn past_semi(c: Code, i: u64, end: u64) -> u64 {
+    let j: u64 = i
+    while j < end {
+        if c.sym(j, 59) { return j + 1 }
+        if c.sym(j, 125) { return j }
+        j = if c.sym(j, 40) || c.sym(j, 91) || c.sym(j, 123) { c.past(j) } else { j + 1 }
+    }
+    end
+}
+
+/// The code of tokens `a..b` with one space where there was any, and without the comments in between.
+priv fn bare(c: Code, a: u64, b: u64) -> str {
+    let out: str = ""
+    for i in a..std.num.min(b, c.toks.len()) {
+        if i > a && c.toks[i].a > c.toks[i - 1].b + (if c.toks[i - 1].kind == .Str { 1 } else { 0 }) + (if c.toks[i].kind == .Str { 1 } else { 0 }) { out.push(" ") }
+        out.push(if c.toks[i].kind == .Str { "\"${c.text(i)}\"" } else { c.text(i) })
+        if out.len() > 400 { break }
+    }
+    out
+}
+
+/// Past what may stand in front of a declaration: `template <…>`, attributes and macros such as `API_EXPORT`.
+/// The last macro is kept, since `BOOL` is one that turns out to be a type.
+priv fn cpp_lead(c: Code, i: u64, end: u64) -> (u64, str) {
+    let j: u64 = i
+    let shout: str = ""
+    while j < end {
+        if c.sym(j, 91) && c.sym(j + 1, 91) {
+            j = c.past(j)
+        } else if c.word(j, "template") && c.sym(j + 1, 60) {
+            let z: u64 = past_angles(c, j + 1)
+            j = if z > j + 1 { z } else { j + 2 }
+            if c.word(j, "requires") {
+                j += 1
+                while j < end && !c.any(j, ["class", "struct", "auto", "void", "bool", "int", "constexpr", "inline", "static", "friend", "using"]) && !c.sym(j, 59) && !c.sym(j, 123) {
+                    let a: u64 = past_angles(c, j)
+                    let z: u64 = if a > j { a } else if c.sym(j, 40) { c.past(j) } else { j + 1 }
+                    // The condition ends where two words stand next to each other.
+                    let over: bool = c.is_word(z) && (c.is_word(z - 1) || c.sym(z - 1, 41) || c.sym(z - 1, 62)) && !c.any(z - 1, ["requires"])
+                    j = z
+                    if over { break }
+                }
+            }
+        } else if c.any(j, ["__attribute__", "__declspec", "alignas", "_Alignas"]) && c.sym(j + 1, 40) {
+            j = c.past(j + 1)
+        } else if c.is_word(j) && is_shout(c.text(j)) && c.is_word(j + 1) {
+            shout = c.text(j)
+            j += 1
+        } else if c.is_word(j) && is_shout(c.text(j)) && c.sym(j + 1, 40) && c.is_word(c.past(j + 1)) && !c.toks[c.past(j + 1)].first {
+            // `CJSON_PUBLIC(cJSON *) cJSON_Parse(…)`: the type stands in the macro.
+            if c.sym(c.past(j + 1) + 1, 40) && c.is_word(j + 2) { shout = bare(c, j + 2, c.past(j + 1) - 1) }
+            j = c.past(j + 1)
+        } else {
+            break
+        }
+    }
+    (std.num.min(j, end), shout)
+}
+
+/// Everything declared between two tokens. `hidden` is code its author keeps to themselves.
+priv fn cpp_scope(c: Code, from: u64, to: u64, hidden: bool, mut f: FileFacts) {
+    let i: u64 = from
+    while i < to {
+        if c.sym(i, 59) || c.sym(i, 125) {
+            i += 1
+            continue
+        }
+        // A macro on a line of its own, or one with a body: `TEST(a, b) { … }`.
+        if c.is_word(i) && is_shout(c.text(i)) && c.sym(i + 1, 40) {
+            let z: u64 = c.past(i + 1)
+            if z >= to || c.toks[z].first || c.sym(z, 59) || c.sym(z, 123) {
+                i = if c.sym(z, 123) { c.past(z) } else { std.num.max(z, i + 1) }
+                continue
+            }
+        }
+        if c.word(i, "extern") && c.is_str(i + 1) {
+            if c.sym(i + 2, 123) {
+                let e: u64 = c.past(i + 2)
+                cpp_scope(c, i + 3, e - 1, hidden, mut f)
+                i = e
+                continue
+            }
+            i += 2
+        }
+        let doc: str = c.doc(i)
+        let (k, shout): (u64, str) = cpp_lead(c, i, to)
+        if c.word(k, "extern") && c.is_str(k + 1) {
+            i = k
+            continue
+        }
+        if c.word(k, "inline") && c.word(k + 1, "namespace") { k += 1 }
+        if c.word(k, "namespace") {
+            let name: str = ""
+            // `namespace a::b` is two in one.
+            let full: str = ""
+            let j: u64 = k + 1
+            while j < to && !c.sym(j, 123) && !c.sym(j, 61) && !c.sym(j, 59) {
+                if c.is_word(j) {
+                    name = c.text(j)
+                    full = if !full.is_empty() && c.sym(j - 1, 58) { "$full::$name" } else { name.clone() }
+                }
+                j += 1
+            }
+            if !c.sym(j, 123) {
+                i = past_semi(c, j, to)
+                continue
+            }
+            let e: u64 = c.past(j)
+            let inner: bool = hidden || name.is_empty() || one_of(name, ["detail", "details", "internal", "impl", "_detail", "priv", "anonymous"]) || name.ends_with("_internal") || name.ends_with("_detail")
+            let had: u64 = f.gives.len()
+            cpp_scope(c, j + 1, std.num.max(e, j + 2) - 1, inner, mut f)
+            for n in had..f.gives.len() { f.gives[n].home = if f.gives[n].home.is_empty() { full.clone() } else { "$full::${f.gives[n].home}" } }
+            i = e
+            continue
+        }
+        let form: str = ""
+        for x in i..k { if form.is_empty() && c.word(x, "template") && c.sym(x + 1, 60) { form = bare(c, x + 2, std.num.max(past_angles(c, x + 1), x + 3) - 1) } }
+        let had: u64 = f.gives.len()
+        i = std.num.max(cpp_one(c, i, k, to, hidden, doc, shout, mut f), i + 1)
+        for n in had..f.gives.len() { f.gives[n].form = form.clone() }
+    }
+}
+
+/// One declaration that starts at `i`, and really at `k`. Returns the token after it.
+priv fn cpp_one(c: Code, i: u64, k: u64, to: u64, hidden: bool, doc: str, shout: str, mut f: FileFacts) -> u64 {
+    if c.any(k, ["static_assert", "_Static_assert", "friend", "concept", "asm", "__asm__", "import", "export", "module", "goto", "return"]) && !(c.word(k, "export") && c.is_word(k + 1)) { return past_semi(c, k, to) }
+    if c.word(k, "using") {
+        let e: u64 = past_semi(c, k, to)
+        if c.is_word(k + 1) && c.sym(k + 2, 61) { cpp_alias(c, c.text(k + 1), bare(c, k + 3, e - 1), bare(c, k, e - 1), c.toks[k].line, doc, hidden, mut f) }
+        return e
+    }
+    let named: bool = c.word(k, "typedef")
+    let d: u64 = if named { k + 1 } else { k }
+    if c.any(d, ["class", "struct", "union", "enum"]) {
+        if cpp_type(c, d, to, named, hidden, doc, mut f) is .Some(e) { return e }
+    }
+    if named {
+        let e: u64 = past_semi(c, d, to)
+        if e < d + 3 { return e }
+        // `typedef void (*callback)(int)`, `typedef float row[4]`, `typedef unsigned id`.
+        for x in d..e { if c.sym(x, 40) && c.sym(x + 1, 42) && c.is_word(x + 2) {
+            cpp_alias(c, c.text(x + 2), "function", bare(c, k, e - 1), c.toks[k].line, doc, hidden, mut f)
+            return e
+        } }
+        let z: u64 = e - 2
+        while z > d && !c.is_word(z) { z -= 1 }
+        let many: bool = c.sym(z + 1, 91)
+        cpp_alias(c, c.text(z), if many { "list" } else { bare(c, d, z) }, bare(c, k, e - 1), c.toks[k].line, doc, hidden, mut f)
+        return e
+    }
+    let (one, e): (Said, u64) = cpp_decl(c, k, to, "")
+    if one.name.is_empty() { return e }
+    let ty: str = if one.ty.is_empty() { shout } else { one.ty.clone() }
+    if one.calls {
+        // Without a type it's a macro that was called, or a maker or unmaker written outside its class.
+        if !one.owner.is_empty() {
+            if one.body && !hidden {
+                f.defines.push("${one.owner}.${one.name}")
+                f.said.push(("${one.owner}.${one.name}", told_above(doc), c.toks[one.at].line))
+            }
+            return e
+        }
+        if ty.is_empty() || one_of(one.name, ["if", "for", "while", "switch", "return", "sizeof", "defined"]) { return e }
+        if one_of(one.name, ["main", "wmain", "WinMain", "wWinMain"]) {
+            f.starts = f.starts || one.body
+            return e
+        }
+        // `static` keeps a function inside its file. In a header it's still for everybody who includes that.
+        if one.fixed && !f.header { return e }
+        if f.header || one.body { f.defines.push(one.name.clone()) }
+        if one.body { f.said.push((one.name.clone(), told_above(doc), c.toks[one.at].line)) }
+        if hidden || one.name.starts_with("_") || !(f.header || one.body) || one.gone { return e }
+        let g: Give = give(one.name, one.name, "function", bare(c, one.at, one.end), c.toks[one.at].line, doc)
+        g.takes = one.takes.clone()
+        g.gives.ty = if ty.is_empty() || ty == "void" { "()" } else { ty }
+        // What a function fills in for you is what comes out of it.
+        if g.gives.ty == "()" { for p in g.takes { if fills_in(p.ty) {
+            g.gives.ty = p.ty.clone()
+            break
+        } } }
+        add_give(mut f, g)
+        return e
+    }
+    if !hidden && f.header && !one.owner.is_empty() { return e }
+    if !hidden && f.header && !is_shout(one.name) && one.name.len() > 1 {
+        let g: Give = give(one.name, one.name, "value", one.name, c.toks[one.at].line, doc)
+        g.gives.ty = ty
+        if f.gives.len() < 400 { f.gives.push(move g) }
+    }
+    e
+}
+
+/// The first sentence above a function's code, unless it's a remark beside the point.
+priv fn told_above(doc: str) -> str {
+    let s: str = first_sentence(doc)
+    if is_aside(s) { "" } else { s }
+}
+
+/// `float &out` and `std::vector<int> *result`: somewhere to put an answer.
+priv fn fills_in(ty: str) -> bool {
+    let s: str = ty.trim()
+    if s.starts_with("const ") || s.contains(" const") || s.ends_with("&&") || s.ends_with("**") || !(s.ends_with("&") || s.ends_with("*")) { return false }
+    let base: str = head_of(s[0..s.len() - 1].trim())
+    one_of(base, ["bool", "int", "long", "float", "double", "unsigned", "size_t", "string", "vector", "map", "unordered_map", "set", "array", "int32_t", "uint32_t", "int64_t", "uint64_t", "int16_t", "uint16_t", "int8_t"])
+}
+
+priv fn cpp_alias(c: Code, name: str, means: str, sig: str, line: u64, doc: str, hidden: bool, mut f: FileFacts) {
+    if name.is_empty() || one_of(name, CPP_TYPES) { return }
+    if means != name { f.known.push((name.clone(), means.clone())) }
+    if f.header { f.defines.push(name.clone()) }
+    if !hidden && f.header && f.gives.len() < 400 { f.gives.push(give(name, name, "type", sig, line, doc)) }
+}
+
+/// Two with the same name are one offer that takes different things. The one with more words about it stays.
+priv fn add_give(mut f: FileFacts, g: Give) {
+    for h in mut f.gives {
+        if h.name == g.name && h.kind == g.kind {
+            if h.doc.is_empty() && !g.doc.is_empty() {
+                h.doc = g.doc.clone()
+                h.takes = g.takes.clone()
+                h.gives = g.gives.clone()
+                h.sig = g.sig.clone()
+                h.line = g.line
+            }
+            return
+        }
+    }
+    if f.gives.len() < 400 { f.gives.push(g.clone()) }
+}
+
+// ---- One function or variable ----
+
+priv struct Said {
+    name: str,
+    /// `Ring` of `Ring::push`.
+    owner: str,
+    ty: str,
+    takes: Vec<Port>,
+    calls: bool,
+    body: bool,
+    fixed: bool,
+    /// `= 0`: somebody else has to write it. `= delete`: nobody can call it.
+    empty: bool,
+    gone: bool,
+    undoes: bool,
+    /// Its first token without what stands in front of it, and the one after its brackets.
+    at: u64,
+    end: u64,
+}
+
+/// `name(…)` or a variable at `i`, up to its `;` or body. `inside` is the class it stands in.
+priv fn cpp_decl(c: Code, i: u64, to: u64, inside: str) -> (Said, u64) {
+    let s = Said { name: "", owner: "", ty: "", takes: [], calls: false, body: false, fixed: false, empty: false, gone: false, undoes: false, at: i, end: i }
+    let j: u64 = i
+    while c.any(j, CPP_BEFORE) || (c.is_word(j) && is_shout(c.text(j)) && c.is_word(j + 1)) || (c.sym(j, 91) && c.sym(j + 1, 91)) {
+        if c.any(j, ["static"]) { s.fixed = true }
+        j = if c.sym(j, 91) { c.past(j) } else { j + 1 }
+    }
+    s.at = std.num.min(j, c.toks.len() - 1)
+    let start: u64 = j
+    let last: u64 = c.toks.len()
+    while j < to {
+        if c.sym(j, 59) || c.sym(j, 61) || c.sym(j, 44) || c.sym(j, 123) || (c.sym(j, 58) && !c.sym(j + 1, 58) && !(j > 0 && c.sym(j - 1, 58))) {
+            if last < c.toks.len() && last > start {
+                s.name = c.text(last)
+                s.ty = bare(c, start, last)
+                if c.sym(last - 1, 58) { s.owner = c.text(last - std.num.min(last, 3)) }
+            } else if c.sym(j, 123) {
+                return (s, c.past(j))
+            }
+            return (s, past_semi(c, j, to))
+        }
+        if c.sym(j, 125) { return (s, j) }
+        if c.word(j, "operator") {
+            // `operator()(…)`, `operator==(…)`, `operator bool()`.
+            let z: u64 = j + 1
+            if c.sym(z, 40) && c.sym(z + 1, 41) { z += 2 }
+            while z < to && !c.sym(z, 40) && !c.sym(z, 59) { z += 1 }
+            if !c.sym(z, 40) { return (s.clone(), past_semi(c, z, to)) }
+            let e: u64 = cpp_tail(c, c.past(z), to, mut s)
+            return (s, e)
+        }
+        if c.is_word(j) && c.sym(j + 1, 40) {
+            if c.any(j, CPP_WRAPS) {
+                j = c.past(j + 1)
+                continue
+            }
+            // `int (*handler)(int)` is a variable.
+            if c.sym(j + 2, 42) && c.is_word(j + 3) && c.sym(j + 4, 41) && c.sym(j + 5, 40) {
+                s.name = c.text(j + 3)
+                s.ty = "function"
+                return (s, past_semi(c, j, to))
+            }
+            // A macro around the type or in front of it.
+            if is_shout(c.text(j)) && c.is_word(c.past(j + 1)) && !c.any(c.past(j + 1), ["const", "noexcept", "override", "final"]) {
+                j = c.past(j + 1)
+                continue
+            }
+            return cpp_call(c, start, j, to, inside, s)
+        }
+        if c.is_word(j) && !c.any(j, CPP_TYPES) { last = j }
+        let z: u64 = if c.is_word(j) && c.sym(j + 1, 60) { past_angles(c, j + 1) } else { j + 1 }
+        j = if c.sym(j, 40) || c.sym(j, 91) { c.past(j) } else { std.num.max(z, j + 1) }
+    }
+    (s, to)
+}
+
+/// The function whose name is token `at`; its type starts at `start`.
+priv fn cpp_call(c: Code, start: u64, at: u64, to: u64, inside: str, had: Said) -> (Said, u64) {
+    let s: Said = had.clone()
+    s.name = c.text(at)
+    s.calls = true
+    let k: u64 = at
+    if k > start && c.sym(k - 1, 126) {
+        s.undoes = true
+        k -= 1
+    }
+    while k >= start + 2 && c.sym(k - 1, 58) && c.sym(k - 2, 58) {
+        let q: u64 = k - 2
+        // `Ring<T>::push`
+        if q > start && c.sym(q - 1, 62) {
+            let depth: u64 = 0
+            while q > start {
+                q -= 1
+                if c.sym(q, 62) { depth += 1 } else if c.sym(q, 60) {
+                    depth -= 1
+                    if depth == 0 { break }
+                }
+            }
+        }
+        if q > start && c.is_word(q - 1) {
+            if s.owner.is_empty() { s.owner = c.text(q - 1) }
+            k = q - 1
+        } else {
+            k -= 2
+            break
+        }
+    }
+    s.ty = if k > start { bare(c, start, k) } else { "" }
+    let close: u64 = c.past(at + 1)
+    s.end = close
+    // `Thing part(3, "x");` makes a variable.
+    if c.is_str(at + 2) || (c.is_word(at + 2) && c.text(at + 2).byte(0) >= 48 && c.text(at + 2).byte(0) <= 57) {
+        s.calls = false
+        return (s, past_semi(c, close, to))
+    }
+    s.takes = cpp_ports(c, at + 1)
+    let maker: bool = s.ty.is_empty() && (s.name == inside || (!s.owner.is_empty() && s.name == s.owner))
+    let e: u64 = cpp_tail(c, close, to, mut s)
+    if s.ty.is_empty() && !maker && !s.undoes && s.owner.is_empty() && !s.body && !c.sym(close, 59) && !c.sym(close, 45) {
+        // `Q_OBJECT_LIKE(x)` in small letters, without a `;`.
+        return (s, close)
+    }
+    (s, e)
+}
+
+/// What follows a function's brackets: `const noexcept -> T override = 0;`, `: a(1) { … }`. Returns the token after all of it.
+priv fn cpp_tail(c: Code, from: u64, to: u64, mut s: Said) -> u64 {
+    let p: u64 = from
+    while p < to {
+        if c.sym(p, 59) { return p + 1 }
+        if c.sym(p, 123) {
+            s.body = true
+            return c.past(p)
+        }
+        if c.sym(p, 125) { return p }
+        if c.sym(p, 61) {
+            s.empty = c.word(p + 1, "0")
+            s.gone = c.word(p + 1, "delete")
+            s.body = c.word(p + 1, "default")
+            return past_semi(c, p, to)
+        }
+        if c.arrow(p, 45) {
+            let z: u64 = p + 2
+            while z < to && !c.sym(z, 123) && !c.sym(z, 59) && !c.sym(z, 61) && !c.any(z, ["override", "final", "requires"]) {
+                let a: u64 = if c.is_word(z) && c.sym(z + 1, 60) { past_angles(c, z + 1) } else { z + 1 }
+                z = if c.sym(z, 40) { c.past(z) } else { std.num.max(a, z + 1) }
+            }
+            s.ty = bare(c, p + 2, z)
+            s.end = z
+            p = z
+            continue
+        }
+        if c.sym(p, 58) {
+            // What a maker fills in first: `: a(1), b{2} {`.
+            p += 1
+            while p < to {
+                while p < to && !c.sym(p, 40) && !c.sym(p, 123) && !c.sym(p, 59) {
+                    let a: u64 = if c.is_word(p) && c.sym(p + 1, 60) { past_angles(c, p + 1) } else { p + 1 }
+                    p = std.num.max(a, p + 1)
+                }
+                if c.sym(p, 59) || p >= to { break }
+                p = c.past(p)
+                while c.sym(p, 46) { p += 1 }
+                if !c.sym(p, 44) { break }
+                p += 1
+            }
+            continue
+        }
+        if c.any(p, ["const", "noexcept", "override", "final", "throw", "volatile", "try", "mutable"]) || c.sym(p, 38) || c.any(p, CPP_WRAPS) || (c.is_word(p) && is_shout(c.text(p))) {
+            p = if c.sym(p + 1, 40) { c.past(p + 1) } else { p + 1 }
+            continue
+        }
+        if c.sym(p, 91) && c.sym(p + 1, 91) {
+            p = c.past(p)
+            continue
+        }
+        if c.word(p, "requires") {
+            while p < to && !c.sym(p, 123) && !c.sym(p, 59) { p = if c.sym(p, 40) { c.past(p) } else { p + 1 } }
+            continue
+        }
+        if c.sym(p, 44) { return past_semi(c, p, to) }
+        return p
+    }
+    to
+}
+
+/// What goes in, between the brackets that open at `open`.
+priv fn cpp_ports(c: Code, open: u64) -> Vec<Port> {
+    let out: Vec<Port> = []
+    let end: u64 = std.num.max(c.past(open), open + 2) - 1
+    let from: u64 = open + 1
+    let j: u64 = from
+    while j <= end {
+        if j == end || c.sym(j, 44) {
+            if j > from { if cpp_port(c, from, j) is .Some(p) { out.push(p) } }
+            from = j + 1
+            j += 1
+            continue
+        }
+        let z: u64 = if c.is_word(j) && c.sym(j + 1, 60) { past_angles(c, j + 1) } else { j + 1 }
+        j = if c.sym(j, 40) || c.sym(j, 91) || c.sym(j, 123) { std.num.min(c.past(j), end) } else { std.num.min(std.num.max(z, j + 1), end) }
+    }
+    out
+}
+
+/// `const std::string &name = "x"`, `float row[3]`, `void (*done)(int)`, `int`.
+priv fn cpp_port(c: Code, a: u64, b: u64) -> Option<Port> {
+    let i: u64 = a
+    while i < b && ((c.sym(i, 91) && c.sym(i + 1, 91)) || c.any(i, ["register", "typename", "restrict"])) { i = if c.sym(i, 91) { c.past(i) } else { i + 1 } }
+    let e: u64 = i
+    while e < b && !c.sym(e, 61) {
+        let z: u64 = if c.is_word(e) && c.sym(e + 1, 60) { past_angles(c, e + 1) } else { e + 1 }
+        e = if c.sym(e, 40) || c.sym(e, 91) || c.sym(e, 123) { c.past(e) } else { std.num.max(z, e + 1) }
+    }
+    e = std.num.min(e, b)
+    if e <= i || (e == i + 1 && c.word(i, "void")) { return .None }
+    if c.sym(i, 46) {
+        let p: Port = Port.of("more", "")
+        p.rest = true
+        p.free = true
+        return .Some(p)
+    }
+    let p: Port = Port.of("", "")
+    if e < b {
+        p.free = true
+        p.base = short_base(bare(c, e + 1, b))
+    }
+    for x in i..e { if c.sym(x, 40) && (c.sym(x + 1, 42) || c.sym(x + 1, 94)) {
+        p.name = if c.is_word(x + 2) { c.text(x + 2) } else { "" }
+        p.ty = bare(c, i, e)
+        return .Some(p)
+    } }
+    // Without `[4]` at the end.
+    let z: u64 = e
+    let many: bool = false
+    while z > i + 1 && c.sym(z - 1, 93) {
+        let k: u64 = z - 1
+        while k > i && !c.sym(k, 91) { k -= 1 }
+        z = k
+        many = true
+    }
+    let word: bool = false
+    for x in i..z - 1 { word = word || (c.is_word(x) && !c.any(x, ["const", "volatile", "struct", "class", "enum", "union", "typename"])) }
+    if word && c.is_word(z - 1) && !c.sym(z - 2, 58) && !c.any(z - 1, CPP_TYPES) {
+        p.name = c.text(z - 1)
+        z -= 1
+        // `const Foo &UNUSED(name)` and `int name MAYBE_UNUSED`.
+        if is_shout(p.name) && z > i + 1 && c.is_word(z - 1) && !c.any(z - 1, CPP_TYPES) {
+            p.name = c.text(z - 1)
+            z -= 1
+        }
+    }
+    p.ty = bare(c, i, z)
+    if many { p.ty.push("[]") }
+    .Some(p)
+}
+
+// ---- Classes ----
+
+/// The class, struct, union or enum at `i`. Nothing when the word only says what a function gives back.
+priv fn cpp_type(c: Code, i: u64, to: u64, named: bool, hidden: bool, doc: str, mut f: FileFacts) -> Option<u64> {
+    let what: str = c.text(i)
+    let k: u64 = i + 1
+    if what == "enum" && c.any(k, ["class", "struct"]) { k += 1 }
+    let name: str = ""
+    let base: str = ""
+    let odd: bool = false
+    let words: u64 = 0
+    while k < to {
+        if c.sym(k, 123) { break }
+        // Only its name for now.
+        if c.sym(k, 59) { return .Some(k + 1) }
+        if c.sym(k, 91) && c.sym(k + 1, 91) {
+            k = c.past(k)
+        } else if c.is_word(k) && c.sym(k + 1, 40) && (c.any(k, CPP_WRAPS) || is_shout(c.text(k))) {
+            k = c.past(k + 1)
+        } else if c.word(k, "final") {
+            k += 1
+        } else if c.is_word(k) {
+            if words > 0 && !is_shout(name) { return .None }
+            name = c.text(k)
+            words += 1
+            if c.sym(k + 1, 60) {
+                // `Box<int>`: one that's already named, for a special case.
+                odd = true
+                k = std.num.max(past_angles(c, k + 1), k + 1)
+            } else { k += 1 }
+        } else if c.sym(k, 58) && c.sym(k + 1, 58) {
+            name = ""
+            words = 0
+            k += 2
+        } else if c.sym(k, 58) {
+            k += 1
+            while k < to && !c.sym(k, 123) && !c.sym(k, 59) {
+                if c.is_word(k) && !c.any(k, ["public", "private", "protected", "virtual"]) && (base.is_empty() || c.sym(k - 1, 58)) && !c.sym(k - 1, 44) { base = c.text(k) }
+                if c.sym(k, 44) { while k < to && !c.sym(k, 123) { k = std.num.max(past_angles(c, k), k + 1) } } else { k = std.num.max(past_angles(c, k), k + 1) }
+            }
+        } else { return .None }
+    }
+    if k >= to { return .None }
+    let e: u64 = c.past(k)
+    // `typedef struct { … } Point;`
+    let z: u64 = e
+    if c.sym(z, 59) { z += 1 } else if c.is_word(z) || c.sym(z, 42) || named {
+        let end: u64 = past_semi(c, z, to)
+        if named {
+            let x: u64 = std.num.max(end, z + 2) - 2
+            while x > z && !c.is_word(x) { x -= 1 }
+            if c.is_word(x) {
+                if !name.is_empty() && name != c.text(x) { f.known.push((name.clone(), c.text(x))) }
+                name = c.text(x)
+            }
+        }
+        z = if c.toks[std.num.min(e, c.toks.len() - 1)].first && !named { e } else { end }
+    }
+    if name.is_empty() || odd { return .Some(z) }
+    if !base.is_empty() { f.known.push((name.clone(), base.clone())) }
+    if f.header { f.defines.push(name.clone()) }
+    if what == "enum" {
+        if !hidden && f.header { f.gives.push(give(name, name, "type", "enum $name", c.toks[i].line, doc)) }
+        return .Some(z)
+    }
+    let g: Give = give(name, name, "class", "$what $name${if base.is_empty() { "" } else { " : $base" }}", c.toks[i].line, doc)
+    g.gives.ty = name.clone()
+    let does: u64 = cpp_body(c, k + 1, std.num.max(e, k + 2) - 1, what == "class", name, mut g)
+    // One that only holds values, or that somebody else has to write, is what parts pass around.
+    if does == 0 { g.kind = "type" }
+    if !hidden && f.gives.len() < 400 { add_give(mut f, g) }
+    .Some(z)
+}
+
+/// Reads the public side of a class. Returns how many of its methods do something themselves.
+priv fn cpp_body(c: Code, from: u64, to: u64, closed: bool, name: str, mut g: Give) -> u64 {
+    let open: bool = !closed
+    let does: u64 = 0
+    let fields: Vec<Way> = []
+    let made: bool = false
+    let i: u64 = from
+    while i < to {
+        if c.sym(i, 59) || c.sym(i, 125) {
+            i += 1
+            continue
+        }
+        if c.any(i, ["public", "private", "protected", "signals", "Q_SIGNALS"]) && (c.sym(i + 1, 58) || (c.any(i + 1, ["slots", "Q_SLOTS"]) && c.sym(i + 2, 58))) {
+            open = c.word(i, "public")
+            i += if c.sym(i + 1, 58) { 2 } else { 3 }
+            continue
+        }
+        // `Q_OBJECT` and `DISALLOW_COPY(x)`.
+        if c.is_word(i) && is_shout(c.text(i)) && i + 1 < to && c.toks[i + 1].first {
+            i += 1
+            continue
+        }
+        if c.is_word(i) && is_shout(c.text(i)) && c.sym(i + 1, 40) && (c.toks[std.num.min(c.past(i + 1), c.toks.len() - 1)].first || c.sym(c.past(i + 1), 59)) {
+            i = c.past(i + 1)
+            continue
+        }
+        let (k, shout): (u64, str) = cpp_lead(c, i, to)
+        if c.any(k, ["friend", "using", "typedef", "static_assert"]) {
+            i = std.num.max(past_semi(c, k, to), i + 1)
+            continue
+        }
+        if c.any(k, ["class", "struct", "union", "enum"]) {
+            // One inside the other. A function that gives one back goes on below.
+            let z: u64 = k
+            while z < to && !c.sym(z, 123) && !c.sym(z, 59) && !c.sym(z, 40) { z += 1 }
+            if !c.sym(z, 40) {
+                i = std.num.max(past_semi(c, z, to), i + 1)
+                continue
+            }
+        }
+        let (one, e): (Said, u64) = cpp_decl(c, k, to, name)
+        i = std.num.max(e, i + 1)
+        if !open || one.name.is_empty() || one.undoes || one.gone { continue }
+        let ty: str = if one.ty.is_empty() { shout } else { one.ty.clone() }
+        if !one.calls {
+            if fields.len() < 24 && !ty.is_empty() { fields.push(Way { name: one.name.clone(), takes: [], gives: Port.of("", ty), field: true, direct: one.fixed }) }
+            continue
+        }
+        if one.name == name && one.ty.is_empty() {
+            // The maker that takes the least and isn't a copy of another one.
+            let copy: bool = one.takes.len() == 1 && head_of(one.takes[0].ty.replace("const ", "")) == name
+            if !copy && (!made || (!one.takes.is_empty() && one.takes.len() < g.takes.len())) { g.takes = one.takes.clone() }
+            made = made || !copy
+            continue
+        }
+        if ty.is_empty() { continue }
+        if !one.empty { does += 1 }
+        if g.ways.len() >= 24 || has_way(g, one.name) || one.name.starts_with("_") { continue }
+        g.ways.push(Way { name: one.name.clone(), takes: one.takes.clone(), gives: Port.of("", if ty == "void" { "()" } else { ty }), direct: one.fixed })
+    }
+    for x in move fields { if g.ways.len() < 24 && !has_way(g, x.name) { g.ways.push(x) } }
+    does
+}

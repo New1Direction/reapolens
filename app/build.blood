@@ -1,0 +1,606 @@
+namespace app
+
+// The build on the table: what the window knows about it, and what a click does to it.
+
+/// What the panel beside the bricks is about.
+pub enum Focus {
+    /// What comes after this brick; 0 for the start.
+    After { id: u64 },
+    Plug { id: u64, hole: u64 },
+    Brick { id: u64 },
+}
+
+/// What came out of a brick in the last run.
+pub struct Gave { pub id: u64, pub told: workshop.Told }
+
+pub struct Table {
+    pub flow: workshop.Flow = workshop.Flow {},
+    /// Its file's name; "" while there's nothing in it.
+    pub id: str = "",
+    pub focus: Focus = .After { id: 0 },
+    pub asked: str = "",
+    /// What fits there: everyday steps, and parts from the shelf.
+    pub steps: Vec<workshop.Choice> = [],
+    pub fits: Vec<workshop.Choice> = [],
+    /// Counts the questions: only the answer to the last one counts.
+    pub ask_no: u64 = 0,
+    pub asking: bool = false,
+
+    /// Counts the runs, for the same reason.
+    pub run_no: u64 = 0,
+    pub running: bool = false,
+    /// The brick that's at work now.
+    pub at_work: u64 = 0,
+    pub gave: Vec<Gave> = [],
+    pub trouble: str = "",
+    /// Packages its parts need that aren't here yet.
+    pub missing: Vec<str> = [],
+    pub getting: bool = false,
+
+    pub keeping: bool = false,
+    /// Where it was put as a project.
+    pub kept: str = "",
+    pub keep_failed: str = "",
+
+    pub sharing: bool = false,
+    /// The file it was put in for others, and what was left out because it's private.
+    pub shared: str = "",
+    pub left_out: Vec<str> = [],
+    /// Somebody else made it, and it hasn't run here yet.
+    pub foreign: bool = false,
+    /// Its repos are being taken apart.
+    pub fetching: bool = false,
+
+    /// What was pasted into it. It's only ever here and in the run, never in a file.
+    pub pasted: str = "",
+    /// The result went to the clipboard.
+    pub copied: bool = false,
+}
+
+/// How many builds can be on at the same time.
+pub const MOST_ON: u64 = 4
+
+/// A build that's on. It goes on while the user is on another page or has another build on the table.
+pub struct On {
+    /// Which start this is: news about an older one doesn't count.
+    pub n: u64,
+    pub place: u64,
+    /// The build's number, and what it's called.
+    pub build: str,
+    pub name: str,
+    /// It has said that it's on, and where its page is.
+    pub up: bool = false,
+    pub doors: workshop.Doors = workshop.Doors {},
+    /// What came out of its bricks last.
+    pub gave: Vec<Gave> = [],
+    /// Why it's over. It stays in the list until the user has seen it.
+    pub ended: str = "",
+}
+
+/// The build with this number, when it's on.
+pub fn State.on_at(s: State, build: str) -> Option<u64> {
+    for i in 0..s.ons.len() { if s.ons[i].build == build && s.ons[i].ended.is_empty() { return .Some(i) } }
+    .None
+}
+
+/// How often the window looks for news, in thousandths of a second. When nothing is going on, it doesn't: 0.
+pub fn State.tempo(s: State) -> i64 {
+    if s.waiting > 0 { return 60 }
+    let ms: i64 = 0
+    for o in s.ons {
+        if !o.ended.is_empty() { continue }
+        let one: i64 = if !o.up { 120 } else if s.page == .Build && s.table.id == o.build { 300 } else { 1000 }
+        if ms == 0 || one < ms { ms = one }
+    }
+    ms
+}
+
+/// Turns the build on the table on.
+priv fn State.turn_on(mut s: State) {
+    if s.on_at(s.table.id).is_some() { return }
+    let place: u64 = 0
+    for p in 1..MOST_ON + 1 {
+        let free: bool = true
+        for o in s.ons { if o.place == p && o.ended.is_empty() { free = false } }
+        if free { place = p; break }
+    }
+    s.table.gave = []
+    s.table.trouble = if place == 0 { "$MOST_ON builds are on already. Stop one of them first." } else { "" }
+    s.table.missing = []
+    if place == 0 { return }
+    s.turn_off(s.table.id)
+    s.on_no += 1
+    s.line = ""
+    s.ons.push(On { n: s.on_no, place, build: s.table.id.clone(), name: workshop.flow_title(s.table.flow) })
+    s.send(.StartLive { place, n: s.on_no, flow: s.table.flow.clone() }, 0)
+}
+
+/// Turns a build off, or forgets one that's over.
+fn State.turn_off(mut s: State, build: str) {
+    let left: Vec<On> = []
+    let stop: Vec<u64> = []
+    for o in s.ons {
+        if o.build != build { left.push(o.clone()) } else if o.ended.is_empty() { stop.push(o.place) }
+    }
+    s.ons = move left
+    for p in stop { s.send(.StopLive { place: p }, 0) }
+}
+
+/// The build on the table was on and stopped by itself: now the user sees why.
+fn State.own_up(mut s: State) {
+    if s.table.id.is_empty() { return }
+    for o in s.ons.clone() {
+        if o.build == s.table.id && !o.ended.is_empty() {
+            s.table.trouble = o.ended.clone()
+            s.turn_off(o.build)
+            return
+        }
+    }
+}
+
+/// Puts what a brick gave now in the place of what it gave last. When it broke, the ones after it gave nothing.
+priv fn freshened(old: Vec<Gave>, id: u64, told: workshop.Told) -> Vec<Gave> {
+    let out: Vec<Gave> = []
+    let found: bool = false
+    for g in old {
+        if g.id == id { found = true; out.push(Gave { id, told: told.clone() }) } else if !found || told.how == "+" { out.push(g.clone()) }
+    }
+    if !found { out.push(Gave { id, told: told.clone() }) }
+    out
+}
+
+/// The text the last brick gave, when it's all there.
+pub fn Table.outcome(t: Table) -> Option<str> {
+    if t.running || t.flow.bricks.is_empty() { return .None }
+    let g: workshop.Told = t.gave_by(t.flow.bricks[t.flow.bricks.len() - 1].id)?
+    if g.how == "+" && g.kind == .Text && g.size > 0 && !g.cut { .Some(g.text.clone()) } else { .None }
+}
+
+/// Whether all it takes to run is a text, which can be pasted.
+pub fn Table.takes_paste(t: Table) -> bool {
+    let id: u64 = t.flow.wants_text() ?? return false
+    for g in t.flow.gaps() { if g.0 != id { return false } }
+    !t.flow.stays()
+}
+
+pub fn Table.gave_by(t: Table, id: u64) -> Option<workshop.Told> {
+    for g in t.gave { if g.id == id { return .Some(g.told.clone()) } }
+    .None
+}
+
+/// The brick the panel is about, or 0.
+pub fn Table.about(t: Table) -> u64 {
+    match t.focus {
+        .After { id } => id,
+        .Plug { id, .. } => id,
+        .Brick { id } => id,
+    }
+}
+
+/// Whether it was asked to stop, or something changed under it: what comes out of that run is of no use.
+priv fn State.halt(mut s: State) {
+    if s.table.running || s.table.getting {
+        s.table.run_no += 1
+        s.table.running = false
+        s.table.getting = false
+        s.table.at_work = 0
+        s.send(.StopRun, 0)
+    }
+}
+
+/// The build isn't what it was: what came out of this brick and the ones after it is old, and it's written down.
+priv fn State.changed(mut s: State, from: u64) {
+    s.halt()
+    s.turn_off(s.table.id)
+    let at: u64 = s.table.flow.at(from) ?? 0
+    let kept: Vec<Gave> = []
+    for g in s.table.gave { if s.table.flow.at(g.id) is .Some(i) && i < at { kept.push(g.clone()) } }
+    s.table.gave = move kept
+    for i in at..s.table.flow.bricks.len() { s.table.flow.bricks[i].real = .Unknown }
+    s.table.trouble = ""
+    s.table.missing = []
+    s.table.kept = ""
+    s.table.keep_failed = ""
+    s.save_build()
+}
+
+pub fn State.save_build(mut s: State) {
+    if s.table.flow.bricks.is_empty() {
+        if !s.table.id.is_empty() {
+            let id: str = s.table.id.clone()
+            s.table.id = ""
+            s.forget_build(id)
+        }
+        return
+    }
+    if s.table.id.is_empty() {
+        let n: u64 = s.now
+        while s.has_build("$n") { n += 1 }
+        s.table.id = "$n"
+    }
+    let all: Vec<repolen.BuildName> = [repolen.BuildName { id: s.table.id.clone(), name: workshop.flow_title(s.table.flow), bricks: s.table.flow.bricks.len(), at: s.now }]
+    for b in s.builds { if b.id != s.table.id { all.push(b.clone()) } }
+    s.builds = move all
+    s.send(.KeepBuild { id: s.table.id.clone(), flow: s.table.flow.clone(), at: s.now }, 0)
+}
+
+/// Whether the user has a desk light already.
+pub fn State.has_light(s: State) -> bool {
+    for b in s.builds { if b.name == workshop.desk_light().name { return true } }
+    false
+}
+
+priv fn State.has_build(s: State, id: str) -> bool {
+    for b in s.builds { if b.id == id { return true } }
+    false
+}
+
+priv fn State.forget_build(mut s: State, id: str) {
+    let all: Vec<repolen.BuildName> = []
+    for b in s.builds { if b.id != id { all.push(b.clone()) } }
+    s.builds = move all
+    s.send(.DropBuild { id: id.clone() }, 0)
+}
+
+/// Turns the panel to something else, and asks the shelf what would fit there.
+pub fn State.look_at(mut s: State, f: Focus) {
+    s.table.focus = f.clone()
+    s.table.asked = ""
+    s.ask_fits()
+}
+
+fn State.ask_fits(mut s: State) {
+    let after: Option<u64> = .None
+    let into: Option<(u64, u64)> = .None
+    match s.table.focus {
+        .After { id } => if id != 0 { after = .Some(id) },
+        .Plug { id, hole } => into = .Some((id, hole)),
+        .Brick { .. } => return,
+    }
+    s.table.ask_no += 1
+    s.table.asking = true
+    s.table.steps = workshop.next_plain(s.table.flow, after, into)
+    s.send(.Fits { n: s.table.ask_no, flow: s.table.flow.clone(), after, into, asked: s.table.asked.trim().clone() })
+}
+
+/// After a brick was put in: to the first plug that needs something, else on to the next brick.
+priv fn State.go_on(mut s: State, id: u64) {
+    if s.table.flow.first_open(id) is .Some(h) {
+        s.look_at(.Plug { id, hole: h })
+        return
+    }
+    for b in s.table.flow.bricks.clone() {
+        if s.table.flow.first_open(b.id) is .Some(h) {
+            s.look_at(.Plug { id: b.id, hole: h })
+            return
+        }
+    }
+    s.look_at(.After { id })
+}
+
+priv fn State.snap(mut s: State, b: workshop.Brick) {
+    if s.table.flow.bricks.len() >= workshop.MOST_BRICKS { return }
+    let last: u64 = if s.table.flow.bricks.is_empty() { 0 } else { s.table.flow.bricks[s.table.flow.bricks.len() - 1].id }
+    let id: u64 = match s.table.focus {
+        .After { id } | .Brick { id } => s.table.flow.snap(b, if id == 0 { last } else { id }),
+        .Plug { id, hole } => s.table.flow.feed(b, id, hole),
+    }
+    s.changed(id)
+    s.go_on(id)
+}
+
+/// A build from the disk or from the agent takes the table.
+pub fn State.lay_out(mut s: State, id: str, f: workshop.Flow) {
+    s.halt()
+    let run: u64 = s.table.run_no
+    let ask: u64 = s.table.ask_no
+    s.table = Table { flow: f.clone(), id: id.clone(), run_no: run, ask_no: ask }
+    if s.on_at(id) is .Some(i) { s.table.gave = s.ons[i].gave.clone() }
+    s.own_up()
+    let last: u64 = if f.bricks.is_empty() { 0 } else { f.bricks[f.bricks.len() - 1].id }
+    s.go_on(last)
+}
+
+/// The agent ran the build that's on the table: its bricks show what came out, as if the user had.
+pub fn State.saw_run(mut s: State, x: Step) {
+    if x.build != s.table.id || s.table.running { return }
+    s.table.gave = []
+    s.table.trouble = ""
+    for g in x.gave {
+        if s.table.flow.at(g.id).is_none() { continue }
+        s.table.gave.push(g.clone())
+        if g.told.how == "+" { s.table.flow.learn(g.id, g.told.kind) }
+    }
+    if s.table.focus is .After { .. } { s.ask_fits() }
+}
+
+/// The clicks on the Build page.
+pub enum Craft {
+    New,
+    /// Takes a text from the clipboard and runs with it.
+    Paste,
+    Pasted { text: str },
+    /// Puts the last brick's text on the clipboard.
+    CopyOut,
+    Open { id: str },
+    Drop { id: str },
+    /// Lay out the ready-made desk light.
+    Light,
+    Name { text: str },
+    Look { at: Focus },
+    /// Look for a brick with these words.
+    Ask { text: str },
+    Add { brick: workshop.Brick },
+    /// Put this part's main brick at the end, from wherever the part is shown.
+    Part { id: str },
+    Swap { id: u64, brick: workshop.Brick },
+    Plug { id: u64, hole: u64, from: u64 },
+    Type { id: u64, hole: u64, text: str },
+    Turn { id: u64, hole: u64 },
+    Unplug { id: u64, hole: u64 },
+    Remove { id: u64 },
+    /// On to the next thing that's missing.
+    Next,
+    Run,
+    Stop,
+    /// Turn this build off, from wherever it's shown.
+    Off { build: str },
+    Copy { text: str },
+    GetPacks,
+    Keep,
+    /// Put it in a file for somebody else.
+    Share,
+    /// Pick a build somebody shared, then read it.
+    PickShared,
+    OpenShared { path: str },
+    /// Take apart what its parts come from.
+    GetParts,
+    /// What Claude should build, or change about what's there.
+    Wish { text: str },
+    Send,
+}
+
+pub fn State.craft(mut s: State, c: Craft) {
+    match c {
+        .New => { s.page = .Build; s.lay_out("", workshop.Flow {}) },
+        .Open { id } => { s.page = .Build; if s.table.id != id { s.send(.ReadBuild { id: id.clone() }) } else { s.own_up() } },
+        .Drop { id } => { s.turn_off(id); if s.table.id == id { s.table.id = ""; s.lay_out("", workshop.Flow {}) }; s.forget_build(id) },
+        .Light => { s.page = .Build; s.lay_out("", workshop.desk_light()); s.save_build() },
+        .Name { text } => {
+            s.table.flow.name = text.clone()
+            for i in 0..s.ons.len() { if s.ons[i].build == s.table.id { s.ons[i].name = workshop.flow_title(s.table.flow) } }
+            if !s.table.flow.bricks.is_empty() { s.save_build() } },
+        .Look { at } => { s.page = .Build; s.look_at(at) },
+        .Ask { text } => { s.table.asked = text.clone(); s.ask_fits() },
+        .Add { brick } => s.snap(brick),
+        .Part { id } => {
+            let at: u64 = s.part(id) ?? return
+            let all: Vec<workshop.Brick> = workshop.bricks_of(s.parts[at])
+            if all.is_empty() { return }
+            // What was written again can be there in two languages; the build takes its own.
+            if s.brick_of(s.parts[at]) is .Some(r) { all[0] = r.brick() }
+            s.page = .Build
+            s.table.focus = .After { id: 0 }
+            s.snap(all[0])
+        },
+        .Swap { id, brick } => { s.table.flow.swap(id, brick); s.changed(id); s.go_on(id) },
+        .Plug { id, hole, from } => { s.table.flow.plug(id, hole, from); s.changed(id); s.go_on(id) },
+        .Type { id, hole, text } => { s.table.flow.type_in(id, hole, text); s.changed(id) },
+        .Turn { id, hole } => { s.table.flow.turn(id, hole); s.changed(id) },
+        .Unplug { id, hole } => { s.table.flow.type_in(id, hole, ""); s.changed(id); s.ask_fits() },
+        .Remove { id } => {
+            let at: u64 = s.table.flow.at(id) ?? return
+            let up: u64 = if at == 0 { 0 } else { s.table.flow.bricks[at - 1].id }
+            let next: u64 = if at + 1 < s.table.flow.bricks.len() { s.table.flow.bricks[at + 1].id } else { 0 }
+            s.table.flow.remove(id)
+            // Nothing after the last one: what the others gave still holds.
+            if next == 0 && !s.table.flow.bricks.is_empty() {
+                let kept: Vec<Gave> = []
+                for g in s.table.gave { if g.id != id { kept.push(g.clone()) } }
+                s.halt()
+                s.turn_off(s.table.id)
+                s.table.gave = move kept
+                s.table.trouble = ""
+                s.save_build()
+            } else {
+                s.changed(next)
+            }
+            s.go_on(up)
+        },
+        .Next => s.go_on(s.table.about()),
+        .Run => {
+            if s.table.running || s.table.getting || s.table.fetching || s.table.flow.bricks.is_empty() || !s.table.flow.lacks(s.parts).is_empty() { return }
+            if !s.table.flow.gaps().is_empty() { s.go_on(s.table.about()); return }
+            s.table.foreign = false
+            if s.table.flow.stays() { s.turn_on(); return }
+            s.table.run_no += 1
+            s.table.running = true
+            s.table.gave = []
+            s.table.at_work = 0
+            s.table.trouble = ""
+            s.table.missing = []
+            s.line = ""
+            s.table.copied = false
+            s.send(.RunBuild { n: s.table.run_no, flow: s.table.flow.clone(), pasted: s.table.pasted.clone() })
+        },
+        .Stop => { s.halt(); s.turn_off(s.table.id) },
+        .Off { build } => s.turn_off(build),
+        .Copy { text } => s.clip = .Give { text: text.clone() },
+        .Paste => if !s.table.running && !s.table.getting && !s.table.fetching { s.clip = .WantText },
+        .Pasted { text } => {
+            let id: u64 = s.table.flow.wants_text() ?? return
+            if text.trim().is_empty() { s.table.trouble = "There's no text to paste. Copy some first."; return }
+            if text.len() > workshop.MOST_PASTED { s.table.trouble = "That's too long to paste at once. Copy a smaller piece of it."; return }
+            s.table.flow.loosen()
+            s.table.pasted = text.clone()
+            s.changed(id)
+            s.craft(.Run)
+        },
+        .CopyOut => if s.table.outcome() is .Some(text) {
+            s.clip = .Give { text }
+            s.table.copied = true
+        },
+        .GetPacks => {
+            if s.table.getting || s.table.running || s.table.missing.is_empty() { return }
+            s.table.run_no += 1
+            s.table.getting = true
+            s.table.trouble = ""
+            s.send(.GetPacks { n: s.table.run_no, flow: s.table.flow.clone() })
+        },
+        .Keep => {
+            if s.table.keeping || s.table.flow.bricks.is_empty() { return }
+            if !s.table.flow.gaps().is_empty() { s.go_on(s.table.about()); return }
+            // What was pasted stays out of files, so a project would start with nothing in it.
+            if s.table.flow.loose() { s.table.keep_failed = "What you pasted isn't saved, so a project would start empty. Type a text into its first brick for that."; return }
+            s.table.keeping = true
+            s.table.kept = ""
+            s.table.keep_failed = ""
+            s.send(.KeepAsProject { flow: s.table.flow.clone() })
+        },
+        .Share => {
+            if s.table.sharing || s.table.flow.bricks.is_empty() { return }
+            s.table.sharing = true
+            s.table.shared = ""
+            s.table.kept = ""
+            s.table.keep_failed = ""
+            s.send(.ShareBuild { flow: s.table.flow.clone() })
+        },
+        .PickShared => { s.page = .Build; s.open_failed = ""; s.pick_file = true },
+        .OpenShared { path } => s.send(.ReadShared { path: path.clone() }),
+        .GetParts => {
+            let lacks: Vec<(str, str, Vec<str>)> = s.table.flow.lacks(s.parts)
+            if s.table.fetching || lacks.is_empty() { return }
+            s.table.fetching = true
+            s.table.trouble = ""
+            s.line = ""
+            s.send(.GetParts { lacks })
+        },
+        .Wish { text } => s.wish = text.clone(),
+        .Send => {
+            let words: str = s.wish.trim().clone()
+            if words.is_empty() || s.ai.is_none() || !s.talker.is_empty() { return }
+            s.wish = ""
+            let ask: str = if s.table.flow.bricks.is_empty() { "Build this out of bricks: $words" } else { "Change the build on the table: $words" }
+            update(mut s, .SayNow(ask))
+        },
+    }
+}
+
+/// News about builds.
+pub fn State.crafted(mut s: State, news: News) {
+    match news {
+        .Fitting { n, fits } => {
+            s.answered()
+            if n == s.table.ask_no {
+                s.table.asking = false
+                s.table.fits = fits.clone()
+            }
+        },
+        .BuildRead { id, flow } => {
+            s.answered()
+            let foreign: bool = s.table.id == id && s.table.foreign
+            if flow is .Some(f) { s.lay_out(id, f); s.table.foreign = foreign } else { s.forget_build(id) }
+        },
+        .SharedOut { path, left, why } => {
+            s.answered()
+            s.table.sharing = false
+            s.table.shared = path.clone()
+            s.table.left_out = left.clone()
+            s.table.keep_failed = why.clone()
+        },
+        .SharedIn { flow, why } => {
+            s.answered()
+            s.open_failed = why.clone()
+            if flow is .Some(f) {
+                s.page = .Build
+                s.lay_out("", f)
+                s.table.foreign = true
+                s.save_build()
+            }
+        },
+        .PartsHere { why } => {
+            s.answered()
+            s.table.fetching = false
+            s.table.trouble = why.clone()
+            s.send(.Load)
+            if !s.table.id.is_empty() && why.is_empty() { s.send(.ReadBuild { id: s.table.id.clone() }) }
+        },
+        .RunSaid { n, id, told } => {
+            if n != s.table.run_no { return }
+            if told.how.is_empty() {
+                s.table.at_work = id
+                return
+            }
+            s.table.at_work = 0
+            s.table.gave.push(Gave { id, told: told.clone() })
+            if told.how == "+" { s.table.flow.learn(id, told.kind) } else { s.table.focus = .Brick { id } }
+        },
+        .RunOver { n, why, missing } => {
+            s.answered()
+            if n != s.table.run_no { return }
+            s.table.running = false
+            s.table.at_work = 0
+            s.table.trouble = why.clone()
+            s.table.missing = missing.clone()
+            s.save_build()
+            // Whoever pastes something wants to see what became of it.
+            if s.table.flow.loose() && s.table.outcome().is_some() { s.table.focus = .Brick { id: s.table.flow.bricks[s.table.flow.bricks.len() - 1].id }; return }
+            // The panel offers what fits what really came out now.
+            if s.table.focus is .After { .. } { s.ask_fits() }
+        },
+        .LiveSaid { n, id, told } => {
+            for i in 0..s.ons.len() {
+                if s.ons[i].n != n || !s.ons[i].ended.is_empty() { continue }
+                if told.on { s.ons[i].up = true; s.ons[i].doors = told.doors.clone() }
+                if id == 0 || told.how.is_empty() { return }
+                s.ons[i].gave = freshened(s.ons[i].gave, id, told)
+                if s.ons[i].build == s.table.id {
+                    s.table.gave = s.ons[i].gave.clone()
+                    if told.how == "+" { s.table.flow.learn(id, told.kind) }
+                }
+                return
+            }
+        },
+        .LiveOver { n, why, missing } => {
+            for i in 0..s.ons.len() {
+                if s.ons[i].n != n { continue }
+                let here: bool = s.ons[i].build == s.table.id
+                s.ons[i].ended = if why.is_empty() { "Its parts need ${std.text.join(missing, ", ")}." } else { why.clone() }
+                if here && !missing.is_empty() {
+                    s.table.missing = missing.clone()
+                    s.turn_off(s.table.id)
+                } else if here && s.page == .Build {
+                    s.own_up()
+                }
+                return
+            }
+        },
+        .GotPacks { n, why } => {
+            s.answered()
+            if n != s.table.run_no { return }
+            s.table.getting = false
+            s.table.trouble = why.clone()
+            if why.is_empty() {
+                s.table.missing = []
+                s.craft(.Run)
+            }
+        },
+        .Kept { dir, why } => {
+            s.answered()
+            s.table.keeping = false
+            s.table.kept = dir.clone()
+            s.table.keep_failed = why.clone()
+        },
+        _ => {},
+    }
+}
+
+/// The build in a few lines, for the agent. The window's user sees it as bricks.
+pub fn build_brief(t: Table) -> str {
+    if t.flow.bricks.is_empty() { return "" }
+    let o: str = "On the Build page: build ${t.id}, “${rl.one_line(workshop.flow_title(t.flow), 80)}”, ${workshop.count(t.flow.bricks.len(), "brick")}.\n"
+    for g in t.gave {
+        if g.told.how != "+" && t.flow.at(g.id) is .Some(i) { o.push("Its last run stopped at brick ${g.id} (${rl.one_line(t.flow.bricks[i].name, 60)}): ${rl.one_line(g.told.why, 300).replace("<", "‹").replace(">", "›")}\n") }
+    }
+    o
+}

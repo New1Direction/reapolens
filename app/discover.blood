@@ -1,0 +1,254 @@
+namespace app
+
+// Discover: GitHub's trending list, what's rising, and its search; and the repos somebody picked to talk
+// about. This is what the clicks do; discover_view draws it. GitHub is only asked when the user goes
+// there, presses something or searches.
+
+@derive(Copy, Eq)
+pub enum Tab { Trending, Rising, Search }
+
+/// The repo in the drawer, and its README once it's here.
+pub struct Peek {
+    pub repo: workshop.Repo,
+    pub reading: bool,
+    pub words: Vec<Block> = [],
+    pub failed: str = "",
+    /// How much of it is in which language, for a repo whose main one builds can't use.
+    pub mix: Vec<(str, u64)> = [],
+}
+
+/// The picture of a repo's owner, small and square, four bytes a dot.
+pub struct Face { pub owner: str, pub side: u64, pub dots: Vec<u8> }
+
+/// More than this many repos in one message only blurs the answer.
+pub const MOST_PICKS: u64 = 6
+
+/// A list is good for half an hour; then going there asks again.
+const LIST_KEEPS: u64 = 1800
+
+/// What to ask about a repo: the button, the question about one, and about several.
+pub const QUESTIONS: [(str, str, str); 8] = [
+    ("The rundown", "Give me the rundown on this: what it is, what's cool about it, what I can learn from it, what I could take from it, and who'd use it.", "Give me the rundown on each of these: what it is, what's cool about it, what I can learn from it, what I could take from it, and who'd use it."),
+    ("Where's it going?", "Where is this going? What's it becoming, is it real or hype, what could kill it, and what should I do now?", "Where is each of these going? What's it becoming, is it real or hype, what could kill it, and which one would you bet on?"),
+    ("What's cool?", "What's really cool or clever in this? Look at the code, not just the README.", "What's really cool or clever in each of these? Look at the code, not just the READMEs."),
+    ("What can I learn?", "What can I learn from how this is built, and where in the code do I look?", "What can I learn from how these are built, and where in the code do I look?"),
+    ("What can I take?", "Take this apart. Which parts are worth having, and what could I plug them into?", "Take these apart. Which parts are worth having, and which ones would plug into each other?"),
+    ("Who'd use it?", "Who would really use this, when would they reach for it, and what do they use today?", "Who would really use each of these, when would they reach for it, and what do they use today?"),
+    ("More like it", "Find more repos like this, also small ones most people haven't seen.", "Find more repos like these, also small ones most people haven't seen."),
+    ("Compare them", "", "Compare these: what each does best, what really sets them apart, and which one to pick for what."),
+]
+
+/// The questions worth a button for this many repos, the likeliest first. The rundown covers the others.
+pub fn questions_for(n: u64) -> Vec<u64> { if n > 1 { [0, 7, 4, 1, 6] } else { [0, 4, 3, 1, 6] } }
+
+pub fn trend_key(language: str, since: str) -> str { "${std.text.ascii_lower_str(language)}|$since" }
+
+/// The list for the language and period on the page, if it has been read.
+pub fn State.trend_here(s: State) -> Option<u64> { s.trend_at(trend_key(s.tongue, s.since)) }
+
+priv fn State.trend_at(s: State, key: str) -> Option<u64> {
+    for i in 0..s.trends.len() {
+        if trend_key(s.trends[i].language, s.trends[i].since) == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn State.trend_waits(s: State) -> bool { s.trend_asked.contains(trend_key(s.tongue, s.since)) }
+
+pub fn State.ask_trend(mut s: State, again: bool) {
+    let key: str = trend_key(s.tongue, s.since)
+    if s.trend_asked.contains(key) {
+        return
+    }
+    if !again && s.trend_here() is .Some(i) && s.trends[i].at + LIST_KEEPS > s.now {
+        s.ask_faces(s.trends[i].repos.clone())
+        return
+    }
+    s.trend_asked.push(key)
+    s.trend_failed = ""
+    s.send(.Trend { language: s.tongue.clone(), since: s.since.clone() })
+}
+
+pub fn State.keep_trend(mut s: State, t: repolen.Trend) {
+    if t.repos.is_empty() {
+        return
+    }
+    if s.trend_at(trend_key(t.language, t.since)) is .Some(i) {
+        if t.at >= s.trends[i].at { s.trends[i] = t.clone() }
+    } else {
+        s.trends.push(t.clone())
+    }
+}
+
+/// The newest list of all, for the front page.
+pub fn State.last_trend(s: State) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..s.trends.len() {
+        if best is .Some(b) && s.trends[b].at >= s.trends[i].at {
+            continue
+        }
+        best = .Some(i)
+    }
+    best
+}
+
+pub fn State.search(mut s: State, page_no: u64) {
+    let words: str = s.query.trim().clone()
+    if words.is_empty() {
+        return
+    }
+    s.page = .Discover
+    s.tab = .Search
+    s.searching = true
+    s.search_failed = ""
+    s.search_no += 1
+    if page_no == 1 {
+        s.found = repolen.Found {}
+        s.found_for = words.clone()
+    }
+    s.found_page = page_no
+    // A next page belongs to the search on the page, not to what's being typed.
+    s.send(.Search { n: s.search_no, words: if page_no == 1 { words } else { s.found_for.clone() }, sift: s.sift_by, language: s.search_in.clone(), page: page_no })
+}
+
+/// Whether this repo goes with the next message.
+pub fn State.picked(s: State, repo: str) -> bool {
+    for r in s.picks {
+        if r.name == repo {
+            return true
+        }
+    }
+    false
+}
+
+pub fn State.pick(mut s: State, r: workshop.Repo) {
+    if s.picked(r.name) {
+        s.unpick(r.name)
+    } else if s.picks.len() < MOST_PICKS {
+        s.picks.push(r.clone())
+    }
+}
+
+pub fn State.unpick(mut s: State, repo: str) {
+    let kept: Vec<workshop.Repo> = []
+    for r in s.picks {
+        if r.name != repo { kept.push(r.clone()) }
+    }
+    s.picks = move kept
+}
+
+/// The words of a question about these many repos.
+pub fn question(i: u64, n: u64) -> str {
+    let k: u64 = std.num.min(i, if n > 1 { 7 } else { 6 })
+    if n > 1 { QUESTIONS[k].2.clone() } else { QUESTIONS[k].1.clone() }
+}
+
+/// The button that asks this, or the words themselves when no button does.
+pub fn label_of(words: str) -> str {
+    for q in QUESTIONS {
+        if words == q.1 || words == q.2 { return q.0.clone() }
+    }
+    words.clone()
+}
+
+pub fn State.peek_at(mut s: State, r: workshop.Repo) {
+    s.page = .Discover
+    if s.peek is .Some(p) && p.repo.name == r.name && p.failed.is_empty() {
+        return
+    }
+    s.peek = .Some(Peek { repo: r.clone(), reading: true })
+    s.send(.Readme { repo: r.name.clone(), bare: r.is_bare(), language: r.language.clone() })
+    s.ask_faces([r.clone()])
+}
+
+/// A repo by its name, when some list here knows more about it than that.
+pub fn State.known_repo(s: State, name: str) -> Option<workshop.Repo> {
+    let want: str = std.text.ascii_lower_str(name)
+    for r in s.picks { if std.text.ascii_lower_str(r.name) == want { return .Some(r.clone()) } }
+    for r in s.found.repos { if std.text.ascii_lower_str(r.name) == want { return .Some(r.clone()) } }
+    for t in s.trends { for r in t.repos { if std.text.ascii_lower_str(r.name) == want { return .Some(r.clone()) } } }
+    for t in s.chat.turns {
+        for r in t.repos { if std.text.ascii_lower_str(r.name) == want { return .Some(r.clone()) } }
+        for b in t.bits {
+            if b.step is .Some(x) {
+                for r in x.repos { if std.text.ascii_lower_str(r.name) == want { return .Some(r.clone()) } }
+            }
+        }
+    }
+    for c in s.feed.small { if std.text.ascii_lower_str(c.repo) == want { return .Some(workshop.repo_of(c)) } }
+    for c in s.feed.loud { if std.text.ascii_lower_str(c.repo) == want { return .Some(workshop.repo_of(c)) } }
+    .None
+}
+
+/// More pictures than this are never asked for.
+const MOST_FACES: u64 = 400
+
+/// Gets the owners' pictures that aren't here yet. Without `ask` only from this Mac.
+pub fn State.ask_faces(mut s: State, rs: Vec<workshop.Repo>, ask: bool = true) {
+    let owners: Vec<str> = []
+    for r in rs {
+        let owner: str = halves(r.name).0
+        if s.face_asked.len() < MOST_FACES && !s.face_asked.contains(owner) {
+            s.face_asked.push(owner.clone())
+            owners.push(owner)
+        }
+    }
+    if !owners.is_empty() { s.send(.Faces { owners, ask }) }
+}
+
+/// Every repo a chat shows.
+pub fn repos_of(c: Chat) -> Vec<workshop.Repo> {
+    let out: Vec<workshop.Repo> = []
+    for t in c.turns {
+        for r in t.repos { out.push(r.clone()) }
+        for b in t.bits {
+            if b.step is .Some(x) { for r in x.repos { out.push(r.clone()) } }
+        }
+    }
+    out
+}
+
+pub fn period_words(since: str) -> str {
+    match since {
+        "weekly" => "this week",
+        "monthly" => "this month",
+        _ => "today",
+    }
+}
+
+/// Where a trending list is from: "on GitHub", or "in Rust on GitHub this week".
+pub fn trend_name(t: repolen.Trend) -> str { "${if t.language.is_empty() { "" } else { "in ${t.language} " }}on GitHub${if t.since == "daily" { "" } else { " ${period_words(t.since)}" }}" }
+
+pub fn climbers(f: repolen.Feed) -> Vec<workshop.Repo> {
+    let out: Vec<workshop.Repo> = []
+    for c in f.small { out.push(workshop.repo_of(c)) }
+    for c in f.loud { out.push(workshop.repo_of(c)) }
+    out
+}
+
+/// Shows what the agent found on the page made for it.
+pub fn State.see_found(mut s: State, x: Step) {
+    s.page = .Discover
+    if x.tool == "search_github" {
+        s.tab = .Search
+        s.query = x.what.clone()
+        s.found_for = x.what.clone()
+        s.found = repolen.Found { repos: x.repos.clone() }
+        s.found_page = 1
+        s.search_failed = ""
+        s.searching = false
+        s.search_no += 1
+        s.ask_faces(x.repos)
+        return
+    }
+    s.tab = .Trending
+    for t in s.trends {
+        if !x.repos.is_empty() && t.repos.len() >= x.repos.len() && t.repos[0].name == x.repos[0].name {
+            s.tongue = t.language.clone()
+            s.since = t.since.clone()
+        }
+    }
+    s.ask_trend(false)
+}

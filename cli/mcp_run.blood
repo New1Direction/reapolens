@@ -1,0 +1,259 @@
+namespace repolen
+
+// The MCP tools. Each one reads, asks the model where it has to, and hands the pure core the
+// results to shape. A tool returns its structured answer as JSON or fails with one sentence.
+
+const SOURCE_SCOPE: str = "Public product-page HTML only. Code, contracts, private APIs, and runtime behavior are unverified unless separately supplied."
+
+/// Everything a tool may touch. There is no way from here to run downloaded code: the only
+/// program started is the system's "open" command, on a file ReapoLens wrote.
+pub fn run_tool(name: str, args: rl.V, set: Settings) -> str needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { rl.Thrown } {
+    match name {
+        "scan_repo" => {
+            let ref: rl.RepoRef = rl.parse_repo_input(args.get("repo"))?
+            let id: str = ref.id.clone()
+            attach_report(name, id, scan_tool(move ref, set)?, args, set)?
+        },
+        "blueprint_scene" => {
+            let ref: rl.RepoRef = rl.parse_repo_input(args.get("repo"))?
+            let id: str = ref.id.clone()
+            attach_report(name, id, blueprint_tool(move ref, set)?, args, set)?
+        },
+        "deep_dive" => {
+            let ref: rl.RepoRef = rl.parse_repo_input(args.get("repo"))?
+            let id: str = ref.id.clone()
+            attach_report(name, id, deep_dive_tool(move ref, set)?, args, set)?
+        },
+        "compare_repos" => compare_tool(args, set)?,
+        "evaluate_for_goal" => goal_tool(args, set)?,
+        "analyze_product" => product_tool(args, set)?,
+        "check_dependency" => check_tool(args, set)?,
+        "research_problem" => {
+            let qtext: str = args.get("query").text().trim().clone()
+            if qtext.is_empty() { fail thrown("query must be non-empty") }
+            if build_id(qtext) {
+                let .Some(s) = read_study(set.shelf, qtext) else { fail thrown("no saved study for idea $qtext") }
+                return research.study_json(s)
+            }
+            let link: bool = qtext.starts_with("https://") || qtext.starts_with("http://")
+            let subj = research.Subject { id: "mcp-${short_hash(qtext)[0..12]}", title: if link { "" } else { qtext.clone() }, link: if link { qtext.clone() } else { "" }, needs: if link { [] } else { [(qtext.clone(), qtext.clone())] } }
+            let l: research.Looked = research_it(subj, set.shelf, set.github_token, own_guard(set.shelf, set.me), args.get("again").truthy(), { _ => true })?
+            research.study_json(l.study)
+        },
+        _ => {
+            if !workshop.one_of(name, WORKSHOP_TOOL_NAMES) {
+                fail thrown("Unknown tool: $name")
+            }
+            workshop_tool(name, args, set)?
+        },
+    }
+}
+
+/// Today as days since 1970, for every "days ago" in a verdict.
+pub fn today() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 86400000000000 }
+
+/// A base scan with its evidence verdict. The model never sees or writes that verdict's fields.
+priv fn scan_tool(move ref: rl.RepoRef, set: Settings) -> str needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { rl.Thrown } {
+    let r: RepoRead = read_repo(move ref, set.github_token)?
+    let prompt: str = rl.build_prompt(rl.V.of(r.data))
+    let (reply, verdict) = all { call_model(prompt, set)?, evidence_verdict(r, set.github_token, "production") }
+    let analysis: str = rl.json_canon(rl.parse_scan(reply)?)?
+    let scan: str = rl.mcp_scan_result(r.ref.platform, rl.V.of(r.data), rl.V.of(analysis))
+    rl.with_fields(rl.V.of(scan), [("evidence_verdict", verdict)])
+}
+
+/// The parts of a repo and how they connect: two model calls, the second needs the first.
+priv fn parts_of(r: RepoRead, source: str, set: Settings) -> (str, str) needs { http.Client } fails { rl.Thrown } {
+    let nothing: str = "null"
+    let first: str = rl.jstr(call_model(rl.build_atoms_prompt(rl.V.of(r.data), rl.V.of(source), rl.V.of(nothing)), set)?)
+    let parsed: str = rl.json_canon(rl.parse_atoms(rl.V.of(first))?)?
+    let atoms: str = rl.V.of(parsed).get("atoms").json()
+    let second: str = rl.jstr(call_model(rl.build_lineage_prompt(rl.V.of(atoms)), set)?)
+    (atoms, rl.json_canon(rl.parse_lineage(rl.V.of(second))?)?)
+}
+
+priv fn blueprint_tool(move ref: rl.RepoRef, set: Settings) -> str needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { rl.Thrown } {
+    let r: RepoRead = read_repo(move ref, set.github_token)?
+    let source: str = read_source(r, set.github_token)?
+    let (atoms, lineage) = parts_of(r, source, set)?
+    let input: str = "{\"repoId\":${rl.jstr(r.ref.id)},\"title\":${rl.jstr(r.ref.id)},\"deepDive\":{\"atoms\":$atoms,\"lineage\":$lineage}}"
+    let made: str = rl.blueprint_scene(rl.V.of(input), rl.iso_from_ms(now_ms()))?
+    rl.json_canon(rl.V.of(made).get("scene").json())?
+}
+
+priv fn deep_dive_tool(move ref: rl.RepoRef, set: Settings) -> str needs { http.Client, std.tasks.Tasks } fails { rl.Thrown } {
+    let r: RepoRead = read_repo(move ref, set.github_token)?
+    let source: str = read_source(r, set.github_token)?
+    let (atoms, lineage) = parts_of(r, source, set)?
+    let third: str = rl.jstr(call_model(rl.build_feynman_prompt(rl.V.of(r.data), rl.V.of(atoms), rl.V.of(lineage)), set)?)
+    let feynman: str = rl.json_canon(rl.parse_feynman(rl.V.of(third))?)?
+    rl.mcp_deep_dive_result(r.ref.id, rl.V.of(atoms), rl.V.of(lineage), rl.V.of(feynman), rl.V.of(source))
+}
+
+priv fn compare_tool(args: rl.V, set: Settings) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { rl.Thrown } {
+    let (repos, use_case) = rl.mcp_compare_args(args)?
+    // Names first: a typo in the third repo shouldn't cost two scans.
+    let refs: Vec<rl.RepoRef> = []
+    for r in repos {
+        let q: str = rl.jstr(r)
+        refs.push(rl.parse_repo_input(rl.V.of(q))?)
+    }
+    let done: Vec<Result<str, rl.Thrown>> = std.tasks.par_map(refs, |r| try scan_ref(r, set))
+    let scans: Vec<str> = []
+    for d in done {
+        match d {
+            .Ok(s) => scans.push(s.clone()),
+            .Err(e) => fail thrown(e.msg),
+        }
+    }
+    let list: str = rl.json_arr(scans)
+    let reply: str = call_model(rl.compare_prompt(rl.V.of(list), use_case), set)?
+    let comparison: str = rl.parse_comparison(reply, rl.V.of(list), use_case)?
+    let id: str = rl.comparison_id(rl.V.of(comparison))
+    attach_report("compare_repos", id, rl.with_fields(rl.V.of(comparison), [("repos", list)]), args, set)?
+}
+
+priv fn scan_ref(r: rl.RepoRef, set: Settings) -> str needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { rl.Thrown } {
+    scan_tool(rl.RepoRef { platform: r.platform.clone(), id: r.id.clone() }, set)?
+}
+
+priv fn goal_tool(args: rl.V, set: Settings) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { rl.Thrown } {
+    let (goal, constraints) = rl.mcp_goal_args(args)?
+    let ref: rl.RepoRef = rl.parse_repo_input(args.get("repo"))?
+    let platform: str = ref.platform.clone()
+    let id: str = ref.id.clone()
+    let scan: str = scan_tool(move ref, set)?
+    let found: str = rl.parse_goal(call_model(rl.goal_prompt(scan, goal, constraints), set)?)?
+    let o = rl.Obj.new()
+    o.text("repoId", id)
+    o.text("platform", platform)
+    o.text("goal", goal)
+    o.raw("constraints", rl.json_list(constraints))
+    let base: str = o.done()
+    let fields: Vec<(str, str)> = []
+    let f: rl.V = rl.V.of(found)
+    for k in f.keys() {
+        fields.push((k.clone(), f.get(k).json()))
+    }
+    fields.push(("evidence_verdict", rl.V.of(scan).get("evidence_verdict").json_or("null")))
+    fields.push(("base_scan", scan.clone()))
+    attach_report("evaluate_for_goal", id, rl.with_fields(rl.V.of(base), fields), args, set)?
+}
+
+priv fn product_tool(args: rl.V, set: Settings) -> str needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { rl.Thrown } {
+    let page: Page = read_page(args.get("url"))?
+    let goal: str = rl.js_trim(args.get("goal").or(""))
+    let found: str = rl.parse_product(call_model(rl.product_prompt(page.url, page.title, page.text, goal), set)?)?
+    let o = rl.Obj.new()
+    o.text("url", page.url)
+    o.text("title", page.title)
+    o.text("goal", goal)
+    let base: str = o.done()
+    let fields: Vec<(str, str)> = []
+    let f: rl.V = rl.V.of(found)
+    for k in f.keys() {
+        fields.push((k.clone(), f.get(k).json()))
+    }
+    fields.push(("source_scope", rl.jstr(SOURCE_SCOPE)))
+    let id: str = if page.title.is_empty() { page.url.clone() } else { page.title.clone() }
+    attach_report("analyze_product", id, rl.with_fields(rl.V.of(base), fields), args, set)?
+}
+
+/// The evidence verdict on its own. No model, so the same evidence always gives the same answer.
+priv fn check_tool(args: rl.V, set: Settings) -> str needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { rl.Thrown } {
+    let ref: rl.RepoRef = rl.parse_repo_input(args.get("repo"))?
+    let mode: str = args.get("profile").or("production")
+    if mode != "production" && mode != "prototype" {
+        fail thrown("profile must be \"production\" or \"prototype\"")
+    }
+    let r: RepoRead = read_repo(move ref, set.github_token)?
+    let verdict: str = evidence_verdict(r, set.github_token, mode)
+    let o = rl.Obj.new()
+    o.text("repoId", r.ref.id)
+    o.text("platform", r.ref.platform)
+    o.text("bottom_line", rl.V.of(verdict).get("why").text())
+    o.raw("evidence_verdict", verdict)
+    o.done()
+}
+
+/// Judges a repo or package from public evidence. Never fails: what can't be read is said.
+pub fn evidence_verdict(r: RepoRead, token: str, mode: str) -> str needs { http.Client, std.sys.Clock } {
+    let readme: Option<str> = if r.ref.platform == "github" { .Some(r.readme.clone()) } else { .None }
+    let c = decision.Case { platform: r.ref.platform.clone(), id: r.ref.id.clone(), day: today(), meta: r.meta.clone(), readme }
+    investigate(c, token).verdict(mode)
+}
+
+priv fn now_ms() -> f64 needs { std.sys.Clock } { (std.time.wall_ns() / 1000000).to_f64() }
+
+/// Saves the HTML report and adds `report: { path, url, opened }` to the answer.
+pub fn attach_report(kind: str, id: str, data: str, args: rl.V, set: Settings) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { rl.Thrown } {
+    if args.get("report").json() == "false" {
+        return data.clone()
+    }
+    let dir: str = report_folder(set)?
+    let path: str = "$dir/${rl.report_slug(id)}-$kind-${rl.num_str(now_ms())}.html"
+    let html: str = rl.report_html(kind, rl.report_title(id, kind), rl.V.of(data), local_stamp())
+    // Reports quote your goals and private repositories, so only you can read them.
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
+        let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str(html))
+        std.sys.Fs.close(move fd)?
+        wrote?
+    } catch {
+        e => fail thrown("could not write the report to $path: ${e.kind.message()}"),
+    }
+    let url: str = rl.file_url(path)
+    let wanted: bool = set.open_reports && args.get("openReport").json() != "false"
+    let o = rl.Obj.new()
+    o.text("path", path)
+    o.text("url", url)
+    o.bool("opened", wanted && open_file(url))
+    rl.with_fields(rl.V.of(data), [("report", o.done())])
+}
+
+/// The folder for reports. The default one is in the temp folder, which other users of the computer
+/// may share: a folder that others can open, or a link, may be somebody else's, so it isn't used.
+priv fn report_folder(set: Settings) -> str needs { std.sys.Fs } fails { rl.Thrown } {
+    let first: str = set.report_dir.clone()
+    if set.chosen_dir {
+        try { std.sys.Fs.make_dir_all(first)? } catch { e => fail thrown("could not write the report to $first: ${e.kind.message()}") }
+        return first
+    }
+    for i in 1..=9u64 {
+        let dir: str = if i == 1 { first.clone() } else { "$first-$i" }
+        if (try std.sys.Fs.create_dir_mode(dir, 448)) is .Ok(_) {
+            return dir
+        }
+        // Nobody but its owner can write to a folder with these permissions.
+        if (try std.sys.Fs.stat(dir)) is .Ok(s) && s.kind == .Dir && s.mode % 64 == 0 && s.mode != 0 {
+            return dir
+        }
+    }
+    fail thrown("could not make a private folder for reports; set REPOLENS_MCP_REPORT_DIR")
+}
+
+/// Hands the file to the system's opener without waiting for the browser.
+pub fn open_file(url: str) -> bool needs { std.sys.Process } { start_alone(if std.os.target() == .MacOs { "/usr/bin/open" } else { "xdg-open" }, url) }
+
+/// Starts a program that goes on by itself, whatever happens to this one.
+pub fn start_alone(program: str, url: str) -> bool needs { std.sys.Process } { start_with(program, [url.clone()]) }
+
+pub fn start_with(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let how = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let .Ok(c) = try std.sys.spawn_io(cmd, how) else { return false }
+    match std.sys.IoChild.detach(move c) {
+        std.Result.Ok { value: _ } => true,
+        std.Result.Err { error: std.sys.IoDetachError { child, error: _ } } => {
+            std.sys.IoChild.abort(move child)
+            false
+        },
+    }
+}
+
+/// The local time the way an English browser writes it.
+priv fn local_stamp() -> str needs { std.sys.Clock } {
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    try { std.time.format_civil(std.time.local(now)?, "%-m/%-d/%Y, %-I:%M:%S %p") } catch { _ => std.time.format_rfc3339(now) }
+}

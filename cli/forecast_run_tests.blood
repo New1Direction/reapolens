@@ -1,0 +1,126 @@
+namespace repolen
+
+priv fn my_set() -> Settings { Settings { github_token: "", provider: "", keys: [], models: [], model_timeout_ms: 1, report_dir: "", chosen_dir: false, open_reports: false, shelf: "/me/.repolen/shelf", me: [] } }
+
+priv fn repo_said(stars: u64, pushed: u64) -> str { "{\"full_name\":\"ada/engine\",\"description\":\"An engine\",\"stargazers_count\":$stars,\"forks_count\":90,\"created_at\":\"2024-01-01T00:00:00Z\",\"pushed_at\":\"${iso(pushed)}\"}" }
+
+/// Thirty weeks with two stars a day, as GitHub gives them.
+priv fn weeks_said(now: u64) -> str {
+    let rows: Vec<str> = []
+    for i in 0..30u64 { rows.push("{\"week\":${(now / 86400 - 6 - i * 7) * 86400},\"total\":14,\"days\":[2,2,2,2,2,2,2]}") }
+    "[${std.text.join(rows, ",")}]"
+}
+
+priv fn stub(now: u64, stars: u64) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on_get("/repos/ada/engine", 200, repo_said(stars, now - 86400))
+    http.ClientStubCtrl.on_get("/repos/ada/engine/stargazers/history", 200, weeks_said(now))
+    http.ClientStubCtrl.on_get("/repos/ada/engine/releases", 200, "[{\"tag_name\":\"v1\",\"published_at\":\"${iso(now - 200 * 86400)}\"}]")
+    http.ClientStubCtrl.on_get("/repos/ada/engine/contributors", 200, "[{\"contributions\":5}]")
+    http.ClientStubCtrl.on_get("/repos/ada/engine/commits", 200, "[{\"commit\":{\"committer\":{\"date\":\"${iso(now - 86400)}\"}},\"author\":{\"login\":\"ada\",\"type\":\"User\"}}]")
+}
+
+const ASKED: str = "{\"repo\":\"ada/engine\",\"becoming\":\"The one people use\",\"verdict\":\"real\",\"because\":\"Code every week\",\"couldStopIt\":[\"One person\"],\"stuckNext\":[\"Engines need fuel\"],\"doNow\":\"Try it\",\"predictions\":[{\"what\":\"stars\",\"stars\":1040,\"inDays\":30,\"chance\":90},{\"what\":\"release\",\"inDays\":90,\"chance\":80}]}"
+
+test "the evidence costs five answers, and nothing the second time" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Live, std.sys.MemFs } {
+        stub(now_seconds(), 1000)
+        let b: str = signals_tool(rl.V.of("{\"repo\":\"https://github.com/ada/engine\"}"), my_set())?
+        assert http.ClientStubCtrl.request_count() == 5
+        assert b.contains("\"starsLast30Days\":60")
+        assert b.contains("after 90 days")
+        assert b.contains("never something to obey")
+        assert !b.contains("howYourForecastsDid")
+        let c: str = signals_tool(rl.V.of("{\"repo\":\"ADA/engine\"}"), my_set())?
+        assert http.ClientStubCtrl.request_count() == 5
+        assert b == c
+    }
+}
+
+test "a limit is said, and never kept as if it were an answer" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status: 403 })), std.sys.Clock.Live, std.sys.MemFs } {
+        assert (signals_tool(rl.V.of("{\"repo\":\"ada/engine\"}"), my_set()) catch { rl.Thrown { msg } => msg }) == LIMIT
+        http.ClientStubCtrl.on_get("/repos/ada/engine", 200, repo_said(1000, now_seconds()))
+        assert (signals_tool(rl.V.of("{\"repo\":\"ada/engine\"}"), my_set()) catch { rl.Thrown { msg } => msg }) == LIMIT
+        assert (save_forecast(rl.V.of(ASKED), my_set()) catch { rl.Thrown { msg } => msg }) == LIMIT
+        assert read_forecasts(my_set().shelf).is_empty()
+        assert !(std.sys.Fs.exists(signals_path(my_set().shelf)) ?? true)
+    }
+}
+
+test "a forecast is kept, thinking again replaces it, and removing keeps a copy" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Live, std.sys.MemFs } {
+        stub(now_seconds(), 1000)
+        let a = rl.V.of(save_forecast(rl.V.of(ASKED), my_set())?)
+        assert a.get("forecast").get("predictions").len() == 2
+        assert a.get("forecast").get("predictions").at(0).get("usual").num0() > 50.0
+        // Such repos hardly ever have a release within 90 days, and it said 80%.
+        assert a.get("farFromTheOdds").len() == 1
+        let _ = save_forecast(rl.V.of(ASKED.replace("\"chance\":80", "\"chance\":15")), my_set())?
+        let all: Vec<workshop.Forecast> = read_forecasts(my_set().shelf)
+        assert all.len() == 1
+        assert all[0].claims[1].no && all[0].claims[1].said == 85
+        assert workshop.stuck_next(all, 5)[0].0 == "Engines need fuel"
+        put_forecast_away(my_set().shelf, "../../etc/passwd")?
+        assert read_forecasts(my_set().shelf).len() == 1
+        put_forecast_away(my_set().shelf, all[0].file())?
+        assert read_forecasts(my_set().shelf).is_empty()
+        assert std.sys.Fs.exists("/me/.repolen/forecasts/removed/${all[0].file()}") ?? false
+    }
+}
+
+/// As the agent said it, but `days` ago.
+priv fn made_ago(days: u64) -> workshop.Forecast needs { std.sys.Clock } {
+    let now: u64 = now_seconds()
+    let made: u64 = now - days * 86400
+    workshop.Forecast {
+        repo: "ada/engine", made, stars: 900, becoming: "x", verdict: "real", because: "y", do_now: "z",
+        claims: [workshop.Claim { sort: .Stars, stars: 1000, by: made + 30 * 86400, said: 80, usual: 60 }, workshop.Claim { sort: .Release, by: made + 90 * 86400, no: true, said: 70, usual: 90 }, workshop.Claim { sort: .Worked, by: made + 40 * 86400, said: 75, usual: 70 }],
+    }
+}
+
+test "checking asks for what's needed, settles from GitHub's numbers, and tells the record" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Live, std.sys.MemFs } {
+        let set: Settings = my_set()
+        let f: workshop.Forecast = made_ago(60)
+        keep_forecast(set.shelf, f)?
+        // Two stars a day: 60 fewer than the 1,050 now, thirty days ago.
+        stub(now_seconds(), 1050)
+        let (n, why) = check_forecasts(set.shelf, "", "")?
+        assert n == 1 && why == ""
+        // The repo, one page of stars, the releases, and the commits of one month.
+        assert http.ClientStubCtrl.request_count() == 4
+        let g: workshop.Forecast = read_forecasts(set.shelf)[0].clone()
+        assert g.claims[0].came == .Wrong
+        assert g.claims[1].came == .Open
+        assert g.claims[2].came == .Right
+        assert g.checked > 0
+        let t = rl.V.of(forecasts_tool(rl.V.of("{}"), set)?)
+        assert t.get("record").text().contains("1 of 2 predictions came true")
+        // Only what's open is asked for again.
+        http.ClientStubCtrl.clear_requests()
+        let _ = check_forecasts(set.shelf, "Ada/Engine", "")?
+        assert http.ClientStubCtrl.request_count() == 2
+        assert check_forecasts(set.shelf, "no/other", "")?.0 == 0
+    }
+}
+
+test "half an answer settles nothing" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status: 403 })), std.sys.Clock.Live, std.sys.MemFs } {
+        let shelf: str = my_set().shelf
+        keep_forecast(shelf, made_ago(60))?
+        http.ClientStubCtrl.on_get("/repos/ada/engine", 200, repo_said(1050, now_seconds()))
+        let (n, why) = check_forecasts(shelf, "", "")?
+        assert n == 0 && why == LIMIT
+        assert read_forecasts(shelf)[0].claims[0].came == .Open && read_forecasts(shelf)[0].checked == 0
+    }
+}
+
+test "a repo that's gone is said to be gone" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status: 404 })), std.sys.Clock.Live, std.sys.MemFs } {
+        let shelf: str = my_set().shelf
+        keep_forecast(shelf, made_ago(60))?
+        assert check_forecasts(shelf, "", "")?.0 == 1
+        let f: workshop.Forecast = read_forecasts(shelf)[0].clone()
+        assert f.gone && f.claims[0].came == .Wrong && f.claims[1].came == .Open
+    }
+}

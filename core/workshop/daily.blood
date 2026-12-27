@@ -1,0 +1,193 @@
+namespace workshop
+
+// The daily round's paperwork: which repos GitHub shows, which ones came by before, and the file that
+// makes a Mac do the round by itself. Fetching and files live in cli/daily_run.blood.
+
+/// One repo the daily round has dealt with.
+pub struct Seen {
+    pub repo: str,
+    pub day: u64,
+    /// "trending", "rising" or "top".
+    pub found: str,
+    /// Why it wasn't put on the shelf; "" when it was.
+    pub why: str,
+}
+
+priv fn slug_ok(s: str) -> bool {
+    let halves: Vec<str> = s.split("/")
+    if halves.len() != 2 || s.len() > 140 {
+        return false
+    }
+    for h in halves {
+        if h.is_empty() || h.starts_with(".") {
+            return false
+        }
+        for c in h.chars() {
+            if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45 || c == 46 || c == 95) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// The repos on GitHub's trending page, in its order. GitHub has no API for this list.
+pub fn trending_in(html: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let rows: Vec<str> = html.split("<article class=\"Box-row\">")
+    for i in 1..rows.len() {
+        let slug: str = row_slug(rows[i]) ?? continue
+        if !out.contains(slug) {
+            out.push(slug)
+        }
+    }
+    out
+}
+
+/// The repos in an answer from GitHub's search, without archived ones.
+pub fn found_in(v: rl.V) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in v.get("items").list() {
+        let slug: str = r.get("full_name").text()
+        if slug_ok(slug) && !r.get("archived").truthy() && !out.contains(slug) {
+            out.push(slug)
+        }
+    }
+    out
+}
+
+pub fn seen_json(xs: Vec<Seen>) -> str {
+    let rows: Vec<str> = []
+    for x in xs {
+        let o = rl.Obj.new()
+        o.text("repo", x.repo)
+        o.int("day", x.day)
+        o.text("found", x.found)
+        if !x.why.is_empty() {
+            o.text("why", x.why)
+        }
+        rows.push(o.done())
+    }
+    "{\"version\":1,\"seen\":[\n${std.text.join(rows, ",\n")}\n]}\n"
+}
+
+pub fn seen_from(v: rl.V) -> Vec<Seen> {
+    let out: Vec<Seen> = []
+    for x in v.get("seen").list() {
+        out.push(Seen { repo: x.get("repo").text(), day: whole(x.get("day")), found: x.get("found").text(), why: x.get("why").text() })
+    }
+    out
+}
+
+/// Whether a repo's turn has come. Trending ones may come back once they have left the shelf; the top
+/// list is walked down once, and only repos that were left out get another look.
+pub fn is_due(slug: str, found: str, seen: Vec<Seen>, day: u64, keep: u64) -> bool {
+    let low: str = std.text.ascii_lower_str(slug)
+    for x in seen {
+        if std.text.ascii_lower_str(x.repo) == low && (x.day + keep > day || (found == "top" && x.why.is_empty())) {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether the daily round brought this in, and long enough ago. What the user took apart never leaves.
+pub fn has_expired(t: Teardown, day: u64, keep: u64) -> bool { !t.found.is_empty() && t.day + keep <= day }
+
+/// 20811 as "24 December".
+pub fn day_text(day: u64) -> str {
+    if day > 200000 {
+        return ""
+    }
+    let d: std.time.Date = std.time.civil_from_days(day.to_i64())
+    "${d.day.to_u64()} ${std.time.month_long(d.month)}"
+}
+
+/// "9", "9:30" or "21:05" as hour and minute.
+pub fn clock_time(s: str) -> Option<(u64, u64)> {
+    let halves: Vec<str> = s.split(":")
+    if halves.len() > 2 || halves[0].is_empty() || halves[0].len() > 2 {
+        return .None
+    }
+    let nums: Vec<u64> = []
+    for h in halves {
+        let n: u64 = 0
+        for c in h.chars() {
+            if c < 48 || c > 57 {
+                return .None
+            }
+            n = n * 10 + (c.to_u64() - 48)
+        }
+        nums.push(n)
+    }
+    if halves.len() == 2 && halves[1].len() != 2 {
+        return .None
+    }
+    let minute: u64 = if nums.len() == 2 { nums[1] } else { 0 }
+    if nums[0] > 23 || minute > 59 { .None } else { .Some((nums[0], minute)) }
+}
+
+priv fn xml(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+pub const DAILY_LABEL: str = "com.repolen.daily"
+
+/// The file that makes macOS run `args` every day. A Mac that sleeps at that time does it on waking.
+pub fn launch_file(args: Vec<str>, at: (u64, u64), home: str, log: str) -> str {
+    let words: str = ""
+    for a in args {
+        words.push("<string>${xml(a)}</string>")
+    }
+    let env: str = if home.is_empty() { "" } else { "<key>EnvironmentVariables</key><dict><key>REPOLEN_HOME</key><string>${xml(home)}</string></dict>\n" }
+    """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0"><dict>
+    <key>Label</key><string>$DAILY_LABEL</string>
+    <key>ProgramArguments</key><array>$words</array>
+    ${env}<key>StartCalendarInterval</key><dict><key>Hour</key><integer>${at.0}</integer><key>Minute</key><integer>${at.1}</integer></dict>
+    <key>ProcessType</key><string>Background</string>
+    <key>LowPriorityIO</key><true/>
+    <key>StandardOutPath</key><string>/dev/null</string>
+    <key>StandardErrorPath</key><string>${xml(log)}</string>
+    </dict></plist>
+
+    """
+}
+
+/// What came in today, for the terminal.
+pub fn round_text(day: u64, came: Vec<Teardown>, left_out: Vec<Seen>, trouble: Vec<str>, gone: u64) -> str {
+    let o: str = "\n  New on your shelf, ${day_text(day)}\n\n"
+    for t in came {
+        let easy: Vec<str> = []
+        for p in t.parts {
+            if p.removal == "easy" && easy.len() < 5 {
+                easy.push(p.name.clone())
+            }
+        }
+        o.push("  ${t.repo}  ·  ${t.found}  ·  ${count(t.parts.len(), "part")}${if t.verdict.is_empty() { "" } else { "  ·  ${t.verdict}" }}\n")
+        if !t.about.is_empty() {
+            o.push("    ${rl.one_line(t.about, 200)}\n")
+        }
+        if !easy.is_empty() {
+            o.push("    easy to take out: ${std.text.join(easy, ", ")}\n")
+        }
+        o.push("\n")
+    }
+    if came.is_empty() {
+        o.push("  Nothing new this time.\n\n")
+    }
+    if !left_out.is_empty() {
+        let words: Vec<str> = []
+        for x in left_out {
+            words.push("${x.repo} (${x.why})")
+        }
+        o.push("  Left out: ${std.text.join(words, ", ")}\n\n")
+    }
+    for t in trouble {
+        o.push("  $t\n\n")
+    }
+    if gone > 0 {
+        o.push("  ${count(gone, "older find")} left the shelf.\n\n")
+    }
+    o
+}

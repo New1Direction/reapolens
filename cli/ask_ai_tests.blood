@@ -1,0 +1,151 @@
+namespace repolen
+
+const ONE_HAND: str = "[{\"name\":\"find_parts\",\"description\":\"Search the shelf\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}}},\"annotations\":{\"readOnlyHint\":true}}]"
+const HANDS_THERE: str = "{\"mcpServers\":{\"repolen\":{\"command\":\"/x/ReapoLens\",\"args\":[\"chat-tools\"],\"env\":{\"REPOLEN_CHAT_SAID\":\"/x/typed.txt\",\"GITHUB_TOKEN\":\"$${GITHUB_TOKEN:-}\"}}}}"
+
+test "a program finds its helpers, keeps its surroundings and never sees a stray key" {
+    let have: std.sys.EnvMap = std.sys.EnvMap.from([("PATH", "/usr/bin"), ("HOME", "/Users/me"), ("OPENAI_API_KEY", "sk-x"), ("CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS", "5")])?
+    let got: Vec<str> = env_with(have, "/Users/me/.local/bin", ["OPENAI_API_KEY"], ["CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0"])
+    assert got.len() == 3
+    assert got[0] == "PATH=/Users/me/.local/bin:/usr/bin:/opt/homebrew/bin:/usr/local/bin"
+    assert got.contains("HOME=/Users/me") && got.contains("CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0")
+}
+
+test "a link to a program that was removed is passed over" {
+    provide { std.sys.Host } {
+        let dir: str = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/repolen-find-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all("$dir/old")?
+        std.sys.Fs.make_dir_all("$dir/new")?
+        defer gone(dir)
+        std.sys.Fs.symlink("../lib/codex.js", "$dir/old/codex")?
+        assert first_there(["$dir/none", "$dir/old"], "codex").is_none()
+        std.sys.write_text("$dir/new/codex.js", "x")?
+        std.sys.Fs.symlink("codex.js", "$dir/new/codex")?
+        assert first_there(["$dir/old", "$dir/new"], "codex") == .Some("$dir/new/codex")
+    }
+}
+
+test "nobody gets the question or the rules of a chat where other programs could read them" {
+    let q = Ask { rules: "RULES", words: "my secret plan", effort: "low", hands: HANDS_THERE, tools: ONE_HAND }
+    for args in [claude_args(q, "/d"), codex_args(q, "/d", "/room"), agy_args(q)] { for a in args { assert !a.contains("secret plan") } }
+}
+
+test "Codex gets ReapoLens's tools and nothing else" {
+    let args: str = std.text.join(codex_args(Ask { rules: "r", words: "w", hands: HANDS_THERE, tools: ONE_HAND, session: "0199-abcd" }, "/d", "/room"), " ")
+    for off in ["--disable shell_tool", "--disable unified_exec", "--disable apps", "--disable browser_use", "--web-search disabled", "-s read-only", "--ignore-user-config"] { assert args.contains(off) }
+    // Without it the tools don't work either.
+    assert !args.contains("code_mode_host") && !args.contains("--ephemeral") && !args.contains("--no-subagents")
+    assert args.contains("mcp_servers.repolen={command=\"/x/ReapoLens\",args=[\"chat-tools\"],env={REPOLEN_CHAT_SAID=\"/x/typed.txt\"},env_vars=[\"GITHUB_TOKEN\"]")
+    assert args.ends_with("resume 0199-abcd -")
+    let alone: str = std.text.join(codex_args(Ask { rules: "r", words: "w", effort: "low" }, "/d", "/room"), " ")
+    assert alone.contains("--ephemeral") && alone.contains("--no-subagents") && !alone.contains("mcp_servers") && alone.contains("model_reasoning_effort=\"low\"") && alone.ends_with(" -")
+}
+
+test "Antigravity gets ReapoLens's tools and nothing else" {
+    let args: Vec<str> = agy_args(Ask { rules: "r", words: "w", hands: HANDS_THERE, tools: ONE_HAND, session: "05e1-abcd" })
+    let set = rl.V.of(rl.json_parse(args[args.len() - 3]) ?? "{}").get("permissions")
+    assert set.get("allow").strs() == ["mcp(repolen/*)"] && set.get("deny").strs().contains("command(*)") && set.get("deny").strs().contains("read_url(*)")
+    assert args[args.len() - 1] == "05e1-abcd"
+    let alone = rl.V.of(rl.json_parse(agy_args(Ask { rules: "r", words: "w" })[9]) ?? "{}").get("permissions")
+    assert alone.get("allow").strs().is_empty() && alone.get("deny").strs().contains("mcp(*)")
+}
+
+test "each question has its own folder with what the program reads" {
+    provide { std.sys.Host } {
+    let dir: str = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/repolen-ask-${std.sys.Process.pid()}"
+    std.sys.Fs.make_dir_all(dir)?
+    defer gone(dir)
+    let s: Start = start_for(Ai { brain: .Gemini, path: "/x/agy" }, Ask { rules: "Be brief.", words: "say \"hi\"", hands: HANDS_THERE, tools: ONE_HAND }, dir, "/room")?
+    let agent: str = std.sys.Fs.read_text("$dir/.agents/agents/repolen.md")?
+    assert agent.contains("excludeDefaultComponents: true") && agent.contains("Be brief.") && agent.contains("### find_parts") && agent.contains("call_mcp_tool")
+    let hands = rl.V.of(rl.json_parse(std.sys.Fs.read_text("$dir/.agents/mcp_config.json")?) ?? "{}").get("mcpServers").get("repolen")
+    assert hands.get("command").is("/x/ReapoLens") && hands.get("env").get("REPOLEN_CHAT_SAID").is("/x/typed.txt") && hands.get("env").get("GITHUB_TOKEN").text().is_empty()
+    assert s.room == dir && s.input.contains("say \\\"hi\\\"") && s.without.contains("GEMINI_API_KEY")
+    }
+}
+
+test "what each of them wrote down at the end becomes one answer" {
+    let c = End {}
+    c.hear(.Codex, "{\"type\":\"error\",\"message\":\"Reconnecting... 1/5\"}")
+    c.hear(.Codex, "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Hello\"}}")
+    assert !c.over
+    c.hear(.Codex, "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}")
+    assert c.over && !c.bad && c.text == "Hello" && c.tokens == 15
+    let a = End {}
+    a.hear(.Agy, "{\"event\":\"result\",\"result\":{\"status\":\"ERROR\",\"error\":\"no quota\",\"response\":\"\"}}")
+    assert a.over && a.bad && a.why == "no quota"
+    let w = End {}
+    w.hear(.Claude, "{\"type\":\"result\",\"is_error\":false,\"result\":\"Hi\",\"usage\":{\"input_tokens\":3,\"output_tokens\":4},\"modelUsage\":{\"m1\":{}}}")
+    assert w.over && w.text == "Hi" && w.model == "m1" && w.tokens == 7
+}
+
+test "a conversation that's gone is told from other trouble" {
+    for t in ["No conversation found with session ID: x", "thread/resume failed: no rollout found for thread id 1", "conversation \"1-2\" not found"] { assert lost_it(t) }
+    assert !lost_it("model not found") && !lost_it("")
+    let gpt = Ai { brain: .ChatGpt, path: "/x/codex" }
+    assert gpt.trouble("unexpected status 401 Unauthorized") == "ChatGPT isn't signed in. Open Settings and sign in again."
+    assert gpt.trouble("You've hit your usage limit") == "You've hit your usage limit"
+}
+
+test "only a key is taken for a key" {
+    assert like_a_key("sk-proj-0123456789_abcdef-ABCDEF")
+    for t in ["", "sk-1234", "ghp_0123456789abcdef0123456789", "sk-0123456789abcdef\"; rm -rf", "sk-0123456789 abcdef0123", "sk-ant-REDACTED", "sk-0123456789abcdef\n0123456789"] { assert !like_a_key(t) }
+    assert key_end("sk-0123456789abcdef9f3a") == "9f3a" && key_end("sk-1") == ""
+}
+
+test "who answers is who was chosen, or the first that's signed in" {
+    let l = Links { claude: "/x/claude", codex: "/x/codex", codex_in: true, deep_key: "9f3a" }
+    assert l.who("") == .Some(.ChatGpt) && l.who("deepseek") == .Some(.DeepSeek) && l.who("gemini").is_none()
+    // Claude Code has ways to sign in that it doesn't tell.
+    assert l.who("claude") == .Some(.Claude) && Links {}.who("").is_none()
+    assert prefs_from(prefs_text(Prefs { ai: "gemini" })).ai == "gemini" && prefs_from("{\"ai\":\"moon\"}").ai == ""
+    assert bill_of(.ChatGpt, true) == "your OpenAI key" && bill_of(.ChatGpt, false) == "your ChatGPT plan"
+}
+
+// ---- Over the web ----
+
+test "events come out whole, however the stream was cut" {
+    let whole: str = "event: a\r\ndata: {\"type\":\"x\"}\r\n\r\ndata: {\"type\":\"é\"}\n\n: ping\n\ndata: [DONE]\n\n"
+    let bytes: [u8] = std.bytes.of_str(whole)
+    for size in [1u64, 2, 3, 7, 200] {
+        let buf = std.bytes.Bytes.new()
+        let got: Vec<str> = []
+        let i: u64 = 0
+        while i < bytes.len() {
+            let end: u64 = std.num.min(i + size, bytes.len())
+            buf.push_bytes(bytes[i..end])
+            for e in events_in(mut buf) { got.push(e.clone()) }
+            i = end
+        }
+        assert got == ["{\"type\":\"x\"}", "{\"type\":\"é\"}"]
+    }
+}
+
+test "a tool and its answer go back with everything that was said" {
+    let t = WebTurn {}
+    assert t.take("{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"r1\",\"encrypted_content\":\"zz\"}}").is_empty()
+    let _ = t.take("{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"find_parts\",\"arguments\":\"{\\\"query\\\":\\\"queue\\\"}\"}}")
+    let _ = t.take("{\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}")
+    assert t.over && t.why.is_empty() && t.items.len() == 2 && t.items[0].contains("\"zz\"") && t.calls.len() == 1 && t.calls[0].args == "{\"query\":\"queue\"}" && t.tokens_in == 10
+    let bad = WebTurn {}
+    let _ = bad.take("{\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"overloaded\"}}}")
+    assert bad.over && bad.why == "overloaded"
+}
+
+test "each host is asked the way it understands" {
+    let tools = rl.V.of(rl.json_parse(ONE_HAND)?)
+    let g = rl.V.of(rl.json_parse(web_body(.ChatGpt, "m", "r", ["{\"role\":\"user\",\"content\":\"hi\"}"], tools, "medium"))?)
+    assert g.get("store").show() == "false" && g.get("stream").truthy() && g.get("include").strs() == ["reasoning.encrypted_content"] && g.get("reasoning").get("effort").is("medium")
+    let tool = g.get("tools").list()[0]
+    assert tool.get("type").is("function") && tool.get("name").is("find_parts") && tool.get("parameters").get("type").is("object") && tool.get("annotations").nullish()
+    let d = rl.V.of(rl.json_parse(web_body(.DeepSeek, "m", "r", [], rl.V.of("[]"), "medium"))?)
+    assert d.get("tools").nullish() && d.get("include").nullish() && d.get("reasoning").get("effort").is("high")
+}
+
+test "a no says what to do about it" {
+    assert web_trouble(.DeepSeek, 401, "") == "DeepSeek doesn't know this key. Paste a new one in Settings."
+    assert web_trouble(.DeepSeek, 402, "{}").contains("no money left")
+    assert web_trouble(.ChatGpt, 429, "{\"error\":{\"message\":\"You exceeded your current quota\"}}").contains("no money left")
+    assert web_trouble(.ChatGpt, 429, "").contains("Try again in a minute")
+    assert web_trouble(.ChatGpt, 400, "{\"error\":{\"message\":\"Unknown model\"}}") == "Unknown model"
+}

@@ -1,0 +1,95 @@
+namespace repolen
+
+// End-to-end CLI & MCP integration tests for Phases 8 & 9:
+// verify_quote, challenge_assumptions, check_spec, consult_memory, repolen challenge,
+// repolen spec (generate/audit/export/impact), and offline 10-section repolen workshop pipeline.
+
+priv fn test_settings(shelf: str) -> Settings {
+    Settings {
+        github_token: "", provider: "", keys: [], models: [], model_timeout_ms: 0,
+        report_dir: "", chosen_dir: false, open_reports: false, shelf: shelf.clone(), me: [],
+    }
+}
+
+test "mcp workshop tools expose verify_quote, challenge_assumptions, check_spec, consult_memory and enforce integrity" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        let home: str = "${std.sys.Fs.resolve("/tmp") ?? ""}/repolen-mcp-pipe-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let shelf: str = "$home/shelf"
+        std.sys.Fs.make_dir_all(shelf)?
+        let set: Settings = test_settings(shelf)
+
+        let tools_json: str = all_tools()
+        for name in ["verify_quote", "challenge_assumptions", "check_spec", "consult_memory", "research_problem"] {
+            assert tools_json.contains("\"$name\"")
+        }
+
+        // 1. verify_quote catches altered numeric claim (10 -> 10,000 agents) while passing exact quote.
+        let ok_q: str = workshop_tool("verify_quote", rl.V.of("{\"quote\":\"We ran 10 agents on Apple M4\",\"sourceText\":\"In our test we ran 10 agents on Apple M4 locally.\"}"), set)?
+        assert ok_q.contains("\"passed\":true") && ok_q.contains("\"quoteOnly\":true")
+        let bad_q: str = workshop_tool("verify_quote", rl.V.of("{\"quote\":\"We ran 10,000 agents on Apple M4\",\"sourceText\":\"In our test we ran 10 agents on Apple M4 locally.\"}"), set)?
+        assert bad_q.contains("\"passed\":false") && bad_q.contains("numeric-mismatch")
+
+        // 2. challenge_assumptions produces 11 probes and 3 differentiated candidates.
+        let ch: str = workshop_tool("challenge_assumptions", rl.V.of("{\"problem\":\"Silent PyTorch MPS CPU fallback during local RL training\",\"strongestExisting\":\"PyTorch profiler\",\"independentAuthors\":3,\"hasVerifiedGap\":true}"), set)?
+        let cv = rl.V.of(ch)
+        assert cv.get("probes").list().len() == 11 && cv.get("candidates").list().len() == 3
+
+        // 3. check_spec rejects US-999 and skipped required traceability in raw Markdown.
+        let bad_md: str = workshop_tool("check_spec", rl.V.of("{\"markdown\":\"## Acceptance Scenarios\\n\\nThen count is 2 within 50 ms.\\n\\n## Traceability\\n\\n| AC | Story |\\n| --- | --- |\\n| AC-1 | US-999 |\\n\",\"knownIds\":[\"US-1\"]}"), set)?
+        assert bad_md.contains("\"overall\":\"FAIL\"") && bad_md.contains("US-999")
+
+        // 4. consult_memory skips unchanged rejection and reconsiders on new evidenceHash.
+        let _ = note_event(shelf, workshop.Event { id: "", at: 1000, kind: "rejected", name: "Local MPS RL Watchdog", why: "Already solved", evidence_hash: "ev-v1" })?
+        let skip: str = workshop_tool("consult_memory", rl.V.of("{\"topic\":\"Local MPS RL Watchdog\",\"evidenceHash\":\"ev-v1\"}"), set)?
+        assert skip.contains("\"decision\":\"skip\"")
+        let recon: str = workshop_tool("consult_memory", rl.V.of("{\"topic\":\"Local MPS RL Watchdog\",\"evidenceHash\":\"ev-v2\"}"), set)?
+        assert recon.contains("\"decision\":\"reconsider\"")
+    }
+}
+
+test "cli challenge, spec export/impact, and offline 10-section workshop pipeline work end-to-end" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        let home: str = "${std.sys.Fs.resolve("/tmp") ?? ""}/repolen-cli-pipe-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let shelf: str = "$home/shelf"
+        std.sys.Fs.make_dir_all(shelf)?
+        let set: Settings = test_settings(shelf)
+
+        // Save a grounded study with verified evidence under a deterministic ID.
+        let st = research.Study {
+            id: "demo-mps",
+            title: "Local MPS RL Fallback Watchdog",
+            at: now_secs(),
+            claims: [
+                research.Claim {
+                    id: "need-1",
+                    kind: .Need,
+                    says: "Detect silent PyTorch MPS CPU fallbacks during local RL rollouts on Apple Silicon",
+                    proofs: [
+                        research.Proof { sort: .Thread, source: "GitHub", url: "https://github.com/org/rl/issues/1", who: "alice", date: "2026-12-01", said: "PyTorch MPS silently falls back to CPU and slows PPO 8x on 16GB M4." },
+                        research.Proof { sort: .Forum, source: "Reddit", url: "https://reddit.com/r/MachineLearning/comments/abc", who: "bob", date: "2026-12-05", said: "I keep hitting silent CPU fallbacks on Apple Silicon RL training and wasting hours." },
+                    ],
+                },
+            ],
+        }
+        keep_study(shelf, st)?
+
+        // 1. repolen challenge
+        let ch_out: str = challenge_command([], ["demo-mps"], set)?
+        assert ch_out.contains("11 probes") && ch_out.contains("CAND-3")
+
+        // 2. repolen spec: generate, audit, export Markdown, and run change-impact on REQ-1
+        let docs_dir: str = "$home/docs"
+        let sp_out: str = spec_command(["--out", docs_dir.clone()], ["demo-mps"], set)?
+        assert sp_out.contains("Document compliance:   PASS") && sp_out.contains("100%")
+        assert (std.sys.Fs.exists("$docs_dir/problem-brief.md") ?? false) && (std.sys.Fs.exists("$docs_dir/traceability-matrix.md") ?? false)
+        let imp_out: str = spec_command(["--impact", "REQ-1"], ["demo-mps"], set)?
+        assert imp_out.contains("Change Impact for REQ-1") && imp_out.contains("AC-1") && imp_out.contains("TEST-1")
+
+        // 3. repolen workshop --offline renders all 10 numbered sections with zero network calls!
+        let wk_out: str = workshop_pipeline_command(["--offline"], ["local RL training on Apple Silicon"], set)?
+        assert wk_out.contains("1. REAL COMPLAINTS") && wk_out.contains("2. INDEPENDENT EVIDENCE") && wk_out.contains("3. EXISTING SOLUTIONS")
+        assert wk_out.contains("7. ENGINEERING SPECIFICATIONS") && wk_out.contains("9. BUILD GATE") && wk_out.contains("10. INDEPENDENT VERIFICATION")
+    }
+}

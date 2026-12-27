@@ -1,0 +1,164 @@
+namespace app
+
+const ANSWER: str = "# Raid it for the clock, skip the rest\nSolid work, but most parts are glued to one library.\n\n## What it is\nAn app that runs your coding agents.\n\n## Worth taking\n- `o/r#clock` keeps time.\n- `o/r#terminal` cuts output.\n\nNext: Build something with the clock | Where's it going? | **Find** a smaller one"
+
+test "an answer becomes a headline, rows and next moves" {
+    let x: Sheet = sheet_of(ANSWER)
+    assert x.head == "Raid it for the clock, skip the rest"
+    assert x.rows.len() == 3
+    assert x.rows[0].0 == "" && x.rows[0].1.trim() == "Solid work, but most parts are glued to one library."
+    assert x.rows[1].0 == "What it is" && x.rows[1].1.trim() == "An app that runs your coding agents."
+    assert x.rows[2].0 == "Worth taking" && blocks(x.rows[2].1).len() == 2
+    assert x.next == ["Build something with the clock", "Where's it going?", "Find a smaller one"]
+}
+
+test "an answer in the old shape keeps all of its words" {
+    let x: Sheet = sheet_of("Two I'd build.\n\n**1. A desk light**\nYou start a few agents.\n\n**With your shelf:** none of it connects.\n\nNext to that, nothing.")
+    assert x.head == "" && x.next.is_empty()
+    assert x.rows.len() == 3
+    assert x.rows[0].1.trim() == "Two I'd build."
+    assert x.rows[1].0 == "1. A desk light" && x.rows[1].1.trim() == "You start a few agents."
+    assert x.rows[2].0 == "With your shelf" && x.rows[2].1.starts_with("None of it connects.") && x.rows[2].1.contains("Next to that, nothing.")
+}
+
+test "lines in code are left alone" {
+    let x: Sheet = sheet_of("Run this:\n\n```sh\n# not a headline\n## not a label\nls\n```")
+    assert x.head == "" && x.rows.len() == 1
+    assert x.rows[0].1.contains("# not a headline\n## not a label")
+}
+
+test "while an answer is written, the start of its next moves stays hidden" {
+    for part in ["N", "Ne", "Next", "Next:"] {
+        let x: Sheet = sheet_of("# Good\nIt works.\n\n$part", true)
+        assert x.rows.len() == 1 && x.rows[0].1.trim() == "It works."
+    }
+    // Once it's done, a short last line is just a last line.
+    assert sheet_of("# Good\nIt works.\n\nNe").rows[0].1.contains("Ne")
+    assert sheet_of("", true).rows.is_empty() && sheet_of("").head == ""
+}
+
+test "too many or endless next moves aren't buttons" {
+    assert sheet_of("Hi.\n\nNext: a | b | c | d | e | f").next.len() == 4
+    assert sheet_of("Hi.\n\nNext: ${"x".repeat(200)} | b").next == ["b"]
+}
+
+test "a long row shows its start, code always shows whole" {
+    let long: Vec<Block> = blocks("${"word ".repeat(100)}")
+    let (some, more) = first_blocks(long, 260)
+    assert more && some.len() == 1
+    assert some[0] is .Para(p) && p.ends_with("word…") && p.len() < 270
+    // A few words more aren't worth a click.
+    assert !first_blocks(blocks("${"word ".repeat(60)}"), 260).1
+    assert !first_blocks(blocks("${"word ".repeat(100)}\n\n```\nls\n```"), 260).1
+}
+
+test "what's said on the way to an answer isn't the answer" {
+    let step: Bit = Bit { words: "", step: .Some(Step { id: "1", tool: "read_repo", what: "o/r", ended: true }) }
+    let t = Turn { mine: false, bits: [Bit { words: "Let me look at the code first." }, step.clone(), Bit { words: ANSWER }] }
+    assert answer_of(t) == ANSWER
+    // Copying gives everything back.
+    assert t.text().contains("Let me look")
+    // An answer that came before the last step still counts.
+    assert answer_of(Turn { mine: false, bits: [Bit { words: ANSWER }, step] }) == ANSWER
+}
+
+test "comments meant for editors don't describe a part" {
+    for s in ["oxlint-disable effecttsgo/global-timers -- Render", "eslint-disable-next-line", "@ts-expect-error old types", "STOP USING SLOPPY WORKAROUNDS. READ THIS FIRST"] { assert for_editors(s) }
+    for s in ["Keeps time without drifting.", "HTTP client", "Turns JSON into HTML", ""] { assert !for_editors(s) }
+}
+
+/// A chat with three jobs, the last one with next moves.
+priv fn talked() -> State {
+    let s: State = opened()
+    let turns: Vec<Turn> = []
+    for q in ["first thing", "second thing", "third thing"] {
+        turns.push(Turn { mine: true, bits: [Bit { words: q.clone() }] })
+        turns.push(Turn { mine: false, bits: [Bit { words: "# Yes, do it\nIt's small.\n\nNext: Go on | Stop here" }] })
+    }
+    s.chat = Chat { id: "17", title: "first thing", session: "abcdefgh-1", turns }
+    s
+}
+
+test "a next move is sent right away, and what was being typed stays" {
+    let s: State = talked()
+    s.draft = Draft.of("half a thought")
+    s.picks = [workshop.Repo { name: "a/b" }]
+    update(mut s, .SayNow("Go on"))
+    let asked: str = ""
+    for j in s.outbox { if j is .Talk { question } { asked = question.words.clone() } }
+    assert asked == "Go on"
+    assert s.draft.text == "half a thought" && s.picks.len() == 1
+    let last: view Turn = s.chat.turns[s.chat.turns.len() - 2]
+    assert last.mine && last.text() == "Go on" && last.repos.is_empty()
+    // While it answers, nothing more goes out.
+    let _ = sent(mut s)
+    update(mut s, .SayNow("Stop here"))
+    assert sent(mut s).is_empty()
+}
+
+test "the buttons of a chat can be reached, and older jobs are folded" {
+    let s: State = talked()
+    for size in [(1240.0f32, 800.0f32), (980.0f32, 620.0f32)] {
+        let on: u64 = 0
+        let fold: u64 = 0
+        let fresh: u64 = 0
+        for m in click_all(s, size.0, size.1) {
+            match m {
+                .SayNow(t) => if t == "Go on" { on += 1 },
+                .Fold(k) => if k == "job0" { fold += 1 },
+                .NewChat => fresh += 1,
+                _ => {},
+            }
+        }
+        assert on > 0 && fold > 0 && fresh > 0
+    }
+    update(mut s, .Fold("job0"))
+    assert s.unfolded == ["job0"]
+    update(mut s, .Fold("job0"))
+    assert s.unfolded.is_empty()
+    update(mut s, .Fold("job0"))
+    update(mut s, .NewChat)
+    assert s.unfolded.is_empty()
+}
+
+test "three places lead everywhere" {
+    let s: State = opened()
+    s.trends = [repolen.Trend { at: 999000, language: "", since: "daily", repos: [workshop.Repo { name: "ada/engine", about: "An engine", stars: 900 }] }]
+    let seen: Vec<str> = []
+    for start in [Page.Discover, Page.Shelf] {
+        s.page = start
+        for m in click_all(s, 980.0, 620.0) {
+            let what: str = match m {
+                .Go(.Chat) => "chat", .Go(.Discover) => "discover", .Go(.Shelf) => "shelf", .Go(.Build) => "build", .Go(.Forecasts) => "forecasts",
+                .Tab(.Trending) => "trending", .Tab(.Rising) => "rising", .Langs => "languages",
+                .Pick(r) => if r.name == "ada/engine" { "pick" } else { "" },
+                .Take(r) => if r == "ada/engine" { "take" } else { "" },
+                .Peek(r) => if r.name == "ada/engine" { "peek" } else { "" },
+                _ => "",
+            }
+            if !what.is_empty() && !seen.contains(what) { seen.push(what) }
+        }
+    }
+    for x in ["chat", "discover", "shelf", "build", "forecasts", "trending", "rising", "languages", "pick", "take", "peek"] { assert seen.contains(x) }
+}
+
+test "without Claude Code a pasted repo still comes apart" {
+    let s: State = opened()
+    s.ai = .None
+    s.draft = Draft.of("how are you")
+    assert !s.can_send()
+    update(mut s, .Send)
+    assert sent(mut s).is_empty()
+    s.draft = Draft.of(" https://github.com/ada/engine ")
+    assert s.can_send()
+    update(mut s, .Send)
+    assert sent(mut s) == ["take"] && s.draft.text == "" && s.chat.turns.is_empty()
+    for x in ["~/code/pawket", "/Users/me/x y", "ada/engine"] { assert is_place(x) }
+    for x in ["", "either/or not", "take ada/engine apart", "a/b\nc/d"] { assert !is_place(x) }
+}
+
+test "how the forecasts did fits in a sentence" {
+    let fs: Vec<workshop.Forecast> = []
+    let r = workshop.Record { open: 0, settled: 5, right: 3, hoped: 320, counted: 5, plain: 2 }
+    assert score_words(fs, r, 1000) == "3 of 5 came true. ReapoLens's own chances said 3, and betting on what usually happens gets 2 of 5."
+}

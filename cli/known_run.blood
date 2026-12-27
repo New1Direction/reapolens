@@ -1,0 +1,324 @@
+namespace repolen
+
+// `repolen eval --research`: how often the research is right, on questions whose answer is known. The label is somebody
+// else's: whoever asked marked the answer that helped, and it links to one project (eval/research/known.json).
+//
+// Each question is looked into as it stood when it was new, without its answers. Half of the questions are sealed: of those
+// only totals are printed, so that nobody can fit the engine to them. Pages are kept in `.blood/known`, so a second run
+// asks nothing of anybody and gives the same.
+
+struct Known { id: u64, there: bool, sealed: bool, right: str, asked: str }
+
+fn known_from(text: str) -> Vec<Known> {
+    let out: Vec<Known> = []
+    for q in rl.V.of(rl.json_parse(text) ?? "{}").get("questions").list() {
+        if workshop.whole(q.get("id")) == 0 || q.get("right").text().is_empty() { continue }
+        out.push(Known { id: workshop.whole(q.get("id")), there: q.get("group").text() == "there", sealed: q.get("half").text() == "sealed", right: q.get("right").text(), asked: q.get("asked").text() })
+    }
+    out
+}
+
+/// Which part of the world a look may see.
+enum World {
+    /// The question and everything that can be searched, but not what people answered.
+    Alone,
+    /// Like that, and no project that was made after the day of the question.
+    Before { day: str },
+    /// The answers, too.
+    Whole,
+    /// Only the question and one project, to see whether it's read right.
+    Given,
+}
+
+/// What a page says in such a world.
+fn seen_in(w: World, f: research.Fetch, got: research.Fetched) -> research.Fetched {
+    let out: research.Fetched = got.clone()
+    let hides: bool = match w { .Whole => false, _ => true }
+    if hides && f.kind == .Thread && f.url.contains("/answers?") { out.text = "{\"items\":[]}"; return out }
+    let .Before { day } = w else { return out }
+    if f.url.contains("/search/repositories?") { out.text = "{\"items\":${older_in(got.text, "items", day)}}" }
+    if f.url.contains("crates.io/api/v1/crates?") { out.text = "{\"crates\":${older_in(got.text, "crates", day)}}" }
+    if f.kind == .Project && f.url.starts_with("https://api.github.com/repos/") && !f.url.contains("/releases") && !f.url.contains("/git/") {
+        let made: str = rl.V.of(rl.json_parse(got.text) ?? "{}").get("created_at").text()
+        if made.len() >= 10 && made[0..10] >= day { out.came = .Empty; out.text = "" }
+    }
+    out
+}
+
+priv fn older_in(text: str, field: str, day: str) -> str {
+    let rows: Vec<str> = []
+    for x in rl.V.of(rl.json_parse(text) ?? "{}").get(field).list() {
+        let made: str = x.get("created_at").text()
+        if made.len() >= 10 && made[0..10] < day { rows.push(x.json()) }
+    }
+    rl.json_arr(rows)
+}
+
+/// How one look went.
+struct Went {
+    /// A search named the right one; it was read; the answer names it; the answer names it first.
+    came_up: bool = false,
+    read: bool = false,
+    named: bool = false,
+    first: bool = false,
+    /// It said that something does it, and what.
+    says: bool = false,
+    says_what: str = "",
+    verdict: str = "",
+    met: u64 = 0,
+    of: u64 = 0,
+    holes: Vec<str> = [],
+    notes: Vec<str> = [],
+    asked: Vec<str> = [],
+    /// What it would say if somebody had written down a plan for it, and what else is in the way of building.
+    planned: str = "",
+    lacks: Vec<str> = [],
+    needs: Vec<str> = [],
+    /// What the answer names, and where that was heard of.
+    names: Vec<str> = [],
+}
+
+fn same_repo(a: str, b: str) -> bool { std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b) }
+
+/// A question brings no plan, and without one "build it" can't be said. In the app an idea has one. So here the places that
+/// only the inventor can fill get filled; what the second reader has to say stays empty when it said nothing.
+fn with_plan(s: research.Study) -> research.Study {
+    let out: research.Study = s.clone()
+    if out.case_.who.is_empty() { out.case_.who = "whoever asked for it" }
+    if out.case_.outcome.is_empty() { out.case_.outcome = "a program that does everything the question asks" }
+    if out.case_.how.is_empty() { out.case_.how = "a small program written for exactly this question" }
+    if out.case_.today.is_empty() { out.case_.today = "doing it by hand" }
+    if out.case_.assumptions.is_empty() { out.case_.assumptions = ["it can be written in a day"] }
+    out
+}
+
+fn went(s: research.Study, right: str, came_up: bool, now: u64) -> Went {
+    let r: research.Ruling = research.decide(s, now)
+    let w = Went { came_up, verdict: r.verdict.label(), holes: s.holes.clone(), notes: s.notes.clone(), asked: s.asked.clone() }
+    let p: research.Ruling = research.decide(with_plan(s), now)
+    w.planned = p.verdict.label()
+    w.lacks = p.lacks.clone()
+    for n in s.of(.Need) { w.needs.push(n.says.clone()) }
+    for u in r.uses { if s.rival(u) is .Some(x) { w.names.push("$u (${rl.clip(x.what, 90)}; ${rl.clip(x.found, 60)})") } }
+    for x in s.rivals { if same_repo(x.id, right) { w.read = true; let (a, _b): (u64, u64) = s.met(x.id); w.met = a; w.of = s.of(.Need).len() } }
+    for i in 0..r.uses.len() { if same_repo(r.uses[i], right) { w.named = true; w.first = i == 0 } }
+    w.says = r.verdict == .UseExisting || r.verdict == .Configure
+    if w.says && !r.uses.is_empty() { w.says_what = r.uses[0].clone() }
+    w
+}
+
+/// A page from the tape, however old. When it isn't there and that's allowed, it's asked for and kept; a place that wants
+/// a pause gets it.
+priv fn known_page(f: research.Fetch, shelf: str, token: str, live: bool) -> research.Fetched needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs } {
+    if kept_page(shelf, f.url) is .Some(k) { return told_page(k, .Kept, "") }
+    if !live { return research.Fetched { came: .Silent, at: now_secs(), note: "not on the tape" } }
+    for _i in 0..5u64 {
+        let got: research.Fetched = research_page(f, shelf, token, true, 4000000)
+        if got.came != .Limited { return got }
+        let until: u64 = closed_until(shelf, desk(f.url))
+        let now: u64 = now_secs()
+        if until > now + 120 { return got }
+        std.sys.Clock.sleep(std.time.nanos((std.num.max(until, now + 1) - now + 1) * 1000000000))
+    }
+    research.Fetched { came: .Limited, at: now_secs() }
+}
+
+priv fn look_known(q: Known, w: World, like: str, shelf: str, token: str, live: bool) -> Went needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let came_up: bool = false
+    let sought: str = "\"${std.text.ascii_lower_str(q.right)}\""
+    let only: bool = match w { .Given => true, _ => false }
+    let s = research.Subject { id: "known-${q.id}", title: "", link: "https://softwarerecs.stackexchange.com/questions/${q.id}", like: if like.is_empty() { [] } else { [like.clone()] } }
+    let l: research.Looked = research.look_into(s, workshop.Guard { names: [] }, now_secs(), { f =>
+        if only && (f.kind == .Search || f.kind == .Paper) { research.Fetched { came: .Kept, text: "{}", at: now_secs() } } else {
+            let got: research.Fetched = seen_in(w, f, known_page(f, shelf, token, live))
+            if f.kind == .Search && std.text.ascii_lower_str(got.text).contains(sought) { came_up = true }
+            got
+        }
+    })
+    if std.sys.Env.var("REPOLEN_SHOW") is .Some(id) { if id == "${q.id}" && !q.sealed { tell(proofs_shown(l.study)) } }
+    went(l.study, if like.is_empty() { q.right } else { like }, came_up, now_secs())
+}
+
+priv fn tell(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$s\n") }
+
+/// What was needed, and what was taken for proof. Only for questions of the open half.
+priv fn proofs_shown(s: research.Study) -> str {
+    let o: str = "\n== ${s.title}\n"
+    for n in s.of(.Need) {
+        o.push("${n.id}: ${n.says}\n")
+        for c in s.cells { if c.need == n.id { o.push("   ${c.rival}: ${c.fit.label()}, ${c.standing.label()}${if c.proofs.is_empty() { "" } else { " <- ${c.proofs[0].sort.words()}: ${rl.clip(c.proofs[0].said, 150)}" }}\n") } }
+    }
+    o
+}
+
+priv fn share(n: u64, of: u64) -> str { "$n of $of" }
+
+// ---- With an AI that names programs and reads the pages ----
+
+/// How much an AI was asked, or would have been.
+struct Asked { calls: u64 = 0, letters: u64 = 0, silent: u64 = 0 }
+
+/// An AI's answer to these words, kept like a page so that a second run asks nobody. It's asked only with `--ask`.
+/// Supports the AI that is connected or a 100% offline local Apple Silicon MLX model (`--local-model <m>`).
+priv fn said_known(step: StudyStep, rules: str, words: str, shelf: str, ai: Option<Ai>, local_model: str, mut a: Asked) -> (str, str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let key_prefix: str = if local_model.is_empty() { "" } else { "mlx:$local_model\n" }
+    let path: str = "${research_dir(shelf)}/said/${short_hash("$key_prefix$rules\n$words")}.json"
+    a.calls += 1
+    a.letters += rules.len() + words.len()
+    let kept: str = std.sys.Fs.read_text(path) ?? ""
+    if !kept.is_empty() { let v = rl.V.of(rl.json_parse(kept) ?? "{}"); return (v.get("text").text(), v.get("who").text()) }
+    if ai.is_none() && local_model.is_empty() { a.silent += 1; return ("", "nobody was asked") }
+    let r: (str, str) = if !local_model.is_empty() {
+        match try ask_local_mlx(local_model, rules, words) {
+            .Ok(rep) => (rep.0, rep.1),
+            .Err(e) => ("", e.msg),
+        }
+    } else if ai is .Some(x) {
+        ask_reader(x, step, rules, words, shelf, { => true }) ?? ("", "it was stopped")
+    } else { ("", "nobody was asked") }
+    if r.0.is_empty() { a.silent += 1; return r }
+    let o = rl.Obj.new()
+    o.text("text", r.0)
+    o.text("who", r.1)
+    let _ = try write_whole(path, o.done())
+    r
+}
+
+priv fn study_known(q: Known, w: World, shelf: str, token: str, live: bool, ai: Option<Ai>, local_model: str, mut a: Asked) -> (Went, bool) needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let s = research.Subject { id: "known-${q.id}", title: "", link: "https://softwarerecs.stackexchange.com/questions/${q.id}" }
+    let knew: bool = false
+    let plain: str = std.text.ascii_lower_str(q.right.split("/")[1])
+    let l: Option<research.Looked> = study_with(s, { t => match t {
+        .Look { q: x, short } => .Some(.Looked { l: research.look_into(x, workshop.Guard { names: [] }, now_secs(), { f => seen_in(w, f, known_page(f, shelf, token, live)) }, short) }),
+        .Say { step, rules, words } => {
+            let r: (str, str) = said_known(step, rules, words, shelf, ai, local_model, mut a)
+            if step is .Names { for n in research.names_in(r.0) { let low: str = std.text.ascii_lower_str(n); knew = knew || low == std.text.ascii_lower_str(q.right) || low == plain } }
+            .Some(.Said { text: r.0.clone(), who: r.1.clone() })
+        },
+    } })
+    let .Some(x) = l else { return (Went {}, knew) }
+    if std.sys.Env.var("REPOLEN_SHOW") is .Some(id) { if id == "${q.id}" && !q.sealed { tell(proofs_shown(x.study)) } }
+    (went(x.study, q.right, false, now_secs()), knew)
+}
+
+/// `--claude` (or `--local-model <m>`): the same questions with an AI reader, the way the app does it. Without `--ask` it only says how much that is.
+priv fn run_with_ai(there: Vec<Known>, made: Vec<Known>, part: u64, parts: u64, shelf: str, token: str, live: bool, sealed: bool) needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args: Vec<str> = std.os.args()
+    let local_model: str = if args.contains("--ask") { option(args, "--local-model") } else { "" }
+    let ai: Option<Ai> = if args.contains("--ask") && local_model.is_empty() { any_ai() } else { .None }
+    let a = Asked {}
+    let (n, m): (u64, u64) = (0, 0)
+    let (knew, read, named, first, right, other, exists, builds, wrong): (u64, u64, u64, u64, u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0, 0, 0, 0, 0)
+    for i in 0..there.len() + made.len() {
+        if i % parts != part { continue }
+        let old: bool = i < there.len()
+        let q: Known = if old { there[i].clone() } else { made[i - there.len()].clone() }
+        let (w, k) = study_known(q, if old { .Alone } else { .Before { day: q.asked.clone() } }, shelf, token, live, ai, local_model, mut a)
+        if old {
+            n += 1
+            knew += if k { 1 } else { 0 }
+            read += if w.read { 1 } else { 0 }
+            named += if w.named { 1 } else { 0 }
+            first += if w.first { 1 } else { 0 }
+            if w.says { if same_repo(w.says_what, q.right) { right += 1 } else { other += 1 } }
+            wrong += if w.planned == "build" { 1 } else { 0 }
+        } else {
+            m += 1
+            exists += if w.says { 1 } else { 0 }
+            builds += if w.planned == "build" { 1 } else { 0 }
+        }
+        if !sealed { tell("${q.id} ${if old { q.right.clone() } else { "(nothing then)" }}: ${if k { "it knew, " } else { "" }}${if w.first { "first" } else if w.named { "named" } else if w.read { "read" } else { "not there" }}, says ${w.verdict} ${w.says_what}, met ${w.met} of ${w.of}\n    names ${std.text.join(w.names, " | ")}\n    needs ${std.text.join(w.needs, " | ")}\n    holes ${std.text.join(w.holes, " | ")}
+    notes ${std.text.join(w.notes, " | ")}
+    with a plan ${w.planned}; in the way: ${std.text.join(w.lacks, " | ")}") }
+    }
+    tell("\n${if sealed { "The sealed half" } else { "The open half" }}, with an AI${if parts > 1 { ", part ${part + 1} of $parts" } else { "" }}
+It existed, and the answers are hidden ($n questions)
+  the AI knew its name            ${share(knew, n)}
+  it was read                     ${share(read, n)}
+  the answer names it             ${share(named, n)}
+  ... as the first one            ${share(first, n)}
+  says “it exists” and is right   ${share(right, n)}
+  says “it exists”, another one   ${share(other, n)}
+  with a plan, says “build it”    ${share(wrong, n)}
+Nothing good enough existed ($m questions)
+  says “it exists” all the same   ${share(exists, m)}
+  with a plan, says “build it”    ${share(builds, m)}
+Asked ${a.calls} times with ${a.letters} letters in all, and ${a.silent} times there was no answer")
+}
+
+pub fn run_known(dir: str, token: str) -> u8 needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args: Vec<str> = std.os.args()
+    let sealed: bool = args.contains("--sealed")
+    let live: bool = args.contains("--live")
+    let shelf: str = "${std.sys.Env.var("REPOLEN_KNOWN") ?? ".blood/known"}/shelf"
+    // `--part 2/3`: several at once, while the tape is made.
+    let (part, parts): (u64, u64) = (0, 1)
+    for i in 0..args.len() { if args[i] == "--part" && i + 1 < args.len() { let p: Vec<str> = args[i + 1].split("/"); if p.len() == 2 { part = (std.num.parse_u64(p[0]) ?? 1) - 1; parts = std.num.max(std.num.parse_u64(p[1]) ?? 1, 1) } } }
+    let all: Vec<Known> = []
+    for q in known_from(std.sys.Fs.read_text("$dir/research/known.json") ?? "{}") { if q.sealed == sealed { all.push(q.clone()) } }
+    if all.is_empty() { std.sys.Stdio.eprintln("repolen: could not read $dir/research/known.json"); return 2 }
+    let there: Vec<Known> = []
+    let made: Vec<Known> = []
+    for q in all { if q.there { there.push(q.clone()) } else { made.push(q.clone()) } }
+    if args.contains("--claude") || !option(args, "--local-model").is_empty() { run_with_ai(there, made, part, parts, shelf, token, live, sealed); return 0 }
+    let n: u64 = 0
+    let (up, read, named, first, says, right, other): (u64, u64, u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0, 0, 0)
+    let (whole_named, whole_right, whole_other, does, met, of): (u64, u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0, 0)
+    let (wrong_does, wrong_met, wrong_of): (u64, u64, u64) = (0, 0, 0)
+    for i in 0..there.len() {
+        if i % parts != part { continue }
+        let q: Known = there[i].clone()
+        n += 1
+        let a: Went = look_known(q, .Alone, "", shelf, token, live)
+        up += if a.came_up { 1 } else { 0 }
+        read += if a.read { 1 } else { 0 }
+        named += if a.named { 1 } else { 0 }
+        first += if a.first { 1 } else { 0 }
+        says += if a.says { 1 } else { 0 }
+        if a.says { if same_repo(a.says_what, q.right) { right += 1 } else { other += 1 } }
+        let b: Went = look_known(q, .Whole, "", shelf, token, live)
+        whole_named += if b.named { 1 } else { 0 }
+        if b.says { if same_repo(b.says_what, q.right) { whole_right += 1 } else { whole_other += 1 } }
+        let c: Went = look_known(q, .Given, q.right, shelf, token, live)
+        does += if c.says && c.first { 1 } else { 0 }
+        met += c.met
+        of += c.of
+        // Somebody else's project: it surely wasn't the answer to this.
+        let d: Went = look_known(q, .Given, there[(i + there.len() / 2) % there.len()].right, shelf, token, live)
+        wrong_does += if d.says && d.first { 1 } else { 0 }
+        wrong_met += d.met
+        wrong_of += d.of
+        if !sealed { tell("${q.id} ${q.right}: ${if a.first { "first" } else if a.named { "named" } else if a.read { "read" } else if a.came_up { "came up" } else { "not found" }}, says ${a.verdict}${if a.says { " ${a.says_what}" } else { "" }}; with the answers ${if b.first { "first" } else if b.named { "named" } else if b.read { "read" } else { "missed" }}, ${b.verdict}; does ${c.met}/${c.of}, another one ${d.met}/${d.of}\n    names ${std.text.join(a.names, " | ")}\n    needs ${std.text.join(a.needs, " | ")}\n    searched ${std.text.join(a.asked, " | ")}\n    holes ${std.text.join(a.holes, " | ")}") }
+    }
+    let (m, exists, unsure): (u64, u64, u64) = (0, 0, 0)
+    for i in 0..made.len() {
+        if i % parts != part { continue }
+        let q: Known = made[i].clone()
+        m += 1
+        let a: Went = look_known(q, .Before { day: q.asked.clone() }, "", shelf, token, live)
+        exists += if a.says { 1 } else { 0 }
+        unsure += if a.verdict == "unknown" { 1 } else { 0 }
+        if !sealed { tell("${q.id} (nothing then): ${a.verdict}${if a.says { " ${a.says_what}" } else { "" }}\n    names ${std.text.join(a.names, " | ")}\n    needs ${std.text.join(a.needs, " | ")}\n    searched ${std.text.join(a.asked, " | ")}\n    holes ${std.text.join(a.holes, " | ")}") }
+    }
+    tell("\n${if sealed { "The sealed half" } else { "The open half" }}${if parts > 1 { ", part ${part + 1} of $parts" } else { "" }}
+It existed, and the answers are hidden ($n questions)
+  a search brought it up          ${share(up, n)}
+  it was read                     ${share(read, n)}
+  the answer names it             ${share(named, n)}
+  ... as the first one            ${share(first, n)}
+  says “it exists” and is right   ${share(right, n)}
+  says “it exists”, another one   ${share(other, n)}
+  can't tell, or something else   ${share(n - says, n)}
+The same with the answers in view
+  the answer names it             ${share(whole_named, n)}
+  says “it exists” and is right   ${share(whole_right, n)}
+  says “it exists”, another one   ${share(whole_other, n)}
+Given only the right project
+  says it does it                 ${share(does, n)}, $met of $of needs met
+Given another question's project
+  says it does it                 ${share(wrong_does, n)}, $wrong_met of $wrong_of needs met
+Nothing good enough existed ($m questions)
+  says “it exists” all the same   ${share(exists, m)}
+  can't tell                      ${share(unsure, m)}")
+    0
+}

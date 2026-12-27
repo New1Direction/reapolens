@@ -1,0 +1,197 @@
+namespace shots
+
+// For looking at the screens while working on them: runs the steps in REPOLEN_SHOT one after another
+// and then opens the window on the result. `./dev.sh shot` turns that into a picture. Not part of the app.
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    match app.errand() {
+        .Tools => return provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Live } { repolen.serve_mcp(repolen.read_settings(), repolen.chat_kit()) },
+        .Web => return provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(repolen.web_rules()) } { repolen.web_talk() },
+        .Mcp => return 2,
+        .Watch { pid, dir } => return app.keep_watch(pid, dir),
+        .Nothing => return 2,
+        .Window => {},
+    }
+    provide { ui.WindowHost, ui.desktop.Host.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live } {
+        let quick = std.sync.Channel.unbounded<app.Job>()
+        let slow = std.sync.Channel.unbounded<app.Job>()
+        let finds = std.sync.Channel.unbounded<app.Job>()
+        let talks = std.sync.Channel.unbounded<app.Job>()
+        let runs = std.sync.Channel.unbounded<app.Job>()
+        let lives = std.sync.Channel.unbounded<app.Job>()
+        let news = std.sync.Channel.unbounded<app.News>()
+        let s = app.State { now: app.now_s(), waiting: 1, prefs: repolen.read_prefs() }
+        provide { app.Telling(news) } {
+            let d = app.Desk { all: [], parts: [] }
+            app.do_job(.Load, mut d, news)
+            catch_up(mut s, news)
+            for step in (std.sys.Env.var("REPOLEN_SHOT") ?? "").split(";") {
+                let bits: Vec<str> = []
+                for b in step.split("=") {
+                    bits.push(b.clone())
+                }
+                let what: str = if bits.len() > 1 { bits[1].clone() } else { "" }
+                if bits[0] == "live" { pretend(mut s, what) } else { app.update(mut s, asked_for(bits[0], what)) }
+                while !s.outbox.is_empty() {
+                    let jobs: Vec<app.Job> = s.outbox.clone()
+                    s.outbox = []
+                    for j in jobs {
+                        // A picture never costs anything: Claude is only asked when that was said in so many words.
+                        let asks: bool = j is .Talk { .. } || j is .Make { .. } || j is .Problems { .. } || j is .BuildIdea { .. } || j is .LookUp { .. } || j is .TestHard { .. } || j is .Rewrite { .. } || j is .Workshop { .. } || j is .ForgeSpec { .. }
+                        if asks && std.sys.Env.var("REPOLEN_SHOT_CLAUDE") != .Some("yes") { continue }
+                        if j is .Talk { question } {
+                            let end: app.Heard = app.converse(question, talks, news) catch { rl.Thrown { msg } => .Over { bad: true, said: msg } }
+                            let _ = news.send(.Heard { chat: question.chat.clone(), heard: end })
+                        } else if j is .Make { .. } || j is .Problems { .. } || j is .BuildIdea { .. } || j is .LookUp { .. } {
+                            app.make_job(j, talks, news)
+                        } else if j is .TestHard { .. } {
+                            app.hard_job(j, talks, news)
+                        } else if j is .Rewrite { .. } {
+                            app.brick_job(j, talks, news)
+                        } else if j is .RunBuild { .. } || j is .GetPacks { .. } {
+                            app.run_job(j, runs, news)
+                        } else if j is .TryParts { repo } {
+                            app.try_job(repo, runs, news)
+                        } else {
+                            app.do_job(j, mut d, news)
+                        }
+                    }
+                    catch_up(mut s, news)
+                }
+            }
+        }
+        // The smallest window, a normal one, and a MacBook Air in full screen.
+        let size: ui.app.Size = match std.sys.Env.var("REPOLEN_SHOT_SIZE") ?? "" {
+            "small" => ui.app.Size { w: 980.0, h: 620.0 },
+            "full" => ui.app.Size { w: 1440.0, h: 900.0 },
+            // Ends right under the fourth row of the shelf: the website's picture.
+            "site" => ui.app.Size { w: 1240.0, h: 784.0 },
+            // To see a long page at once.
+            "tall" => ui.app.Size { w: 1240.0, h: 2000.0 },
+            _ => ui.app.Size { w: 1240.0, h: 800.0 },
+        }
+        let code: u8 = app.window(s, size, quick, slow, finds, talks, runs, runs, runs, lives, lives, lives, lives, news)
+        quick.release()
+        slow.release()
+        finds.release()
+        talks.release()
+        runs.release()
+        lives.release()
+        news.release()
+        code
+    }
+}
+
+/// A build that's on without anything running: what its bricks would say.
+priv fn pretend(mut s: app.State, what: str) {
+    let n: u64 = s.on_no
+    if what == "making" {
+        s.making = .Some(app.Making { since: s.now - 134, spent: 52, steps: [app.Step { id: "1", tool: "show_idea", what: "Safe to paste" }] })
+        return
+    }
+    if what.starts_with("rewriting,") {
+        s.rewriting = .Some(app.Rewriting { part: what[10..what.len()].clone(), lang: .Js, steps: [app.Step { id: "1", tool: "make_brick", what: "x" }] })
+        return
+    }
+    if what == "over" { app.hear(mut s, .LiveOver { n, why: "Its page's address was taken.", missing: [] }); return }
+    app.hear(mut s, .LiveSaid { n, id: 0, told: workshop.Told { on: true, doors: workshop.Doors { page: "http://localhost:4811/", near: if what == "wifi" { "http://192.168.1.20:4811/0a1b2c3d4e/" } else { "" } } } })
+    let text: str = "[{\"name\":\"Port the parser\",\"state\":\"waiting\",\"note\":\"needs a yes\"},{\"name\":\"Fix the cart\",\"state\":\"working\",\"note\":\"cartcraft\"}]"
+    for b in s.table.flow.bricks.clone() { app.hear(mut s, .LiveSaid { n, id: b.id, told: workshop.Told { at: 1, how: "+", kind: .List, size: 2, text: text.clone(), short: text.clone() } }) }
+}
+
+priv fn catch_up(mut s: app.State, news: std.sync.Channel<app.News>) {
+    loop {
+        let .Ok(n) = news.try_recv() else { break }
+        app.hear(mut s, n)
+    }
+}
+
+/// A made-up log for pictures of a build that takes one.
+const PASTED: str = "$ npm run deploy\n> shop@2.4.0 deploy /Users/mira/code/shop\n\nLoaded .env.production\nDATABASE_URL=postgres://shop:Tulip7Kettle@db.internal:5432/shop\nPAYMENTS_KEY=qX7vT2mK9pLw4RzB8nHc\nSigned in as mira@example.com\nServer listening on 0.0.0.0:3000\nTypeError: Cannot read properties of undefined (reading 'id')\n    at createOrder (/Users/mira/code/shop/src/orders.ts:42:17)\n    at async handler (/Users/mira/code/shop/src/server.ts:18:3)\nSee https://nodejs.org/api/errors.html for help"
+
+priv fn asked_for(step: str, what: str) -> app.Msg {
+    let list: Vec<str> = []
+    for x in what.split(",") {
+        list.push(x.clone())
+    }
+    match step {
+        "discover" => .Go(.Discover),
+        "settings" => .Go(.Settings),
+        "theme" => .Set(.Look(if what == "light" { .Light } else if what == "auto" { .Auto } else { .Dark })),
+        "size" => .Set(.Size(std.num.parse_u64(what) ?? 100)),
+        "guide" => .Set(.Guide(true)),
+        "signin" => .Set(.CopySignIn(what.clone())),
+        "useai" => .Set(.UseAi(repolen.brain_named(what) ?? .Claude)),
+        "key" => .Set(.KeyPasted(repolen.brain_named(list[0]) ?? .DeepSeek, if list.len() > 1 { list[1].clone() } else { "" })),
+        "nokey" => .Set(.DropKey(repolen.brain_named(what) ?? .DeepSeek)),
+        "rising" => .Tab(.Rising),
+        "trending" => .Tab(.Trending),
+        "since" => .Since(what.clone()),
+        "tongue" => .Tongue(what.clone()),
+        "query" => .Query(what.clone()),
+        "search" => .SearchFor(what.clone()),
+        "more" => .MoreFound,
+        "gems" => .Sift(.Gems),
+        "pick" => .Pick(workshop.Repo { name: what.clone() }),
+        "asks" => .AskPicks(std.num.parse_u64(what) ?? 0),
+        "peek" => .Peek(workshop.Repo { name: what.clone() }),
+        "find" => .LetClaudeFind,
+        "forecasts" => .Go(.Forecasts),
+        "check" => .CheckForecasts(""),
+        "buildfor" => .BuildFor(list[0].clone(), if list.len() > 1 { list[1].clone() } else { "" }),
+        "shelf" => .Go(.Shelf),
+        "map" => if what.is_empty() { .Go(.Map) } else { .SeeMap(what.clone()) },
+        "inside" => .Spot(app.Spot { inside: .Some(std.num.parse_u64(what) ?? 0) }),
+        "lit" => .Lit(std.num.parse_u64(what) ?? 0),
+        "build" => if what.is_empty() { .Go(.Build) } else { .Craft(.Open { id: what.clone() }) },
+        "plain" => .Craft(.Add { brick: workshop.plain_brick(what) ?? workshop.plain_bricks()[0].clone() }),
+        "part" => .Craft(.Part { id: what.clone() }),
+        "plug" => .Craft(.Look { at: .Plug { id: std.num.parse_u64(list[0]) ?? 0, hole: if list.len() > 1 { std.num.parse_u64(list[1]) ?? 0 } else { 0 } } }),
+        "brick" => .Craft(.Look { at: .Brick { id: std.num.parse_u64(what) ?? 0 } }),
+        "type" => .Craft(.Type { id: std.num.parse_u64(list[0]) ?? 0, hole: std.num.parse_u64(list[1]) ?? 0, text: std.text.join(list.slice(2, list.len()), ",") }),
+        "wants" => .Craft(.Ask { text: what.clone() }),
+        "run" => .Craft(.Run),
+        // As if this was on the clipboard.
+        "paste" => .Craft(.Pasted { text: PASTED }),
+        "copy" => .Craft(.CopyOut),
+        "light" => .Craft(.Light),
+        "packs" => .Craft(.GetPacks),
+        "wish" => .Craft(.Wish { text: what.clone() }),
+        "wishsend" => .Craft(.Send),
+        "share" => .Craft(.Share),
+        "opened" => .Craft(.OpenShared { path: what.clone() }),
+        "getparts" => .Craft(.GetParts),
+        "keep" => .Craft(.Keep),
+        "make" => .Make(.Go),
+        "problems" => .Make(.Find),
+        "radar" => .Make(.ScanRadar),
+        "roots" => .SeeRoots(what.clone()),
+        "sure" => .OnlySure,
+        "build-idea" => .Make(.Build { id: what.clone() }),
+        "look-up" => .Make(.LookUp { id: what.clone() }),
+        "anyway" => .Make(.Anyway { id: what.clone() }),
+        "start" => .Starter,
+        "who" => .Make(.Who { id: what.clone() }),
+        "why" => .Make(.Open { id: what.clone() }),
+        "hard" => .Make(.Test { id: what.clone(), fix: false }),
+        "judge" => .Make(.Judge { id: "1798261441", kind: what.clone() }),
+        "mode" => .Make(.Look { mode: workshop.mode_named(what) ?? .Fast }),
+        "makebrick" => .Brick(.Go { id: what.clone(), lang: .Js }),
+        "use" => .Make(.Use { id: what.clone() }),
+        "fold" => .Fold(what.clone()),
+        "langs" => .Langs,
+        "take" => .Take(what.clone()),
+        "ask" => .Ask(what.clone()),
+        "only" => .Only(what.clone()),
+        "show" => .Show(what.clone()),
+        "look" => .Look,
+        "say" => .Say(what.replace("\\n", "\n")),
+        "writing" => .Writing(true),
+        "send" => .Send,
+        "mark" => .Write(.Go(.Word, true, true)),
+        "chat" => .OpenChat(what.clone()),
+        "roll" => if list.len() > 2 { .Roll(0.0 - (std.num.parse_u64(list[0]) ?? 0).to_f32(), (std.num.parse_u64(list[1]) ?? 0).to_f32(), (std.num.parse_u64(list[2]) ?? 0).to_f32()) } else { .Roll(-600.0, 2000.0, 600.0) },
+        "seefound" => .LastTrend,
+        _ => .Go(.Chat),
+    }
+}

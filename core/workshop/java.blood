@@ -1,0 +1,133 @@
+namespace workshop
+
+// Java parts in a build. Java can look at its own classes while it runs, so nothing has to be written for what a part
+// offers: the compiler only gets the part's files, and finds what else they need by itself, by the names of the
+// packages. Every repo is loaded on its own, so that two of them can have a class of the same name.
+
+/// The files of one repo that have to be compiled.
+pub struct JavaUnit {
+    pub name: str,
+    /// The folders its packages start in, where the compiler looks for more.
+    pub roots: Vec<str> = [],
+    pub files: Vec<str> = [],
+}
+
+pub fn java_plan(units: Vec<JavaUnit>) -> str {
+    let rows: Vec<str> = []
+    for u in units {
+        let o = rl.Obj.new()
+        o.text("name", u.name)
+        o.raw("roots", rl.json_list(u.roots))
+        o.raw("files", rl.json_list(u.files))
+        rows.push(o.done())
+    }
+    "{\"units\":${rl.json_arr(rows)}}"
+}
+
+pub fn java_plan_from(v: rl.V) -> Vec<JavaUnit> {
+    let out: Vec<JavaUnit> = []
+    for u in v.get("units").list() { out.push(JavaUnit { name: u.get("name").text(), roots: u.get("roots").strs(), files: u.get("files").strs() }) }
+    out
+}
+
+/// `src/main/java/org/kit/Demo.java` in `org.kit`: its packages start in `src/main/java`. None when it lies somewhere else
+/// than its package says.
+priv fn java_root(path: str, space: str) -> Option<str> {
+    let at: str = folder_of(path)
+    let want: str = space.replace(".", "/")
+    if want.is_empty() || at == want { return .Some(if want.is_empty() { at } else { "" }) }
+    if at.ends_with("/$want") { .Some(at[0..at.len() - want.len() - 1].clone()) } else { .None }
+}
+
+/// Copies Java parts into a build, with a plan for the compiler.
+pub fn java_kit(picked: Vec<Part>, stocks: Vec<Stock>) -> (Project, Kit) fails { rl.Thrown } {
+    let got: Brought = bring(picked, stocks, "java")?
+    let k = Kit { side: "java", license: lay_bench(picked, [], true).license }
+    let units: Vec<JavaUnit> = []
+    for i in 0..stocks.len() {
+        let y: view Yard = stocks[i].yard
+        let base: str = part_folder(stocks[i].repo)
+        let u = JavaUnit { name: "p$i" }
+        for x in haul(stocks[i], picked)?.files {
+            let f: view FileFacts = y.files[x]
+            if !f.lang.is_java() { continue }
+            if java_root(f.path, f.space) is .Some(r) { add_once(mut u.roots, if r.is_empty() { base.clone() } else { "$base/$r" }) } else { add_once(mut u.files, "$base/${f.path}") }
+        }
+        for p in picked {
+            if p.repo != stocks[i].repo { continue }
+            for f in p.files { if f.path.ends_with(".java") { add_once(mut u.files, "$base/${f.path}") } }
+            for g in p.gives {
+                if g.kind == "type" || g.slot.is_empty() { continue }
+                let at: u64 = home_file(stocks[i], p, g) ?? continue
+                k.homes.push(("${p.id}|${g.slot}", "$base/${y.files[at].path}", "${u.name}:${y.files[at].space}"))
+            }
+        }
+        let stands: bool = false
+        for f in got.files.clone() {
+            if !f.path.starts_with("$base/") || !f.path.ends_with(".java") { continue }
+            for n in java_notes(f.text) {
+                stands = true
+                let had: bool = false
+                for g in got.files { had = had || g.path == n.path }
+                if !had { got.files.push(n.clone()) }
+            }
+        }
+        if stands { u.roots.push("java/stand") }
+        units.push(u)
+    }
+    got.files.push(Source { path: "java/plan.json", text: java_plan(units) })
+    (Project { files: got.files.clone(), assets: got.assets.clone(), kind: "java", copied: got.copied }, k)
+}
+
+/// Why Java's compiler gave up, in words for somebody who only wants to know whether the part runs. The first is whether
+/// it only runs somewhere else.
+pub fn java_trouble(said: str) -> (bool, str) {
+    let first: str = ""
+    let pack: str = ""
+    for l in said.split("\n") {
+        let e: u64 = std.text.find(l, ": error: ") ?? continue
+        let what: str = l[e + 9..l.len()].trim().clone()
+        if what.starts_with("package ") && what.ends_with(" does not exist") {
+            let name: str = what[8..what.len() - 15].clone()
+            if name == "android" || name.starts_with("android.") || name.starts_with("androidx.") || name.starts_with("dalvik.") { return (true, "only runs on Android") }
+            if pack.is_empty() { pack = name }
+        }
+        if first.is_empty() { first = "${file_name(l[0..std.text.find(l, ":") ?? 0].clone())} doesn't compile outside its project: $what" }
+    }
+    if !pack.is_empty() { return (false, "needs the package $pack; ReapoLens can't get packages for Java yet") }
+    (false, if first.is_empty() { "Java's compiler stopped: ${rl.one_line(said, 200)}" } else { rl.one_line(first, 240) })
+}
+
+/// Packages of nothing but notes, like `@Nullable`. They're for tools that check code, and running it doesn't need them.
+const J_NOTES: [str; 14] = ["androidx.annotation", "android.annotation", "org.jetbrains.annotations", "org.jspecify.annotations", "javax.annotation", "javax.annotation.concurrent", "jakarta.annotation", "net.jcip.annotations", "com.google.errorprone.annotations", "com.google.errorprone.annotations.concurrent", "edu.umd.cs.findbugs.annotations", "org.checkerframework.checker.nullness.qual", "org.checkerframework.checker.index.qual", "org.checkerframework.dataflow.qual"]
+
+/// What goes between the brackets of a note, where that isn't words.
+priv fn mark_words(name: str) -> str {
+    match name {
+        "RequiresApi" | "TargetApi" | "ChecksSdkIntAtLeast" => "int value() default 0; int api() default 0;",
+        "VisibleForTesting" => "int otherwise() default 0;",
+        "IntRange" | "Size" => "long value() default 0; long from() default 0; long to() default 0; long min() default 0; long max() default 0; long multiple() default 0;",
+        "FloatRange" => "double from() default 0; double to() default 0; boolean fromInclusive() default true; boolean toInclusive() default true;",
+        "IntDef" => "int[] value() default {}; boolean flag() default false; boolean open() default false;",
+        "LongDef" => "long[] value() default {}; boolean flag() default false; boolean open() default false;",
+        "Dimension" => "int value() default 0; int unit() default 0;",
+        _ => "String[] value() default {}; String[] expression() default {}; boolean result() default true; boolean pure() default false;",
+    }
+}
+
+/// A stand-in for every note that `text` imports from such a package: its file, and what's in it.
+fn java_notes(text: str) -> Vec<Source> {
+    let out: Vec<Source> = []
+    for l in text.lines() {
+        let s: str = l.trim().clone()
+        // Imports come before the first class.
+        if s.contains("{") { break }
+        if !s.starts_with("import ") || s.starts_with("import static ") { continue }
+        let full: str = s[7..s.find(";") ?? continue].trim().clone()
+        let at: u64 = std.text.rfind(full, ".") ?? continue
+        let (pack, name): (str, str) = (full[0..at].clone(), full[at + 1..full.len()].clone())
+        if !one_of(pack, J_NOTES) || name == "*" || !is_upper(name[0..std.num.min(1, name.len())]) { continue }
+        out.push(Source { path: "java/stand/${pack.replace(".", "/")}/$name.java", text: "package $pack;\nimport static java.lang.annotation.ElementType.*;\n@java.lang.annotation.Target({ TYPE, FIELD, METHOD, PARAMETER, CONSTRUCTOR, LOCAL_VARIABLE, ANNOTATION_TYPE, PACKAGE, TYPE_PARAMETER, TYPE_USE })\npublic @interface $name { ${mark_words(name)} }\n" })
+    }
+    out
+}

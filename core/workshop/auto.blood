@@ -1,0 +1,151 @@
+namespace workshop
+
+// Phase V2.3: Budgeted, Resumable Autonomous Orchestrator (`repolen auto`)
+// Pure core state machine, hard stop-loss budget guards (tokens, requests, wall-clock minutes,
+// topic cap), and JSON checkpoint serialization so runs survive laptop sleep/interruption on
+// Apple Silicon without runaway spend or autonomous gate bypasses. Sealed core: ZERO I/O.
+
+pub struct AutoBudget {
+    pub max_requests: u64 = 120,
+    pub max_tokens: u64 = 60000,
+    pub max_minutes: u64 = 15,
+    pub max_topics: u64 = 2,
+    pub allow_forge: bool = false,
+}
+
+pub struct TopicOutcome {
+    pub topic: str,
+    pub stage: str,
+    pub verdict: str = "",
+    pub spec_ready: bool = false,
+    pub build_permitted: bool = false,
+    pub forged: bool = false,
+    pub proof_bundle: str = "",
+    pub tokens_spent: u64 = 0,
+    pub note: str = "",
+}
+
+pub struct AutoCheckpoint {
+    pub run_id: str,
+    pub domain: str = "",
+    pub started_at: u64 = 0,
+    pub updated_at: u64 = 0,
+    pub tokens_spent: u64 = 0,
+    pub requests_spent: u64 = 0,
+    pub topics_queued: Vec<str> = [],
+    pub results: Vec<TopicOutcome> = [],
+    pub stopped_reason: str = "",
+    pub completed: bool = false,
+}
+
+/// Hard stop-loss check evaluated before EVERY autonomous stage.
+/// Returns `Some(reason)` as soon as any wall-clock, token, request, or topic cap is reached.
+pub fn budget_stop_reason(b: AutoBudget, cp: AutoCheckpoint, now: u64) -> Option<str> {
+    if b.max_tokens > 0 && cp.tokens_spent >= b.max_tokens {
+        return .Some("token budget reached (${cp.tokens_spent}/${b.max_tokens} tokens)")
+    }
+    if b.max_requests > 0 && cp.requests_spent >= b.max_requests {
+        return .Some("request budget reached (${cp.requests_spent}/${b.max_requests} requests)")
+    }
+    if b.max_minutes > 0 && cp.started_at > 0 && now >= cp.started_at + b.max_minutes * 60 {
+        return .Some("wall-clock time limit reached (${b.max_minutes} min)")
+    }
+    if b.max_topics > 0 && cp.results.len() >= b.max_topics {
+        return .Some("topic cap reached (${cp.results.len()}/${b.max_topics} topics)")
+    }
+    .None
+}
+
+/// Next queued topic that has not yet been processed in `cp.results`.
+pub fn next_pending_topic(cp: AutoCheckpoint) -> Option<str> {
+    for q in cp.topics_queued {
+        let done: bool = false
+        for r in cp.results { if r.topic == q { done = true; break } }
+        if !done { return .Some(q.clone()) }
+    }
+    .None
+}
+
+pub fn checkpoint_json(cp: AutoCheckpoint) -> str {
+    let o = rl.Obj.new()
+    o.int("v", 1)
+    o.text("runId", cp.run_id)
+    o.text("domain", cp.domain)
+    o.int("startedAt", cp.started_at)
+    o.int("updatedAt", cp.updated_at)
+    o.int("tokensSpent", cp.tokens_spent)
+    o.int("requestsSpent", cp.requests_spent)
+    o.raw("topicsQueued", rl.json_list(cp.topics_queued))
+    let rows: Vec<str> = []
+    for r in cp.results {
+        let x = rl.Obj.new()
+        x.text("topic", r.topic)
+        x.text("stage", r.stage)
+        x.text("verdict", r.verdict)
+        x.bool("specReady", r.spec_ready)
+        x.bool("buildPermitted", r.build_permitted)
+        x.bool("forged", r.forged)
+        if !r.proof_bundle.is_empty() { x.text("proofBundle", r.proof_bundle) }
+        x.int("tokensSpent", r.tokens_spent)
+        x.text("note", r.note)
+        rows.push(x.done())
+    }
+    o.raw("results", rl.json_arr(rows))
+    o.text("stoppedReason", cp.stopped_reason)
+    o.bool("completed", cp.completed)
+    o.done()
+}
+
+pub fn checkpoint_from(text: str) -> Option<AutoCheckpoint> {
+    let v = rl.V.of(rl.json_parse(text) ?? return .None)
+    if whole(v.get("v")) != 1 || v.get("runId").text().is_empty() { return .None }
+    let cp = AutoCheckpoint {
+        run_id: v.get("runId").text(),
+        domain: v.get("domain").text(),
+        started_at: whole(v.get("startedAt")),
+        updated_at: whole(v.get("updatedAt")),
+        tokens_spent: whole(v.get("tokensSpent")),
+        requests_spent: whole(v.get("requestsSpent")),
+        topics_queued: v.get("topicsQueued").strs(),
+        stopped_reason: v.get("stoppedReason").text(),
+        completed: v.get("completed").truthy(),
+    }
+    for x in v.get("results").list() {
+        cp.results.push(TopicOutcome {
+            topic: x.get("topic").text(),
+            stage: x.get("stage").text(),
+            verdict: x.get("verdict").text(),
+            spec_ready: x.get("specReady").truthy(),
+            build_permitted: x.get("buildPermitted").truthy(),
+            forged: x.get("forged").truthy(),
+            proof_bundle: x.get("proofBundle").text(),
+            tokens_spent: whole(x.get("tokensSpent")),
+            note: x.get("note").text(),
+        })
+    }
+    .Some(cp)
+}
+
+pub fn auto_summary_text(b: AutoBudget, cp: AutoCheckpoint) -> str {
+    let o: str = "\n======================================================================\n"
+    o.push("  REPOLEN AUTO RUN: ${cp.run_id}${if cp.domain.is_empty() { "" } else { " (domain: ${cp.domain})" }}\n")
+    o.push("  Status: ${if cp.completed { "COMPLETED" } else { "STOPPED" }} | Topics: ${cp.results.len()}/${cp.topics_queued.len()} | Tokens: ${cp.tokens_spent}/${b.max_tokens} | Requests: ${cp.requests_spent}/${b.max_requests}\n")
+    if !cp.stopped_reason.is_empty() { o.push("  Stop reason: ${cp.stopped_reason}\n") }
+    o.push("======================================================================\n\n")
+    if cp.results.is_empty() {
+        o.push("  No topics were processed yet.\n")
+    } else {
+        for i in 0..cp.results.len() {
+            let r: view TopicOutcome = cp.results[i]
+            o.push("  ${i + 1}. ${r.topic}\n")
+            o.push("     Stage: ${r.stage} | Verdict: ${r.verdict} | Spec ready: ${if r.spec_ready { "yes" } else { "no" }} | Build permitted: ${if r.build_permitted { "yes" } else { "no" }} | Forged: ${if r.forged { "yes" } else { "no" }}\n")
+            if !r.proof_bundle.is_empty() { o.push("     Proof bundle: ${r.proof_bundle}\n") }
+            if !r.note.is_empty() { o.push("     Note: ${r.note}\n") }
+        }
+    }
+    if !cp.completed {
+        o.push("\n  Resume later: repolen auto --resume ${cp.run_id}\n")
+    }
+    o.push("\n")
+    o
+}

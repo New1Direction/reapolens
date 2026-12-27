@@ -1,0 +1,257 @@
+namespace workshop
+
+priv fn steady() -> Past { Past { stars: 1000, born: NOON - 400 * DAY, month: 200, before: 190, week: 47, worked: true, released: false } }
+
+test "the odds come from the row for such repos, and between two rows from both" {
+    let p: Past = steady()
+    // Old, 100 to 999 stars a month, steady: half of them got 89% of a month's stars in the next 30 days.
+    assert p.mood_words() == "steady"
+    assert p.cases(NOON) == 20054
+    assert p.star_odds(178, 30, NOON) == .Some(50)
+    // 90 days: 151% at the 10th percentile, 478% at the 95th.
+    assert p.star_odds(302, 90, NOON) == .Some(90)
+    assert p.star_odds(956, 90, NOON) == .Some(5)
+    // Halfway between 30 and 90 days: halfway between the two chances.
+    let a: u64 = p.star_odds(400, 30, NOON) ?? 0
+    let b: u64 = p.star_odds(400, 90, NOON) ?? 0
+    let m: u64 = p.star_odds(400, 60, NOON) ?? 0
+    assert a < m && m < b
+    assert m * 2 + 1 >= a + b && m * 2 <= a + b + 1
+    // More stars are never likelier, and more time never makes it less likely.
+    let last: u64 = 100
+    for g in [1u64, 50, 100, 150, 200, 300, 500, 900, 2000, 9000] {
+        let x: u64 = p.star_odds(g, 180, NOON) ?? 0
+        assert x <= last && x >= 1 && x <= 99
+        last = x
+    }
+    last = 0
+    for d in [7u64, 14, 30, 45, 90, 120, 180, 270, 365, 500] {
+        let x: u64 = p.star_odds(400, d, NOON) ?? 0
+        assert x >= last
+        last = x
+    }
+}
+
+test "every kind of repo has its row, and a quiet one has none" {
+    for young in [true, false] {
+        for month in [10u64, 99, 100, 999, 1000, 50000] {
+            for week in [0u64, month / 4, month] {
+                let p = Past { stars: 60000, born: if young { NOON - 20 * DAY } else { NOON - 900 * DAY }, month, week }
+                assert "$young $month $week ${p.cases(NOON) > 200 || (month >= 1000 && !young)}" == "$young $month $week true"
+                assert p.cases(NOON) > 100
+                for d in [30u64, 90, 180, 365] {
+                    assert p.star_odds(month, d, NOON).is_some()
+                    assert p.work_odds(d, NOON).is_some()
+                    assert p.release_odds(d, NOON).is_some()
+                }
+            }
+        }
+    }
+    let quiet = Past { stars: 50, born: NOON - 900 * DAY, month: 9 }
+    assert quiet.star_odds(5, 30, NOON).is_none()
+    assert quiet.work_odds(30, NOON).is_none()
+    assert quiet.odds_json(NOON).contains("no measured odds")
+}
+
+test "whether it's worked on today changes the odds" {
+    let p: Past = steady()
+    assert p.work_odds(365, NOON) == .Some(64)
+    p.worked = false
+    assert p.work_odds(365, NOON) == .Some(19)
+    assert p.release_odds(90, NOON) == .Some(11)
+    p.released = true
+    assert p.release_odds(90, NOON) == .Some(81)
+    // Half a month is half the chance of a release.
+    assert p.release_odds(15, NOON) == .Some(31)
+}
+
+/// Two weeks of GitHub's star history: this one, and the one before.
+priv fn history() -> str { "[{\"week\":${NOON - 43200 - 3 * DAY},\"total\":10,\"days\":[1,2,3,4,0,0,0]},{\"week\":${NOON - 43200 - 10 * DAY},\"total\":100,\"days\":[10,10,10,10,10,10,40]}]" }
+
+test "stars are counted by day, and the days to come don't count" {
+    let p = Past {}
+    p.stars_from(star_days(rl.V.of(history())), NOON)
+    // Today and the three days before are 4, 3, 2 and 1; then 40, 10 and 10.
+    assert p.week == 70
+    assert p.month == 110
+    assert p.best == 40
+    assert day_words(p.best_at) == "20 December 2026"
+    assert p.weeks[11] == 70
+    assert p.weeks[10] == 40
+}
+
+/// GitHub's list of commits, each made so many days ago by somebody.
+priv fn code_by(all: Vec<(u64, str)>) -> str {
+    let out: Vec<str> = []
+    for c in all { out.push("{\"commit\":{\"author\":{\"name\":\"x\"},\"committer\":{\"date\":\"${rl.iso_from_ms((NOON - c.0 * DAY).to_f64() * 1000.0)[0..19]}Z\"}},\"author\":{\"login\":\"${c.1}\",\"type\":\"User\"}}") }
+    "[${std.text.join(out, ",")}]"
+}
+
+priv fn a_repo() -> Repo { Repo { name: "ada/engine", about: "An <b>engine</b>", stars: 1000, forks: 80, born: NOON - 400 * DAY, pushed: NOON - 2 * DAY } }
+
+priv fn some_signals() -> Signals {
+    signals_from(a_repo(), NOON, history(), "[{\"tag_name\":\"v2\",\"published_at\":\"2026-12-01T00:00:00Z\"},{\"tag_name\":\"v1\",\"published_at\":\"2026-01-01T00:00:00Z\"},{\"tag_name\":\"draft\",\"published_at\":null}]",
+        "[{\"contributions\":90},{\"contributions\":10},{\"login\":\"renovate[bot]\",\"type\":\"Bot\",\"contributions\":500}]", code_by([(2, "ada"), (3, "bob"), (3, "dependabot[bot]"), (9, "ada"), (40, "ada"), (400, "ada")]))
+}
+
+test "the evidence says what was measured, and what GitHub didn't say" {
+    let s: Signals = some_signals()
+    assert s.releases == 2
+    assert s.last_tag == "v2"
+    assert s.past.released && s.past.worked
+    assert s.people == 2 && s.top == 90
+    assert s.work.month == 3 && s.work.before == 1 && s.work.hands == 2 && s.work.bots == 1
+    assert s.work.weeks == [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 2]
+    let j: str = signals_json(s, NOON)
+    assert j.contains("\"starsLast30Days\":110")
+    assert j.contains("one of them made 90% of the commits")
+    assert j.contains("the last one v2")
+    assert !j.contains("gitHubDidNotSay") && !j.contains("warning")
+    let less: Signals = signals_from(a_repo(), NOON, "", "", "", "")
+    assert less.missing.len() == 4
+    let k: str = signals_json(less, NOON)
+    assert k.contains("commits, star history, releases, contributors")
+    assert !k.contains("starsLast30Days")
+    let r: Repo = a_repo()
+    r.forks = 12
+    assert signals_json(signals_from(r, NOON, history(), "[]", "[]", "[]"), NOON).contains("real users")
+}
+
+test "a push that isn't somebody's code on the main branch is no sign of life" {
+    let r: Repo = a_repo()
+    let s: Signals = signals_from(r, NOON, history(), "[]", "[]", code_by([(3, "renovate[bot]"), (900, "ada")]))
+    assert !s.past.worked
+    let j: str = signals_json(s, NOON)
+    assert j.contains("\"lastCodeOnMain\":\"2 years ago\"")
+    assert j.contains("not to the main branch")
+    assert j.contains("made 1 of the last 2 commits")
+    // Made today, nothing in it yet.
+    let none: Signals = signals_from(r, NOON, history(), "[]", "[]", "[]")
+    assert !none.past.worked && signals_json(none, NOON).contains("there is none yet")
+}
+
+test "a hundred commits in a few days don't make the weeks before look empty" {
+    let all: Vec<(u64, str)> = []
+    for i in 0..100u64 { all.push((i / 10, "ada")) }
+    let s: Signals = signals_from(a_repo(), NOON, history(), "[]", "[]", code_by(all))
+    assert s.work.month == 100
+    assert s.work.weeks.len() == 1
+    let j: str = signals_json(s, NOON)
+    assert j.contains("more than 100: these 100 go back only 9 days")
+    assert !j.contains("commitsThe30DaysBefore") && !j.contains("commitsByWeek")
+}
+
+test "the evidence survives being kept" {
+    let s: Signals = some_signals()
+    let Some(b) = signals_kept(rl.V.of(s.keep_json())) else { assert false; return }
+    assert signals_json(b, NOON) == signals_json(s, NOON)
+    assert signals_kept(rl.V.of("{}")).is_none()
+}
+
+const FORETOLD: str = "{\"becoming\":\"The engine people reach for\",\"verdict\":\"real\",\"because\":\"Code comes in every week\",\"couldStopIt\":[\"One person does it all\"],\"stuckNext\":[\"Engines need fuel\",\"\"],\"doNow\":\"Take the gears\",\"predictions\":[{\"what\":\"stars\",\"stars\":1100,\"inDays\":30,\"chance\":70},{\"what\":\"release\",\"inDays\":90,\"chance\":80},{\"what\":\"worked_on\",\"inDays\":180,\"chance\":20}]}"
+
+test "a forecast is what the agent said with the odds beside it, and unlikely means not" {
+    let f: Forecast = forecast_said(rl.V.of(FORETOLD), some_signals(), NOON)?
+    assert f.claims.len() == 3
+    assert f.stuck.len() == 1
+    assert f.claims[0].words() == "1,100 stars or more by 23 January 2027"
+    assert f.claims[0].said == 70 && !f.claims[0].no
+    assert f.claims[2].no && f.claims[2].said == 80
+    assert f.claims[2].words() == "No new code in the month before 22 June 2027"
+    assert f.claims[2].usual == 100 - (some_signals().past.work_odds(180, NOON) ?? 0)
+    assert f.bold().len() >= 1
+    let Some(b) = forecast_from(rl.V.of(forecast_json(f))) else { assert false; return }
+    assert forecast_json(b) == forecast_json(f)
+}
+
+priv fn refused(text: str) -> str { try { let _ = forecast_said(rl.V.of(text), some_signals(), NOON)?; "taken" } catch { rl.Thrown { msg } => msg } }
+
+test "a forecast that can't turn out wrong isn't taken" {
+    assert refused("{}").contains("each need a sentence")
+    assert refused(FORETOLD.replace("\"real\"", "\"great\"")).contains("real, mixed or hype")
+    assert refused(FORETOLD.replace("[\"One person does it all\"]", "[]")).contains("couldStopIt")
+    assert refused(FORETOLD.replace("1100", "900")).contains("already has 1,000 stars")
+    assert refused(FORETOLD.replace("\"chance\":70", "\"chance\":100")).contains("nothing is certain")
+    assert refused(FORETOLD.replace("\"inDays\":30", "\"inDays\":3000")).contains("inDays")
+    assert refused(FORETOLD.replace("worked_on", "vibes")).contains("vibes")
+    assert refused("${FORETOLD.split("\"predictions\"")[0]}\"predictions\":[]}").contains("can turn out wrong")
+}
+
+priv fn foretold() -> Forecast { forecast_said(rl.V.of(FORETOLD), some_signals(), NOON) ?? Forecast { repo: "", made: 0 } }
+
+test "what has happened is settled at once, and the rest waits for its day" {
+    let f: Forecast = foretold()
+    f.settle(Check { stars: 1050, pushed: NOON, releases: [NOON - DAY] }, NOON + 5 * DAY)
+    assert f.claims[0].came == .Open
+    assert f.claims[0].found == "1,050 stars now"
+    // The release before the forecast doesn't count.
+    assert f.claims[1].came == .Open
+    f.settle(Check { stars: 1101, pushed: NOON, releases: [NOON + 6 * DAY, NOON - DAY] }, NOON + 9 * DAY)
+    assert f.claims[0].came == .Right
+    assert f.claims[1].came == .Right
+    assert f.claims[1].found == "Released on 30 December 2026"
+    assert f.claims[2].came == .Open
+    assert f.next_day() == f.claims[2].by
+    // What's settled stays settled.
+    f.settle(Check { stars: 3, pushed: NOON }, NOON + 40 * DAY)
+    assert f.claims[0].came == .Right
+}
+
+test "a late check counts what there was on the day" {
+    let f: Forecast = foretold()
+    let late: u64 = NOON + 60 * DAY
+    assert f.wants_history(1500, late) == 31
+    assert f.wants_history(1099, late) == 0
+    let by: u64 = f.claims[0].by / DAY
+    f.settle(Check { stars: 1500, days: [(by + 3, 390), (by + 9, 20), (by, 500)] }, late)
+    assert f.claims[0].came == .Wrong
+    assert f.claims[0].found == "1,090 stars then"
+    let g: Forecast = foretold()
+    g.settle(Check { stars: 1500, days: [(by + 3, 300)] }, late)
+    assert g.claims[0].came == .Right
+}
+
+test "code after the day needs a second look" {
+    let f: Forecast = foretold()
+    let by: u64 = f.claims[2].by
+    let late: u64 = by + 20 * DAY
+    assert f.wants_commits(by + DAY, late) == [by]
+    assert f.wants_commits(by - DAY, late) == [by]
+    assert f.wants_commits(by - 31 * DAY, late).is_empty()
+    f.settle(Check { pushed: by + DAY }, late)
+    assert f.claims[2].came == .Open
+    f.settle(Check { pushed: by + DAY, worked: [(by, true)] }, late)
+    // It had said that nobody would.
+    assert f.claims[2].came == .Wrong
+    let g: Forecast = foretold()
+    g.settle(Check { pushed: by - 31 * DAY }, late)
+    assert g.claims[2].came == .Right
+}
+
+test "a repo that's gone counts once the day is over" {
+    let f: Forecast = foretold()
+    f.settle(Check { gone: true }, NOON + DAY)
+    assert f.gone && f.claims[0].came == .Open
+    f.settle(Check { gone: true }, NOON + 400 * DAY)
+    assert f.claims[0].came == .Wrong
+    assert f.claims[2].came == .Right
+    assert !f.is_open()
+}
+
+test "the record sets what came true against the chances it gave and against plain odds" {
+    let f = Forecast { repo: "a/b", made: 1 }
+    for i in 0..10u64 { f.claims.push(Claim { sort: .Release, by: 1, said: 70, usual: if i < 5 { 80 } else { 20 }, came: if i < 6 { .Right } else { .Wrong } }) }
+    f.claims.push(Claim { sort: .Release, by: 1, said: 90 })
+    let r: Record = record_of([f])
+    assert r.open == 1 && r.settled == 10 && r.right == 6
+    assert r.words() == "6 of 10 predictions came true; going by its own chances it should have been 7. Just going by what usually happens would have got 9 of 10 right, against 6"
+    assert record_of([]).words() == ""
+}
+
+test "problems ahead come from the newest forecast of each repo, and not from hype" {
+    let a = Forecast { repo: "a/b", made: 3, verdict: "real", stuck: ["x", "y"] }
+    let old = Forecast { repo: "a/b", made: 1, verdict: "real", stuck: ["old"] }
+    let loud = Forecast { repo: "c/d", made: 2, verdict: "hype", stuck: ["z"] }
+    let p: Vec<(str, str)> = stuck_next([a, loud, old], 5)
+    assert p.len() == 2 && p[0].0 == "x" && p[1].1 == "a/b"
+}

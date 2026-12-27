@@ -1,0 +1,291 @@
+namespace decision
+
+// Turns evidence into weighted factors for the decision model. Pure: no `needs`, so the
+// compiler guarantees it can't reach the network, the file system or any key, whatever the
+// repo content says.
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Tone {
+    Good,
+    Warn,
+    Bad,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Signal {
+    pub tone: Tone,
+    pub text: str,
+    /// The hazard it bears on, and how far it moved it (log-odds; + is worse).
+    pub hazard: Hazard,
+    pub weight: f64,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Call {
+    Use,
+    Caution,
+    Avoid,
+}
+
+@derive(std.Eq, std.Show)
+pub struct HazardRisk {
+    pub hazard: Hazard,
+    pub pct: i64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Assessment {
+    pub call: Call,
+    /// Risk score from 0 to 100, lower is better. It ranks repos; it is not a probability.
+    pub risk: i64,
+    pub signals: Vec<Signal>,
+    pub hazards: Vec<HazardRisk>,
+    /// Unknowns that could flip the call.
+    pub checks: Vec<str>,
+    /// Expected loss of each action under the profile. The call is the lowest one.
+    pub losses: Losses,
+}
+
+pub fn Call.label(c: Call) -> str {
+    match c {
+        .Use => "USE IT",
+        .Caution => "USE WITH CAUTION",
+        .Avoid => "AVOID",
+    }
+}
+
+/// Evidence-only assessment from repo metadata and README (no extra sources), for production.
+pub fn assess(f: RepoFacts, readme: str, today: i64) -> Assessment {
+    decide(f, readme, Evidence.unknown("", today), Profile.production())
+}
+
+pub fn decide(f: RepoFacts, readme: str, e: Evidence, prof: Profile) -> Assessment {
+    let (fs, us) = find(f, readme, e)
+    weigh(fs, us, prof)
+}
+
+/// What the evidence says, and what it leaves open.
+priv fn find(f: RepoFacts, readme: str, e: Evidence) -> (Vec<Factor>, Vec<Unknown>) {
+    let fs: Vec<Factor> = []
+    let us: Vec<Unknown> = []
+    let today: i64 = e.day
+
+    // Abandonment
+    if f.archived {
+        fs.push(Factor { hazard: .Abandonment, weight: 6.0, text: "Archived: the owner has stopped maintaining it", id: "archived" })
+    }
+    if !e.registry_deprecated.is_empty() {
+        fs.push(Factor { hazard: .Abandonment, weight: 5.0, text: "Deprecated on ${e.ecosystem}: \"${clip(e.registry_deprecated, 90)}\"", id: "deprecated" })
+    }
+    if e.yanked {
+        fs.push(Factor { hazard: .Abandonment, weight: 4.0, text: "The latest ${e.package} ${e.version} is withdrawn (yanked) on ${e.ecosystem}", id: "yanked" })
+    }
+    let banner: Banner = status_banner(readme, [f.full_name.clone(), e.package.clone()])
+    let quote: str = clip(banner.sentence, 120)
+    match banner.kind {
+        .Deprecated => fs.push(Factor { hazard: .Abandonment, weight: 4.0, text: "The README says it's over: \"$quote\"", id: "readme_over" }),
+        .Maintenance => fs.push(Factor { hazard: .Obsolescence, weight: 2.0, text: "The README says it is only kept alive, or points you elsewhere: \"$quote\"", id: "readme_kept" }),
+        .Experimental => fs.push(Factor { hazard: .Immaturity, weight: 2.75, text: "The author says it isn't production-ready: \"$quote\"", id: "readme_early" }),
+        .None => (),
+    }
+    if !banner.unclear.is_empty() {
+        us.push(Unknown { hazard: .Abandonment, weight_if_bad: 4.0, check: "Read what the README means by \"${clip(banner.unclear, 120)}\": the whole project, or one part of it" })
+    }
+    let days: i64 = days_since(f.pushed_at, today)
+    if days < 0 {
+        us.push(Unknown { hazard: .Abandonment, weight_if_bad: 1.5, check: "Check recent activity (no push date)" })
+    } else if days <= 30 {
+        fs.push(Factor { hazard: .Abandonment, weight: -1.2, text: "Active: last push $days days ago", id: "push_30" })
+    } else if days <= 180 {
+        fs.push(Factor { hazard: .Abandonment, weight: -0.3, text: "Maintained: last push $days days ago", id: "push_180" })
+    } else if days <= 365 {
+        fs.push(Factor { hazard: .Abandonment, weight: 0.3, text: "Quiet: last push $days days ago", id: "push_365" })
+    } else if days <= 730 {
+        fs.push(Factor { hazard: .Abandonment, weight: 1.3, text: "Stale: no push in over a year ($days days)", id: "push_730" })
+    } else {
+        fs.push(Factor { hazard: .Abandonment, weight: 2.4, text: "Dormant: no push in over two years ($days days)", id: "push_older" })
+    }
+    people(e, mut fs, mut us)
+    if e.top_share_pct >= 80 && e.human_contributors > 1 {
+        fs.push(Factor { hazard: .Abandonment, weight: 0.7, text: "One person wrote ${e.top_share_pct}% of the commits so far${among(e)}", id: "top_80" })
+    } else if e.top_share_pct >= 0 && e.top_share_pct <= 35 {
+        fs.push(Factor { hazard: .Abandonment, weight: -0.4, text: "Work is spread out: the top contributor wrote ${e.top_share_pct}%${among(e)}", id: "top_35" })
+    }
+    let released: i64 = e.released_days()
+    if released > 730 {
+        fs.push(Factor { hazard: .Abandonment, weight: 0.6, text: "No release in $released days", id: "release_old" })
+    } else if released >= 0 && released <= 365 {
+        fs.push(Factor { hazard: .Abandonment, weight: -0.25, text: "Released $released days ago", id: "release_365" })
+    }
+    if e.recent_commits >= 20 {
+        // The list may end before the 90 days do.
+        let more: str = if e.commits_all || days_since(e.commits_back_to, today) >= 90 { "" } else { " or more" }
+        fs.push(Factor { hazard: .Abandonment, weight: -0.2, text: "Busy: ${e.recent_commits} commits$more in the last 90 days", id: "commits_20" })
+    }
+
+    security(e, mut fs, mut us)
+
+    // Legal
+    if f.license.is_empty() {
+        fs.push(Factor { hazard: .Legal, weight: 5.0, text: "No license: by default you have no right to reuse this code", id: "license_none" })
+    } else if f.license == "NOASSERTION" {
+        fs.push(Factor { hazard: .Legal, weight: 1.5, text: "Custom or unrecognized license: read it before you depend on it", id: "license_other" })
+    } else {
+        fs.push(Factor { hazard: .Legal, weight: -0.5, text: "License: ${f.license}", id: "license" })
+    }
+
+    // Immaturity
+    if f.stars >= 1000 {
+        fs.push(Factor { hazard: .Immaturity, weight: -0.8, text: "Widely adopted: ${f.stars} stars, ${f.forks} forks", id: "stars_1000" })
+    } else if f.stars < 10 {
+        fs.push(Factor { hazard: .Immaturity, weight: 0.8, text: "Little adoption yet: ${f.stars} stars", id: "stars_0" })
+    } else if f.stars < 100 {
+        fs.push(Factor { hazard: .Immaturity, weight: 0.3, text: "Modest adoption: ${f.stars} stars", id: "stars_10" })
+    }
+    let age: i64 = days_since(f.created_at, today)
+    if age >= 0 && age < 180 {
+        fs.push(Factor { hazard: .Immaturity, weight: 1.0, text: "Brand new: created $age days ago", id: "new" })
+    }
+    if readme.is_empty() {
+        fs.push(Factor { hazard: .Immaturity, weight: 1.5, text: "No README", id: "readme_none" })
+    } else if readme.len() < 500 {
+        fs.push(Factor { hazard: .Immaturity, weight: 0.5, text: "Thin README (${readme.len()} bytes)", id: "readme_thin" })
+    } else {
+        fs.push(Factor { hazard: .Immaturity, weight: -0.2, text: "Documented: README is ${readme.len() / 1024 + 1} KB", id: "readme" })
+    }
+    if f.is_fork {
+        fs.push(Factor { hazard: .Immaturity, weight: 0.5, text: "This is a fork: check whether upstream is the better choice", id: "fork" })
+    }
+    (fs, us)
+}
+
+/// Days since the last release, on GitHub or in the package's registry, whichever is newer. -1 when
+/// neither says. Many projects publish without a GitHub release.
+pub fn Evidence.released_days(e: Evidence) -> i64 {
+    if e.last_release_days < 0 || (e.last_publish_days >= 0 && e.last_publish_days < e.last_release_days) { e.last_publish_days } else { e.last_release_days }
+}
+
+/// GitHub lists the 30 biggest contributors on one page.
+priv fn among(e: Evidence) -> str { if e.human_contributors >= 25 { ", among its ${e.human_contributors} biggest contributors" } else { "" } }
+
+/// Who works on it. Only the latest commits are read, and in a busy repository those are a few
+/// weeks. What they show is said as that, and weighs as much as the part of a year they cover: five
+/// people in two weeks is at least five in a year, but one person in two weeks isn't one in a year.
+priv fn people(e: Evidence, mut fs: Vec<Factor>, mut us: Vec<Unknown>) {
+    if e.recent_authors < 0 {
+        us.push(Unknown { hazard: .Abandonment, weight_if_bad: 0.8, check: "Check how many people actively maintain it" })
+        return
+    }
+    let n: i64 = e.recent_authors
+    let share: f64 = e.year_share()
+    let weight: f64 = if n >= 5 { -0.7 } else if n >= 2 { 0.0 } else if n == 1 { 0.7 * share } else { 0.25 * share }
+    let text: str = if e.year_covered() {
+        if n >= 2 { "$n people committed in the last year" } else if n == 1 { "One person made every commit in the last year (bus factor 1)" } else { "Nobody committed in the last year" }
+    } else {
+        let seen: str = if e.commits_back_to.is_empty() { "The latest commits" } else { "The last ${e.commits_read} commits, back to ${e.commits_back_to}," }
+        if n >= 2 { "$seen are by $n people" } else if n == 1 { "$seen are by one person" } else { "$seen are all by bots" }
+    }
+    let id: str = if n >= 5 { "people_5" } else if n >= 2 { "people_2" } else if n == 1 { "people_1" } else { "people_0" }
+    fs.push(Factor { hazard: .Abandonment, weight, text, id })
+    if n < 2 && !e.year_covered() {
+        us.push(Unknown { hazard: .Abandonment, weight_if_bad: 0.7 - weight, check: "Check who else worked on it this year: the commits read go back ${if e.commits_back_to.is_empty() { "an unknown time" } else { "to ${e.commits_back_to}" }}" })
+    }
+}
+
+/// What was found, each with the hazard it bears on and its weight.
+pub fn factors_of(f: RepoFacts, readme: str, e: Evidence) -> Vec<Factor> { find(f, readme, e).0 }
+
+/// The cheapest action, given what was found and what stayed unknown.
+priv fn weigh(fs: Vec<Factor>, us: Vec<Unknown>, prof: Profile) -> Assessment {
+    let p: f64 = p_hurt(fs, prof)
+    let hazards: Vec<HazardRisk> = []
+    for h in all_hazards() {
+        hazards.push(HazardRisk { hazard: h, pct: pct(hazard_p(h, fs)) })
+    }
+    let signals: Vec<Signal> = []
+    for x in fs {
+        if !x.text.is_empty() {
+            signals.push(Signal { tone: tone_of(x.weight), text: x.text.clone(), hazard: x.hazard, weight: x.weight })
+        }
+    }
+    let checks: Vec<str> = worth_checking(fs, us, prof)
+    Assessment { call: choose(p, prof), risk: pct(p), signals, hazards, checks, losses: expected_losses(p, prof) }
+}
+
+/// Malware, known advisories and a repository that doesn't vouch for the package.
+priv fn security(e: Evidence, mut fs: Vec<Factor>, mut us: Vec<Unknown>) -> () {
+    if e.malware_now {
+        fs.push(Factor { hazard: .Security, weight: 5.0, text: "The latest ${e.package} ${e.version} is on OSV's malware list", id: "malware_now" })
+    } else if e.malicious_ever > 0 && e.recent_authors >= 3 {
+        fs.push(Factor { hazard: .Security, weight: 1.5, text: "Compromised before (${e.malicious_ever} malware advisories on ${e.package}); ${e.recent_authors} people have worked on it since ${if e.year_covered() || e.commits_back_to.is_empty() { "last year" } else { e.commits_back_to }}", id: "malware_past" })
+    } else if e.malicious_ever > 0 {
+        let team: str = if e.recent_authors < 0 || !e.year_covered() { "" } else { ", with no active team behind it" }
+        fs.push(Factor { hazard: .Security, weight: 5.0, text: "Malware or sabotage on record for ${e.package}$team", id: "malware" })
+    }
+    if e.vulns_current > 0 {
+        let n: i64 = if e.vulns_current > 5 { 5 } else { e.vulns_current }
+        fs.push(Factor { hazard: .Security, weight: 2.0 + 0.3 * n.to_f64(), text: "${e.vulns_current} known advisories affect the latest ${e.package} ${e.version}", id: "advisories" })
+    } else if e.vulns_current == 0 {
+        fs.push(Factor { hazard: .Security, weight: -0.3, text: "No known advisories for ${e.package} ${e.version} (OSV)", id: "advisories_none" })
+    } else {
+        let why: str = if e.many_packages { "it holds several packages; ask for the one you use, like npm:name" } else { "no published package found to query OSV" }
+        us.push(Unknown { hazard: .Security, weight_if_bad: 3.0, check: "Check advisories ($why)" })
+    }
+    if e.install_script {
+        fs.push(Factor { hazard: .Security, weight: 0.2, text: "Installing ${e.package} runs a script of its own", id: "install_script" })
+    }
+    if e.repo_unconfirmed {
+        us.push(Unknown { hazard: .Security, weight_if_bad: 5.0, check: "Confirm that this repository really publishes ${e.package}: the package says so, but ReapoLens found nothing there that names it" })
+    }
+}
+
+/// A package with no readable repository: only its registry, OSV and license speak.
+pub fn decide_package(license: str, e: Evidence, prof: Profile) -> Assessment {
+    let fs: Vec<Factor> = []
+    let us: Vec<Unknown> = [Unknown { hazard: .Abandonment, weight_if_bad: 2.5, check: "Find out who maintains it" }]
+    if !e.registry_deprecated.is_empty() {
+        fs.push(Factor { hazard: .Abandonment, weight: 5.0, text: "Deprecated on ${e.ecosystem}: \"${clip(e.registry_deprecated, 90)}\"", id: "deprecated" })
+    }
+    security(e, mut fs, mut us)
+    if license.is_empty() {
+        us.push(Unknown { hazard: .Legal, weight_if_bad: 5.0, check: "Find its license (the registry lists none)" })
+    } else {
+        fs.push(Factor { hazard: .Legal, weight: -0.5, text: "License: $license", id: "license" })
+    }
+    weigh(fs, us, prof)
+}
+
+priv fn tone_of(weight: f64) -> Tone {
+    if weight >= 0.75 { .Bad } else if weight > 0.0 { .Warn } else { .Good }
+}
+
+priv fn clip(s: str, n: u64) -> str {
+    let line: str = rl.one_line(s, s.len())
+    if line.len() <= n { line } else { "${line[0..line.floor_char_boundary(n)]}..." }
+}
+
+/// Days from an RFC 3339 date (only `YYYY-MM-DD` is read) to `today`; -1 if unreadable.
+pub fn days_since(iso: str, today: i64) -> i64 {
+    if iso.len() < 10 || iso.byte(4) != 45 || iso.byte(7) != 45 {
+        return -1
+    }
+    let y: i64 = std.num.parse_i64(iso[0..4]) ?? -1
+    let m: i64 = std.num.parse_i64(iso[5..7]) ?? -1
+    let d: i64 = std.num.parse_i64(iso[8..10]) ?? -1
+    if y < 1970 || m < 1 || m > 12 || d < 1 || d > 31 {
+        return -1
+    }
+    let n: i64 = today - civil_days(y, m, d)
+    if n < 0 { 0 } else { n }
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's algorithm).
+pub fn civil_days(y: i64, m: i64, d: i64) -> i64 {
+    let yy: i64 = if m <= 2 { y - 1 } else { y }
+    let era: i64 = if yy >= 0 { yy / 400 } else { (yy - 399) / 400 }
+    let yoe: i64 = yy - era * 400
+    let mp: i64 = if m > 2 { m - 3 } else { m + 9 }
+    let doy: i64 = (153 * mp + 2) / 5 + d - 1
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}

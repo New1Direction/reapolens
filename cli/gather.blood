@@ -1,0 +1,76 @@
+namespace repolen
+
+// Fetches what the core asks for (core/decision/gather.blood). A failure leaves that piece of
+// evidence unknown, and the decision model turns important unknowns into "worth checking" notes.
+
+/// The evidence on a repository whose metadata has been read. `known` is the package the user
+/// asked about, when they named one.
+pub fn gather(t: decision.Target, token: str, today: i64, repo_json: str, known: Option<decision.Package> = .None) -> decision.Evidence needs { http.Client } {
+    let b = decision.Book.new()
+    let done: Option<decision.Evidence> = decision.repo_evidence(mut b, t, repo_json, known, today)
+    while done.is_none() {
+        read_asks(mut b, token)
+        done = decision.repo_evidence(mut b, t, repo_json, known, today)
+    }
+    done ?? decision.Evidence.unknown(repo_json, today)
+}
+
+/// The dossier on a repo or package.
+pub fn investigate(c: decision.Case, token: str) -> decision.Dossier needs { http.Client } {
+    let b = decision.Book.new()
+    let done: Option<decision.Dossier> = decision.investigate(mut b, c)
+    while done.is_none() {
+        read_asks(mut b, token)
+        done = decision.investigate(mut b, c)
+    }
+    let d: decision.Dossier = done ?? decision.nothing(c.id, "")
+    if d.found == .Repo && readme_lost(b.replies) { decision.nothing(d.name, "GitHub didn't send its README, so there is no verdict. Try again later.") } else { d }
+}
+
+/// Whether a README exists for all ReapoLens knows, but didn't arrive. Judging without it would call a
+/// failed download "No README".
+pub fn readme_lost(replies: Vec<decision.Reply>) -> bool {
+    for r in replies {
+        if r.url.starts_with("https://api.github.com/repos/") && r.url.ends_with("/readme") && r.status != 200 && r.status != 404 {
+            return true
+        }
+    }
+    false
+}
+
+/// Reads every address on the list, side by side. Each one gets a reply, whatever happens.
+priv fn read_asks(mut b: decision.Book, token: str) needs { http.Client } {
+    let asks: Vec<decision.Ask> = std.mem.take(mut b.asks)
+    let reqs: Vec<http.ClientRequest> = []
+    for a in asks {
+        reqs.push(request_for(a, token))
+    }
+    let i: u64 = 0
+    for r in http.Client.execute_all(reqs, 6) {
+        let (status, body) = match r {
+            .Ok(resp) => (resp.status, if resp.status == 200 { std.text.from_utf8_lossy(resp.bytes()) } else { "" }),
+            .Err(_) => (0u16, ""),
+        }
+        if status >= 301 && status <= 308 || status == 0 || status >= 500 {
+            // A renamed repository or package, or a hiccup that is often gone the second time.
+            // Following a redirect drops the token if the host changes.
+            if (try send(request_for(asks[i], token))) is .Ok(resp) {
+                status = resp.status
+                body = std.text.from_utf8_lossy(resp.bytes())
+            }
+        }
+        b.answer(asks[i], status.to_i64(), body)
+        i += 1
+    }
+}
+
+/// GitHub's own hosts get the token, nobody else.
+priv fn request_for(a: decision.Ask, token: str) -> http.ClientRequest {
+    if !a.post.is_empty() {
+        return http.ClientRequest.post(a.url).with_json_body(a.post)
+    }
+    if a.url.starts_with("https://api.github.com/") || a.url.starts_with("https://raw.githubusercontent.com/") {
+        return github_get(a.url, token, if a.accept.is_empty() { "*/*" } else { a.accept }) ?? http.ClientRequest.get(a.url)
+    }
+    http.ClientRequest.get(a.url).with_header("User-Agent", USER_AGENT) ?? http.ClientRequest.get(a.url)
+}

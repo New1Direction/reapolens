@@ -1,0 +1,148 @@
+namespace repolen
+
+// Spec persistence, Markdown rendering, auditing, and change-impact CLI for Phase 5/6.
+// Specs live beside the shelf in `specs/<idea>.json`, and rendered Markdown can be exported
+// to any directory on request.
+
+pub fn spec_dir(shelf: str) -> str { "${workshop.folder_of(shelf)}/specs" }
+
+priv fn spec_path(shelf: str, id: str) -> str { "${spec_dir(shelf)}/${safe_spec_name(id)}.json" }
+
+priv fn safe_spec_name(id: str) -> str {
+    let o: str = ""
+    for i in 0..id.len() {
+        let c: u8 = id.byte(i)
+        o.push(if std.text.is_ascii_alnum(c) || c == 45 || c == 95 { id[i..i + 1] } else { "-" })
+        if o.len() >= 80 { break }
+    }
+    if o.is_empty() { "none" } else { o }
+}
+
+pub fn read_spec(shelf: str, id: str) -> Option<spec.SpecSuite> needs { std.sys.Fs } {
+    if shelf.is_empty() || id.is_empty() { return .None }
+    let text: str = std.sys.Fs.read_text(spec_path(shelf, id)) ?? return .None
+    spec.spec_from(text)
+}
+
+pub fn keep_spec(shelf: str, s: spec.SpecSuite) needs { std.sys.Fs } fails { rl.Thrown } {
+    if shelf.is_empty() || s.id.is_empty() { fail thrown("can't keep a spec without a shelf and id") }
+    write_whole(spec_path(shelf, s.id), "${spec.spec_json(s)}\n")?
+}
+
+/// Validates a persisted spec for `idea`, if one exists. Returns None when no spec file is present.
+pub fn read_spec_audit(shelf: str, idea: str) -> Option<spec.SpecAudit> needs { std.sys.Fs } {
+    let .Some(s) = read_spec(shelf, idea) else { return .None }
+    .Some(spec.validate_suite(s))
+}
+
+/// Export all complexity-justified Markdown documents for a SpecSuite into `out_dir`.
+pub fn export_spec_docs(s: spec.SpecSuite, out_dir: str) -> Vec<str> needs { std.sys.Fs } fails { rl.Thrown } {
+    let wrote: Vec<str> = []
+    try { std.sys.Fs.make_dir_all(out_dir)? } catch { e => fail thrown("could not create $out_dir: ${e.kind.message()}") }
+    for doc in spec.render_suite(s) {
+        let path: str = "$out_dir/${doc.filename}"
+        try { std.sys.Fs.write_atomic(path, std.bytes.of_str(doc.content))? } catch { e => fail thrown("could not write $path: ${e.kind.message()}") }
+        wrote.push(path)
+    }
+    let trace_path: str = "$out_dir/traceability-matrix.md"
+    let trace_md: str = "# Bidirectional Traceability Matrix: ${s.title}\n\n${spec.render_trace_table(s)}\n"
+    try { std.sys.Fs.write_atomic(trace_path, std.bytes.of_str(trace_md))? } catch { e => fail thrown("could not write $trace_path: ${e.kind.message()}") }
+    wrote.push(trace_path)
+    wrote
+}
+
+priv fn parse_complexity(s: str) -> spec.Complexity {
+    match std.text.ascii_lower_str(s.trim()) {
+        "medium" => .Medium,
+        "large" => .Large,
+        _ => .Small,
+    }
+}
+
+/// `repolen spec <idea|spec.json|topic> [--complexity small|medium|large] [--crystallize] [--local-model <m>] [--check] [--impact <ID>] [--out <dir>] [--json]`
+pub fn spec_command(args: Vec<str>, words: Vec<str>, set: Settings) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { rl.Thrown } {
+    let target: str = std.text.join(words, " ").trim().clone()
+    if target.is_empty() {
+        fail thrown("usage: repolen spec <idea-id | spec.json | topic> [--complexity small|medium|large] [--crystallize] [--local-model <m>] [--check] [--impact <ID>] [--out <dir>] [--json]")
+    }
+    let comp: spec.Complexity = parse_complexity(option(args, "--complexity"))
+    let is_file: bool = target.ends_with(".json") && (std.sys.Fs.exists(target) ?? false)
+    let suite: spec.SpecSuite = if is_file {
+        let raw: str = std.sys.Fs.read_text(target) ?? fail thrown("could not read $target")
+        spec.spec_from(raw) ?? fail thrown("$target is not a valid ReapoLens SpecSuite JSON file")
+    } else if read_spec(set.shelf, target) is .Some(existing) && !args.contains("--refresh") {
+        existing
+    } else if read_study(set.shelf, target) is .Some(st) {
+        let s: spec.SpecSuite = spec.from_study(st, .None, .None, comp, now_secs())
+        if !set.shelf.is_empty() { let _ = try keep_spec(set.shelf, s) }
+        s
+    } else {
+        // Build a minimal grounded draft spec for a freeform topic (will honestly flag missing evidence until researched!).
+        let st = research.Study { id: "topic-${short_hash(target)[0..10]}", title: target.clone() }
+        spec.from_study(st, .None, .None, comp, now_secs())
+    }
+
+    if args.contains("--crystallize") {
+        let local_model: str = option(args, "--local-model")
+        let room: str = if set.shelf.is_empty() { "/tmp" } else { "${workshop.folder_of(set.shelf)}/research/room" }
+        let _ = try std.sys.Fs.make_dir_all(room)
+        let rival_notes: str = ""
+        if read_study(set.shelf, suite.id) is .Some(st) {
+            for r in st.real_rivals() { rival_notes.push("- ${r.name}: ${rl.clip(r.what, 100)}\n") }
+        }
+        std.sys.Stdio.eprintln("repolen spec: crystallizing strict CLI/JSON/exit-code contract from verified EV-* ...")
+        let (reply, _, _) = ask_synthesis_backend(local_model, spec.SPEC_CRYSTALLIZER, spec.crystallize_words(suite, rival_notes, ""), room)?
+        let (cryst, _) = spec.apply_crystallized(suite, reply)
+        let before_a: spec.SpecAudit = spec.validate_suite(suite)
+        let after_a: spec.SpecAudit = spec.validate_suite(cryst)
+        if after_a.doc_compliant || !before_a.doc_compliant {
+            suite = cryst
+            if is_file {
+                let _ = try write_whole(target, "${spec.spec_json(suite)}\n")
+            } else if !set.shelf.is_empty() {
+                let _ = try keep_spec(set.shelf, suite)
+            }
+        }
+    }
+
+    let impact_id: str = option(args, "--impact")
+    if !impact_id.is_empty() {
+        let imp: spec.ImpactReport = spec.impact_of(suite, impact_id)
+        if args.contains("--json") {
+            let o = rl.Obj.new()
+            o.text("changedId", imp.changed_id)
+            o.raw("affectedProblems", rl.json_list(imp.affected_problems))
+            o.raw("affectedRequirements", rl.json_list(imp.affected_reqs))
+            o.raw("affectedAcceptance", rl.json_list(imp.affected_acs))
+            o.raw("affectedDecisions", rl.json_list(imp.affected_decisions))
+            o.raw("affectedImplementations", rl.json_list(imp.affected_impls))
+            o.raw("affectedTests", rl.json_list(imp.affected_tests))
+            o.raw("staleResults", rl.json_list(imp.stale_results))
+            return "${o.done()}\n"
+        }
+        return "\n  Change Impact for ${imp.changed_id} in ${suite.title}:\n    Problems:        ${std.text.join(imp.affected_problems, ", ")}\n    Requirements:    ${std.text.join(imp.affected_reqs, ", ")}\n    Acceptance:      ${std.text.join(imp.affected_acs, ", ")}\n    Decisions:       ${std.text.join(imp.affected_decisions, ", ")}\n    Implementations: ${std.text.join(imp.affected_impls, ", ")}\n    Tests:           ${std.text.join(imp.affected_tests, ", ")}\n    Stale results:   ${std.text.join(imp.stale_results, ", ")}\n\n"
+    }
+
+    let out_dir: str = option(args, "--out")
+    let wrote: Vec<str> = if !out_dir.is_empty() { export_spec_docs(suite, out_dir)? } else { [] }
+
+    let audit: spec.SpecAudit = spec.validate_suite(suite)
+    if !audit.doc_compliant && !set.shelf.is_empty() {
+        let _ = try note_event(set.shelf, workshop.Event {
+            id: "", at: 0, kind: "spec_failed", name: suite.title.clone(),
+            why: "${audit.findings.len()} spec finding(s); traceability ${audit.traceability_pct}%",
+        })
+    }
+
+    if args.contains("--json") {
+        let o = rl.Obj.new()
+        o.raw("spec", spec.spec_json(suite))
+        o.raw("audit", spec.audit_json(audit))
+        o.raw("exported", rl.json_list(wrote))
+        return "${o.done()}\n"
+    }
+    let o: str = spec.audit_text(suite, audit)
+    if !wrote.is_empty() { o.push("  Exported ${wrote.len()} Markdown files to $out_dir\n") }
+    o.push("\n${spec.render_trace_table(suite)}\n")
+    o
+}

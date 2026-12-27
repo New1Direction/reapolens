@@ -1,0 +1,181 @@
+namespace repolen
+
+// Gated Promotion (`repolen ship <forged-dir> --to <target-dir> [--min-kill 50] [--allow-low-kill] [--allow-trial] [--install-bin] [--bin-dir <dir>] [--json]`).
+// Verifies intact locked test hashes AND re-runs locked tests live right now before promoting a
+// forged Proof Bundle into a clean standalone git repository and optional executable CLI wrapper.
+// Never pushes or publishes anything.
+
+priv fn copy_if_exists(src: str, dst: str) needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(src) ?? false) { return }
+    let bytes: Vec<u8> = std.sys.Fs.read(src) ?? return
+    let _ = try std.sys.Fs.make_dir_all(workshop.folder_of(dst))
+    let _ = try std.sys.Fs.write_atomic(dst, bytes)
+}
+
+priv fn copy_dir_shallow(src_dir: str, dst_dir: str) needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(src_dir) ?? false) { return }
+    let _ = try std.sys.Fs.make_dir_all(dst_dir)
+    for entry in std.sys.Fs.list(src_dir) ?? [] {
+        let s: str = "$src_dir/${entry.name}"
+        let d: str = "$dst_dir/${entry.name}"
+        let .Ok(st) = try std.sys.Fs.stat(s) else { continue }
+        if st.kind == .Dir {
+            copy_dir_shallow(s, d)
+        } else if st.kind == .File {
+            copy_if_exists(s, d)
+        }
+    }
+}
+
+priv fn init_local_git_repo(dir: str) -> bool needs { std.sys.Process } {
+    let init_cmd = std.sys.command("/usr/bin/git")
+    for a in ["-C", dir.clone(), "init", "-q"] { std.sys.arg(mut init_cmd, a) }
+    let o_init = std.sys.Process.run(init_cmd) catch { _ => return false }
+    if !(o_init.status is .Code { code: 0 }) { return false }
+    let add_cmd = std.sys.command("/usr/bin/git")
+    for a in ["-C", dir.clone(), "add", "-A"] { std.sys.arg(mut add_cmd, a) }
+    let _ = std.sys.Process.run(add_cmd) catch { _ => return false }
+    let commit_cmd = std.sys.command("/usr/bin/git")
+    for a in ["-C", dir.clone(), "commit", "-q", "-m", "Initial shipped commit from verified ReapoLens Proof Bundle"] { std.sys.arg(mut commit_cmd, a) }
+    let o_com = std.sys.Process.run(commit_cmd) catch { _ => return false }
+    o_com.status is .Code { code: 0 }
+}
+
+/// `repolen ship <forged-dir> --to <target-dir> [--min-kill 50] [--allow-low-kill] [--allow-trial] [--install-bin] [--bin-dir <dir>] [--no-git] [--no-memory] [--json]`
+pub fn ship_command(args: Vec<str>, words: Vec<str>, set: Settings) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { rl.Thrown } {
+    if words.is_empty() {
+        fail thrown("usage: repolen ship <forged-dir> --to <target-dir> [--min-kill 50] [--allow-low-kill] [--allow-trial] [--install-bin] [--bin-dir ~/.local/bin] [--json]")
+    }
+    let src_dir: str = words[0].clone()
+    let dst_dir: str = option(args, "--to")
+    if dst_dir.is_empty() {
+        fail thrown("missing --to <target-dir> destination for repolen ship")
+    }
+    let bundle_path: str = "$src_dir/PROOF_BUNDLE.md"
+    let bundle_md: str = std.sys.Fs.read_text(bundle_path) ?? fail thrown("no PROOF_BUNDLE.md found in $src_dir")
+    let label: str = folder_name(src_dir)
+    let info: spec.ProofBundleInfo = spec.parse_proof_bundle(label, bundle_path, bundle_md)
+
+    let tool_path: str = "$src_dir/tool.py"
+    let test_path: str = "$src_dir/verify_locked.py"
+    let rt_path: str = "$src_dir/verify_redteam.py"
+    if !(std.sys.Fs.exists(tool_path) ?? false) { fail thrown("missing forged executable $tool_path") }
+
+    // 1. Live hash check + live locked black-box test re-verification right before promotion!
+    let test_src: str = std.sys.Fs.read_text(test_path) ?? ""
+    let actual_hash: str = if test_src.is_empty() { "" } else { sum_of(test_src) }
+    std.sys.Stdio.eprintln("repolen ship: re-verifying locked black-box tests for \"${info.title}\" ...")
+    let tests_ok: bool = if !test_src.is_empty() {
+        let (ok1, _, _, _) = run_locked_tests_timeout(test_path, tool_path, 30) catch { _ => (false, 0u64, 0u64, "") }
+        let ok2: bool = if std.sys.Fs.exists(rt_path) ?? false {
+            let (rok, _, _, _) = run_locked_tests_timeout(rt_path, tool_path, 30) catch { _ => (false, 0u64, 0u64, "") }
+            rok
+        } else { true }
+        ok1 && ok2
+    } else { false }
+
+    let min_kill: u64 = std.num.parse_u64(option(args, "--min-kill")) ?? 50
+    let check: spec.ShipCheck = spec.evaluate_ship_gate(
+        info,
+        actual_hash,
+        tests_ok,
+        min_kill,
+        args.contains("--allow-low-kill"),
+        args.contains("--allow-trial"),
+    )
+    if !check.ready {
+        fail thrown("ship gate refused promotion: ${std.text.join(check.blockers, "; ")}")
+    }
+
+    // 2. Promote verified files cleanly into `--to <target-dir>`.
+    try { std.sys.Fs.make_dir_all(dst_dir)? } catch { e => fail thrown("could not create $dst_dir: ${e.kind.message()}") }
+    copy_if_exists(tool_path, "$dst_dir/tool.py")
+    chmod_mode("755", "$dst_dir/tool.py")
+    copy_if_exists(test_path, "$dst_dir/verify_locked.py")
+    chmod_mode("444", "$dst_dir/verify_locked.py")
+    if std.sys.Fs.exists(rt_path) ?? false {
+        copy_if_exists(rt_path, "$dst_dir/verify_redteam.py")
+        chmod_mode("444", "$dst_dir/verify_redteam.py")
+    }
+    copy_if_exists(bundle_path, "$dst_dir/PROOF_BUNDLE.md")
+    copy_if_exists("$src_dir/spec.json", "$dst_dir/spec.json")
+    copy_if_exists("$src_dir/pyproject.toml", "$dst_dir/pyproject.toml")
+    copy_dir_shallow("$src_dir/docs", "$dst_dir/docs")
+    copy_dir_shallow("$src_dir/src", "$dst_dir/src")
+    copy_dir_shallow("$src_dir/vendor", "$dst_dir/vendor")
+    write_whole("$dst_dir/README.md", spec.render_shipped_readme(info, check))?
+    write_whole("$dst_dir/.gitignore", "__pycache__/\n*.pyc\n.DS_Store\n")?
+
+    let git_committed: bool = if args.contains("--no-git") { false } else { init_local_git_repo(dst_dir) }
+
+    // 3. Optional `--install-bin`: install a clean wrapper script into `--bin-dir` (default `~/.local/bin`).
+    let installed_bin: str = ""
+    if args.contains("--install-bin") {
+        let bin_dir: str = option(args, "--bin-dir")
+        if bin_dir.is_empty() {
+            let home: str = std.sys.Env.var("HOME") ?? ""
+            if home.is_empty() { fail thrown("cannot determine HOME for --install-bin; pass --bin-dir") }
+            bin_dir = "$home/.local/bin"
+        }
+        let abs_tool: str = std.sys.Fs.resolve("$dst_dir/tool.py") ?? "$dst_dir/tool.py"
+        let wrapper: str = "$bin_dir/${check.slug}"
+        write_whole(wrapper, "#!/bin/sh\nexec python3 '${abs_tool.replace("'", "'\\''")}' \"$@\"\n")?
+        chmod_mode("755", wrapper)
+        installed_bin = wrapper
+    }
+
+    // 4. Record promotion into ReapoLens memory.
+    if !set.shelf.is_empty() && !args.contains("--no-memory") {
+        let _ = try note_event(set.shelf, workshop.Event {
+            id: "", at: 0, kind: "save", name: info.title.clone(),
+            why: "Promoted via repolen ship to $dst_dir (lock intact, live tests passed)",
+            metric: "mutation_kill=${info.mutation_kill_pct}%",
+        })
+    }
+
+    if args.contains("--json") {
+        let o = rl.Obj.new()
+        o.bool("shipped", true)
+        o.text("slug", check.slug)
+        o.text("title", info.title)
+        o.text("targetDir", dst_dir)
+        o.text("installedBin", installed_bin)
+        o.bool("gitCommitted", git_committed)
+        o.int("mutationKillPct", info.mutation_kill_pct)
+        o.raw("warnings", rl.json_list(check.warnings))
+        return "${o.done()}\n"
+    }
+
+    "\n  SHIPPED: ${info.title}\n  Repository:  $dst_dir (local git initialized: ${if git_committed { "yes" } else { "no" }})\n${if !installed_bin.is_empty() { "  Executable:  $installed_bin\n" } else { "" }}  Verified:    locked tests PASS (hash intact) | mutation kill ${info.mutation_killed}/${info.mutation_total} (${info.mutation_kill_pct}%)\n${if !check.warnings.is_empty() { "  Warnings:    ${std.text.join(check.warnings, "; ")}\n" } else { "" }}\n"
+}
+
+test "ship_command enforces locked hash + live re-verification and promotes cleanly with --install-bin" {
+    provide { std.sys.Host } {
+        let home: str = "${std.sys.Fs.resolve("/tmp") ?? ""}/repolen-ship-test-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let src: str = "$home/forged"
+        let dst: str = "$home/shipped"
+        let bin: str = "$home/bin"
+        std.sys.Fs.make_dir_all(src)?
+        let tool_code: str = "#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps({'ok': True}))\n"
+        let test_code: str = "#!/usr/bin/env python3\nimport json, subprocess, sys\np = subprocess.run([sys.executable, sys.argv[1]], text=True, capture_output=True)\nassert p.returncode == 0 and json.loads(p.stdout)['ok']\nprint('SUMMARY: 1/1 passed')\n"
+        write_whole("$src/tool.py", tool_code)?
+        write_whole("$src/verify_locked.py", test_code)?
+        let h: str = sum_of(test_code)
+        write_whole("$src/PROOF_BUNDLE.md", "# Proof Bundle: Mini Guard\n\n- **Executable**: `$src/tool.py`\n- **Locked Black-Box Tests**: `$src/verify_locked.py` (hash `${rl.clip(h, 16)}`, integrity: **INTACT**)\n- **Verification Status**: **PASS** after 1 round(s)\n- **Mutation-Kill Audit (Testing the Tests)**: **4/5 (80%)** mutants killed\n")?
+        let set = Settings {
+            github_token: "", provider: "", keys: [], models: [], model_timeout_ms: 0,
+            report_dir: "", chosen_dir: false, open_reports: false, shelf: "", me: [],
+        }
+        let out: str = ship_command(["--to", dst.clone(), "--install-bin", "--bin-dir", bin.clone(), "--no-git", "--no-memory", "--json"], [src.clone()], set)?
+        assert out.contains("\"shipped\":true") && out.contains("\"slug\":\"mini-guard\"")
+        assert (std.sys.Fs.exists("$dst/README.md") ?? false) && (std.sys.Fs.exists("$bin/mini-guard") ?? false)
+        // Tamper with verify_locked.py and ensure ship_command REFUSES!
+        write_whole("$src/verify_locked.py", "# tampered\nprint('SUMMARY: 1/1 passed')\n")?
+        let refused: bool = match try ship_command(["--to", "$home/shipped2", "--no-git", "--no-memory"], [src], set) {
+            .Ok(_) => false,
+            .Err(e) => e.msg.contains("SECURITY VIOLATION"),
+        }
+        assert refused
+    }
+}

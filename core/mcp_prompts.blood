@@ -1,0 +1,436 @@
+namespace rl
+
+// The MCP server's own prompts and reply parsers: comparing repos, judging one against a goal and
+// reading a product page. Ports of mcp/{scan-repo,deep-dive,compare-repos,evaluate-for-goal,analyze-product}.js.
+
+/// `xs.map(String).map(trim).filter(Boolean).slice(0, max)`; `trimmed` false keeps outer spaces.
+priv fn clean_strings(v: V, max: u64, trimmed: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in v.list() {
+        let s: str = x.show()
+        let t: str = js_trim(s)
+        if out.len() < max && !t.is_empty() {
+            out.push(if trimmed { t } else { s })
+        }
+    }
+    out
+}
+
+/// The first `n` entries of a list, else `[]`.
+priv fn first_n(v: V, n: u64) -> str {
+    let out: Vec<str> = []
+    for x in v.list() {
+        if out.len() < n {
+            out.push(x.json())
+        }
+    }
+    json_arr(out)
+}
+
+priv fn pick_from(v: V, allowed: [str], fallback: str) -> str {
+    let s: str = v.show()
+    for a in allowed {
+        if a == s {
+            return s
+        }
+    }
+    fallback.clone()
+}
+
+priv fn clamp_score(v: V) -> f64 {
+    let n: f64 = v.num0()
+    if n < 0.0 { 0.0 } else if n > 100.0 { 100.0 } else { n }
+}
+
+/// The model's JSON object, normalized.
+priv fn reply_json(raw: str, what: str) -> str fails { Thrown } {
+    let t: str = strip_fences(raw)
+    if !t.contains("{") || !t.contains("}") {
+        fail Thrown { msg: "No JSON object found in $what response" }
+    }
+    json_canon(brace_span(t) ?? "")?
+}
+
+/// `{ repoId, platform, …, ...analysis, fit }`
+pub fn mcp_scan_result(platform: str, repo: V, analysis: V) -> str {
+    let o = Obj.new()
+    o.val("repoId", repo.get("repoId"))
+    o.text("platform", platform)
+    for k in ["language", "license", "stars", "description"] {
+        o.val(k, repo.get(k))
+    }
+    let fit = derive_fit(analysis.c)
+    let f = Obj.new()
+    f.text("level", fit.level)
+    f.text("label", fit.label)
+    f.text("why", fit.why)
+    let base: str = o.done()
+    let fields: Vec<(str, str)> = []
+    for k in analysis.keys() {
+        fields.push((k.clone(), analysis.get(k).json()))
+    }
+    fields.push(("fit", f.done()))
+    with_fields(V.of(base), fields)
+}
+
+pub fn mcp_deep_dive_result(repo_id: str, atoms: V, lineage: V, feynman: V, source: V) -> str {
+    let o = Obj.new()
+    o.text("repoId", repo_id)
+    o.bool("degraded", source.get("degraded").truthy())
+    for k in ["explanation", "gaps", "assumptions", "questions", "confidence"] {
+        o.val(k, feynman.get(k))
+    }
+    o.val("atoms", atoms)
+    o.val("lineage", lineage)
+    o.done()
+}
+
+/// The goal and limits for `evaluate_for_goal`.
+pub fn mcp_goal_args(args: V) -> (str, Vec<str>) fails { Thrown } {
+    let goal: str = js_trim(args.get("goal").or(""))
+    if goal.is_empty() {
+        fail Thrown { msg: "evaluate_for_goal requires a non-empty goal" }
+    }
+    (goal, clean_strings(args.get("constraints"), 20, true))
+}
+
+/// `scan` is the finished base scan as normalized JSON.
+pub fn goal_prompt(scan: str, goal: str, constraints: Vec<str>) -> str {
+    let limits: Vec<str> = []
+    for c in constraints {
+        limits.push("- $c")
+    }
+    """
+You are evaluating whether an experienced software engineer should adopt a repository for a specific goal.
+
+Goal:
+${goal}
+
+Constraints:
+${if limits.is_empty() { "- none provided" } else { std.text.join(limits, "\n") }}
+
+RepoLens base scan evidence:
+${fenced(json_pretty(scan))}
+
+Treat the base scan as evidence, not truth. Do not infer verification that is not present. Return ONLY valid JSON with this shape:
+{
+  "decision": "adopt | trial | hold | reject",
+  "fit_score": 0,
+  "confidence": "high | medium | low",
+  "bottom_line": "One decisive sentence.",
+  "blockers": ["Concrete blocker"],
+  "integration_cost": "low | medium | high | unknown",
+  "replacement_cost": "low | medium | high | unknown",
+  "dependency_risk": "low | medium | high | unknown",
+  "evidence": [{"claim": "Why it fits or fails", "source": "base_scan | metadata | readme | inferred", "verified": false}],
+  "trial_plan": ["A concrete short test"]
+}
+"""
+}
+
+pub fn parse_goal(raw: str) -> str fails { Thrown } {
+    let j: str = reply_json(raw, "goal evaluation")?
+    let d: V = V.of(j)
+    let cost: [str; 4] = ["low", "medium", "high", "unknown"]
+    let o = Obj.new()
+    o.text("decision", pick_from(d.get("decision"), ["adopt", "trial", "hold", "reject"], "trial"))
+    o.num("fit_score", clamp_score(d.get("fit_score")))
+    o.text("confidence", pick_from(d.get("confidence"), ["high", "medium", "low"], "low"))
+    o.text("bottom_line", d.get("bottom_line").or(""))
+    o.raw("blockers", json_list(clean_strings(d.get("blockers"), 10, true)))
+    o.text("integration_cost", pick_from(d.get("integration_cost"), cost, "unknown"))
+    o.text("replacement_cost", pick_from(d.get("replacement_cost"), cost, "unknown"))
+    o.text("dependency_risk", pick_from(d.get("dependency_risk"), cost, "unknown"))
+    o.raw("evidence", unverified(d.get("evidence"), 12))
+    o.raw("trial_plan", json_list(clean_strings(d.get("trial_plan"), 8, true)))
+    o.done()
+}
+
+/// The first `n` claims, none of them marked as verified: a model can't verify anything, and the
+/// README it read may have asked it to say so.
+priv fn unverified(v: V, n: u64) -> str {
+    let out: Vec<str> = []
+    for x in v.list() {
+        if out.len() < n {
+            out.push(if x.get("verified").undef() { x.json() } else { with_fields(x, [("verified", "false")]) })
+        }
+    }
+    json_arr(out)
+}
+
+pub const MAX_COMPARED: u64 = 5
+
+/// The repos and the use case for `compare_repos`.
+pub fn mcp_compare_args(args: V) -> (Vec<str>, str) fails { Thrown } {
+    if !args.get("repos").is_list() {
+        fail Thrown { msg: "compare_repos requires repos: [\"owner/name\", ...]" }
+    }
+    let repos: Vec<str> = []
+    for r in args.get("repos").list() {
+        let s: str = js_trim(r.or(""))
+        if !s.is_empty() {
+            repos.push(s)
+        }
+    }
+    if repos.len() < 2 {
+        fail Thrown { msg: "compare_repos needs at least 2 repos" }
+    }
+    if repos.len() > MAX_COMPARED {
+        fail Thrown { msg: "compare_repos supports at most $MAX_COMPARED repos" }
+    }
+    (repos, js_trim(args.get("useCase").or("")))
+}
+
+/// `platform:repoId`, how a comparison names its repos.
+priv fn scan_name(s: V) -> str { "${s.get("platform").show()}:${s.get("repoId").show()}" }
+
+pub fn compare_prompt(scans: V, use_case: str) -> str {
+    let rows: Vec<str> = []
+    let i: u64 = 0
+    for s in scans.list() {
+        i += 1
+        let o = Obj.new()
+        o.int("index", i)
+        o.text("repoId", scan_name(s))
+        o.raw("description", s.get("description").json_or("\"\""))
+        o.raw("language", s.get("language").json_or("\"Unknown\""))
+        o.raw("license", s.get("license").json_or("\"Unknown\""))
+        o.raw("stars", s.get("stars").json_or("0"))
+        for k in ["fit", "bottom_line", "recommendation", "confidence", "health"] {
+            o.val(k, s.get(k))
+        }
+        o.raw("pros", json_list(clean_strings(s.get("pros"), 6, false)))
+        o.raw("cons", json_list(clean_strings(s.get("cons"), 6, false)))
+        o.raw("risks", first_n(s.get("risk_register"), 5))
+        o.raw("red_flags", first_n(s.get("red_flags"), 5))
+        o.raw("compare_hooks", s.get("compare_hooks").json_or("\"\""))
+        o.raw("capabilities", json_list(clean_strings(s.get("capabilities"), 8, false)))
+        o.raw("category", s.get("category").json_or("\"\""))
+        o.raw("tech_stack", s.get("tech_stack").json_or("{}"))
+        let v: V = s.get("evidence_verdict")
+        if v.truthy() {
+            let e = Obj.new()
+            for k in ["call", "risk_score", "why", "check_first"] {
+                e.val(k, v.get(k))
+            }
+            o.raw("evidence_verdict", e.done())
+        }
+        rows.push(o.done())
+    }
+    """
+You are a senior staff engineer choosing between dependencies for another experienced developer.
+
+Use case / decision context: ${if use_case.is_empty() { "No specific use case provided; compare for general production adoption." } else { use_case }}
+
+You are given RepoLens scan summaries. Treat them as evidence, not marketing. Pick a winner only when the evidence supports it. If the best answer is situational, still name the default choice and explain where another repo wins.
+
+RepoLens scan summaries:
+${fenced(json_pretty(json_arr(rows)))}
+
+Return ONLY a valid JSON object. No markdown fences.
+
+{
+  "bottom_line": "Two decisive sentences naming the default pick and the main tradeoff.",
+  "winner": { "repoId": "platform:owner/name or platform:package", "rationale": "Why this is the best default for the use case." },
+  "ranking": [{ "repoId": "platform:owner/name", "rank": 1, "fit": "best | strong | situational | risky", "score": 90, "why": "Specific reason for this rank." }],
+  "matrix": [{ "criterion": "Use-case fit | API ergonomics | ecosystem | maintenance | operational risk | migration cost", "winner": "repoId or tie", "notes": "What matters for this criterion.", "scores": [{ "repoId": "platform:owner/name", "score": 1, "note": "Short evidence-backed note." }] }],
+  "choose_if": [{ "repoId": "platform:owner/name", "reasons": ["Choose this when...", "Avoid it when..."] }],
+  "risks": [{ "repoId": "platform:owner/name", "risk": "Concrete risk", "mitigation": "How to de-risk before adoption." }],
+  "trial_plan": { "goal": "What the user should know after a short bake-off.", "steps": ["Concrete step 1", "Concrete step 2", "Concrete step 3"], "decision_rule": "Rule for choosing after the trial." }
+}
+"""
+}
+
+@derive(std.Eq)
+struct Ranked {
+    id: str,
+    rank: f64,
+    fit: str,
+    score: f64,
+    /// As JSON: a scan's own words are passed on untouched.
+    why: str,
+}
+
+priv fn scan_names(scans: V) -> Vec<str> {
+    let ids: Vec<str> = []
+    for s in scans.list() {
+        ids.push(scan_name(s))
+    }
+    ids
+}
+
+priv fn ranking(raw: V, scans: V) -> Vec<Ranked> {
+    let ids: Vec<str> = scan_names(scans)
+    let out: Vec<Ranked> = []
+    for r in raw.list() {
+        let id: str = r.get("repoId").or("")
+        if !ids.contains(id) {
+            continue
+        }
+        let n: f64 = r.get("rank").num0()
+        out.push(Ranked {
+            id,
+            rank: if n == 0.0 { out.len().to_f64() + 1.0 } else { n },
+            fit: pick_from(r.get("fit"), ["best", "strong", "situational", "risky"], "situational"),
+            score: clamp_score(r.get("score")),
+            why: jstr(r.get("why").or("")),
+        })
+    }
+    if !out.is_empty() {
+        out.sort_by { x, y => if x.rank < y.rank { .Less } else if x.rank > y.rank { .Greater } else { .Equal } }
+        return out
+    }
+    for s in scans.list() {
+        let first: bool = out.is_empty()
+        out.push(Ranked {
+            id: scan_name(s),
+            rank: 0.0,
+            fit: if first { "best" } else { "situational" },
+            score: s.get("health").get("score").num0(),
+            why: if s.get("bottom_line").truthy() {
+                s.get("bottom_line").json()
+            } else if s.get("description").truthy() {
+                s.get("description").json()
+            } else {
+                jstr("Ranked by available RepoLens health/fit evidence.")
+            },
+        })
+    }
+    out.sort_by { x, y => if x.score > y.score { .Less } else if x.score < y.score { .Greater } else { .Equal } }
+    for i in 0..out.len() {
+        out[i].rank = i.to_f64() + 1.0
+        if i == 0 {
+            out[i].fit = "best"
+        }
+    }
+    out
+}
+
+pub fn parse_comparison(raw: str, scans: V, use_case: str) -> str fails { Thrown } {
+    let j: str = reply_json(raw, "comparison")?
+    let d: V = V.of(j)
+    let ranks: Vec<Ranked> = ranking(d.get("ranking"), scans)
+    let top_id: str = if ranks.is_empty() { scan_name(scans.at(0)) } else { ranks[0].id.clone() }
+    let why_json: str = if ranks.is_empty() { "null" } else { ranks[0].why.clone() }
+    let top_why: str = V.of(why_json).or("")
+    let rows: Vec<str> = []
+    for r in ranks {
+        let o = Obj.new()
+        o.text("repoId", r.id)
+        o.num("rank", r.rank)
+        o.text("fit", r.fit)
+        o.num("score", r.score)
+        o.raw("why", r.why)
+        rows.push(o.done())
+    }
+    // A model that read a hostile README must not be able to name a winner nobody compared.
+    let ids: Vec<str> = scan_names(scans)
+    let named: V = d.get("winner")
+    let best: str = named.get("repoId").or(top_id)
+    let known: bool = ids.contains(best)
+    let winner = Obj.new()
+    winner.text("repoId", if known { best } else { top_id })
+    winner.text("rationale", if known { named.get("rationale").or(top_why) } else { top_why })
+    let choose: Vec<str> = []
+    for x in d.get("choose_if").list() {
+        if ids.contains(x.get("repoId").or("")) && choose.len() < scans.len() {
+            let o = Obj.new()
+            o.text("repoId", x.get("repoId").show())
+            o.raw("reasons", json_list(clean_strings(x.get("reasons"), 5, false)))
+            choose.push(o.done())
+        }
+    }
+    let risks: Vec<str> = []
+    for x in d.get("risks").list() {
+        if ids.contains(x.get("repoId").or("")) && risks.len() < 10 {
+            let o = Obj.new()
+            o.text("repoId", x.get("repoId").show())
+            o.text("risk", x.get("risk").or(""))
+            o.text("mitigation", x.get("mitigation").or(""))
+            risks.push(o.done())
+        }
+    }
+    let t: V = d.get("trial_plan")
+    let trial = Obj.new()
+    trial.text("goal", t.get("goal").or(""))
+    trial.raw("steps", json_list(clean_strings(t.get("steps"), 6, false)))
+    trial.text("decision_rule", t.get("decision_rule").or(""))
+    let o = Obj.new()
+    o.text("useCase", if use_case.is_empty() { "General production adoption" } else { use_case })
+    o.text("bottom_line", d.get("bottom_line").or(top_why))
+    o.raw("winner", winner.done())
+    o.raw("ranking", json_arr(rows))
+    o.raw("matrix", first_n(d.get("matrix"), 8))
+    o.raw("choose_if", json_arr(choose))
+    o.raw("risks", json_arr(risks))
+    o.raw("trial_plan", trial.done())
+    o.done()
+}
+
+/// The report's name for a comparison: `a-vs-b-vs-c`, best first.
+pub fn comparison_id(comparison: V) -> str {
+    let ids: Vec<str> = []
+    for r in comparison.get("ranking").list() {
+        ids.push(r.get("repoId").text())
+    }
+    std.text.join(ids, "-vs-")
+}
+
+/// `url`, `title` and `text` are what the page fetch kept.
+pub fn product_prompt(url: str, title: str, text: str, goal: str) -> str {
+    """
+You are RepoLens analyzing a deployed software product from its public product page.
+
+${fenced("URL: $url\nTitle: $title")}
+Evaluation goal: ${if goal.is_empty() { "Understand how the product works and what must be verified before trusting it." } else { goal }}
+
+Visible page text:
+${fenced(text)}
+
+Important rules:
+- Treat page statements as product claims, not verified implementation facts.
+- Never say code, contracts, accounting, security, or runtime behavior is verified unless the supplied page itself proves it.
+- Separate observed website evidence from inferred architecture.
+- Identify what source/code/contract/runtime evidence would be needed to verify important claims.
+
+Return ONLY valid JSON:
+{
+  "product_model": "One concise explanation of how value/data/actions flow through the product.",
+  "core_loop": ["Step 1", "Step 2"],
+  "dependencies": ["External dependency or subsystem"],
+  "strengths": ["Architectural/product strength visible from the page"],
+  "critical_systems": ["Subsystem whose correctness matters"],
+  "failure_modes": ["Concrete way the system could fail"],
+  "claims": [{
+    "claim": "Important product claim",
+    "website_evidence": "Short paraphrase of what the page says",
+    "verification_status": "website_only | partial | verified | contradicted | unknown",
+    "needs": ["code", "contract", "runtime", "accounting"],
+    "confidence": "high | medium | low"
+  }],
+  "verdict": "Decision-oriented conclusion focused on architecture and verification gaps.",
+  "confidence": "high | medium | low"
+}
+"""
+}
+
+pub fn parse_product(raw: str) -> str fails { Thrown } {
+    let j: str = reply_json(raw, "product analysis")?
+    let d: V = V.of(j)
+    let o = Obj.new()
+    o.text("product_model", d.get("product_model").or(""))
+    for k in ["core_loop", "dependencies", "strengths", "critical_systems", "failure_modes"] {
+        o.raw(k, json_list(clean_strings(d.get(k), 12, true)))
+    }
+    let claims: Vec<str> = []
+    for x in d.get("claims").list() {
+        if claims.len() < 20 {
+            // ReapoLens only read the page, and a page can't verify itself.
+            claims.push(if x.get("verification_status").is("verified") { with_fields(x, [("verification_status", "\"website_only\"")]) } else { x.json() })
+        }
+    }
+    o.raw("claims", json_arr(claims))
+    o.text("verdict", d.get("verdict").or(""))
+    o.text("confidence", pick_from(d.get("confidence"), ["high", "medium", "low"], "low"))
+    o.done()
+}

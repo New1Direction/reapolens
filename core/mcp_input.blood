@@ -1,0 +1,407 @@
+namespace rl
+
+// What the MCP server accepts and how it talks to model providers. Ports of
+// mcp/{repo-input,model,analyze-product}.js. The requests themselves are sent by the server.
+
+@derive(std.Eq, std.Show)
+pub struct RepoRef {
+    pub platform: str,
+    pub id: str,
+}
+
+priv fn strip_git(s: str) -> str {
+    if s.len() >= 4 && std.text.ascii_lower_str(s).ends_with(".git") { s[0..s.len() - 4].clone() } else { s.clone() }
+}
+
+priv fn strip_slashes(s: str) -> str {
+    let a: u64 = 0
+    let b: u64 = s.len()
+    while a < b && s.byte(a) == 47 {
+        a += 1
+    }
+    while b > a && s.byte(b - 1) == 47 {
+        b -= 1
+    }
+    s[a..b].clone()
+}
+
+priv fn has_space(s: str) -> bool {
+    for c in s.chars() {
+        if is_js_space(c) {
+            return true
+        }
+    }
+    false
+}
+
+/// `owner/name` split at its only slash; neither half may be empty or hold a space.
+priv fn owner_name(s: str) -> Option<(str, str)> {
+    let parts: Vec<str> = s.split("/")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() || has_space(s) {
+        return .None
+    }
+    .Some((parts[0].clone(), parts[1].clone()))
+}
+
+/// Accepts owner/name, platform-prefixed refs and GitHub, GitLab, npm and PyPI URLs.
+pub fn parse_repo_input(raw: V) -> RepoRef fails { Thrown } {
+    let s: str = if raw.is_str() { js_trim(raw.text()) } else { "" }
+    if s.is_empty() {
+        fail Thrown { msg: "repo is required — pass owner/name or a GitHub URL" }
+    }
+    let low: str = std.text.ascii_lower_str(s)
+    for p in ["github", "gitlab"] {
+        let ssh: str = "git@$p.com:"
+        if low.starts_with(ssh) {
+            let rest: str = s[ssh.len()..s.len()].clone()
+            if owner_name(rest) is .Some(pair) && !pair.1.contains("#") && !pair.1.contains("?") {
+                return RepoRef { platform: p.clone(), id: "${pair.0}/${strip_git(pair.1)}" }
+            }
+        }
+    }
+    for p in ["github", "gitlab", "npm", "pypi"] {
+        if low.starts_with("$p:") && !s.contains("\n") && !s.contains("\r") {
+            let id: str = strip_slashes(strip_git(js_trim(s[p.len() + 1..s.len()])))
+            if !id.is_empty() {
+                return RepoRef { platform: p.clone(), id }
+            }
+        }
+    }
+    let url: str = if low.starts_with("http://") || low.starts_with("https://") { s.clone() } else { "https://$s" }
+    if web_url(url) is .Some(u) {
+        let parts: Vec<str> = path_parts(url)
+        if (u.host == "github.com" || u.host == "gitlab.com") && parts.len() >= 2 {
+            return RepoRef { platform: if u.host == "github.com" { "github" } else { "gitlab" }, id: "${parts[0]}/${strip_git(parts[1])}" }
+        }
+        if u.host == "www.npmjs.com" && parts.len() >= 2 && parts[0] == "package" {
+            let scoped: bool = parts[1].starts_with("@") && parts.len() >= 3
+            return RepoRef { platform: "npm", id: if scoped { "${parts[1]}/${parts[2]}" } else { parts[1].clone() } }
+        }
+        if u.host == "pypi.org" && parts.len() >= 2 && parts[0] == "project" {
+            return RepoRef { platform: "pypi", id: parts[1].clone() }
+        }
+    }
+    if owner_name(s) is .Some(pair) {
+        return RepoRef { platform: "github", id: "${pair.0}/${strip_git(pair.1)}" }
+    }
+    fail Thrown { msg: bad_repo(raw.text()) }
+}
+
+priv fn bad_repo(s: str) -> str {
+    "Could not parse repo \"$s\" — use owner/name, github:owner/name, gitlab:owner/name, npm:pkg, pypi:pkg, or a supported URL"
+}
+
+/// The filled-in segments of a URL's path.
+priv fn path_parts(url: str) -> Vec<str> {
+    let from: u64 = (url.find("://") ?? 0) + 3
+    let end: u64 = from
+    while end < url.len() && url.byte(end) != 63 && url.byte(end) != 35 {
+        end += 1
+    }
+    let kept: str = url[from..end].clone()
+    let path: str = kept.replace("\\", "/")
+    let out: Vec<str> = []
+    let first: bool = true
+    for p in path.split("/") {
+        if first {
+            first = false
+        } else if p == ".." {
+            if !out.is_empty() {
+                out.truncate(out.len() - 1)
+            }
+        } else if !p.is_empty() && p != "." {
+            out.push(path_escape(p))
+        }
+    }
+    out
+}
+
+/// Escapes what a browser's URL parser escapes in a path.
+priv fn path_escape(p: str) -> str {
+    let out: str = ""
+    for c in p.chars() {
+        let keep: bool = c > 32 && c < 127 && c != 34 && c != 60 && c != 62 && c != 94 && c != 96 && c != 123 && c != 125
+        let one: str = ""
+        one.push_char(c)
+        out.push(if keep { one } else { encode_uri(one) })
+    }
+    out
+}
+
+/// Refuses ids that would change which address is asked: they end up in API paths next to a token.
+pub fn check_repo_ref(r: RepoRef) -> () fails { Thrown } {
+    let parts: Vec<str> = r.id.split("/")
+    let count_ok: bool = if r.platform == "github" {
+        parts.len() == 2
+    } else if r.platform == "gitlab" {
+        parts.len() >= 2
+    } else if r.platform == "npm" {
+        parts.len() == 1 || (parts.len() == 2 && r.id.starts_with("@"))
+    } else {
+        parts.len() == 1
+    }
+    let names_ok: bool = true
+    for i in 0..parts.len() {
+        let scoped: bool = r.platform == "npm" && i == 0 && parts.len() == 2 && r.id.starts_with("@")
+        let name: str = if scoped { parts[i][1..parts[i].len()].clone() } else { parts[i].clone() }
+        if !plain_name(name) {
+            names_ok = false
+        }
+    }
+    if !count_ok || !names_ok {
+        fail Thrown { msg: bad_repo("${r.platform}:${r.id}") }
+    }
+}
+
+/// Letters, digits, `-`, `_`, `.` and `~`; not `.` or `..`.
+priv fn plain_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 214 || s == "." || s == ".." {
+        return false
+    }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if !((b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46 || b == 126) {
+            return false
+        }
+    }
+    true
+}
+
+/// A model provider the server can use, in the order it looks for keys.
+pub struct ModelHost {
+    pub id: str,
+    pub label: str,
+    pub key_env: str,
+    pub model_env: str,
+    pub model: str,
+}
+
+pub fn model_hosts() -> Vec<ModelHost> {
+    [
+        ModelHost { id: "anthropic", label: "Anthropic", key_env: "ANTHROPIC_API_KEY", model_env: "ANTHROPIC_MODEL", model: CLAUDE_MODEL.clone() },
+        ModelHost { id: "openai", label: "OpenAI", key_env: "OPENAI_API_KEY", model_env: "OPENAI_MODEL", model: "gpt-6-luna" },
+        ModelHost { id: "openrouter", label: "OpenRouter", key_env: "OPENROUTER_API_KEY", model_env: "OPENROUTER_MODEL", model: "anthropic/claude-sonnet-5.6" },
+        ModelHost { id: "google", label: "Google", key_env: "GOOGLE_API_KEY", model_env: "GOOGLE_MODEL", model: "gemini-helium" },
+    ]
+}
+
+/// The provider to use, by its place in `model_hosts()`. `keyed` says which have a key set.
+pub fn pick_model_host(forced: str, keyed: Vec<bool>) -> u64 fails { Thrown } {
+    let want: str = js_trim(std.text.lower(forced))
+    let hosts: Vec<ModelHost> = model_hosts()
+    for i in 0..hosts.len() {
+        if want.is_empty() && keyed[i] {
+            return i
+        }
+        if !want.is_empty() && hosts[i].id == want {
+            if !keyed[i] {
+                fail Thrown { msg: "${hosts[i].key_env} is not set for REPOLENS_MCP_PROVIDER=$want" }
+            }
+            return i
+        }
+    }
+    if want.is_empty() {
+        fail Thrown { msg: "No MCP model provider configured — set ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY, or GOOGLE_API_KEY" }
+    }
+    fail Thrown { msg: "Unknown REPOLENS_MCP_PROVIDER \"$want\"" }
+}
+
+/// A model request, minus the key: `key_header` says where the server puts it.
+pub struct ModelRequest {
+    pub url: str,
+    pub key_header: str,
+    pub key_prefix: str,
+    pub headers: Vec<(str, str)>,
+    pub body: str,
+}
+
+pub fn model_request(id: str, model: str, prompt: str) -> ModelRequest {
+    let msg = Obj.new()
+    msg.text("role", "user")
+    if id == "google" {
+        let part = Obj.new()
+        part.text("text", prompt)
+        msg.raw("parts", "[${part.done()}]")
+        let body = Obj.new()
+        body.raw("contents", "[${msg.done()}]")
+        // In a header, not the address: addresses end up in logs and error messages.
+        return ModelRequest {
+            url: "https://generativelanguage.googleapis.com/v1beta/models/${encode_uri(model)}:generateContent",
+            key_header: "x-goog-api-key",
+            key_prefix: "",
+            headers: [],
+            body: body.done(),
+        }
+    }
+    let said: V = V.of(jstr(prompt))
+    if id == "anthropic" {
+        return ModelRequest {
+            url: "https://api.anthropic.com/v1/messages",
+            key_header: "x-api-key",
+            key_prefix: "",
+            headers: claude_headers(model),
+            body: claude_body(model, "", said),
+        }
+    }
+    let router: bool = id == "openrouter"
+    ModelRequest {
+        url: if router { "https://openrouter.ai/api/v1/chat/completions" } else { "https://api.openai.com/v1/chat/completions" },
+        key_header: "Authorization",
+        key_prefix: "Bearer ",
+        headers: if router { [("HTTP-Referer", "https://github.com/New1Direction/RepoLens"), ("X-Title", "RepoLens MCP")] } else { [] },
+        body: chat_body(model, said, if router { "max_tokens" } else { "max_completion_tokens" }, REPLY_TOKENS),
+    }
+}
+
+/// The model's text from a provider's answer.
+pub fn model_reply(id: str, label: str, status: u64, body: str) -> str fails { Thrown } {
+    if status < 200 || status > 299 {
+        fail Thrown { msg: "$label API $status: ${slice16(body, 300)}" }
+    }
+    let j: str = json_parse(body)?
+    let d: V = V.of(j)
+    let text: str = ""
+    if id == "anthropic" {
+        text = js_trim(claude_text(d, label)?)
+    } else if id == "google" {
+        for b in d.get("candidates").at(0).get("content").get("parts").list() {
+            text.push(b.get("text").or(""))
+        }
+        text = js_trim(text)
+    } else {
+        text = d.get("choices").at(0).get("message").get("content").or("")
+    }
+    if text.is_empty() {
+        fail Thrown { msg: "$label returned an empty response" }
+    }
+    text
+}
+
+const PUBLIC_ONLY: str = "analyze_product only fetches public hosts"
+
+/// The refusal for an address that is not on the public internet.
+pub fn public_only() -> str { PUBLIC_ONLY }
+
+/// The host of a product address the server may ask. Names still have to resolve to public IPs.
+pub fn product_host(raw: V) -> str fails { Thrown } {
+    let s: str = js_trim(raw.or(""))
+    let .Some(u) = web_url(s) else {
+        let low: str = std.text.ascii_lower_str(s)
+        let colon: u64 = low.find(":") ?? 0
+        let scheme: bool = colon > 0 && low.byte(0) >= 97 && low.byte(0) <= 122 && !low.starts_with("http:") && !low.starts_with("https:")
+        fail Thrown { msg: if scheme && !low[0..colon].contains("/") { "analyze_product only supports http(s) URLs" } else { "analyze_product requires a valid URL" } }
+    }
+    if u.credentials {
+        fail Thrown { msg: "analyze_product does not allow URLs with embedded credentials" }
+    }
+    if is_private_host(u.host) {
+        fail Thrown { msg: PUBLIC_ONLY }
+    }
+    u.host
+}
+
+pub const MAX_HTML_BYTES: u64 = 750000
+const MAX_TEXT_CHARS: u64 = 45000
+
+/// Drops `<name …>…</name>` with everything in it.
+priv fn drop_element(html: str, name: str) -> str {
+    let low: str = std.text.ascii_lower_str(html)
+    let open: str = "<$name"
+    let close: str = "</$name>"
+    let out: str = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while true {
+        let a: u64 = std.text.find_from(low, open, i) ?? break
+        let after: u64 = a + open.len()
+        if after < low.len() && word_byte(low.byte(after)) {
+            i = after
+            continue
+        }
+        let gt: u64 = std.text.find_from(low, ">", after) ?? break
+        let end: u64 = std.text.find_from(low, close, gt + 1) ?? break
+        out.push(html[from..a])
+        out.push(" ")
+        from = end + close.len()
+        i = from
+    }
+    out.push(html[from..html.len()])
+    out
+}
+
+priv fn word_byte(b: u8) -> bool { (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95 }
+
+/// A page's visible text on one line.
+pub fn page_text(html: str) -> str {
+    let s: str = html.clone()
+    for name in ["script", "style", "noscript", "svg"] {
+        s = drop_element(s, name)
+    }
+    let t: str = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let a: u64 = std.text.find_from(s, "<", i) ?? s.len()
+        t.push(s[i..a])
+        if a == s.len() {
+            break
+        }
+        let gt: u64 = std.text.find_from(s, ">", a + 1) ?? s.len()
+        if gt == s.len() {
+            t.push(s[a..s.len()])
+            break
+        }
+        if gt == a + 1 {
+            t.push("<")
+            i = a + 1
+        } else {
+            t.push(" ")
+            i = gt + 1
+        }
+    }
+    for e in [("&nbsp;", " "), ("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'")] {
+        t = replace_any_case(t, e.0, e.1)
+    }
+    let out: str = ""
+    let gap: bool = false
+    for c in t.chars() {
+        if is_js_space(c) {
+            gap = true
+        } else {
+            if gap && !out.is_empty() {
+                out.push(" ")
+            }
+            gap = false
+            out.push_char(c)
+        }
+    }
+    slice16(out, MAX_TEXT_CHARS)
+}
+
+priv fn replace_any_case(s: str, find: str, with: str) -> str {
+    let low: str = std.text.ascii_lower_str(s)
+    let out: str = ""
+    let i: u64 = 0
+    while true {
+        let a: u64 = std.text.find_from(low, find, i) ?? break
+        out.push(s[i..a])
+        out.push(with)
+        i = a + find.len()
+    }
+    out.push(s[i..s.len()])
+    out
+}
+
+/// The page's `<title>`, else `fallback`.
+pub fn page_title(html: str, fallback: str) -> str {
+    let low: str = std.text.ascii_lower_str(html)
+    let inner: str = ""
+    let a: u64 = low.find("<title") ?? low.len()
+    if a < low.len() {
+        let gt: u64 = std.text.find_from(low, ">", a) ?? low.len()
+        let end: u64 = if gt < low.len() { std.text.find_from(low, "</title>", gt) ?? 0 } else { 0 }
+        if end > gt {
+            inner = html[gt + 1..end].clone()
+        }
+    }
+    slice16(page_text(if inner.is_empty() { fallback } else { inner }), 200)
+}

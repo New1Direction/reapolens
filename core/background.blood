@@ -1,0 +1,299 @@
+namespace rl
+
+// The decisions of background.js: which scans may run, what goes into the graph, batch
+// bookkeeping and what notifications say. Listeners, storage and tabs stay on the JS side.
+
+const DAY_MS_14: f64 = 1209600000.0
+
+pub fn background_call(f: str, a: V) -> Option<str> {
+    if f == "ideaPlan" {
+        return .Some(idea_plan(a.at(0)))
+    }
+    if f == "alternativeLinks" {
+        let d: V = a.at(0)
+        let out: Vec<str> = []
+        for alt in d.get("alternatives").list() {
+            let name: V = alt.get("name")
+            if !name.truthy() {
+                continue
+            }
+            let node = Obj.new()
+            node.val("name", name)
+            node.bool("analyzed", false)
+            let props = Obj.new()
+            props.val("name", name)
+            props.raw("when", alt.get("when").json_or("\"\""))
+            out.push(link(d.get("repoId"), node_payload(d.get("repoId"), d, true), name, node.done(), "ALTERNATIVE_TO", props.done()))
+        }
+        return .Some(json_arr(out))
+    }
+    if f == "versusLink" {
+        let props = Obj.new()
+        props.raw("verdict", a.at(3).json_or("\"\""))
+        let from: str = node_payload(a.at(0), a.at(1), true)
+        return .Some(json_arr([link(a.at(0), from, a.at(2).get("repoId"), node_payload(a.at(2).get("repoId"), a.at(2), false), "COMPARED_TO", props.done())]))
+    }
+    if f == "synergyLinks" {
+        let repo: V = a.at(0)
+        let out: Vec<str> = []
+        for s in a.at(1).list() {
+            let id: V = s.get("repoId")
+            if !id.truthy() {
+                continue
+            }
+            let node = Obj.new()
+            node.val("repoId", id)
+            node.text("name", repo_name(id, ""))
+            node.raw("category", s.get("category").json_or("\"\""))
+            node.bool("analyzed", s.get("in_library").truthy())
+            let props = Obj.new()
+            props.raw("why", s.get("synergy").json_or("\"\""))
+            out.push(link(repo.get("repoId"), node_payload(repo.get("repoId"), repo, true), id, node.done(), "SYNERGIZES_WITH", props.done()))
+        }
+        return .Some(json_arr(out))
+    }
+    if f == "staleCount" {
+        // Repos last scanned more than 14 days ago.
+        let n: u64 = 0
+        for at in a.at(0).list() {
+            if at.truthy() && parse_iso(at.show()) is .Some(ms) && a.at(1).num0() - ms > DAY_MS_14 {
+                n += 1
+            }
+        }
+        return .Some(std.text.show(n))
+    }
+    if f == "scanState" {
+        return .Some(scan_state(a.at(0), a.at(1).or("Opening the lens…"), a.at(2)))
+    }
+    if f == "hasProvider" {
+        return .Some(jbool(has_provider(a.at(0))))
+    }
+    if f == "resolveCompetitor" {
+        return .Some(resolve_competitor(a.at(0)))
+    }
+    if f == "batchItems" {
+        let out: Vec<str> = []
+        for url in a.at(0).list() {
+            let hit: Option<Platform> = detect_platform(url.text())
+            let o = Obj.new()
+            o.val("url", url)
+            if hit is .Some(p) {
+                o.text("platform", p.platform)
+                o.text("repoId", p.repo_id)
+            } else {
+                o.raw("platform", "null")
+                o.raw("repoId", "null")
+            }
+            o.text("status", if hit is .Some(_) { "queued" } else { "error" })
+            o.raw("fit", "null")
+            o.raw("error", if hit is .Some(_) { "null" } else { "\"Unrecognised URL\"" })
+            out.push(o.done())
+        }
+        return .Some(json_arr(out))
+    }
+    if f == "batchSummary" {
+        let done: u64 = 0
+        let failed: u64 = 0
+        for i in a.at(0).list() {
+            done += if i.is("done") { 1 } else { 0 }
+            failed += if i.is("error") { 1 } else { 0 }
+        }
+        return .Some(as_text(if failed > 0 { "$done saved, $failed failed" } else { "${count_of(done, "repo")} saved" }))
+    }
+    if f == "notification" {
+        let d: V = a.at(0)
+        let o = Obj.new()
+        o.text("title", "RepoLens — ${if d.get("repoId").nullish() { "Repo" } else { repo_name(d.get("repoId"), "Repo") }}")
+        o.text("message", match derive_fit(d.c).level {
+            "strong" => "Strong fit",
+            "solid" => "Solid fit",
+            "care" => "Use with care",
+            "risky" => "Risky",
+            _ => "Analysis ready",
+        })
+        return .Some(o.done())
+    }
+    if f == "stackRepos" {
+        return .Some(stack_repos(a.at(0), a.at(1), a.at(2)))
+    }
+    if f == "withSeed" {
+        return .Some(with_seed(a.at(0), a.at(1), a.at(2)))
+    }
+    if f == "fitsQuery" {
+        let words: Vec<str> = [a.at(0).get("language").or(""), a.at(0).get("category").or("")]
+        for c in a.at(0).get("capabilities").list() {
+            words.push(c.or(""))
+        }
+        return .Some(as_text(join_filled(words, " ")))
+    }
+    if f == "EMPTY_LIBRARY_FIT" {
+        return .Some("""
+        {"verdict":"new-paradigm","summary":"Your library is empty — scan a few repos first to get a personalised stack fit.","integrations":[],"risks":[],"recommendation":"Scan more repos, then re-run Fits MY Stack?"}
+        """)
+    }
+    .None
+}
+
+pub fn count_of(n: u64, noun: str) -> str { "$n $noun${if n == 1 { "" } else { "s" }}" }
+
+/// What the graph keeps about a scanned repo.
+priv fn node_payload(id: V, d: V, analyzed: bool) -> str {
+    let o = Obj.new()
+    o.val("repoId", id)
+    o.text("name", repo_name(id, ""))
+    for k in ["platform", "language", "category"] {
+        o.raw(k, d.get(k).json_or("\"\""))
+    }
+    o.bool("analyzed", analyzed)
+    o.done()
+}
+
+priv fn edge(source: u64, target: u64, label: str, props: str) -> str {
+    let o = Obj.new()
+    o.int("id", edge_id(std.text.show(source), label, std.text.show(target)))
+    o.int("source", source)
+    o.int("target", target)
+    o.text("label", label)
+    o.raw("properties", props)
+    o.done()
+}
+
+priv fn node(id: u64, payload: str) -> str { "{\"id\":$id,\"payload\":$payload}" }
+
+/// One graph write: two nodes, then the edge between them.
+priv fn link(source: V, from: str, target: V, to: str, label: str, props: str) -> str {
+    let s: u64 = node_id_for(source)
+    let t: u64 = node_id_for(target)
+    "{\"nodes\":[${node(s, from)},${node(t, to)}],\"edges\":[${edge(s, t, label, props)}]}"
+}
+
+/// A pinned Combinator idea: its node and a COMBINES edge from each source repo.
+priv fn idea_plan(idea: V) -> str {
+    let id: u64 = idea_id(idea.get("sources"))
+    let title: str = idea.get("title").json_or("\"\"")
+    let o = Obj.new()
+    o.text("kind", "idea")
+    o.raw("title", title)
+    o.raw("pitch", idea.get("pitch").json_or("\"\""))
+    o.raw("sources", idea.get("sources").json_list())
+    o.num("novelty", idea.get("novelty").num0())
+    o.num("feasibility", idea.get("feasibility").num0())
+    o.bool("analyzed", false)
+    o.raw("created", idea.get("createdIso").json_or("\"\""))
+    let edges: Vec<str> = []
+    for s in idea.get("sources").list() {
+        edges.push(edge(node_id_for(s), id, "COMBINES", "{\"title\":$title}"))
+    }
+    "{\"nodes\":[${node(id, o.done())}],\"edges\":${json_arr(edges)}}"
+}
+
+/// Whether any AI provider is usable with these settings.
+/// What a result page shows before the scan reports anything.
+priv fn scan_state(repo: V, says: str, now: V) -> str {
+    let o = Obj.new()
+    o.bool("loading", true)
+    o.text("status", "preflight")
+    o.text("statusMsg", says)
+    o.val("startedAt", now)
+    o.val("platform", repo.get("platform"))
+    o.val("repoId", repo.get("repoId"))
+    o.done()
+}
+
+pub fn has_provider(keys: V) -> bool {
+    for k in ["anthropicKey", "googleKey", "openrouterKey", "xaiKey", "xaiRefresh", "nousKey"] {
+        if keys.get(k).truthy() {
+            return true
+        }
+    }
+    let reg: V = V.of(PROVIDERS)
+    for p in reg.list() {
+        if is_compat_connected(reg, p.get("id").text(), keys) {
+            return true
+        }
+    }
+    false
+}
+
+/// A repo URL or "owner/name", as { platform, repoId }.
+priv fn resolve_competitor(v: V) -> str {
+    let s: str = js_trim(v.or(""))
+    let o = Obj.new()
+    if detect_platform(s) is .Some(p) {
+        o.text("platform", p.platform)
+        o.text("repoId", p.repo_id)
+        return o.done()
+    }
+    for prefix in ["https://www.github.com/", "http://www.github.com/", "https://github.com/", "http://github.com/"] {
+        if s.len() >= prefix.len() && std.text.ascii_lower_str(s[0..prefix.len()].clone()) == prefix {
+            s = s[prefix.len()..s.len()].clone()
+            break
+        }
+    }
+    if s.ends_with(".git") {
+        s = s[0..s.len() - 4].clone()
+    }
+    while s.starts_with("/") {
+        s = s[1..s.len()].clone()
+    }
+    while s.ends_with("/") {
+        s = s[0..s.len() - 1].clone()
+    }
+    o.text("platform", "github")
+    o.text("repoId", s)
+    o.done()
+}
+
+priv fn find_repo(rows: V, id: V) -> V {
+    let hit: V = V { c: .None }
+    for r in rows.list() {
+        if r.get("repoId").json() == id.json() {
+            hit = r // like a Map built from the rows: the last one wins
+        }
+    }
+    hit
+}
+
+priv fn first_truthy(x: V, y: V, fallback: str) -> str { if x.truthy() { x.json() } else { y.json_or(fallback) } }
+
+/// The repos of a stack build, from the scan cache with the library filling the gaps.
+priv fn stack_repos(ids: V, library: V, cache: V) -> str {
+    let out: Vec<str> = []
+    for id in ids.list() {
+        let lib: V = find_repo(library, id)
+        let cached: V = find_repo(cache, id)
+        let o = Obj.new()
+        o.val("repoId", id)
+        o.raw("eli5", first_truthy(cached.get("eli5"), lib.get("eli5"), "\"\""))
+        o.raw("capabilities", first_truthy(lib.get("capabilities"), cached.get("capabilities"), "[]"))
+        o.raw("category", first_truthy(cached.get("category"), lib.get("category"), "\"\""))
+        o.raw("language", first_truthy(cached.get("language"), lib.get("language"), "\"\""))
+        out.push(o.done())
+    }
+    json_arr(out)
+}
+
+/// The Combinator's rows with the scanned repo among them, carrying its own capabilities.
+priv fn with_seed(rows: V, cur: V, id: V) -> str {
+    let own: V = cur.get("capabilities")
+    let caps: str = if own.is_list() && own.len() > 0 { own.json() } else { json_list(derive_capabilities(cur, 5.0)) }
+    let out: Vec<str> = []
+    let found: bool = false
+    for r in rows.list() {
+        if !found && r.get("repoId").json() == id.json() {
+            found = true
+            out.push(with_fields(r, [("capabilities", caps.clone())]))
+        } else {
+            out.push(r.json())
+        }
+    }
+    if !found {
+        let o = Obj.new()
+        o.val("repoId", id)
+        o.text("name", repo_name(id, ""))
+        o.raw("capabilities", caps)
+        o.raw("eli5", cur.get("eli5").json_or("\"\""))
+        out.push(o.done())
+    }
+    json_arr(out)
+}

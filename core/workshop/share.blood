@@ -1,0 +1,182 @@
+namespace workshop
+
+// Builds that go from one person to another, as one small file: the bricks, how they're plugged, and which version
+// of which repo each part comes from. Nobody's code but the build's own pieces is in it. What's typed into a build can
+// be private, so what looks like it stays out; and what comes in was written by a stranger, so it's held to here.
+
+pub const SHARED_END: str = "repolen"
+
+const FIRST_LETTERS: [str; 14] = ["sk-", "sk_", "pk_", "rk_", "ghp_", "gho_", "ghs_", "ghu_", "github_pat_", "glpat-", "xox", "hf_", "AKIA", "AIza"]
+
+/// Whether a text has something in it that looks like a key or a password.
+pub fn looks_secret(s: str) -> bool {
+    let low: str = std.text.ascii_lower_str(s)
+    for w in ["bearer ", "-----begin", "password=", "passwd=", "secret=", "token=", "apikey=", "api_key=", "access_key=", "&key=", "?key="] { if low.contains(w) { return true } }
+    // Word by word: a known beginning, or a long run of letters and digits mixed.
+    let from: u64 = 0
+    let letters: u64 = 0
+    let digits: u64 = 0
+    for i in 0..s.len() + 1 {
+        let c: u8 = if i < s.len() { s.byte(i) } else { 32 }
+        let digit: bool = c >= 48 && c <= 57
+        if digit || std.text.is_ascii_alnum(c) || c == 45 || c == 95 {
+            digits += if digit { 1 } else { 0 }
+            letters += if digit || c == 45 || c == 95 { 0 } else { 1 }
+            continue
+        }
+        let n: u64 = i - from
+        if n >= 32 && digits >= 4 && letters >= 4 { return true }
+        for w in FIRST_LETTERS { if n >= w.len() + 12 && s[from..i].starts_with(w) { return true } }
+        from = i + 1
+        letters = 0
+        digits = 0
+    }
+    // `https://me:secret@place`
+    let at: u64 = std.text.find(s, "://") ?? return false
+    let rest: str = s[at + 3..s.len()].clone()
+    let end: u64 = std.text.find(rest, "/") ?? rest.len()
+    rest[0..end].contains("@") && rest[0..end].contains(":")
+}
+
+/// Whether a text says where something is on this Mac.
+fn of_this_mac(s: str) -> bool { s.contains("/Users/") || s.contains("/Volumes/") || s.contains("/home/") || s.trim().starts_with("~/") }
+
+priv fn names_a_secret(hole: str) -> bool {
+    let low: str = std.text.ascii_lower_str(hole)
+    for w in ["token", "secret", "password", "apikey", "api_key", "credential"] { if low.contains(w) { return true } }
+    false
+}
+
+/// What's in this plug belongs to the person at this Mac: a file of theirs, or whether their Wi-Fi can see the page.
+priv fn is_theirs(b: Brick, hole: u64) -> bool { b.kind == .Plain && (b.ref == "file" || b.ref == "changed" || (b.ref == "screen" && hole == 2)) }
+
+pub struct Parcel { pub text: str, pub left_out: Vec<str> }
+
+/// Writes a build down for others. `versions`: the commit of every repo on the shelf; `open`: the repos that anybody can read. Fails with words that say what to change.
+pub fn parcel(f: Flow, versions: Vec<(str, str)>, open: Openly) -> Parcel fails { rl.Thrown } {
+    if f.bricks.is_empty() { fail rl.Thrown { msg: "there's nothing in this build yet" } }
+    let out: Flow = f.clone()
+    let left: Vec<str> = []
+    for i in 0..out.bricks.len() {
+        let b: Brick = out.bricks[i].clone()
+        if b.kind == .Part {
+            if b.repo.starts_with("local/") { fail rl.Thrown { msg: "${b.name} comes from a folder on this Mac, so nobody else could get it. Swap that brick first" } }
+            if !open.has(b.repo) { fail rl.Thrown { msg: "${b.name} comes from ${b.repo}, and ${if open.is_shut(b.repo) { "that repo is private" } else { "GitHub hasn't said that this repo is public" }}, so it isn't put into a file for others. Swap that brick first" } }
+            for v in versions { if v.0 == b.repo { b.commit = v.1.clone() } }
+            if b.commit.is_empty() { fail rl.Thrown { msg: "${b.repo} isn't on your shelf any more, so ReapoLens can't say which version to use" } }
+        }
+        if b.kind == .Own && (looks_secret(b.code) || of_this_mac(b.code)) {
+            fail rl.Thrown { msg: "the code of ${b.name} has ${if looks_secret(b.code) { "something that looks like a key" } else { "a folder on your Mac" }} in it. Take that out first" }
+        }
+        for h in 0..b.holes.len() {
+            let v: str = b.holes[h].value.clone()
+            if v.is_empty() || !(is_theirs(b, h) || looks_secret(v) || of_this_mac(v) || names_a_secret(b.holes[h].port.name)) { continue }
+            b.holes[h].value = ""
+            left.push("${b.holes[h].port.name} of ${b.name}")
+        }
+        // Where it's from is only worth saying when others can look there.
+        if b.kind == .Own && !b.repo.is_empty() && !open.has(b.repo) {
+            b.from = ""
+            b.repo = ""
+        }
+        b.real = .Unknown
+        out.bricks[i] = b
+    }
+    if looks_secret(out.name) || of_this_mac(out.name) { out.name = "" }
+    let needs: Vec<str> = []
+    for r in out.sources() {
+        let x = rl.Obj.new()
+        x.text("repo", r.0)
+        x.text("commit", r.1)
+        x.text("license", r.2)
+        needs.push(x.done())
+    }
+    let o = rl.Obj.new()
+    o.text("repolen", "build")
+    o.int("version", 1)
+    o.text("open", "Open this in ReapoLens: the Build page, Open a shared build. Nothing runs until you say so.")
+    o.raw("needs", rl.json_arr(needs))
+    o.raw("build", flow_json(out))
+    Parcel { text: "${o.done()}\n", left_out: left }
+}
+
+/// The repos a build takes parts from: name, version and license, each once.
+pub fn Flow.sources(f: Flow) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    for b in f.bricks {
+        let had: bool = b.kind != .Part
+        for r in out { had = had || r.0 == b.repo }
+        if !had { out.push((b.repo.clone(), b.commit.clone(), b.license.clone())) }
+    }
+    out
+}
+
+/// The repos to take apart before a build has all its parts.
+pub fn Flow.lacks(f: Flow, parts: Vec<Part>) -> Vec<(str, str, Vec<str>)> {
+    let out: Vec<(str, str, Vec<str>)> = []
+    for b in f.bricks {
+        if b.kind != .Part || part_named(parts, b.ref).is_some() { continue }
+        let had: Option<u64> = .None
+        for i in 0..out.len() { if out[i].0 == b.repo { had = .Some(i) } }
+        if had is .Some(i) { add_once(mut out[i].2, b.slot) } else { out.push((b.repo.clone(), b.commit.clone(), [b.slot.clone()])) }
+    }
+    out
+}
+
+pub fn is_parcel(v: rl.V) -> bool { v.get("repolen").is("build") }
+
+/// Reads a build somebody shared. Whatever it says about this Mac's files or Wi-Fi is dropped.
+pub fn unpack(v: rl.V, parts: Vec<Part>) -> Flow fails { rl.Thrown } {
+    if !is_parcel(v) { fail rl.Thrown { msg: "that isn't a build from ReapoLens" } }
+    if whole(v.get("version")) != 1 { fail rl.Thrown { msg: "that build was made with a newer ReapoLens" } }
+    let f: Flow = flow_from(v.get("build"), parts)?
+    if f.bricks.is_empty() { fail rl.Thrown { msg: "there's nothing in that build" } }
+    f.name = tame(f.name, 80)
+    for i in 0..f.bricks.len() {
+        let b: Brick = f.bricks[i].clone()
+        b.name = tame(b.name, 80)
+        b.about = tame(b.about, 240)
+        b.real = .Unknown
+        for h in 0..b.holes.len() { if is_theirs(b, h) { b.holes[h].value = "" } }
+        if b.kind == .Own && !b.from.is_empty() {
+            if !github_name(b.repo) || !b.from.starts_with("${b.repo}#") || !commit_name(b.commit) { fail rl.Thrown { msg: "a rewritten piece in that build doesn't say where it's from" } }
+            b.paper = rl.sanitize_readme(b.paper[0..b.paper.floor_char_boundary(std.num.min(b.paper.len(), 13000))])
+        }
+        if b.kind == .Part {
+            let hash: u64 = std.text.find(b.ref, "#") ?? 0
+            if !github_name(b.repo) || b.ref[0..hash] != b.repo { fail rl.Thrown { msg: "a part in that build doesn't say where it's from" } }
+            if !commit_name(b.commit) && part_named(parts, b.ref).is_none() { fail rl.Thrown { msg: "that build doesn't say which version of ${b.repo} it needs" } }
+            // Whether it runs is for this Mac to find out.
+            if part_named(parts, b.ref).is_none() { b.tried = "" } else { b.commit = "" }
+        }
+        f.bricks[i] = b
+    }
+    f
+}
+
+/// A stranger's words, on one line and without anything that talks to an agent.
+priv fn tame(s: str, most: u64) -> str { rl.one_line(rl.sanitize_readme(s), most) }
+
+/// `owner/name`, as GitHub allows it.
+pub fn github_name(s: str) -> bool {
+    let cut: u64 = std.text.find(s, "/") ?? return false
+    if cut == 0 || cut > 39 || cut + 1 >= s.len() || s.len() - cut > 101 || s[cut + 1..s.len()].starts_with(".") || s.starts_with("-") { return false }
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if i != cut && !std.text.is_ascii_alnum(c) && c != 45 && (i < cut || (c != 95 && c != 46)) { return false }
+    }
+    true
+}
+
+pub fn commit_name(s: str) -> bool {
+    if s.len() != 40 { return false }
+    for i in 0..40 { let c: u8 = s.byte(i); if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false } }
+    true
+}
+
+/// What to know about a shared build before it's run.
+pub fn stranger_words(f: Flow) -> str {
+    let own: u64 = 0
+    for b in f.bricks { own += if b.kind == .Own { 1 } else { 0 } }
+    if own == 0 { "Somebody else made this. Look it through before you run it." } else { "Somebody else made this, with ${count(own, "piece")} of its own code. Read ${if own == 1 { "that" } else { "those" }} before you run it." }
+}

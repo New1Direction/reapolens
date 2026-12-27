@@ -1,0 +1,178 @@
+namespace spec
+
+// Phase V2.4: Gated Promotion & Proof Bundle Metadata (`repolen ship` + native `ReapoLens.app`).
+// Parses shippable PROOF_BUNDLE.md files deterministically and enforces strict promotion gates
+// (intact locked test hash, fresh passing verification, mutation kill floor, explicit trial/override
+// labeling) before promoting any forged artifact to a standalone repository or `~/.local/bin`.
+// Sealed core: ZERO I/O, ZERO network, ZERO process calls.
+
+pub struct ProofBundleInfo {
+    pub label: str,
+    pub path: str,
+    pub dir: str,
+    pub title: str = "",
+    pub status: str = "UNKNOWN",
+    pub lock_intact: bool = false,
+    pub redteam_present: bool = false,
+    pub redteam_intact: bool = true,
+    pub redteam_passed: bool = true,
+    pub mutation_total: u64 = 0,
+    pub mutation_killed: u64 = 0,
+    pub mutation_kill_pct: u64 = 0,
+    pub trial: bool = false,
+    pub tool_path: str = "",
+    pub test_path: str = "",
+    pub test_hash_prefix: str = "",
+}
+
+pub struct ShipCheck {
+    pub ready: bool = false,
+    pub slug: str = "",
+    pub blockers: Vec<str> = [],
+    pub warnings: Vec<str> = [],
+}
+
+priv fn after_prefix(line: str, prefix: str) -> Option<str> {
+    if !line.contains(prefix) { return .None }
+    let at: u64 = line.find_from(prefix, 0) ?? return .None
+    .Some(line[at + prefix.len()..line.len()].trim().clone())
+}
+
+priv fn first_backtick(s: str) -> str {
+    let a: u64 = s.find_from("`", 0) ?? return ""
+    let b: u64 = s.find_from("`", a + 1) ?? return ""
+    if b > a + 1 { s[a + 1..b].clone() } else { "" }
+}
+
+priv fn first_u64_in(s: str) -> u64 {
+    let digits: str = ""
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if std.text.is_ascii_digit(c) { digits.push(s[i..i + 1]) } else if !digits.is_empty() { break }
+    }
+    std.num.parse_u64(digits) ?? 0
+}
+
+/// Deterministically parse verification status, test-lock hash prefix, and mutation-kill score
+/// out of a ReapoLens `PROOF_BUNDLE.md` file.
+pub fn parse_proof_bundle(label: str, path: str, md: str) -> ProofBundleInfo {
+    let dir: str = workshop.folder_of(path)
+    let info = ProofBundleInfo { label: label.clone(), path: path.clone(), dir }
+    for raw in md.lines() {
+        let l: str = raw.trim().clone()
+        if l.starts_with("# Proof Bundle:") {
+            info.title = l[15..l.len()].trim().clone()
+        } else if l.contains(research.TRIAL) || l.contains("--anyway") {
+            info.trial = true
+        } else if after_prefix(l, "**Executable**:") is .Some(rest) {
+            info.tool_path = first_backtick(rest)
+        } else if after_prefix(l, "**Locked Black-Box Tests**:") is .Some(rest) {
+            info.test_path = first_backtick(rest)
+            if after_prefix(rest, "hash ") is .Some(hpart) {
+                let h: str = first_backtick(hpart).replace("…", "")
+                info.test_hash_prefix = h
+            }
+            info.lock_intact = rest.contains("integrity: **INTACT**")
+        } else if after_prefix(l, "**Verification Status**:") is .Some(rest) {
+            if rest.contains("**PASS**") { info.status = "PASS" } else if rest.contains("**FAIL**") { info.status = "FAIL" }
+        } else if after_prefix(l, "**Locked Red-Team Suite**:") is .Some(rest) {
+            info.redteam_present = true
+            info.redteam_intact = rest.contains("integrity: **INTACT**")
+            info.redteam_passed = rest.contains("status: **PASS**")
+        } else if after_prefix(l, "**Mutation-Kill Audit") is .Some(rest) {
+            if after_prefix(rest, "**: **") is .Some(m) {
+                let slash: u64 = m.find_from("/", 0) ?? 0
+                if slash > 0 {
+                    info.mutation_killed = first_u64_in(m[0..slash].clone())
+                    info.mutation_total = first_u64_in(m[slash + 1..m.len()].clone())
+                    if after_prefix(m, "(") is .Some(pct) {
+                        info.mutation_kill_pct = first_u64_in(pct)
+                    } else if info.mutation_total > 0 {
+                        info.mutation_kill_pct = (info.mutation_killed * 100) / info.mutation_total
+                    }
+                }
+            }
+        }
+    }
+    if info.title.is_empty() { info.title = label.clone() }
+    info
+}
+
+/// Evaluate whether a forged Proof Bundle satisfies strict promotion gates for `repolen ship`.
+/// Never silently approves tampered locks, failing tests, unvalidated trials, or below-floor mutation suites.
+pub fn evaluate_ship_gate(
+    info: ProofBundleInfo,
+    actual_test_hash: str,
+    tests_ok_now: bool,
+    min_kill: u64,
+    allow_low_kill: bool,
+    allow_trial: bool,
+) -> ShipCheck {
+    let slug: str = workshop.slug_of(if info.title.is_empty() { info.label.clone() } else { info.title.clone() })
+    let out = ShipCheck { slug: if slug.is_empty() { "repolen-invention" } else { slug } }
+    if info.status != "PASS" {
+        out.blockers.push("PROOF_BUNDLE.md status is ${info.status} (must be PASS)")
+    }
+    if !info.lock_intact {
+        out.blockers.push("PROOF_BUNDLE.md does not record an INTACT locked black-box test hash")
+    }
+    if actual_test_hash.is_empty() {
+        out.blockers.push("locked black-box test file verify_locked.py is missing or unreadable")
+    } else if !info.test_hash_prefix.is_empty() && !actual_test_hash.starts_with(info.test_hash_prefix) {
+        out.blockers.push("SECURITY VIOLATION: verify_locked.py hash changed after forge (expected prefix ${info.test_hash_prefix})")
+    }
+    if !tests_ok_now {
+        out.blockers.push("live re-verification against locked test suite(s) failed right now")
+    }
+    if info.redteam_present && (!info.redteam_intact || !info.redteam_passed) {
+        out.blockers.push("locked red-team suite did not pass with intact hash")
+    }
+    if info.trial {
+        if allow_trial {
+            out.warnings.push("${research.TRIAL}: promoted under explicit --allow-trial user override")
+        } else {
+            out.blockers.push("bundle is a labeled trial (--anyway override); pass --allow-trial explicitly to promote an unvalidated experiment")
+        }
+    }
+    if min_kill > 0 && info.mutation_total > 0 && info.mutation_kill_pct < min_kill {
+        if allow_low_kill {
+            out.warnings.push("Mutation kill rate ${info.mutation_kill_pct}% (${info.mutation_killed}/${info.mutation_total}) is below ${min_kill}% floor; promoted under explicit --allow-low-kill override")
+        } else {
+            out.blockers.push("mutation kill rate ${info.mutation_kill_pct}% (${info.mutation_killed}/${info.mutation_total}) is below required ${min_kill}% floor (harden with `repolen forge --redteam` or pass --allow-low-kill explicitly)")
+        }
+    }
+    out.ready = out.blockers.is_empty()
+    out
+}
+
+/// Compact badge string for native `ReapoLens.app` Proof Bundle rows.
+pub fn ProofBundleInfo.badge(b: ProofBundleInfo) -> str {
+    let lock: str = if b.lock_intact { "lock intact" } else { "unlocked" }
+    if b.mutation_total > 0 {
+        "${b.status} · ${b.mutation_kill_pct}% mut · $lock"
+    } else {
+        "${b.status} · $lock"
+    }
+}
+
+/// Render a clean standalone `README.md` for a promoted repository created by `repolen ship`.
+pub fn render_shipped_readme(info: ProofBundleInfo, check: ShipCheck) -> str {
+    let o: str = "# ${info.title}\n\n"
+    if !check.warnings.is_empty() {
+        o.push("> **Promotion Warnings**\n")
+        for w in check.warnings { o.push("> - $w\n") }
+        o.push("\n")
+    }
+    o.push("Promoted cleanly from a verified ReapoLens Proof Bundle (`repolen ship`).\n\n")
+    o.push("## Quick Start\n\n```bash\npython3 tool.py <input-file-or-dash> --json\n```\n\n")
+    o.push("## Independent Verification\n\n")
+    o.push("- **Locked Black-Box Tests**: `python3 verify_locked.py tool.py` (status: **${info.status}**, lock: **${if info.lock_intact { "INTACT" } else { "INVALID" }}**)\n")
+    if info.redteam_present {
+        o.push("- **Locked Red-Team Suite**: `python3 verify_redteam.py tool.py`\n")
+    }
+    if info.mutation_total > 0 {
+        o.push("- **Mutation-Kill Audit**: `${info.mutation_killed}/${info.mutation_total} (${info.mutation_kill_pct}%)` syntactic mutants killed\n")
+    }
+    o.push("- **Full Provenance & Traceability**: See [`PROOF_BUNDLE.md`](PROOF_BUNDLE.md) and [`docs/`](docs/).\n")
+    o
+}

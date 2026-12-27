@@ -1,0 +1,699 @@
+namespace workshop
+
+// Reads the languages that write functions as equations: Haskell, Elm, PureScript, Idris, OCaml, ReScript, F#,
+// Standard ML and Erlang. The type of a function stands on a line of its own, or in the function's first line.
+
+fn read_sums(c: Code, t: Tongue, mut f: FileFacts) {
+    match t.name {
+        "Erlang" => erlang_forms(c, t, mut f),
+        "OCaml" | "ReScript" | "Standard ML" | "F#" => let_lines(c, t, mut f),
+        _ => equations(c, t, mut f),
+    }
+}
+
+/// The end of what starts at `i`: the next line that isn't further in.
+priv fn below(c: Code, i: u64, col: u64) -> u64 {
+    let j: u64 = i + 1
+    while j < c.toks.len() && !(c.toks[j].first && c.toks[j].col <= col) { j += 1 }
+    j
+}
+
+/// The parts of `a -> b -> c` between two tokens.
+priv fn arrows(c: Code, a: u64, b: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = a
+    let j: u64 = a
+    while j < b {
+        if c.arrow(j, 45) {
+            out.push((from, j))
+            j += 2
+            from = j
+            continue
+        }
+        // `Show a =>`, and `forall a b.` before it.
+        if c.arrow(j, 61) || (c.sym(j, 46) && c.any(from, ["forall", "∀"])) {
+            j += if c.sym(j, 46) { 1 } else { 2 }
+            from = j
+            if out.is_empty() { continue }
+            continue
+        }
+        j = if c.sym(j, 40) || c.sym(j, 91) || c.sym(j, 123) { std.num.min(c.past(j), b) } else { j + 1 }
+    }
+    if from < b { out.push((from, b)) }
+    out
+}
+
+/// `Maybe [Int]` as `Option<Int[]>`: the way the other languages write it.
+fn sum_type(s: str) -> str {
+    let one: str = s.trim().clone()
+    if one.starts_with("!") { one = one[1..one.len()].clone() }
+    if one.starts_with("(") && one.ends_with(")") && closes_last(one) {
+        let inner: str = one[1..one.len() - 1].trim().clone()
+        if inner.is_empty() { return "()" }
+        if inner.contains("->") { return "Function" }
+        if !top_comma(inner) { return sum_type(inner) }
+        return one
+    }
+    if one.contains("->") { return "Function" }
+    if one.starts_with("[") && one.ends_with("]") { return "${sum_type(one[1..one.len() - 1].clone())}[]" }
+    let head: str = one[0..one.find(" ") ?? one.len()].clone()
+    let rest: str = if head.len() < one.len() { one[head.len() + 1..one.len()].trim().clone() } else { "" }
+    let short: str = last_name(head)
+    if rest.is_empty() { return short }
+    if one_of(short, ["IO", "Maybe", "Effect", "Aff", "STM", "Lwt", "Identity", "Cmd", "Task", "Either", "Result", "ExceptT", "ReaderT", "StateT", "App", "Handler", "Decoder", "Parser", "Get", "Put"]) {
+        // What counts is what comes out in the end.
+        let last: str = last_piece(rest)
+        if one_of(short, ["Decoder", "Parser", "Get", "Put", "Cmd"]) { return short }
+        return if short == "Maybe" { "Option<${sum_type(last)}>" } else { sum_type(last) }
+    }
+    if one_of(short, ["List", "Array", "Vector", "Seq", "NonEmpty", "Set"]) { return "${sum_type(rest)}[]" }
+    if one_of(short, ["Map", "HashMap", "Dict", "IntMap", "Object"]) { return "Map<${rest.replace(" ", ", ")}>" }
+    short
+}
+
+/// Whether the bracket at the start is closed by the one at the end.
+priv fn closes_last(s: str) -> bool {
+    let deep: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == 40 { deep += 1 }
+        if s.byte(i) == 41 {
+            deep -= std.num.min(deep, 1)
+            if deep == 0 { return i + 1 == s.len() }
+        }
+    }
+    false
+}
+
+priv fn top_comma(s: str) -> bool {
+    let deep: u64 = 0
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 40 || b == 91 || b == 123 { deep += 1 }
+        if b == 41 || b == 93 || b == 125 { deep -= std.num.min(deep, 1) }
+        if b == 44 && deep == 0 { return true }
+    }
+    false
+}
+
+/// `(Int, Text)` of `String (Int, Text)`.
+priv fn last_piece(s: str) -> str {
+    let deep: u64 = 0
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 40 || b == 91 || b == 123 { deep += 1 }
+        if b == 41 || b == 93 || b == 125 { deep -= std.num.min(deep, 1) }
+        if b == 32 && deep == 0 && i + 1 < s.len() { from = i + 1 }
+    }
+    s[from..s.len()].trim().clone()
+}
+
+// ---- Haskell, PureScript, Elm and Idris ----
+
+priv fn equations(c: Code, t: Tongue, mut f: FileFacts) {
+    let n: u64 = c.toks.len()
+    let all: bool = true
+    let shown: Set<str> = Set.new()
+    let hides: bool = t.name == "Idris"
+    let i: u64 = 0
+    while i < n {
+        if !c.toks[i].first || c.toks[i].col > 0 {
+            i += 1
+            continue
+        }
+        let end: u64 = below(c, i, 0)
+        let k: u64 = i
+        let public: bool = !hides
+        while c.any(k, ["port", "effect", "export", "public", "total", "partial", "covering", "private"]) && c.is_word(k + 1) {
+            public = public || c.any(k, ["export", "public", "port"])
+            k += 1
+        }
+        // Idris writes `export` on the line above.
+        if hides && k >= end && k < n { end = below(c, k, 0) }
+        if c.word(k, "module") && c.is_word(k + 1) {
+            let (name, e): (str, u64) = path_at(c, k + 1)
+            f.space = name
+            f.defines.push(f.space.clone())
+            let j: u64 = e
+            if c.word(j, "exposing") { j += 1 }
+            if c.sym(j, 40) {
+                let z: u64 = c.past(j)
+                // Elm: `exposing (..)`
+                all = c.sym(j + 1, 46)
+                let x: u64 = j + 1
+                while x < z {
+                    if c.word(x, "module") {
+                        // It passes another module on.
+                        let (other, q): (str, u64) = path_at(c, x + 1)
+                        if other != f.space { bring_in(mut f, other, [], true, true) } else { all = true }
+                        x = q
+                        continue
+                    }
+                    if c.is_word(x) && !c.any(x, ["type", "pattern", "class"]) { let _ = shown.insert(c.text(x)) }
+                    x = if c.sym(x, 40) && x > j { c.past(x) } else { x + 1 }
+                }
+                end = std.num.max(end, z)
+            }
+            i = std.num.max(end, i + 1)
+            continue
+        }
+        if c.word(k, "import") {
+            let j: u64 = k + 1
+            while c.any(j, ["qualified", "safe", "public"]) || c.is_str(j) { j += 1 }
+            let (name, _e): (str, u64) = path_at(c, j)
+            if !name.is_empty() { bring_in(mut f, name, [], true, false) }
+            i = end
+            continue
+        }
+        if c.any(k, ["data", "newtype", "type", "class", "interface", "record", "foreign"]) && k + 1 < end {
+            let foreign: bool = c.word(k, "foreign")
+            let j: u64 = k + 1
+            while c.any(j, ["alias", "family", "import", "data", "ccall", "capi", "unsafe", "safe", "instance"]) || c.is_str(j) { j += 1 }
+            if !(foreign && !c.is_word(j)) {
+                // `class (Eq a) => Ring a where`
+                let ctx: u64 = j
+                while ctx < end && !c.arrow(ctx, 61) && !c.sym(ctx, 124) && !c.word(ctx, "where") && !(c.sym(ctx, 61) && !c.sym(ctx + 1, 62)) { ctx = if c.sym(ctx, 40) { c.past(ctx) } else { ctx + 1 } }
+                if c.arrow(ctx, 61) { j = ctx + 2 }
+                let name: str = c.text(j)
+                if is_upper(name) {
+                    f.defines.push(name.clone())
+                    if (all && public) || shown.contains(name) {
+                        let g: Give = give(name, name, "type", c.slice(k, std.num.min(end, k + 30)), c.toks[k].line, c.doc(i))
+                        g.gives.ty = name.clone()
+                        if f.gives.len() < 400 { f.gives.push(move g) }
+                    }
+                }
+                // `foreign import now :: Effect Number`
+                if foreign && c.is_word(j) && c.sym(j + 1, 58) { signed_fn(c, t, j, end, c.doc(i), all || shown.contains(name), mut f) }
+            }
+            i = end
+            continue
+        }
+        // `push, pull :: Ring a -> a -> Ring a`
+        let j: u64 = k
+        while c.is_word(j) && c.sym(j + 1, 44) { j += 2 }
+        if c.is_word(j) && c.sym(j + 1, 58) && (t.name == "Elm" || t.name == "Idris" || c.sym(j + 2, 58)) && !is_upper(c.text(k)) {
+            for x in k..j + 1 { if c.is_word(x) { signed_fn(c, t, x, end, c.doc(i), (all && public) || shown.contains(c.text(x)), mut f) } }
+        } else if c.is_word(k) && !is_upper(c.text(k)) && !c.any(k, ["instance", "infixl", "infixr", "infix", "deriving", "default", "where", "namespace", "mutual", "implementation"]) {
+            // An equation: the names of what it takes.
+            let name: str = c.text(k)
+            if !f.defines.contains(name) { f.defines.push(name.clone()) }
+            name_inputs(c, k, end, name, mut f)
+        }
+        i = std.num.max(end, i + 1)
+    }
+}
+
+/// `Data.Map.Strict` from token `i`.
+priv fn path_at(c: Code, i: u64) -> (str, u64) {
+    if !c.is_word(i) { return ("", i + 1) }
+    let out: str = c.text(i)
+    let j: u64 = i + 1
+    while c.sym(j, 46) && c.is_word(j + 1) && !c.toks[j + 1].first {
+        out.push(".")
+        out.push(c.text(j + 1))
+        j += 2
+    }
+    (out, j)
+}
+
+priv fn signed_fn(c: Code, t: Tongue, x: u64, end: u64, doc: str, open: bool, mut f: FileFacts) {
+    let name: str = c.text(x)
+    let j: u64 = x + 1
+    while j < end && !c.sym(j, 58) { j += 1 }
+    while c.sym(j, 58) { j += 1 }
+    let g: Give = give(name, name, "function", "$name : ${c.slice(j, end)}", c.toks[x].line, doc)
+    let bits: Vec<(u64, u64)> = arrows(c, j, end)
+    for q in 0..bits.len() {
+        let b: (u64, u64) = bits[q]
+        if q + 1 == bits.len() {
+            g.gives.ty = sum_type(c.slice(b.0, b.1))
+            continue
+        }
+        // Idris: `(n : Nat) -> `
+        let p: Port = Port.of("", sum_type(c.slice(b.0, b.1)))
+        if t.name == "Idris" && c.sym(b.0, 40) && c.is_word(b.0 + 1) && c.sym(b.0 + 2, 58) { p = Port.of(c.text(b.0 + 1), sum_type(c.slice(b.0 + 3, b.1 - 1))) }
+        g.takes.push(p)
+    }
+    if bits.len() == 1 && !c.slice(bits[0].0, bits[0].1).contains("IO") { g.kind = "value" }
+    put_fn(mut f, Within {}, g, open, false)
+}
+
+/// `push ring x = …`: what it takes gets its names from the equation.
+priv fn name_inputs(c: Code, k: u64, end: u64, name: str, mut f: FileFacts) {
+    for g in mut f.gives {
+        if g.name != name { continue }
+        let j: u64 = k + 1
+        for p in mut g.takes {
+            if j >= end || c.sym(j, 61) || c.sym(j, 124) { return }
+            if c.is_word(j) && p.name.is_empty() && !is_upper(c.text(j)) && !c.text(j).starts_with("_") { p.name = c.text(j) } else if c.sym(j, 40) && p.name.is_empty() && is_upper(c.text(j + 1)) && c.is_word(j + 2) && c.past(j) == j + 4 && !is_upper(c.text(j + 2)) { p.name = c.text(j + 2) }
+            j = if c.sym(j, 40) || c.sym(j, 91) || c.sym(j, 123) { c.past(j) } else { j + 1 }
+            // `ring@Ring{..}`
+            if c.sym(j, 64) { j = if c.sym(j + 1, 40) || c.sym(j + 1, 91) { c.past(j + 1) } else { j + 2 } }
+            if c.sym(j, 123) { j = c.past(j) }
+        }
+        return
+    }
+}
+
+// ---- OCaml, ReScript, Standard ML and F# ----
+
+/// A module that's open, and where it started.
+priv struct Shut { name: str, col: u64, kind: str, hidden: bool = false }
+
+priv fn let_lines(c: Code, t: Tongue, mut f: FileFacts) {
+    let n: u64 = c.toks.len()
+    let sharp: bool = t.name == "F#"
+    let rooms: Vec<Shut> = []
+    let i: u64 = 0
+    while i < n {
+        if !c.toks[i].first {
+            i += 1
+            continue
+        }
+        let col: u64 = c.toks[i].col
+        while !rooms.is_empty() && rooms[rooms.len() - 1].col >= col { rooms.truncate(rooms.len() - 1) }
+        let k: u64 = i
+        let hidden: bool = false
+        // `[<CompiledName("x")>]`, `@react.component`, `%%raw`
+        while c.sym(k, 91) || c.sym(k, 64) {
+            if c.sym(k, 91) { k = c.past(k) } else {
+                k += 2
+                while c.sym(k, 46) { k += 2 }
+                if c.sym(k, 40) { k = c.past(k) }
+            }
+        }
+        if k >= n { break }
+        while c.any(k, ["export", "static", "abstract", "override", "default"]) && c.is_word(k + 1) { k += 1 }
+        let end: u64 = below(c, std.num.max(i, k), col)
+        if c.any(k, ["open", "include"]) && c.is_word(k + 1) {
+            let (name, _e): (str, u64) = path_at(c, k + 1)
+            bring_in(mut f, name, [], true, c.word(k, "include"))
+            i = end
+            continue
+        }
+        if c.any(k, ["namespace", "module", "structure", "signature", "functor"]) && k + 1 < n {
+            let j: u64 = k + 1
+            while c.any(j, ["rec", "type", "private", "internal", "public", "global"]) {
+                hidden = hidden || c.any(j, ["private", "internal"])
+                j += 1
+            }
+            let (name, e): (str, u64) = path_at(c, j)
+            let short: str = last_name(name)
+            let x: u64 = e
+            while x < end && !c.sym(x, 61) && !c.sym(x, 58) { x = if c.sym(x, 40) { c.past(x) } else { x + 1 } }
+            if sharp && (c.word(k, "namespace") || !c.sym(e, 61)) {
+                // `module A.B` at the top holds the whole file.
+                f.space = name.clone()
+                if c.word(k, "module") {
+                    f.space = folder_part(name)
+                    f.defines.push(short)
+                }
+                i = e
+                continue
+            }
+            // `module M = Other.Thing`
+            f.defines.push(short.clone())
+            if !rooms.is_empty() || hidden { hidden = true }
+            rooms.push(Shut { name: short, col, kind: "module", hidden })
+            // On into it: `struct`, `sig` and `{` hold more of the same.
+            i = if x < end { x + 1 } else { std.num.max(e, i + 1) }
+            continue
+        }
+        if c.any(k, ["type", "exception", "datatype", "class"]) || (c.word(k, "and") && c.is_word(k + 1) && !is_upper(c.text(k)) && i > 0 && last_was(c, i, col) == "type") {
+            let j: u64 = k + 1
+            while c.any(j, ["nonrec", "rec", "private", "internal", "public", "virtual"]) {
+                hidden = hidden || c.any(j, ["private", "internal"])
+                j += 1
+            }
+            // `'a t`, `('a, 'b) t`
+            if c.sym(j, 40) && !sharp { j = c.past(j) }
+            while c.sym(j, 39) || (c.is_word(j) && c.text(j).starts_with("'")) || c.sym(j, 43) || c.sym(j, 45) { j += if c.sym(j, 39) { 2 } else { 1 } }
+            if c.is_word(j) && !c.word(k, "exception") {
+                let name: str = c.text(j)
+                f.defines.push(name.clone())
+                if !rooms.is_empty() { hidden = hidden || rooms[rooms.len() - 1].hidden }
+                // OCaml calls the type of a module `t`.
+                let called: str = if name == "t" { if rooms.is_empty() { name_from(f.path) } else { rooms[rooms.len() - 1].name.clone() } } else { name.clone() }
+                if !hidden && f.gives.len() < 400 && !type_there(f, called) {
+                    let g: Give = give(called, called, if sharp { "class" } else { "type" }, c.slice(k, std.num.min(end, k + 30)), c.toks[k].line, c.doc(i))
+                    g.gives.ty = called.clone()
+                    if sharp && c.sym(j + 1, 40) { g.takes = ml_ports(c, t, j + 1) }
+                    f.gives.push(move g)
+                }
+                if sharp {
+                    sharp_members(c, t, j, end, name, mut f)
+                    for g in mut f.gives { if g.name == name && g.kind == "class" && g.ways.is_empty() && g.takes.is_empty() { g.kind = "type" } }
+                }
+            }
+            i = end
+            continue
+        }
+        let val: bool = c.any(k, ["val", "external"])
+        if val || c.any(k, ["let", "fun", "and"]) {
+            let j: u64 = k + 1
+            while c.any(j, ["rec", "inline", "private", "internal", "public", "mutable"]) {
+                hidden = hidden || c.any(j, ["private", "internal"])
+                j += 1
+            }
+            if c.is_word(j) && !c.word(j, "_") && !(c.word(k, "and") && last_was(c, i, col) == "type") {
+                let name: str = c.text(j)
+                let g: Give = give(name, name, "function", "", c.toks[k].line, if val && c.doc(i).is_empty() { doc_after(c, end) } else { c.doc(i) })
+                let colon: u64 = j + 1
+                if c.sym(colon, 58) && (val || t.name == "ReScript") {
+                    // `val push : t -> int -> t`, `let push: (t, int) => t`
+                    let stop: u64 = colon + 1
+                    while stop < end && !(c.sym(stop, 61) && !c.sym(stop + 1, 62)) { stop = if c.sym(stop, 40) || c.sym(stop, 123) || c.sym(stop, 91) { c.past(stop) } else { stop + 1 } }
+                    let bits: Vec<(u64, u64)> = arrows(c, colon + 1, stop)
+                    if t.name == "ReScript" && c.sym(colon + 1, 40) && c.arrow(c.past(colon + 1), 61) {
+                        g.takes = types_in(c, colon + 1)
+                        g.gives.ty = ml_type(c.slice(c.past(colon + 1) + 2, stop))
+                    } else {
+                        for q in 0..bits.len() {
+                            let b: (u64, u64) = bits[q]
+                            if q + 1 == bits.len() {
+                                g.gives.ty = ml_type(c.slice(b.0, b.1))
+                                continue
+                            }
+                            // `?sep:string`, `n:int`
+                            let a: u64 = if c.sym(b.0, 63) { b.0 + 1 } else { b.0 }
+                            let p: Port = if c.is_word(a) && c.sym(a + 1, 58) { Port.of(c.text(a), ml_type(c.slice(a + 2, b.1))) } else { Port.of("", ml_type(c.slice(b.0, b.1))) }
+                            p.free = a > b.0
+                            g.takes.push(p)
+                        }
+                        if bits.len() < 2 { g.kind = "value" }
+                    }
+                } else {
+                    let x: u64 = j + 1
+                    if t.name == "ReScript" && c.sym(x, 61) {
+                        // `let push = (ring: t, x) => …`
+                        x += 1
+                        if c.word(x, "async") { x += 1 }
+                        if c.sym(x, 40) && (c.arrow(c.past(x), 61) || c.sym(c.past(x), 58)) {
+                            g.takes = ml_ports(c, t, x)
+                            let z: u64 = c.past(x)
+                            if c.sym(z, 58) {
+                                let e: u64 = z + 1
+                                while e < end && !c.arrow(e, 61) { e = if c.sym(e, 40) || c.sym(e, 60) { std.num.max(c.past(e), e + 1) } else { e + 1 } }
+                                g.gives.ty = ml_type(c.slice(z + 1, e))
+                            }
+                        } else { g.kind = "value" }
+                    } else {
+                        while x < end && !c.sym(x, 61) && !c.sym(x, 58) {
+                            if c.sym(x, 126) || c.sym(x, 63) {
+                                // `~sep`, `?(sep = ",")`, `~(n : int)`
+                                let free: bool = c.sym(x, 63)
+                                if c.sym(x + 1, 40) {
+                                    for p in ml_ports(c, t, x + 1) { g.takes.push(Port { free: free, ..p.clone() }) }
+                                    x = c.past(x + 1)
+                                } else {
+                                    g.takes.push(Port { free: free, ..Port.of(c.text(x + 1), "") })
+                                    x += 2
+                                }
+                                continue
+                            }
+                            if c.sym(x, 40) {
+                                let ps: Vec<Port> = ml_ports(c, t, x)
+                                for p in ps { g.takes.push(p.clone()) }
+                                if ps.is_empty() && c.past(x) == x + 2 { g.takes.clear() }
+                                x = c.past(x)
+                            } else if c.is_word(x) {
+                                if !is_upper(c.text(x)) && !c.text(x).starts_with("_") { g.takes.push(Port.of(c.text(x), "")) }
+                                x += 1
+                            } else { x = if c.sym(x, 91) || c.sym(x, 123) { c.past(x) } else { x + 1 } }
+                        }
+                        if c.sym(x, 58) && !c.sym(x + 1, 58) {
+                            let e: u64 = x + 1
+                            while e < end && !c.sym(e, 61) { e = if c.sym(e, 40) { c.past(e) } else { e + 1 } }
+                            g.gives.ty = ml_type(c.slice(x + 1, e))
+                        }
+                        if x == j + 1 && !c.word(k, "fun") && !c.any(x + 1, ["function", "fun"]) { g.kind = "value" }
+                        if c.any(x + 1, ["function", "fun"]) && g.takes.is_empty() { g.takes.push(Port.of("", "")) }
+                    }
+                }
+                g.sig = short_sig(c.slice(k, std.num.min(end, k + 40)))
+                if !rooms.is_empty() { hidden = hidden || rooms[rooms.len() - 1].hidden }
+                // A nested `let … in` belongs to what's around it.
+                let top: bool = (rooms.is_empty() && col <= 4) || (!rooms.is_empty() && col > rooms[rooms.len() - 1].col)
+                if top && !(g.kind == "value" && !val && name.len() < 3) { put_fn(mut f, Within {}, g, !hidden, false) }
+            }
+            // OCaml programs start with `let () =`.
+            if c.sym(j, 40) && c.sym(j + 1, 41) && rooms.is_empty() { f.starts = true }
+            i = end
+            continue
+        }
+        if c.any(k, ["end", "struct", "sig", "local", "in"]) || c.sym(k, 125) || c.sym(k, 123) {
+            i = k + 1
+            continue
+        }
+        // `do printfn "x"`, `[<EntryPoint>]`
+        i = std.num.max(end, i + 1)
+    }
+}
+
+priv fn type_there(f: FileFacts, name: str) -> bool {
+    for g in f.gives { if g.name == name && g.kind != "function" { return true } }
+    false
+}
+
+/// `A.B` of `A.B.C`.
+priv fn folder_part(name: str) -> str {
+    let cut: u64 = 0
+    for i in 0..name.len() { if name.byte(i) == 46 { cut = i } }
+    name[0..cut].clone()
+}
+
+/// The word that started what stands before the `and` at `i`.
+priv fn last_was(c: Code, i: u64, col: u64) -> str {
+    let j: u64 = i
+    while j > 0 {
+        j -= 1
+        if c.toks[j].first && c.toks[j].col <= col && !c.word(j, "and") { return c.text(j) }
+    }
+    ""
+}
+
+/// `(** What it does. *)` below a `val`.
+priv fn doc_after(c: Code, next: u64) -> str {
+    for x in c.notes { if x.next == next && next > 0 && next <= c.toks.len() { return x.text.clone() } }
+    ""
+}
+
+/// `string list`, `(string, int) Hashtbl.t`, `array<int>`: turned round.
+fn ml_type(s: str) -> str {
+    let one: str = s.trim().clone()
+    if one.contains("->") { return "Function" }
+    if one.starts_with("(") && one.ends_with(")") && closes_last(one) && !top_comma(one[1..one.len() - 1].clone()) { return ml_type(one[1..one.len() - 1].clone()) }
+    let last: str = last_piece(one)
+    if last.len() < one.len() {
+        let front: str = one[0..one.len() - last.len()].trim().clone()
+        if last == "list" || last == "array" || last == "seq" || last == "Seq.t" { return "${ml_type(front)}[]" }
+        if last == "option" { return "Option<${ml_type(front)}>" }
+        if last == "Lwt.t" || last == "Deferred.t" || last == "Async" { return ml_type(front) }
+        if last == "result" { return ml_type(first_of_pair(front)) }
+        if last == "Hashtbl.t" || last.contains("Map.t") { return "Map" }
+        if front.ends_with("*") { return "tuple" }
+        if last == "t" || last.ends_with(".t") || !one.contains(" * ") { return last }
+        return "tuple"
+    }
+    if one == "unit" { return "()" }
+    if one.ends_with(".t") { return one[0..one.len() - 2].clone() }
+    one
+}
+
+priv fn first_of_pair(s: str) -> str {
+    let one: str = if s.starts_with("(") && s.ends_with(")") { s[1..s.len() - 1].clone() } else { s.clone() }
+    one[0..one.find(",") ?? one.len()].trim().clone()
+}
+
+/// `(ring : t)`, `(a, b)`, `(~name: string, ~size=?, x)`.
+priv fn ml_ports(c: Code, t: Tongue, open: u64) -> Vec<Port> {
+    let out: Vec<Port> = []
+    let end: u64 = std.num.max(c.past(open), open + 2) - 1
+    let a: u64 = open + 1
+    let j: u64 = a
+    while j <= end {
+        if j == end || c.sym(j, 44) {
+            let k: u64 = a
+            let free: bool = false
+            while k < j && (c.sym(k, 126) || c.sym(k, 63)) {
+                free = free || c.sym(k, 63)
+                k += 1
+            }
+            if k < j && c.is_word(k) && !c.text(k).starts_with("_") {
+                let p: Port = Port.of(c.text(k), "")
+                let x: u64 = k + 1
+                while x < j && !c.sym(x, 58) && !c.sym(x, 61) { x += 1 }
+                if c.sym(x, 58) && x < j {
+                    let e: u64 = x + 1
+                    while e < j && !c.sym(e, 61) { e = if c.sym(e, 40) || c.sym(e, 91) { c.past(e) } else { e + 1 } }
+                    p.ty = ml_type(c.slice(x + 1, std.num.min(e, j)))
+                    free = free || e < j
+                } else if x < j { free = true }
+                p.free = free
+                if out.len() < 30 { out.push(p) }
+            }
+            a = j + 1
+            j += 1
+            continue
+        }
+        j = if c.sym(j, 40) || c.sym(j, 91) || c.sym(j, 123) { std.num.min(c.past(j), end) } else { j + 1 }
+    }
+    let _ = t
+    out
+}
+
+/// The types between the brackets of `(t, int) => t`.
+priv fn types_in(c: Code, open: u64) -> Vec<Port> {
+    let out: Vec<Port> = []
+    let end: u64 = std.num.max(c.past(open), open + 2) - 1
+    let a: u64 = open + 1
+    let j: u64 = a
+    while j <= end {
+        if j == end || c.sym(j, 44) {
+            if j > a {
+                let k: u64 = if c.sym(a, 126) { a + 1 } else { a }
+                if k > a && c.sym(k + 1, 58) { out.push(Port.of(c.text(k), ml_type(c.slice(k + 2, j)))) } else { out.push(Port.of("", ml_type(c.slice(a, j)))) }
+            }
+            a = j + 1
+            j += 1
+            continue
+        }
+        j = if c.sym(j, 40) || c.sym(j, 91) || c.sym(j, 123) || c.sym(j, 60) { std.num.min(std.num.max(c.past(j), j + 1), end) } else { j + 1 }
+    }
+    out
+}
+
+/// `member this.Push(x: int) : Ring = …` and `static member Create(n) = …`
+priv fn sharp_members(c: Code, t: Tongue, from: u64, end: u64, owner: str, mut f: FileFacts) {
+    for i in from..end {
+        if !c.any(i, ["member", "override"]) || !(c.toks[i].first || c.any(i - 1, ["static", "abstract"])) { continue }
+        let fixed: bool = i > 0 && c.word(i - 1, "static")
+        let j: u64 = i + 1
+        if c.any(j, ["private", "internal"]) { continue }
+        while c.any(j, ["inline", "val", "public"]) { j += 1 }
+        if c.sym(j + 1, 46) { j += 2 }
+        if !c.is_word(j) { continue }
+        let name: str = c.text(j)
+        let g: Give = give(name, name, "function", c.slice(i, std.num.min(end, j + 20)), c.toks[i].line, c.doc(i))
+        let x: u64 = j + 1
+        let calls: bool = false
+        while x < end && !c.toks[x].first && !c.sym(x, 61) && !c.sym(x, 58) {
+            if c.sym(x, 40) {
+                for p in ml_ports(c, t, x) { g.takes.push(p.clone()) }
+                calls = true
+                x = c.past(x)
+            } else {
+                if c.is_word(x) {
+                    g.takes.push(Port.of(c.text(x), ""))
+                    calls = true
+                }
+                x += 1
+            }
+        }
+        if c.sym(x, 58) {
+            let e: u64 = x + 1
+            while e < end && !c.sym(e, 61) && !c.toks[e].first { e = if c.sym(e, 40) { c.past(e) } else { e + 1 } }
+            g.gives.ty = ml_type(c.slice(x + 1, e))
+        }
+        if has(EVERY, name) { continue }
+        for h in mut f.gives { if h.name == owner && h.kind == "class" && h.ways.len() < 24 && !has_way(h, name) { h.ways.push(Way { name: name.clone(), takes: g.takes.clone(), gives: g.gives.clone(), field: !calls, direct: fixed }) } }
+    }
+}
+
+// ---- Erlang ----
+
+priv fn erlang_forms(c: Code, t: Tongue, mut f: FileFacts) {
+    let n: u64 = c.toks.len()
+    let shown: Set<str> = Set.new()
+    let all: bool = false
+    let specs: Map<str, u64> = Map.new()
+    let i: u64 = 0
+    let last: str = ""
+    while i < n {
+        if !c.toks[i].first || c.toks[i].col > 0 {
+            i += 1
+            continue
+        }
+        if c.sym(i, 45) && c.is_word(i + 1) {
+            let j: u64 = i + 3
+            if c.word(i + 1, "module") {
+                f.space = c.text(j)
+                f.defines.push(f.space.clone())
+            }
+            if c.any(i + 1, ["export", "export_type"]) { for x in i + 2..c.past(i + 2) { if c.is_word(x) && c.sym(x + 1, 47) { let _ = shown.insert(c.text(x)) } } }
+            if c.word(i + 1, "compile") { for x in i + 2..c.past(i + 2) { all = all || c.word(x, "export_all") } }
+            if c.any(i + 1, ["include", "include_lib"]) && c.is_str(j) { bring_in(mut f, c.text(j), [], true, false) }
+            if c.any(i + 1, ["behaviour", "behavior"]) && c.is_word(j) { f.known.push((f.space.clone(), c.text(j))) }
+            if c.word(i + 1, "record") && c.is_word(j) {
+                f.defines.push("#${c.text(j)}")
+                if f.path.ends_with(".hrl") { f.gives.push(give(c.text(j), c.text(j), "type", c.slice(i, std.num.min(n, i + 20)), c.toks[i].line, c.doc(i))) }
+            }
+            if c.word(i + 1, "spec") && c.is_word(i + 2) { specs.insert(c.text(i + 2), i + 2) }
+            let e: u64 = i + 1
+            while e < n && !(c.toks[e].first && c.toks[e].col == 0) { e += 1 }
+            i = e
+            continue
+        }
+        let e: u64 = below(c, i, 0)
+        if c.is_word(i) && c.sym(i + 1, 40) && c.text(i) != last {
+            let name: str = c.text(i)
+            last = name.clone()
+            let above: str = c.doc(i)
+            if specs.lookup(name) is .Some(s) { if above.is_empty() { above = c.doc(s - 2) } }
+            let g: Give = give(name, name, "function", c.slice(i, c.past(i + 1)), c.toks[i].line, above.replace("@doc ", ""))
+            let z: u64 = c.past(i + 1) - 1
+            let a: u64 = i + 2
+            let j: u64 = a
+            while j <= z {
+                if j == z || c.sym(j, 44) {
+                    if j > a {
+                        let q: str = if c.is_word(j - 1) { c.text(j - 1) } else { "" }
+                        while q.starts_with("_") { q = q[1..q.len()].clone() }
+                        g.takes.push(Port.of(if is_upper(q) { std.text.ascii_lower_str(q) } else { "" }, if c.is_word(a) && !is_upper(c.text(a)) && !c.text(a).starts_with("_") { "atom" } else { "" }))
+                    }
+                    a = j + 1
+                    j += 1
+                    continue
+                }
+                j = if c.sym(j, 40) || c.sym(j, 91) || c.sym(j, 123) { std.num.min(c.past(j), z) } else { j + 1 }
+            }
+            if specs.lookup(name) is .Some(s) {
+                let tys: Vec<Port> = types_in(c, s + 1)
+                for q in 0..g.takes.len() { if q < tys.len() {
+                    let ty: str = tys[q].ty.clone()
+                    if spot(ty, "::") is .Some(m) { ty = ty[m + 2..ty.len()].trim().clone() }
+                    g.takes[q].ty = erlang_type(ty)
+                } }
+                let r: u64 = c.past(s + 1)
+                if c.arrow(r, 45) {
+                    let q: u64 = r + 2
+                    while q < n && !c.toks[q].first && !c.sym(q, 59) && !c.word(q, "when") && !(c.sym(q, 46) && (q + 1 >= n || c.toks[q + 1].first)) { q += 1 }
+                    g.gives.ty = erlang_type(c.slice(r + 2, q))
+                }
+            }
+            let called: bool = has(" init handle_call handle_cast handle_info terminate code_change start_link child_spec callback_mode handle_event format_status start stop module_info ", name)
+            // `ring:push(…)`: functions belong to their module.
+            if name == "start" { f.starts = f.starts || f.space.ends_with("_app") }
+            put_fn(mut f, Within {}, g, (all || shown.contains(name)) && !called, false)
+        }
+        i = e
+    }
+    let _ = t
+}
+
+priv fn erlang_type(s: str) -> str {
+    let one: str = s.trim().clone()
+    if one.starts_with("{ok,") || one.starts_with("{ ok,") {
+        let z: u64 = one.find("}") ?? one.len()
+        one = one[(one.find(",") ?? 0) + 1..z].trim().clone()
+    }
+    if one.starts_with("[") && one.ends_with("]") { return "${erlang_type(one[1..one.len() - 1].clone())}[]" }
+    one = one.replace("()", "").replace(" ", "")
+    if one_of(one, ["binary", "iodata", "iolist", "unicode:chardata", "string", "nonempty_string"]) { return if one == "string" || one.contains("chardata") { "string" } else { "bytes" } }
+    if one_of(one, ["non_neg_integer", "pos_integer", "integer"]) { return "int" }
+    if one == "float" || one == "number" { return "float" }
+    if one == "ok" { return "()" }
+    if one.starts_with("#{") { return "map" }
+    one
+}

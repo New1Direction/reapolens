@@ -1,0 +1,371 @@
+namespace workshop
+
+// How C and C++ files lean on each other. `#include` only says which header; what a header promises is kept by some
+// source file, and only the names tell which one.
+
+/// Where an `#include` leads.
+enum Lead {
+    /// A file of this repo that was read.
+    File { at: u64 },
+    /// One that's there but isn't the project's own work, or was written by a tool.
+    Left { path: str },
+    Pack { name: str },
+    /// It only exists once the project is built.
+    Later,
+    /// It comes with the compiler or the system.
+    System,
+}
+
+const C_OWN: str = """
+c: assert.h complex.h ctype.h errno.h fenv.h float.h inttypes.h iso646.h limits.h locale.h malloc.h math.h memory.h setjmp.h signal.h stdalign.h stdarg.h stdatomic.h stdbool.h stddef.h stdint.h stdio.h stdlib.h stdnoreturn.h string.h strings.h tgmath.h threads.h time.h uchar.h wchar.h wctype.h
+system: aio.h alloca.h byteswap.h cpio.h cpuid.h dirent.h dlfcn.h elf.h endian.h err.h execinfo.h fcntl.h features.h fnmatch.h ftw.h getopt.h glob.h grp.h ifaddrs.h langinfo.h libgen.h link.h mntent.h netdb.h nl_types.h paths.h poll.h pthread.h pty.h pwd.h regex.h resolv.h sched.h search.h semaphore.h spawn.h stropts.h sysexits.h syslog.h termios.h ucontext.h unistd.h utime.h utmp.h wordexp.h
+chip: arm_neon.h arm_sve.h immintrin.h x86intrin.h intrin.h emmintrin.h xmmintrin.h pmmintrin.h tmmintrin.h smmintrin.h nmmintrin.h wmmintrin.h avxintrin.h wasm_simd128.h altivec.h riscv_vector.h cpuid.h arm_acle.h
+windows: windows.h winsock2.h ws2tcpip.h winsock.h winnt.h windef.h winbase.h winerror.h winuser.h wingdi.h winreg.h shellapi.h shlobj.h shlwapi.h objbase.h comdef.h psapi.h tlhelp32.h dbghelp.h direct.h io.h process.h conio.h tchar.h strsafe.h versionhelpers.h sdkddkver.h wincon.h winternl.h iphlpapi.h mmsystem.h bcrypt.h wincrypt.h timeapi.h processthreadsapi.h memoryapi.h fileapi.h handleapi.h crtdbg.h share.h eh.h
+mac: AvailabilityMacros.h Availability.h TargetConditionals.h libproc.h Block.h
+"""
+
+/// Folders of the system's own headers.
+const SYSTEM_DIRS: [str; 24] = [
+    "sys", "linux", "asm", "bits", "net", "netinet", "netinet6", "arpa", "mach", "mach-o", "machine", "libkern", "os", "objc", "dispatch", "experimental", "ext", "tr1", "CoreFoundation", "Foundation", "IOKit", "ApplicationServices",
+    "CoreServices", "xpc",
+]
+
+/// Where a project keeps other people's code.
+const BORROWED: [str; 17] = [
+    "bundled",
+    "vendor", "vendors", "third_party", "thirdparty", "third-party", "3rdparty", "3rd_party", "3rd-party", "external", "externals", "extern", "deps", "submodules", "contrib", "subprojects", "_deps",
+]
+
+/// Include folders whose package goes by another name.
+const PACK_NAMES: [(str, str); 22] = [
+    ("opencv2", "opencv"), ("absl", "abseil"), ("GL", "opengl"), ("OpenGL", "opengl"), ("GLES2", "opengl"), ("GLES3", "opengl"), ("GLFW", "glfw"), ("SDL2", "sdl2"), ("SDL3", "sdl3"), ("CL", "opencl"), ("google", "protobuf"), ("gtest", "googletest"),
+    ("gmock", "googletest"), ("nlohmann", "nlohmann-json"), ("libavcodec", "ffmpeg"), ("libavformat", "ffmpeg"), ("libavutil", "ffmpeg"), ("libavfilter", "ffmpeg"), ("libswscale", "ffmpeg"), ("libswresample", "ffmpeg"), ("unsupported", "Eigen"), ("X11", "x11"),
+]
+
+/// What the headers of the system are for.
+const C_TOUCHES: str = """
+files: fstream filesystem fcntl.h dirent.h sys/stat.h ftw.h glob.h sys/mman.h fileapi.h experimental/filesystem
+network: netdb.h winsock2.h ws2tcpip.h winsock.h sys/socket.h netinet/in.h arpa/inet.h netinet/tcp.h sys/un.h curl/curl.h ifaddrs.h net/if.h
+background threads: thread pthread.h future threads.h processthreadsapi.h
+clock: chrono ctime time.h sys/time.h
+randomness: random
+other programs: spawn.h sys/wait.h process.h tlhelp32.h
+database: sqlite3.h
+graphics card: cuda.h cuda_runtime.h Metal/Metal.h vulkan/vulkan.h vulkan/vulkan.hpp GL/gl.h GL/glew.h GLES2/gl2.h GLES3/gl3.h glad/glad.h OpenGL/gl.h OpenGL/gl3.h CL/cl.h CL/opencl.h CL/opencl.hpp d3d11.h d3d12.h webgpu/webgpu.h
+window: GLFW/glfw3.h SDL.h SDL2/SDL.h SDL3/SDL.h windowsx.h X11/Xlib.h gtk/gtk.h
+sound: portaudio.h miniaudio.h alsa/asoundlib.h AudioToolbox/AudioToolbox.h pulse/simple.h
+"""
+
+/// What each header of the system reaches, by the header.
+fn outside_of() -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for r in table_rows(C_TOUCHES) { out.insert(r.1.clone(), r.0.clone()) }
+    out
+}
+
+fn c_touches(f: FileFacts, outside: Map<str, str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in f.imports {
+        if m.never { continue }
+        let spec: str = if m.spec.starts_with("<") && m.spec.len() > 2 { m.spec[1..m.spec.len() - 1].clone() } else { m.spec.clone() }
+        if outside.lookup(spec) is .Some(t) { if !out.contains(t) { out.push(t.clone()) } }
+    }
+    out
+}
+
+fn is_vendored(path: str) -> bool {
+    for d in folder_of(path).split("/") { if one_of(std.text.ascii_lower_str(d), BORROWED) { return true } }
+    false
+}
+
+/// `zlib` of `third_party/zlib/zlib.h`, `cgltf` of `extern/cgltf.h`.
+priv fn vendored_name(path: str) -> str {
+    let ds: Vec<str> = path.split("/")
+    for i in 0..ds.len() { if one_of(std.text.ascii_lower_str(ds[i]), BORROWED) {
+        let k: u64 = i + 1
+        while k + 1 < ds.len() && one_of(ds[k], ["include", "src", "lib"]) { k += 1 }
+        return if k + 1 < ds.len() { ds[k].clone() } else { stem_of(file_name(path)) }
+    } }
+    stem_of(file_name(path))
+}
+
+/// Whether the compiler or the system brings this header along.
+priv fn is_system(path: str) -> bool {
+    let slash: u64 = path.find("/") ?? 0
+    if slash > 0 { return one_of(path[0..slash], SYSTEM_DIRS) }
+    if !path.contains(".") {
+        // `<vector>`; not `<QString>` or `<Eigen>`.
+        for i in 0..path.len() { if path.byte(i) >= 65 && path.byte(i) <= 90 { return false } }
+        return true
+    }
+    listed(C_OWN, path)
+}
+
+/// `../lib/x.h` is `lib/x.h` for the search by name.
+priv fn plain_path(path: str) -> str {
+    let p: str = path.replace("\\", "/")
+    while p.starts_with("./") || p.starts_with("../") { p = p[(p.find("/") ?? 0) + 1..p.len()].clone() }
+    p
+}
+
+/// Of the same header for several machines, the one for a Unix desktop: that's where a part gets tried.
+priv fn for_desktop(path: str) -> bool {
+    for d in folder_of(std.text.ascii_lower_str(path)).split("/") { if one_of(d, ["posix", "unix", "darwin", "macos", "osx", "apple", "host"]) { return true } }
+    false
+}
+
+priv fn Finder.lead(w: Finder, y: Yard, from: str, spec: str) -> Lead {
+    let angle: bool = spec.starts_with("<")
+    let path: str = (if angle { spec[1..spec.len() - 1].clone() } else { spec.clone() }).replace("\\", "/")
+    let here: str = join_path(folder_of(from), path) ?? ""
+    if (!angle || !is_system(path)) && !here.is_empty() {
+        if y.by_path.lookup(here) is .Some(i) { return .File { at: i } }
+        // Somebody else's header that lies right where the include says, `../extern/stb.h`: it only has to come along.
+        if !angle && y.all.contains(here) { return .Left { path: here } }
+    }
+    if is_system(path) && (angle || !w.heads.contains(file_name(path))) { return .System }
+    let clean: str = plain_path(path)
+    if clean.is_empty() { return .System }
+    // Compilers look in a list of folders the build files name. The nearest file that ends this way is what they find.
+    let best: str = ""
+    let most: u64 = 0
+    for p in w.heads.lookup(file_name(clean)) ?? [] {
+        if p != clean && !p.ends_with("/$clean") { continue }
+        let s: u64 = 1000 + shared_depth(folder_of(from), folder_of(p)) * 20 - std.num.min(p.len(), 200) / 10 + (if y.by_path.contains(p) { 400 } else { 0 }) + (if for_desktop(p) { 15 } else { 0 })
+        if s > most {
+            most = s
+            best = p.clone()
+        }
+    }
+    if !best.is_empty() {
+        if y.by_path.lookup(best) is .Some(i) { return .File { at: i } }
+        if !is_vendored(best) { return .Left { path: best } }
+        return .Pack { name: vendored_name(best) }
+    }
+    let name: str = file_name(clean)
+    let slash: u64 = clean.find("/") ?? 0
+    let first: str = clean[0..slash].clone()
+    if name.ends_with(".pb.h") || name.ends_with("_generated.h") || name.ends_with(".moc") || name.starts_with("moc_") || (name.starts_with("ui_") && name.ends_with(".h")) || one_of(name, ["config.h", "version.h", "autoconf.h"]) || w.heads.contains("$name.in") { return .Later }
+    // A folder of the project with a header nobody can find: something writes it during the build.
+    if best.is_empty() && slash > 0 && w.places.contains(first) { return .Later }
+    for p in PACK_NAMES { if p.0 == first { return .Pack { name: p.1.clone() } } }
+    if name.len() > 1 && name.byte(0) == 81 && !name.contains(".") && slash == 0 { return .Pack { name: "Qt" } }
+    if first.starts_with("Qt") { return .Pack { name: "Qt" } }
+    .Pack { name: if slash > 0 { first } else { stem_of(name) } }
+}
+
+fn Finder.find_cpp(w: Finder, y: Yard, f: FileFacts, m: Import, mut assets: Vec<str>, mut packs: Vec<str>) -> Vec<(str, u64)> {
+    match w.lead(y, f.path, m.spec) {
+        .File { at } => return [("", at)],
+        .Left { path } => { if !assets.contains(path) { assets.push(path.clone()) } },
+        .Pack { name } => need(mut packs, name),
+        .Later | .System => {},
+    }
+    []
+}
+
+/// Whether something the file includes is only made when the project is built.
+fn Finder.waits(w: Finder, y: Yard, f: FileFacts) -> bool {
+    for m in f.imports { if !m.never && w.lead(y, f.path, m.spec) is .Later { return true } }
+    false
+}
+
+/// `ring` of `src/Ring.hpp`.
+fn bare_stem(path: str) -> str { std.text.ascii_lower_str(own_stem(path)) }
+
+/// Finds the source files that keep what each header promises, and which of them everybody else really needs.
+fn finish_headers(mut y: Yard) {
+    let n: u64 = y.files.len()
+    let any: bool = false
+    for f in y.files { any = any || f.lang.is_c() }
+    if !any { return }
+    // Sources by the headers they include, themselves or through one other header.
+    let by: Vec<Vec<u64>> = []
+    let stems: Map<str, Vec<u64>> = Map.new()
+    for _ in 0..n { by.push([]) }
+    for s in 0..n {
+        if !y.files[s].lang.is_c() || y.files[s].header { continue }
+        let key: str = "${folder_of(y.files[s].path)} ${bare_stem(y.files[s].path)}"
+        let had: Vec<u64> = stems.lookup(key) ?? []
+        had.push(s)
+        stems.insert(key, move had)
+        for h in y.links[s] {
+            if !y.files[h].lang.is_c() { continue }
+            put(mut by[h], s, n)
+            // `logger.h` includes `logger-inl.h`, not the other way round.
+            for g in y.links[h] { if y.files[g].lang.is_c() { put(mut by[g], s, n) } }
+        }
+    }
+    for h in 0..n { if y.files[h].header { for t in y.links[h] { if is_tail(y.files[t].path) { put(mut by[h], t, n) } } } }
+    // For every name a source finishes: that source, and the header that promises it.
+    let made: Map<str, Vec<(u64, u64)>> = Map.new()
+    let best: Vec<(u64, u64)> = []
+    for _ in 0..n { best.push((0, n)) }
+    let moved: Vec<Vec<Give>> = []
+    for _ in 0..n { moved.push([]) }
+    for h in 0..n {
+        if !y.files[h].lang.is_c() || !y.files[h].header { continue }
+        let own: Set<str> = Set.new()
+        // A library in one header, like `raymath.h`, already has the code of its functions.
+        let has: Set<str> = Set.new()
+        for d in y.files[h].said { let _ = has.insert(d.0.clone()) }
+        for d in y.files[h].defines { if !has.contains(d) { let _ = own.insert(d.clone()) } }
+        let home: str = folder_of(y.files[h].path)
+        let stem: str = bare_stem(y.files[h].path)
+        for s in stems.lookup("$home $stem") ?? [] { put(mut by[h], s, n) }
+        let twins: u64 = 0
+        for s in by[h] { if bare_stem(y.files[s].path) == stem { twins += 1 } }
+        let found: Vec<(u64, u64, Vec<str>)> = []
+        for s in by[h] {
+            let names: Vec<str> = []
+            for d in y.files[s].defines {
+                let root: str = d[0..d.find(".") ?? d.len()].clone()
+                if own.contains(root) { names.push(d.clone()) }
+            }
+            let beside: bool = folder_of(y.files[s].path) == home
+            let same: bool = bare_stem(y.files[s].path) == stem && (beside || twins == 1 || !names.is_empty())
+            if !same && names.is_empty() { continue }
+            found.push(((if same { 1000 } else { 0 }) + (if beside { 200 } else { 0 }) + std.num.min(shared_depth(home, folder_of(y.files[s].path)), 9) * 20 + std.num.min(names.len(), 19), s, names))
+        }
+        found.sort_by { a, b => if a.0 == b.0 { y.files[a.1].path.cmp(y.files[b.1].path) } else { b.0.cmp(a.0) } }
+        // One header for a whole library: `mesh.h` with the functions of `simplify.cpp`, `cluster.cpp` and twenty more.
+        // Each of those is a piece of its own, and gets the promises it keeps.
+        let shares: u64 = 0
+        for c in found { if keeps(c.2) { shares += 1 } }
+        let done: Set<str> = Set.new()
+        for c in found {
+            // `file_win.cpp` after `file_posix.cpp`: the same again for another system.
+            let new: u64 = 0
+            for d in c.2 { if done.insert(d.clone()) { new += 1 } }
+            if new == 0 && c.0 < 1000 { continue }
+            if shares > 2 && keeps(c.2) {
+                for g in y.files[h].gives {
+                    if g.kind != "function" || !c.2.contains(g.name) { continue }
+                    let g: Give = g.clone()
+                    for d in y.files[c.1].said { if d.0 == g.name {
+                        g.line = d.2
+                        if g.doc.is_empty() { g.doc = d.1.clone() }
+                    } }
+                    moved[c.1].push(move g)
+                }
+            } else {
+                y.finish[h].push(c.1)
+                if c.0 > best[c.1].0 { best[c.1] = (c.0, h) }
+            }
+            for d in c.2 {
+                let root: str = d[0..d.find(".") ?? d.len()].clone()
+                let had: Vec<(u64, u64)> = made.lookup(root) ?? []
+                if had.len() < 12 && !had.contains((c.1, h)) {
+                    had.push((c.1, h))
+                    made.insert(root, move had)
+                }
+            }
+        }
+    }
+    // Who uses a name needs the file that makes it, as long as its header can be seen from there.
+    let mark: Vec<u64> = fill(n, 0)
+    let more: Vec<(u64, u64)> = []
+    for x in 0..n {
+        if !y.files[x].lang.is_c() { continue }
+        let near: Vec<u64> = [x]
+        mark[x] = x + 1
+        let i: u64 = 0
+        while i < near.len() && near.len() < 3000 {
+            for t in y.links[near[i]] {
+                if mark[t] != x + 1 {
+                    mark[t] = x + 1
+                    near.push(t)
+                }
+            }
+            i += 1
+        }
+        for u in y.files[x].uses {
+            for m in made.lookup(u) ?? [] {
+                if m.0 != x && m.1 != x && mark[m.1] == x + 1 { more.push((x, m.0)) }
+            }
+        }
+    }
+    for m in more {
+        put(mut y.links[m.0], m.1, m.0)
+        put(mut y.run[m.0], m.1, m.0)
+    }
+    // A function without code anywhere in the repo comes from somewhere else, and a header can't give it away.
+    let coded: Set<str> = Set.new()
+    for f in y.files { for d in f.said { let _ = coded.insert(d.0.clone()) } }
+    // A copy of a header that nobody includes, like the one for an editor's word list, gives nothing either.
+    let seen: Vec<u64> = fill(n, 0)
+    for x in 0..n { for t in y.links[x] { seen[t] = 1 } }
+    let known: Set<str> = Set.new()
+    for h in 0..n { if y.files[h].header && seen[h] > 0 { for g in y.files[h].gives { let _ = known.insert(g.name.clone()) } } }
+    for h in 0..n {
+        if !y.files[h].header { continue }
+        if seen[h] == 0 && y.finish[h].is_empty() {
+            let own: Set<str> = Set.new()
+            for d in y.files[h].said { let _ = own.insert(d.0.clone()) }
+            y.files[h].gives.retain { g => g.kind != "function" || own.contains(g.name) || !known.contains(g.name) }
+        }
+        let elsewhere: Set<str> = Set.new()
+        for x in by[h] { for g in moved[x] { let _ = elsewhere.insert(g.name.clone()) } }
+        y.files[h].gives.retain { g => g.kind != "function" || (coded.contains(g.name) && !elsewhere.contains(g.name)) }
+    }
+    for s in 0..n {
+        if !moved[s].is_empty() {
+            y.files[s].gives = moved[s].clone()
+            for h in y.links[s] { if y.files[s].doc.is_empty() && bare_stem(y.files[h].path) == bare_stem(y.files[s].path) { y.files[s].doc = y.files[h].doc.clone() } }
+        }
+        let h: u64 = best[s].1
+        if h == n { continue }
+        y.mates[s].push(h)
+        y.mates[h].push(s)
+        // The words about a function often stand above its code, not in the header.
+        for g in mut y.files[h].gives {
+            if !g.doc.is_empty() { continue }
+            for d in y.files[s].said { if d.0 == g.name && g.doc.is_empty() { g.doc = d.1.clone() } }
+        }
+        if y.files[h].doc.is_empty() && best[s].0 >= 1000 { y.files[h].doc = y.files[s].doc.clone() }
+        // What it offers is in the header. The rest is its own business.
+        if moved[s].is_empty() { y.files[s].gives = [] }
+    }
+}
+
+/// Whether some of these are functions of their own, not a class's.
+priv fn keeps(names: Vec<str>) -> bool {
+    for n in names { if !n.contains(".") { return true } }
+    false
+}
+
+/// The files that make up one piece with `x`: a header, and what finishes it.
+fn Yard.leans(y: Yard, x: u64) -> Vec<u64> {
+    let out: Vec<u64> = y.links[x].clone()
+    for s in y.finish[x] { put(mut out, s, x) }
+    out
+}
+
+/// The graph for finding knots: a header and its source always stay together. It has every link `leans` has, or two
+/// pieces could still need each other after the knots are found.
+fn Yard.tied(y: Yard) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for x in 0..y.files.len() {
+        let row: Vec<u64> = y.leans(x)
+        for m in y.mates[x] { put(mut row, m, x) }
+        out.push(move row)
+    }
+    out
+}
+
+/// A knot cut into headers with the sources that finish them.
+fn Yard.pairs(y: Yard, knot: Vec<u64>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let done: Set<u64> = Set.new()
+    for x in knot {
+        if !done.insert(x) { continue }
+        let one: Vec<u64> = [x]
+        let i: u64 = 0
+        while i < one.len() {
+            for m in y.mates[one[i]] { if knot.contains(m) && done.insert(m) { one.push(m) } }
+            i += 1
+        }
+        out.push(move one)
+    }
+    out
+}

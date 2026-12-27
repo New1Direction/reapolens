@@ -1,0 +1,55 @@
+namespace research
+
+test "problem radar clusters multi-author recurring pain, drops promos/reposts, and skips unchanged memory rejections" {
+    let items: Vec<DiscoveryItem> = [
+        DiscoveryItem { source: "GitHub", url: "https://github.com/org/a/issues/1", who: "alice", title: "PyTorch MPS silent CPU fallback kills PPO speed", text: "PyTorch MPS silently falls back to CPU and slows RL training 8x on 16GB M4.", day: 20760 },
+        DiscoveryItem { source: "Reddit", url: "https://reddit.com/r/ml/comments/mps2", who: "bob", title: "MPS silent CPU fallback slows PyTorch RL rollouts", text: "Hit silent fallback to CPU on PyTorch MPS RL training; manual workaround is grepping stderr.", day: 20810 },
+        DiscoveryItem { source: "Hacker News", url: "https://news.ycombinator.com/item?id=9901", who: "carol", title: "Apple Silicon PyTorch MPS CPU fallback pain", text: "We need an offline watchdog because PyTorch MPS silently falls back to CPU and hits OOM.", day: 20812 },
+        // Promo noise — must be dropped!
+        DiscoveryItem { source: "X", url: "https://x.com/spam/status/1", who: "spam", title: "Just launched our AI wrapper!", text: "Check out our new launch! Sign up now!", day: 20812, own: true },
+        // Single-author repeated complaint — must NOT count as multi-author!
+        DiscoveryItem { source: "GitHub", url: "https://github.com/org/b/issues/1", who: "solo", title: "Custom neon terminal cursor color broken", text: "My custom neon terminal cursor color is broken every day.", day: 20805 },
+        DiscoveryItem { source: "Reddit", url: "https://reddit.com/r/term/comments/1", who: "solo", title: "Custom neon terminal cursor color broken", text: "My custom neon terminal cursor color is broken every day.", day: 20806 },
+    ]
+    let clusters: Vec<RadarCluster> = cluster_complaints(items, [], 10, 20815, 20815 * 86400)
+    assert clusters.len() == 2
+    // Top cluster must be the 3-author, 3-source rising MPS cluster!
+    assert clusters[0].independent_authors == 3 && clusters[0].sources.len() == 3 && clusters[0].trend == "rising"
+    // Single-author cluster stays at 1 independent author (filtered out of default radar_text).
+    assert clusters[1].independent_authors == 1
+    let txt: str = radar_text(clusters, 5, false)
+    assert txt.contains("PyTorch MPS") && !txt.contains("neon terminal cursor")
+
+    // Now simulate that the MPS topic was previously rejected with the SAME fingerprint -> must be skipped!
+    let evs: Vec<workshop.Event> = [
+        workshop.Event { id: "e1", at: 20814 * 86400, kind: "rejected", name: clusters[0].title.clone(), why: "Already handled", evidence_hash: clusters[0].fingerprint.clone() },
+    ]
+    let after_skip: Vec<RadarCluster> = cluster_complaints(items, evs, 10, 20815, 20815 * 86400)
+    let saw_skip: bool = false
+    for c in after_skip { if c.title == clusters[0].title && c.memory_status == "skip" { saw_skip = true } }
+    assert saw_skip
+}
+
+test "only GitHub is asked with OR, and nobody else looks for that word" {
+    for topic in ["", "coding agents"] {
+        let (hub, plain): (u64, u64) = (0, 0)
+        for f in radar_asks(topic) {
+            if f.place == "GitHub" { hub += 1; continue }
+            plain += 1
+            assert !f.url.contains("OR")
+        }
+        assert hub >= 2 && plain >= 5
+    }
+}
+
+test "sharing the topic's own words doesn't make two posts one trouble" {
+    let a: str = "Onboarding wizard: coding agents need a localized welcome screen"
+    let b: str = "Coding agents broke my linux desktop audio again"
+    assert !same_trouble(a, b, "coding agents")
+    assert same_trouble("Coding agents lose the terminal session after sleep", "After sleep my terminal session is lost, coding agents hang", "coding agents")
+}
+
+test "a reply is called by its author's words, not by the ones it quotes" {
+    assert title_from("> Instead of manual coding\n\n All channelling is broken when the model is updated.") == "All channelling is broken when the model is updated."
+    assert title_from("> only a quote") == "> only a quote"
+}

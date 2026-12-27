@@ -1,0 +1,413 @@
+namespace workshop
+
+priv fn a_port(name: str, ty: str, shape: Shape, free: bool = false) -> Port { Port { name: name.clone(), ty: ty.clone(), shape, guess: false, free } }
+
+priv fn a_part(id: str, lang: Lang, gives: Vec<Give>) -> Part {
+    let hash: u64 = std.text.find(id, "#") ?? 0
+    Part {
+        id: id.clone(), repo: id[0..hash].clone(), name: id[hash + 1..id.len()].clone(), lang, about: "Does a thing.", does: [], field: "", license: "MIT", gives: gives.clone(),
+        files: [PartFile { path: "src/a.ts", lines: 10 }], carries: [], packs: [], touches: [], assets: [], tests: [], used_by: 0, removal: "easy", why: [],
+    }
+}
+
+priv fn a_give(name: str, kind: str, takes: Vec<Port>, gives: Port) -> Give {
+    Give { name: name.clone(), slot: name.clone(), kind: kind.clone(), sig: "", line: 1, doc: "", takes: takes.clone(), gives: gives.clone(), ways: [] }
+}
+
+priv fn toolbox() -> Vec<Part> {
+    let clock: Give = a_give("Clock", "class", [], a_port("", "Clock", .Own))
+    clock.ways = [Way { name: "tick", takes: [a_port("by", "number", .Number)], gives: a_port("", "number", .Number) }]
+    [
+        a_part("a/news#titles", .Js, [a_give("titles", "function", [a_port("page", "string", .Text), a_port("max", "number", .Number, true)], a_port("", "string[]", .List))]),
+        a_part("b/say#shout", .Js, [a_give("shout", "function", [a_port("text", "string", .Text)], a_port("", "string", .Text))]),
+        a_part("c/time#clock", .Js, [clock]),
+        a_part("d/order#order", .Js, [a_give("order", "function", [a_port("list", "T[]", .List), a_port("by", "(a, b) => number", .Function)], a_port("", "T[]", .List))]),
+        a_part("e/py#words", .Python, [a_give("words", "function", [a_port("text", "str", .Text)], a_port("", "list[str]", .List))]),
+    ]
+}
+
+priv fn no_brick() -> Brick { Brick { kind: .Plain, ref: "", name: "none", gives: Port.of("", "") } }
+
+priv fn a_step(key: str) -> Brick { plain_brick(key) ?? no_brick() }
+
+priv fn brick_named(parts: Vec<Part>, id: str, name: str) -> Brick {
+    for b in bricks_of(parts[part_named(parts, id) ?? 0]) { if b.name == name { return b.clone() } }
+    no_brick()
+}
+
+test "bricks snap on where they fit, and a list goes in one by one" {
+    let parts: Vec<Part> = toolbox()
+    let f = Flow {}
+    let page: u64 = f.add(a_step("web-page"), 0)
+    let titles: u64 = f.snap(brick_named(parts, "a/news#titles", "titles"), page)
+    let shout: u64 = f.snap(brick_named(parts, "b/say#shout", "shout"), titles)
+    assert f.bricks[1].holes[0].from == page
+    assert f.bricks[1].holes[0].how == .Straight
+    assert f.bricks[2].holes[0].from == titles
+    assert f.bricks[2].holes[0].how == .Each
+    assert out_shape(f.bricks[2]) == .List
+    // The other ways to hand it over, and around again.
+    f.turn(shout, 0)
+    assert f.bricks[2].holes[0].how == .Convert
+    f.turn(shout, 0)
+    f.turn(shout, 0)
+    assert f.bricks[2].holes[0].how == .Each
+    // Nothing takes from what comes later.
+    f.plug(page, 0, shout)
+    assert f.bricks[0].holes[0].from == 0
+    // What's missing is said in words.
+    let gaps: Vec<(u64, u64, str)> = f.gaps()
+    assert gaps.len() == 1
+    assert gaps[0].2 == "Web page needs `address`, an address"
+    // Without the middle one, the last takes from the first.
+    f.remove(titles)
+    assert f.bricks.len() == 2
+    assert f.bricks[1].holes[0].from == page
+    assert f.bricks[1].holes[0].how == .Straight
+}
+
+test "what really came out decides how the next brick gets it" {
+    let parts: Vec<Part> = toolbox()
+    let f = Flow {}
+    let data: u64 = f.add(a_step("pick"), 0)
+    let shout: u64 = f.snap(brick_named(parts, "b/say#shout", "shout"), data)
+    f.plug(shout, 0, data)
+    assert f.bricks[1].holes[0].how == .Straight
+    f.learn(data, .List)
+    assert out_shape(f.bricks[0]) == .List
+    f.plug(shout, 0, data)
+    assert f.bricks[1].holes[0].how == .Each
+}
+
+test "a build can be written down and read back, and says what's wrong with it" {
+    let parts: Vec<Part> = toolbox()
+    let text: str = """
+    {"name":"Loud news","bricks":[
+      {"plain":"web-page","in":{"address":"https://example.com"}},
+      {"brick":"a/news#titles","in":{"page":{"from":1},"max":3}},
+      {"own":"loud","about":"Louder.","takes":"text:text","gives":"text","code":"export default (text) => text + '!'","in":{"text":{"from":2}}},
+      {"brick":"d/order#order","in":{"list":{"from":2},"by":{"from":3}}}
+    ]}
+    """
+    let f: Flow = flow_from(rl.V.of(rl.json_parse(text)?), parts)?
+    assert f.bricks.len() == 4
+    assert f.bricks[1].holes[1].value == "3"
+    assert f.bricks[2].holes[0].how == .Each
+    assert flow_json(flow_from(rl.V.of(flow_json(f)), parts)?) == flow_json(f)
+    // Without the shelf, what was written about the parts is enough to show it.
+    let far: Flow = flow_from(rl.V.of(flow_json(f)), [])?
+    assert far.bricks[1].name == "titles"
+    assert far.bricks[1].holes.len() == 2
+    assert wrong(r#"{"bricks":[{"brick":"x/y#z"}]}"#, parts) == "there is no part “x/y#z” on the shelf"
+    assert wrong(r#"{"bricks":[{"plain":"first","in":{"list":{"from":2}}}]}"#, parts) == "brick 1 (First few) takes from brick 2, which has to come before it"
+    assert wrong(r#"{"bricks":[{"plain":"first","in":{"lst":1}}]}"#, parts) == "brick 1 (First few) has no plug “lst”. It has: list (list), how many? (number)"
+    assert wrong(r#"{"bricks":[{"brick":"c/time#clock","use":"Clock.tock"}]}"#, parts) == "c/time#clock has no “Clock.tock”. It has: Clock, Clock.tick"
+    assert wrong(r#"{"bricks":[{"own":"far","code":"import x from 'https://x.dev/a.js'; export default x"}]}"#, parts) == "the code of “far” may not load code from the internet"
+}
+
+priv fn wrong(text: str, parts: Vec<Part>) -> str {
+    let json: str = rl.json_parse(text) ?? return "not JSON"
+    let _ = flow_from(rl.V.of(json), parts) catch { e => return e.msg.clone() }
+    "nothing"
+}
+
+test "the row of bricks becomes code someone could have written" {
+    let parts: Vec<Part> = toolbox()
+    let text: str = """
+    {"name":"Loud news","bricks":[
+      {"plain":"web-page","in":{"address":"https://example.com"}},
+      {"brick":"a/news#titles","in":{"page":{"from":1}}},
+      {"own":"loud","takes":"text:text","gives":"text","code":"export default (text) => text + '!'","in":{"text":{"from":2}}},
+      {"own":"compare","takes":"a:unknown,b:unknown","gives":"number","code":"export default (a, b) => 0"},
+      {"brick":"d/order#order","in":{"list":{"from":3},"by":{"from":4,"how":"itself"}}},
+      {"brick":"c/time#clock","use":"Clock.tick","in":{"by":2}}
+    ]}
+    """
+    let f: Flow = flow_from(rl.V.of(rl.json_parse(text)?), parts)?
+    let k = Kit { homes: [("a/news#titles|titles", "parts/a-news/src/a.ts", ""), ("d/order#order|order", "parts/d-order/src/a.ts", ""), ("c/time#clock|Clock", "parts/c-time/src/a.ts", "")], license: "MIT" }
+    let code: str = ""
+    let names: Vec<str> = []
+    for x in flow_files(f, k)? {
+        names.push(x.path.clone())
+        if x.path == "src/flow.js" { code = x.text.clone() }
+    }
+    assert std.text.join(names, " ") == "src/bricks/loud.js src/bricks/compare.js src/flow.js src/plain.js run.mjs package.json build.json README.md"
+    assert code == """
+    // Loud news. Made with ReapoLens: one line for each brick.
+    // `step` runs a brick; whoever calls `flow` may pass their own to watch what comes out of each.
+    import { titles } from '../parts/a-news/src/a.ts';
+    import loud from './bricks/loud.js';
+    import compare from './bricks/compare.js';
+    import { order } from '../parts/d-order/src/a.ts';
+    import { Clock } from '../parts/c-time/src/a.ts';
+    import { webPage, each, just } from './plain.js';
+
+    export default async function flow(step = just) {
+      // 1. Web page: Reads a page from the internet.
+      const webPage1 = await step(1, () => webPage("https://example.com"));
+      // 2. titles, from a/news: Does a thing.
+      const titles2 = await step(2, () => titles(webPage1));
+      // 3. loud
+      const loud3 = await step(3, () => each(titles2, (one) => loud(one)));
+      // 5. order, from d/order: Does a thing.
+      const order5 = await step(5, () => order(loud3, compare));
+      // 6. Clock.tick, from c/time: Does a thing.
+      const clockTick6 = await step(6, () => new Clock().tick(2));
+      return { order5, clockTick6 };
+    }
+
+    """
+}
+
+test "a build in two languages asks the other one over a pipe" {
+    let parts: Vec<Part> = toolbox()
+    let words: Port = a_port("least", "int", .Number, true)
+    words.named = true
+    parts[4].gives[0].takes.push(words)
+    let text: str = """
+    {"name":"Both","bricks":[
+      {"brick":"e/py#words","in":{"text":"a b","least":2}},
+      {"own":"loud","takes":"text:text","gives":"text","code":"export default (text) => text + '!'","in":{"text":{"from":1,"how":"each"}}},
+      {"own":"tidy_up","language":"Python","takes":"text:text","gives":"text","code":"def tidy_up(text):\\n    return text.strip()","in":{"text":{"from":2,"how":"each"}}}
+    ]}
+    """
+    let f: Flow = flow_from(rl.V.of(rl.json_parse(text)?), parts)?
+    assert f.lang() == .Some(Lang.Js) && f.sides() == ["python"] && f.gaps().is_empty()
+    let k = Kit { sides: [Kit { py: true, side: "python", roots: ["parts/e-py"], homes: [("e/py#words|words", "parts/e-py/pkg/a.py", "pkg.a")], packs: [(Pack { name: "rich", version: "" }, "e/py")] }] }
+    let files: Vec<Source> = flow_files(f, k)?
+    let code: str = text_at(files, "src/flow.js")
+    assert (if code.contains("import { other, named } from './other.js';\n") { "" } else { code.clone() }) == ""
+    assert (if code.contains("const words = other('python', 'pkg.a', 'words');\nconst tidy_up = other('python', 'wiring.bricks.tidy_up', 'tidy_up');\n") { "" } else { code.clone() }) == ""
+    assert (if code.contains("await step(1, () => words(\"a b\", named({ least: 2 })));") { "" } else { code.clone() }) == ""
+    assert (if code.contains("await step(3, () => each(loud2, (one) => tidy_up(one)));") { "" } else { code.clone() }) == ""
+    // The Python side knows where its parts are, and what they need is on Python's own list.
+    assert text_at(files, "python_side.py").contains("roots = [\"parts/e-py\"]") && text_at(files, "requirements.txt").starts_with("rich") && !text_at(files, "package.json").contains("rich")
+    assert text_at(files, "wiring/bricks/tidy_up.py").contains("def tidy_up(text)") && !text_at(files, "wiring/plain.py").is_empty() && text_at(files, "README.md").contains("and Python 3")
+    let same: Kit = kit_from(rl.V.of(kit_json(k)))
+    assert kit_json(same) == kit_json(k) && same.beside("python").homes.len() == 1
+    // All in Python, there's no second program.
+    let one: Flow = flow_from(rl.V.of(r#"{"bricks":[{"brick":"e/py#words","in":{"text":"a b"}}]}"#), parts)?
+    assert one.lang() == .Some(Lang.Python) && one.sides().is_empty()
+}
+
+test "a class from the other language is made and asked there" {
+    let parts: Vec<Part> = toolbox()
+    let text: str = """
+    {"bricks":[
+      {"own":"loud","takes":"text:text","gives":"text","code":"export default (text) => text + '!'","in":{"text":"a"}},
+      {"brick":"e/py#words","in":{"text":{"from":1}}}
+    ]}
+    """
+    let f: Flow = flow_from(rl.V.of(rl.json_parse(text)?), parts)?
+    let k = Kit { sides: [Kit { py: true, side: "python", homes: [("e/py#words|words", "parts/e-py/pkg/a.py", "pkg.a")] }] }
+    for x in [("class", "words(loud1)"), ("method", "method(loud1, 'go')"), ("field", "field(loud1, 'go')")] {
+        f.bricks[1].what = x.0.clone()
+        f.bricks[1].way = if x.0 == "class" { "" } else { "go" }
+        let code: str = text_at(flow_files(f, k)?, "src/flow.js")
+        assert (if code.contains("await step(2, () => ${x.1});") { "" } else { code.clone() }) == ""
+    }
+    f.bricks[1].what = "direct"
+    let code: str = text_at(flow_files(f, k)?, "src/flow.js")
+    assert (if code.contains("const words_go = other('python', 'pkg.a', 'words.go');") && code.contains("words_go(loud1)") { "" } else { code.clone() }) == ""
+}
+
+test "Python takes what's left out by name" {
+    let parts: Vec<Part> = toolbox()
+    let words: Port = a_port("least", "int", .Number, true)
+    words.named = true
+    parts[4].gives[0].takes.push(a_port("small", "bool", .Flag, true))
+    parts[4].gives[0].takes.push(words)
+    let f: Flow = flow_from(rl.V.of(r#"{"bricks":[{"brick":"e/py#words","in":{"text":"a b","least":2}},{"plain":"join","in":{"list":{"from":1}}}]}"#), parts)?
+    let k = Kit { py: true, homes: [("e/py#words|words", "parts/e-py/pkg/a.py", "pkg.a")] }
+    let code: str = ""
+    for x in flow_files(f, k)? { if x.path == "wiring/flow.py" { code = x.text.clone() } }
+    assert (if code.contains("words1 = step(1, lambda: words(\"a b\", least=2))") { "" } else { code.clone() }) == ""
+    assert (if code.contains("from pkg.a import words\nfrom wiring.plain import join, just\n") { "" } else { code.clone() }) == ""
+    assert flow_json(flow_from(rl.V.of(flow_json(f)), parts)?) == flow_json(f)
+    let same: Kit = kit_from(rl.V.of(kit_json(k)))
+    assert kit_json(same) == kit_json(k)
+}
+
+test "what's typed becomes the value that's wanted" {
+    let list: Port = a_port("x", "string[]", .List)
+    assert literal(list, "a, b", false) == "[\"a\", \"b\"]"
+    assert literal(list, "[1,true]", true) == "[1, True]"
+    assert literal(a_port("x", "", .Flag), "Yes", false) == "true"
+    assert literal(a_port("x", "", .Unknown), r#"{"a":null}"#, true) == r#"{"a": None}"#
+    assert literal(a_port("x", "string", .Text), "42", false) == "\"42\""
+    assert misfit(a_port("x", "", .Number), "ten")
+    assert !misfit(a_port("x", "", .Number), " 1.5 ")
+    assert choices("'fast' | \"slow\"").len() == 2
+    assert choices("string | number").is_empty()
+}
+
+test "only bricks that fit are offered, unless they're asked for by name" {
+    let parts: Vec<Part> = toolbox()
+    let f = Flow {}
+    let page: u64 = f.add(a_step("web-page"), 0)
+    let after: Vec<Choice> = next_bricks(f, parts, .Some(page), .None, "", 10)
+    assert after[0].brick.name == "shout" || after[0].brick.name == "titles"
+    let titles: u64 = f.snap(brick_named(parts, "a/news#titles", "titles"), page)
+    // Python mixes with JavaScript, and what's in the build's own language comes first.
+    let mixed_: Vec<str> = []
+    for c in next_bricks(f, parts, .Some(titles), .None, "", 10) { mixed_.push(c.brick.name.clone()) }
+    assert mixed_.contains("words") && mixed_[0] != "words"
+    let into: Vec<Choice> = next_bricks(f, parts, .None, .Some((titles, 0)), "", 10)
+    assert into[0].brick.name == "shout"
+    assert next_bricks(f, parts, .Some(titles), .None, "clock", 10)[0].brick.name.starts_with("Clock")
+    // The everyday steps that make sense there.
+    let names: Vec<str> = []
+    for c in next_plain(f, .Some(titles), .None) { names.push(c.brick.ref.clone()) }
+    assert names.contains("join") && names.contains("sort") && !names.contains("file")
+}
+
+test "what a run says is only believed behind its mark" {
+    let line: str = r#"m1{"at":2,"how":"+","ms":12,"kind":"list","size":3,"short":"[1,2,3]","text":"[1,2,3]"}"#
+    assert hear_told(line, "m2").is_none()
+    let t: Told = hear_told(line, "m1") ?? Told {}
+    assert t.at == 2 && t.how == "+" && t.kind == .List
+    assert told_text(t) == "3 items"
+}
+
+priv fn left_out(f: FileFacts) -> str {
+    let out: Vec<str> = []
+    for p in f.gives[0].takes { out.push("${p.name}${if p.free { "?" } else { "" }}${if p.rest { "..." } else { "" }}${if p.named { "=" } else { "" }}${p.base}") }
+    std.text.join(out, " | ")
+}
+
+test "inputs that can be left out are known as such" {
+    let js: str = left_out(read_file("a.ts", "export function go(a: string, b?: number, c = 3, d: Opts = {}, ...rest: string[]) {}\n", .Js, Tables.new()))
+    assert js == "a | b? | c?3 | d?{} | rest?..."
+    let py: str = left_out(read_file("a.py", "def go(a, b=2, *args, c: int = 5, **more):\n    pass\n", .Python, Tables.new()))
+    assert py == "a | b?2 | args?... | c?=5 | more?...="
+}
+
+test "a brick can be swapped, and keeps what fits the new one" {
+    let box: Vec<Part> = toolbox()
+    let f = Flow { name: "" }
+    let one: u64 = f.snap(brick_named(box, "a/news#titles", "titles"), 0)
+    f.type_in(one, 0, "x")
+    let two: u64 = f.snap(brick_named(box, "b/say#shout", "shout"), one)
+    assert f.bricks[1].holes[0].from == one
+    // Another one that takes a text and gives a text: both ends stay plugged in.
+    let three: u64 = f.snap(brick_named(box, "b/say#shout", "shout"), two)
+    f.swap(two, brick_named(box, "b/say#shout", "shout"))
+    assert f.bricks[1].id == two && f.bricks[1].holes[0].from == one && f.bricks[2].holes[0].from == two && f.at(three) == .Some(2u64)
+    assert flow_title(f) == "titles, shout, shout"
+    // What was typed stays when there's a plug of the same name.
+    f.swap(one, plain_brick("text") ?? no_brick())
+    assert f.bricks[0].holes[0].open() && f.first_open(one) == .Some(0u64) && f.first_open(two).is_none()
+}
+
+test "repos take turns in what's offered, and nothing that only reports trouble is offered" {
+    let take: Vec<Port> = [a_port("text", "string", .Text)]
+    let back: Port = a_port("", "string", .Text)
+    let all: Vec<Part> = []
+    for n in ["one", "two", "three"] { all.push(a_part("big/repo#$n", .Js, [a_give(n, "function", take, back)])) }
+    all.push(a_part("small/repo#four", .Js, [a_give("four", "function", take, a_port("", "boolean", .Flag))]))
+    all.push(a_part("big/repo#TooBigError", .Js, [a_give("TooBigError", "class", take, a_port("", "TooBigError", .Own))]))
+    let names: Vec<str> = []
+    for c in next_bricks(Flow { name: "" }, all, .None, .None, "", 9) { names.push(c.brick.name.clone()) }
+    assert names.len() == 4 && !names.contains("TooBigError")
+    assert names[0] == "one" || names[0] == "three" || names[0] == "two"
+    assert names[1] == "four" || names[2] == "four"
+}
+
+priv fn text_at(all: Vec<Source>, path: str) -> str {
+    for x in all { if x.path == path { return x.text.clone() } }
+    ""
+}
+
+priv fn last_line(s: str) -> str {
+    let last: str = ""
+    for l in s.split("\n") { if !l.trim().is_empty() { last = l.clone() } }
+    last
+}
+
+test "the desk light is two bricks, and its code says what sets it off" {
+    let f: Flow = desk_light()
+    assert f.stays() && !f.online() && !f.shared() && f.gaps().is_empty()
+    assert f.bricks.len() == 2 && f.bricks[1].holes[0].from == f.bricks[0].id
+    let all: Vec<Source> = flow_files(f, Kit {})?
+    assert text_at(all, "src/flow.js").ends_with("}\n\n// What sets it off, again and again.\nexport const when = { agents: true, screen: { wifi: false } };\n")
+    assert text_at(all, "src/live.js").contains("127.0.0.1") && text_at(all, "src/screen.html").starts_with("<!doctype html>")
+    assert text_at(all, "README.md").contains("stays on until you stop it") && text_at(all, ".gitignore") == ""
+    let py: Vec<Source> = flow_files(f, Kit { py: true })?
+    assert last_line(text_at(py, "wiring/flow.py")) == "WHEN = {\"agents\": True, \"screen\": {\"wifi\": False}}"
+    assert !text_at(py, "wiring/live.py").is_empty() && !text_at(py, "wiring/screen.html").is_empty()
+    // On the Wi-Fi only when it says so, and then its secret stays out of git.
+    f.type_in(f.bricks[1].id, 2, "yes")
+    assert f.shared() && text_at(flow_files(f, Kit {})?, ".gitignore").starts_with(".code\n")
+    // A build that runs once has none of this.
+    let once = Flow {}
+    once.type_in(once.snap(a_step("text"), 0), 0, "abc")
+    assert !once.stays() && text_at(flow_files(once, Kit {})?, "src/live.js") == "" && !text_at(flow_files(once, Kit {})?, "src/flow.js").contains("when")
+}
+
+test "what sets a build off stands at the top and takes nothing from the others" {
+    let f = Flow {}
+    let one: u64 = f.snap(a_step("text"), 0)
+    let clock: u64 = f.add(a_step("every"), one)
+    assert f.at(clock) == .Some(0) && f.at(one) == .Some(1)
+    f.plug(clock, 0, one)
+    assert f.bricks[0].holes[0].from == 0
+    let first: u64 = f.snap(a_step("screen"), one)
+    let words: str = ""
+    for g in f.gaps() { words.push("${g.2} | ") }
+    assert words == "Text needs its `text` | "
+    assert f.bricks[2].holes[0].from == one && f.bricks[2].holes[1].open()
+    f.type_in(one, 0, "abc")
+    assert f.gaps().is_empty()
+    for c in next_plain(f, .Some(one), .None) { assert !c.brick.starts() && c.brick.ref != "screen" }
+    let _ = f.add(a_step("screen"), first)
+    assert !f.gaps().is_empty()
+    let bad = try { flow_from(rl.V.of(r#"{"bricks":[{"plain":"text","in":{"text":"a"}},{"plain":"every","in":{"minutes":{"from":1}}}]}"#), [])? }
+    assert bad is .Err(_)
+}
+
+test "a build that's on can only send the user to this Mac" {
+    let t: Told = hear_told(r#"m1{"on":true,"page":"http://localhost:4811/","call":"http://localhost:4811/call","near":""}"#, "m1") ?? Told {}
+    assert t.on && t.doors.page == "http://localhost:4811/" && t.doors.call == "http://localhost:4811/call"
+    let bad: Told = hear_told(r#"m1{"on":true,"page":"https://evil.example/","call":"file:///etc/passwd","near":""}"#, "m1") ?? Told {}
+    assert bad.on && bad.doors.page == "" && bad.doors.call == ""
+    let round: Told = hear_told(r#"m1{"round":7}"#, "m1") ?? Told {}
+    assert round.round == 7 && !round.on && round.at == 0
+}
+
+test "a class is made the easiest way there is, and what's called on the class itself needs none first" {
+    let own: Port = a_port("level", "Level", .Own)
+    let g: Give = a_give("Code", "class", [a_port("size", "number", .Number), own, a_port("bits", "number[]", .List)], a_port("", "Code", .Own))
+    g.ways = [
+        Way { name: "draw", takes: [], gives: a_port("", "string", .Text) },
+        Way { name: "read", takes: [a_port("text", "string", .Text)], gives: a_port("", "Promise<Code>", .Own), direct: true },
+        Way { name: "check", takes: [a_port("text", "string", .Text)], gives: a_port("", "boolean", .Flag), direct: true },
+    ]
+    assert way_in_text(g) == "text (text), through Code.read" && out_text(g) == "a Code you can draw"
+    let parts: Vec<Part> = [a_part("q/code#code", .Js, [g.clone()])]
+    let names: Vec<str> = []
+    for b in bricks_of(parts[0]) { names.push("${b.name} ${b.holes.len()}") }
+    assert std.text.join(names, ", ") == "Code.read 1, Code 3, Code.check 1, Code.draw 1"
+    // One that only its own makers can make isn't offered by hand.
+    g.takes = [a_port("itself", ONLY_ITSELF, .Own)]
+    assert bricks_of(a_part("q/code#code", .Js, [g])).len() == 3
+    let f: Flow = flow_from(rl.V.of(rl.json_parse("{\"name\":\"Codes\",\"bricks\":[{\"brick\":\"q/code#code\",\"use\":\"Code.read\",\"in\":{\"text\":\"hi\"}},{\"brick\":\"q/code#code\",\"use\":\"Code.draw\",\"in\":{\"code\":{\"from\":1}}}]}")?), parts)?
+    let code: str = ""
+    for x in flow_files(f, Kit { homes: [("q/code#code|Code", "parts/q-code/src/a.ts", "")], license: "MIT" })? { if x.path == "src/flow.js" { code = x.text.clone() } }
+    assert code.contains("step(1, () => Code.read(\"hi\"))") && code.contains("codeRead1.draw()") && !code.contains("new Code")
+}
+
+test "a text from outside is asked for at the run and never written down" {
+    let f = Flow { name: "Clean" }
+    let one: u64 = f.snap(plain_brick("text") ?? fail rl.Thrown { msg: "no text brick" }, 0)
+    let two: u64 = f.add(plain_brick("keep") ?? fail rl.Thrown { msg: "no keep brick" }, one)
+    assert f.wants_text() == .Some(one) && !f.loose()
+    f.loosen()
+    assert f.loose() && f.wants_text() == .Some(one)
+    for g in f.gaps() { assert g.0 != one }
+    // Written down and read back, the plug is open again.
+    let back: Flow = flow_from(rl.V.of(flow_json(f)), [])?
+    assert !back.loose() && back.wants_text() == .Some(one)
+    // Typing something makes it an ordinary text.
+    f.type_in(one, 0, "abc")
+    assert !f.loose() && f.wants_text().is_none() && f.at(two).is_some()
+}

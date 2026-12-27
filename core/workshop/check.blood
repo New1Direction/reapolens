@@ -1,0 +1,645 @@
+namespace workshop
+
+// Whether a project works. The project's own check tries its parts, its code and its tests; what that
+// comes to is decided here, not by whoever wrote the code. Also which files of a project may be
+// written, and what in them is still to be filled in.
+
+/// One thing the check tried: a "part", the project's "own" file, or a "test".
+/// `how` is "+" for fine, "x" for broken, "?" for what can't be tried here.
+pub struct Tried { pub kind: str, pub how: str, pub name: str, pub why: str }
+
+pub struct Checked {
+    pub rows: Vec<Tried>,
+    /// What the project's code printed while it ran.
+    pub printed: str,
+    /// Whether the check came to its end.
+    pub ended: bool,
+    /// Node is too old to run it.
+    pub old: bool,
+    /// What it was busy with last.
+    pub now: str,
+}
+
+/// What the project printed is kept up to here.
+const PRINTED_ROOM: u64 = 4000
+
+/// Takes the check's answer out of what the program printed. Only lines behind `mark` are the check's own.
+pub fn read_check(out: str, mark: str) -> Checked {
+    let c = Checked { rows: [], printed: "", ended: false, old: false, now: "" }
+    for line in out.split("\n") {
+        if mark.is_empty() || !line.starts_with(mark) {
+            if !line.trim().is_empty() && c.printed.len() + line.len() < PRINTED_ROOM {
+                c.printed.push(line)
+                c.printed.push("\n")
+            }
+            continue
+        }
+        if c.ended {
+            continue
+        }
+        let rest: str = line[mark.len()..line.len()].clone()
+        let json: str = rl.json_parse(rest) ?? continue
+        let v = rl.V.of(json)
+        if v.get("now").is_str() {
+            c.now = rl.one_line(v.get("now").text(), 200)
+        }
+        c.old = c.old || v.get("old").truthy()
+        if v.get("rows").is_list() {
+            c.ended = true
+            for r in v.get("rows").list() {
+                c.rows.push(Tried { kind: r.get("kind").text(), how: r.get("how").text(), name: rl.one_line(r.get("name").text(), 200), why: rl.one_line(r.get("why").text(), 420) })
+            }
+        }
+    }
+    c
+}
+
+pub fn Checked.count(c: Checked, kind: str, how: str) -> u64 {
+    let n: u64 = 0
+    for r in c.rows {
+        n += if r.kind == kind && (how.is_empty() || r.how == how) { 1 } else { 0 }
+    }
+    n
+}
+
+priv fn wants_pack(r: Tried) -> bool { r.how == "?" && r.why.starts_with("needs the package") }
+
+/// Everything between this project and "it works". Empty means it does.
+pub fn whats_left(kind: str, c: Checked, own: Vec<Source>) -> Vec<str> {
+    let out: Vec<str> = []
+    if c.old {
+        out.push("the check needs Node 22.15 or newer")
+        return out
+    }
+    if !c.ended {
+        out.push(if c.now.is_empty() { "the check didn't start" } else { "the run was cut short during ${c.now}: something there never ends, or ends the whole program" })
+        return out
+    }
+    let more: u64 = 0
+    for r in c.rows {
+        if r.how != "x" && !wants_pack(r) && !(r.kind == "test" && r.how == "?") {
+            continue
+        }
+        if out.len() >= 12 {
+            more += 1
+            continue
+        }
+        out.push("${if r.kind == "test" { "test “${r.name}”" } else { r.name }}: ${r.why}")
+    }
+    if more > 0 {
+        out.push("and $more more")
+    }
+    if c.count("test", "") == 0 {
+        out.push(if kind == "py" { "there are no tests yet (tests/test_*.py)" } else { "there are no tests yet (tests/*.test.js)" })
+    } else if !tests_reach(kind, own) {
+        out.push("no test uses the project's own code, only the parts")
+    }
+    let page: bool = false
+    for s in own { page = page || s.path == "index.html" }
+    for s in own {
+        if page && s.path.starts_with("src/") && (s.text.contains("from 'node:") || s.text.contains("from \"node:") || s.text.contains("import('node:")) {
+            out.push("${s.path} uses Node's own modules, which a web page doesn't have")
+        }
+        for n in todos_in(s) {
+            if out.len() < 24 {
+                out.push("${s.path}:$n still says todo")
+            }
+        }
+    }
+    out
+}
+
+/// Whether any test loads something the project wrote itself.
+priv fn tests_reach(kind: str, own: Vec<Source>) -> bool {
+    for s in own {
+        if !s.path.starts_with("tests/") {
+            continue
+        }
+        for l in s.text.split("\n") {
+            let t: str = l.trim().clone()
+            if kind == "py" {
+                if t.starts_with("import main") || t.starts_with("from main ") || t.starts_with("from src") || t.starts_with("import src") {
+                    return true
+                }
+            } else if t.contains("../src/") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// The lines of a file that are still to be filled in. Tests and texts don't count.
+pub fn todos_in(s: Source) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if s.path.starts_with("tests/") || !one_of(extension(s.path), ["js", "mjs", "ts", "mts", "jsx", "tsx", "py", "html", "css"]) {
+        return out
+    }
+    let n: u64 = 0
+    for l in s.text.split("\n") {
+        n += 1
+        if l.contains("def todo(") || l.contains("function todo(") {
+            continue
+        }
+        if has_word(l, "todo(", false) || has_word(l, "TODO", true) || has_word(l, "FIXME", true) {
+            out.push(n)
+        }
+    }
+    out
+}
+
+priv fn in_name(b: u8) -> bool { (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 36 || b == 46 }
+
+/// Whether `word` stands on its own in the line.
+priv fn has_word(line: str, word: str, both: bool) -> bool {
+    let from: u64 = 0
+    loop {
+        let at: u64 = std.text.find_from(line, word, from) catch { _ => return false }
+        let end: u64 = at + word.len()
+        if (at == 0 || !in_name(line.byte(at - 1))) && (!both || end >= line.len() || !in_name(line.byte(end)) || line.byte(end) == 46) {
+            return true
+        }
+        from = end
+        if from >= line.len() {
+            return false
+        }
+    }
+}
+
+/// The outcome in a few words.
+pub fn check_line(c: Checked, left: Vec<str>) -> str {
+    if c.old {
+        return "needs a newer Node"
+    }
+    if !c.ended {
+        return "it never finished"
+    }
+    let tests: u64 = c.count("test", "")
+    let bad: u64 = c.count("test", "x")
+    if bad > 0 {
+        return if bad == tests { if tests == 1 { "its one test fails" } else { "all $tests tests fail" } } else { "$bad of $tests tests fail" }
+    }
+    let broken: u64 = c.count("own", "x") + c.count("part", "x")
+    if broken > 0 {
+        return if broken == 1 { "one file doesn't load" } else { "$broken files don't load" }
+    }
+    if tests == 0 {
+        return if c.count("part", "?") > 0 { "some parts can't be tried here, no tests yet" } else { "every part loads, no tests yet" }
+    }
+    let pass: str = if tests == 1 { "its one test passes" } else { "${count(tests, "test")} pass" }
+    if left.is_empty() { pass } else { "$pass, but it isn't finished" }
+}
+
+/// The whole outcome, a line for everything that was tried.
+pub fn check_text(c: Checked, left: Vec<str>) -> str {
+    let o: str = ""
+    for r in c.rows {
+        o.push("  ${r.how} ${if r.kind == "test" { "test: " } else { "" }}${r.name}${if r.why.is_empty() { "" } else { ": ${r.why}" }}\n")
+    }
+    o.push(if left.is_empty() { "\n  It works: ${check_line(c, left)}.\n" } else { "\n  ${sentence_case(check_line(c, left))}.\n" })
+    for l in left {
+        // What failed has its own line above.
+        if !c.ended || l.ends_with("says todo") || l.starts_with("no test uses") {
+            o.push("  ? $l\n")
+        }
+    }
+    if left.is_empty() && only_in_a_page(c) {
+        o.push("  The page itself wasn't opened. Only you can see if it looks right.\n")
+    }
+    o
+}
+
+priv fn sentence_case(s: str) -> str { if s.is_empty() { s.clone() } else { "${std.text.ascii_upper_str(s[0..1].clone())}${s[1..s.len()].clone()}" } }
+
+/// Whether some of the project's own code only runs in a web page.
+pub fn only_in_a_page(c: Checked) -> bool {
+    for r in c.rows {
+        if r.kind == "own" && r.how == "?" && r.why.starts_with("only loads in a web page") {
+            return true
+        }
+    }
+    false
+}
+
+// ---- What may be written ----
+
+const JS_FILES: [str; 13] = ["js", "mjs", "ts", "mts", "jsx", "tsx", "css", "json", "svg", "html", "txt", "md", "csv"]
+const PY_FILES: [str; 8] = ["py", "json", "svg", "html", "css", "txt", "md", "csv"]
+
+/// Whether a path in a project is the project's own code. The parts stay as they were taken, and what
+/// other programs run by themselves (package.json, settings, the check) stays as ReapoLens wrote it.
+pub fn own_path(path: str, kind: str) -> bool {
+    if !safe_path(path) || path.len() > 160 || (kind != "js" && kind != "py") {
+        return false
+    }
+    if path == "README.md" || (kind == "js" && path == "index.html") || (kind == "py" && path == "main.py") {
+        return true
+    }
+    if !path.starts_with("src/") && !path.starts_with("tests/") {
+        return false
+    }
+    for bit in path.split("/") {
+        if bit.starts_with(".") || bit == "node_modules" || bit == "package.json" {
+            return false
+        }
+    }
+    let end: str = extension(path)
+    if kind == "js" { for x in JS_FILES { if x == end { return true } } } else { for x in PY_FILES { if x == end { return true } } }
+    false
+}
+
+/// Code that would be fetched from somewhere else when the project runs.
+pub fn loads_from_afar(path: str, text: str) -> bool {
+    let end: str = extension(path)
+    let t: str = text.replace("\"", "'").replace(" ", "")
+    if end == "html" {
+        let low: str = std.text.ascii_lower_str(t)
+        for tag in low.split("<script") {
+            let head: str = tag[0..std.text.find(tag, ">") ?? tag.len()].clone()
+            if head.contains("src='http") || head.contains("src=http") || head.contains("src='//") || head.contains("src=//") {
+                return true
+            }
+        }
+    }
+    one_of(end, ["js", "mjs", "ts", "mts", "jsx", "tsx", "html"]) && (t.contains("from'http") || t.contains("import'http") || t.contains("import('http"))
+}
+
+// ---- The checks themselves ----
+
+/// How the project's files are found and read: the same for its check and for running a build.
+const JS_LOADER: str = """
+// Names that only exist as TypeScript types. They are gone once the types are taken out.
+const TYPES = {
+@TYPES@};
+
+// Names that lead into a part without being a path.
+const ALIAS = @ALIAS@;
+
+// ReapoLens finds the outcome behind a mark that nothing in the project gets to see.
+const mark = /^--for=(\\w+)$$/.exec(process.argv[2] ?? '')?.[1] ?? '';
+process.argv.length = 2;
+const tell = (what) => {
+  let rest = Buffer.from(mark ? `\\n$${mark}$${JSON.stringify(what)}\\n` : '');
+  while (rest.length) {
+    try {
+      rest = rest.subarray(writeSync(1, rest));
+    } catch (e) {
+      if (e.code !== 'EAGAIN') throw e;
+    }
+  }
+};
+
+if (!nodeModule.registerHooks || !nodeModule.stripTypeScriptTypes) {
+  tell({ old: true });
+  console.log('This needs Node 22.15 or newer.');
+  process.exit(3);
+}
+// Code that never ends, or whose ReapoLens has gone, is stopped from outside its own thread.
+const LIMIT = 40;
+const until = new Float64Array(new SharedArrayBuffer(8));
+const allow = (seconds) => {
+  until[0] = process.hrtime()[0] + seconds;
+};
+allow(LIMIT);
+if (mark) new Worker(`const until = require('node:worker_threads').workerData, boss = process.ppid; setInterval(() => { if (boss === 1 || process.ppid !== boss || process.hrtime()[0] > until[0]) process.kill(process.pid, 'SIGKILL'); }, 500);`, { eval: true, workerData: until }).unref();
+
+const here = new URL('./', import.meta.url);
+const root = fileURLToPath(here);
+const at = (path) => pathToFileURL(root + path).href;
+const inside = (url) => url.startsWith(here.href);
+const isFile = (path) => existsSync(path) && statSync(path).isFile();
+const ENDINGS = ['', '.ts', '.tsx', '.mts', '.js', '.mjs', '.cjs', '.jsx', '.json', '/index.ts', '/index.tsx', '/index.js', '/index.mjs'];
+const find = (url) => {
+  const path = fileURLToPath(url);
+  const bases = [path, path.replace(/\\.(m?)js$$/, '.$$1ts'), path.replace(/\\.jsx?$$/, '.tsx')];
+  for (const base of bases) for (const end of ENDINGS) if (isFile(base + end)) return pathToFileURL(base + end).href;
+  return null;
+};
+// One name can be a type and a value at once; then the value is still there: 2 when it's given out already, 1 when not.
+const declares = (source, name) => {
+  for (const l of source.split('\\n')) {
+    const words = l.trim().split(/[^\\w$$]+/, 5);
+    const out = words[0] === 'export';
+    if (/^(const|let|var|class|function|async)$$/.test(words[out ? 1 : 0]) && words.slice(1).includes(name) && words[words.indexOf(name) - 1]?.match(/^(const|let|var|class|function)$$/)) return out ? 2 : 1;
+  }
+  return 0;
+};
+nodeModule.registerHooks({
+  resolve(spec, context, next) {
+    let target = null;
+    if (Object.hasOwn(ALIAS, spec)) target = new URL(ALIAS[spec], here);
+    else if (/^\\.{1,2}(\\/|$$)/.test(spec) && context.parentURL && inside(context.parentURL)) target = new URL(spec, context.parentURL);
+    const found = target && find(target);
+    return found ? { url: found, shortCircuit: true } : next(spec, context);
+  },
+  load(url, context, next) {
+    if (!inside(url)) return next(url, context);
+    const path = fileURLToPath(url);
+    if (/\\.js$$/.test(path)) {
+      // Old and new style files can live side by side: each says for itself which one it is.
+      const source = readFileSync(path, 'utf8');
+      const modern = /^\\s*(import|export)\\b/m.test(source);
+      return modern ? { format: 'module', source, shortCircuit: true } : next(url, { ...context, format: 'commonjs' });
+    }
+    if (!/\\.m?ts$$/.test(path)) return next(url, context);
+    let source = nodeModule.stripTypeScriptTypes(readFileSync(path, 'utf8'), { mode: 'transform' });
+    // `import { type A } from` was all about a type, so there's nothing left to load.
+    source = source.replace(/^[ \\t]*import[ \\t]*\\{\\s*(,\\s*)*\\}\\s*from\\s*(['"])[^'"\\n]+\\2;?/gm, '');
+    for (const name of TYPES[path.slice(root.length)] ?? []) {
+      if (name === 'default') source += '\\nexport default undefined;';
+      else if (declares(source, name) === 2) continue;
+      else if (declares(source, name)) source += `\\nexport { $${name} };`;
+      else source += `\\nexport const $${name} = undefined;`;
+    }
+    // Projects that go through a bundler can count on these two.
+    if (/\\b__(file|dir)name\\b/.test(source) && !/(const|let|var)\\s+(\\{[^}]*)?__(file|dir)name\\b/.test(source)) source = `const __filename = $${JSON.stringify(path)}, __dirname = $${JSON.stringify(path.slice(0, path.lastIndexOf('/')))};$${source}`;
+    return { format: 'module', source, shortCircuit: true };
+  },
+});
+"""
+
+/// What went wrong, in words.
+const JS_TROUBLE: str = """
+const own = JSON.parse(readFileSync(root + 'package.json', 'utf8'));
+const packs = Object.keys({ ...own.dependencies, ...own.devDependencies });
+const clean = (text) => String(text).replaceAll(here.href, '').replaceAll(root, '').replace(/\\s+/g, ' ').trim().slice(0, 400);
+const trouble = (e, mine) => {
+  // A brick in another language has already said it in words.
+  if (typeof e?.how === 'string') return [e.how, clean(e.message)];
+  const text = clean(String(e?.message ?? e).split('\\n').slice(0, 6).join(' '));
+  const pack = /Cannot find package '([^']+)'/.exec(text)?.[1];
+  const web = /^(window|document|navigator|self|localStorage|sessionStorage|location|HTML\\w*|SVG\\w*|Element|Node|Audio\\w*|customElements|chrome|browser|requestAnimationFrame|matchMedia) is not defined/.exec(text);
+  if (pack) return !mine || packs.includes(pack) ? ['?', `needs the package $${pack}; run npm install, then check again`] : ['x', `wants the package $${pack}, which this project doesn't have`];
+  if (web) return ['?', `only loads in a web page (it wants $${web[1]})`];
+  if (e?.code === 'ERR_UNKNOWN_FILE_EXTENSION') return ['?', `needs the bundler ($${text})`];
+  if (e?.code === 'EPERM' || e?.code === 'EACCES') return ['?', `wants something the sandbox doesn't allow ($${text})`];
+  const line = new RegExp(`$${root.replace(/[.*+?^$${}()|[\\]\\\\]/g, '\\\\$$&')}([^\\\\s():]+:\\\\d+)`).exec(String(e?.stack ?? '').replaceAll('file://', ''))?.[1];
+  return ['x', line && !text.includes(line) ? `$${text} ($${line})` : text];
+};
+"""
+
+const JS_CHECK: str = """
+// Tries this project: every part, the project's own code in src/, and its tests in tests/.
+// This runs all of that code. ReapoLens does it in a sandbox: no network, nobody else's files
+// readable, nothing written. `npm run check` does the same without the sandbox.
+import { existsSync, readFileSync, readdirSync, statSync, writeSync } from 'node:fs';
+import * as nodeModule from 'node:module';
+import { run } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { Worker } from 'node:worker_threads';
+
+const PARTS = @PARTS@;
+
+@LOADER@
+const rows = [];
+const add = (kind, how, name, why = '') => {
+  const old = rows.find((r) => r.kind === kind && r.name === name && kind !== 'test');
+  if (old) Object.assign(old, { how, why });
+  else rows.push({ kind, how, name, why });
+};
+@TROUBLE@
+const walk = (dir) => (existsSync(root + dir) ? readdirSync(root + dir, { withFileTypes: true }) : [])
+  .sort((a, b) => (a.name < b.name ? -1 : 1))
+  .flatMap((e) => (e.isDirectory() ? walk(`$${dir}$${e.name}/`) : e.isFile() ? [dir + e.name] : []));
+
+for (const { part, file, wants } of PARTS) {
+  const name = `$${part}: $${file}`;
+  tell({ now: name });
+  try {
+    const got = await import(at(file));
+    const all = { ...(got.default && typeof got.default === 'object' ? got.default : {}), ...got };
+    const missing = wants.filter(([name, kind]) => (kind === 'function' || kind === 'class' ? typeof all[name] !== 'function' : all[name] === undefined)).map(([name]) => name);
+    if (missing.length) add('part', 'x', name, `loads, but doesn't offer $${missing.join(', ')}`);
+    else add('part', '+', name, `loads and offers $${wants.map(([name]) => name).slice(0, 6).join(', ') || 'nothing by name'}`);
+  } catch (e) {
+    add('part', ...trouble(e, false).toSpliced(1, 0, name));
+  }
+}
+
+let now = '';
+const late = (e) => add('own', ...trouble(e, true).toSpliced(1, 0, now));
+process.on('uncaughtException', late);
+for (const file of walk('src/').filter((f) => /\\.(m?[jt]s|[jt]sx)$$/.test(f) && !f.endsWith('.d.ts'))) {
+  now = file;
+  tell({ now });
+  try {
+    await import(at(file));
+    add('own', '+', file, 'loads');
+    // What a file starts and doesn't wait for can still go wrong.
+    await new Promise((go) => setTimeout(go, 20));
+  } catch (e) {
+    late(e);
+  }
+}
+process.off('uncaughtException', late);
+
+const tests = walk('tests/').filter((f) => /\\.test\\.m?[jt]s$$/.test(f));
+if (tests.length) {
+  tell({ now: 'the tests' });
+  await new Promise((done) => {
+    const s = run({ files: tests.map((f) => root + f), isolation: 'none', concurrency: false, timeout: 15000 });
+    s.on('test:pass', (d) => { if (d.details?.type !== 'suite') add('test', d.skip || d.todo ? '?' : '+', clean(d.name), d.skip || d.todo ? 'left out' : ''); });
+    s.on('test:fail', (d) => {
+      const e = d.details?.error;
+      // A group fails because of what's in it, and that has a line of its own.
+      if (d.details?.type === 'suite' && e?.failureType === 'subtestsFailed') return;
+      add('test', 'x', clean(d.name), trouble(e?.cause instanceof Error || e?.cause ? e.cause : e, true)[1]);
+    });
+    s.on('data', () => {});
+    s.on('end', done);
+  });
+}
+
+tell({ rows });
+const many = (how, kind) => rows.filter((r) => r.how === how && (!kind || r.kind === kind)).length;
+if (!mark) {
+  for (const r of rows) console.log(`  $${r.how} $${r.kind === 'test' ? 'test: ' : ''}$${r.name}$${r.why && `: $${r.why}`}`);
+  console.log(`\\n  $${many('+')} of $${rows.length} fine` + (many('?') ? `, $${many('?')} can't be tried here` : '') + (many('x') ? `, $${many('x')} failed` : '') + (tests.length ? '' : '; there are no tests yet'));
+}
+process.exit(many('x') ? 1 : many('+') ? 0 : 2);
+"""
+
+const PY_LOADER: str = """
+HERE = pathlib.Path(__file__).resolve().parent
+
+# ReapoLens finds the outcome behind a mark that nothing in the project gets to see.
+MARK = sys.argv[1][6:] if len(sys.argv) > 1 and sys.argv[1].startswith("--for=") else ""
+del sys.argv[1:]
+sys.orig_argv[:] = sys.argv
+
+
+def tell(what):
+    if MARK:
+        sys.stdout.flush()
+        os.write(1, f"\\n{MARK}{json.dumps(what)}\\n".encode())
+
+
+def watch(boss):
+    while boss != 1 and os.getppid() == boss:
+        time.sleep(0.5)
+    os.kill(os.getpid(), signal.SIGKILL)
+
+
+# Code that never ends, or whose ReapoLens has gone, is stopped.
+LIMIT = 40
+if MARK:
+    signal.alarm(LIMIT)
+    threading.Thread(target=watch, args=(os.getppid(),), daemon=True).start()
+
+sys.path.insert(0, str(HERE))
+"""
+
+const PY_TROUBLE: str = """
+listed = HERE / "requirements.txt"
+packs = {re.split(r"[^\\w.-]", line.strip())[0].lower().replace("-", "_") for line in listed.read_text().splitlines()} if listed.exists() else set()
+
+
+def trouble(e, mine):
+    text = " ".join(f"{type(e).__name__}: {e}".replace(f"{HERE}/", "").split())[:400]
+    if isinstance(e, ModuleNotFoundError):
+        name = (e.name or "").split(".")[0]
+        if name in ours and name not in ("main", "src", "tests") and not roots:
+            return "x", f"{text}: main.py has to put the parts' folders on sys.path before it imports anything of the project, or it won't start"
+        if name and name not in ours:
+            if not mine or name.lower() in packs or name in waiting:
+                waiting.add(name)
+                return "?", f"needs the package {name}; run pip install -r requirements.txt, then check again"
+            return "x", f"wants the package {name}, which this project doesn't have"
+    if isinstance(e, SystemExit) and not mine:
+        return "x", f"loading it starts a whole program, which then stops ({text})"
+    if isinstance(e, PermissionError) or (isinstance(e, OSError) and "writable" in text):
+        return "?", f"wants something the sandbox doesn't allow ({text})"
+    spots = [f"{pathlib.Path(f.filename).relative_to(HERE)}:{f.lineno}" for f in traceback.extract_tb(e.__traceback__) if f.filename.startswith(f"{HERE}/") and f.filename != __file__]
+    return "x", f"{text} ({spots[-1]})" if spots else text
+"""
+
+const PY_CHECK: str = """
+# Tries this project: every part, the project's own code (main.py and src/), and its tests in tests/.
+# This runs all of that code. ReapoLens does it in a sandbox: no network, nobody else's files
+# readable, nothing written. `python3 check.py` does the same without the sandbox.
+import importlib
+import importlib.util
+import json
+import os
+import pathlib
+import re
+import signal
+import sys
+import threading
+import time
+import traceback
+import unittest
+
+PARTS = json.loads(r'''@PARTS@''')
+@LOADER@
+ours = {p["module"].split(".")[0] for p in PARTS} | {"main", "src", "tests"}
+rows = []
+
+
+def add(kind, how, name, why=""):
+    rows.append({"kind": kind, "how": how, "name": name, "why": why})
+
+
+@TROUBLE@
+
+
+def load_own(f):
+    name = str(f.relative_to(HERE))
+    tell({"now": name})
+    try:
+        importlib.import_module(name[:-3].replace("/", "."))
+        add("own", "+", name, "loads")
+    except (Exception, SystemExit) as e:
+        how, why = trouble(e, True)
+        add("own", how, name, why)
+
+
+waiting = set()
+roots = []
+# First main.py, the way it's started: with nothing but its own folder to find things in.
+if (HERE / "main.py").is_file():
+    load_own(HERE / "main.py")
+roots = @ROOTS@
+for folder in roots:
+    sys.path.insert(0, str(HERE / folder))
+roots = roots or ["."]
+
+for p in PARTS:
+    where = f"{p['part']}: {p['file']}"
+    tell({"now": where})
+    try:
+        got = importlib.import_module(p["module"])
+        missing = [name for name, kind in p["wants"] if not hasattr(got, name) or (kind in ("function", "class") and not callable(getattr(got, name)))]
+        if missing:
+            add("part", "x", where, f"loads, but doesn't offer {', '.join(missing)}")
+        else:
+            add("part", "+", where, f"loads and offers {', '.join(n for n, _ in p['wants'][:6]) or 'nothing by name'}")
+    except (Exception, SystemExit) as e:
+        how, why = trouble(e, False)
+        add("part", how, where, why)
+
+for f in sorted((HERE / "src").rglob("*.py")):
+    if f.is_file() and f.name != "__init__.py":
+        load_own(f)
+
+
+class Result(unittest.TestResult):
+    def name(self, t):
+        return " ".join((t.shortDescription() or getattr(t, "_testMethodName", "") or str(t)).split())[:200]
+
+    def addSuccess(self, t):
+        add("test", "+", self.name(t))
+
+    def addFailure(self, t, err):
+        add("test", "x", self.name(t), trouble(err[1], True)[1])
+
+    addError = addFailure
+
+    def addSubTest(self, t, sub, err):
+        if err:
+            add("test", "x", f"{self.name(t)} {sub._subDescription()}", trouble(err[1], True)[1])
+
+    def addSkip(self, t, reason):
+        add("test", "?", self.name(t), "left out")
+
+    def addExpectedFailure(self, t, err):
+        add("test", "?", self.name(t), "left out")
+
+    def addUnexpectedSuccess(self, t):
+        add("test", "x", self.name(t), "was expected to fail, and didn't")
+
+
+tests = sorted({*(HERE / "tests").rglob("test_*.py"), *(HERE / "tests").rglob("*_test.py")})
+if tests:
+    tell({"now": "the tests"})
+result = Result()
+for f in tests:
+    name = str(f.relative_to(HERE))
+    try:
+        spec = importlib.util.spec_from_file_location("tests_" + re.sub(r"\\W", "_", name[6:-3]), f)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        suite = unittest.defaultTestLoader.loadTestsFromModule(module)
+        # Tests written as plain functions count too.
+        for key, thing in vars(module).items():
+            if key.startswith("test_") and callable(thing) and getattr(thing, "__module__", "") == spec.name and not isinstance(thing, type):
+                suite.addTest(unittest.FunctionTestCase(thing, description=key))
+        suite.run(result)
+    except (Exception, SystemExit) as e:
+        add("test", "x", name, trouble(e, True)[1])
+
+tell({"rows": rows})
+
+
+def many(how):
+    return sum(1 for r in rows if r["how"] == how)
+
+
+if not MARK:
+    for r in rows:
+        print(f"  {r['how']} {'test: ' if r['kind'] == 'test' else ''}{r['name']}{': ' + r['why'] if r['why'] else ''}")
+    print(f"\\n  {many('+')} of {len(rows)} fine" + (f", {many('?')} can't be tried here" if many("?") else "") + (f", {many('x')} failed" if many("x") else "") + ("" if tests else "; there are no tests yet"))
+sys.stdout.flush()
+os._exit(1 if many("x") else 0 if many("+") else 2)
+"""

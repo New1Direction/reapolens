@@ -1,0 +1,266 @@
+namespace rl
+
+// Port of combinator.js: ranks repo combinations by adjacency (same or neighbouring
+// capability layers, so coherent) times disjointness (different roles, so novel) times
+// spread (distinct layers per repo). Rows are passed and returned by index.
+
+pub fn combinator_call(f: str, a: V) -> Option<str> {
+    if f == "scoreCombo" {
+        let rows = read_combo_rows(a.at(0))
+        let all: Vec<u64> = []
+        for i in 0..rows.len() {
+            all.push(i)
+        }
+        let o = Obj.new()
+        o.score(score_combo(rows, all, a.at(1).num0()))
+        return .Some(o.done())
+    }
+    if f == "diversifyTopK" {
+        let pool: Vec<Candidate> = []
+        for c in a.at(0).list() {
+            pool.push(Candidate { idx: [], ids: c.get("repoIds").strs(), s: ComboScore { score: c.get("score").num0(), adjacency: 0.0, disjointness: 0.0, spread: 0.0 } })
+        }
+        let o: V = a.at(1)
+        return .Some(json_idx(diversify(pool, o.get("seed").text(), o.get("topK").num0(), o.get("penalty").num0())))
+    }
+    if f == "combineCandidates" {
+        return .Some(combine(read_combo_rows(a.at(0)), a.at(1)))
+    }
+    .None
+}
+
+struct ComboRow {
+    id: str,
+    caps: Vec<str>,
+    layers: Vec<str>,
+}
+
+struct ComboScore {
+    score: f64,
+    adjacency: f64,
+    disjointness: f64,
+    spread: f64,
+}
+
+struct Candidate {
+    idx: Vec<u64>,
+    ids: Vec<str>,
+    s: ComboScore,
+}
+
+/// Adds the four score fields.
+fn Obj.score(mut o: Obj, s: ComboScore) {
+    o.num("score", s.score)
+    o.num("adjacency", s.adjacency)
+    o.num("disjointness", s.disjointness)
+    o.num("spread", s.spread)
+}
+
+priv fn read_combo_rows(v: V) -> Vec<ComboRow> {
+    let out: Vec<ComboRow> = []
+    for r in v.list() {
+        let caps: Vec<str> = r.get("capabilities").strs()
+        let layers: Vec<str> = []
+        for c in caps {
+            let l: str = layer_of(c)
+            if !layers.contains(l) {
+                layers.push(l)
+            }
+        }
+        out.push(ComboRow { id: r.get("repoId").text(), caps, layers })
+    }
+    out
+}
+
+priv fn pair_adjacent(a: ComboRow, b: ComboRow) -> bool {
+    for x in a.layers {
+        for y in b.layers {
+            if layers_adjacent(x, y) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// wildness 0 rewards coherent combos, 1 rewards surprising ones, with a linear blend between.
+priv fn score_combo(rows: Vec<ComboRow>, combo: Vec<u64>, wildness: f64) -> ComboScore {
+    let pairs: f64 = 0.0
+    let adj: f64 = 0.0
+    let counts: Map<str, f64> = Map.new()
+    let layers: Vec<str> = []
+    let total: f64 = 0.0
+    for i in 0..combo.len() {
+        for j in i + 1..combo.len() {
+            pairs += 1.0
+            if pair_adjacent(rows[combo[i]], rows[combo[j]]) {
+                adj += 1.0
+            }
+        }
+        for t in rows[combo[i]].caps {
+            let n: f64 = counts.lookup(t) ?? 0.0
+            let _ = counts.put(t.clone(), n + 1.0)
+            total += 1.0
+        }
+        for l in rows[combo[i]].layers {
+            if !layers.contains(l) {
+                layers.push(l.clone())
+            }
+        }
+    }
+    let shared: f64 = 0.0
+    for c in counts.values() {
+        if c > 1.0 {
+            shared += c
+        }
+    }
+    let a: f64 = if pairs > 0.0 { adj / pairs } else { 0.0 }
+    let d: f64 = if total > 0.0 { 1.0 - shared / total } else { 0.0 }
+    let s: f64 = if combo.is_empty() { 0.0 } else { layers.len().to_f64() / combo.len().to_f64() }
+    let coherence: f64 = (1.0 - wildness) * a + wildness * (1.0 - a)
+    ComboScore { score: coherence * d * s, adjacency: a, disjointness: d, spread: s }
+}
+
+/// Greedy, diversity-aware top K: each pick discounts candidates that reuse repos already
+/// chosen, so the set spans different repos. The seed, present everywhere, doesn't count.
+/// Ties keep the earlier candidate.
+priv fn diversify(pool: Vec<Candidate>, seed: str, top_k: f64, penalty: f64) -> Vec<u64> {
+    let left: Vec<u64> = []
+    for i in 0..pool.len() {
+        left.push(i)
+    }
+    let picked: Vec<u64> = []
+    let used: Map<str, bool> = Map.new()
+    while picked.len().to_f64() < top_k && !left.is_empty() {
+        let best: u64 = 0
+        let best_score: f64 = -1.7976931348623157e308
+        for k in 0..left.len() {
+            let others: f64 = 0.0
+            let reused: f64 = 0.0
+            for r in pool[left[k]].ids {
+                if seed.is_empty() || r != seed {
+                    others += 1.0
+                    if used.contains(r) {
+                        reused += 1.0
+                    }
+                }
+            }
+            let share: f64 = if others > 0.0 { reused / others } else { 0.0 }
+            let adj: f64 = pool[left[k]].s.score * (1.0 - penalty * share)
+            if adj > best_score {
+                best_score = adj
+                best = k
+            }
+        }
+        let chosen: u64 = left[best]
+        let _ = try left.remove(best)
+        for r in pool[chosen].ids {
+            if seed.is_empty() || r != seed {
+                let _ = used.put(r.clone(), true)
+            }
+        }
+        picked.push(chosen)
+    }
+    picked
+}
+
+/// The next k-combination of 0..n in lexicographic order; false after the last.
+priv fn next_combo(mut c: Vec<u64>, n: u64) -> bool {
+    let k: u64 = c.len()
+    let i: u64 = k
+    while i > 0 {
+        i -= 1
+        if c[i] < n - k + i {
+            c[i] += 1
+            for j in i + 1..k {
+                c[j] = c[j - 1] + 1
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Ranked candidates as [{ idx, repoIds, score, … }]. With a seed, every candidate holds it
+/// and it fills one slot of each size.
+priv fn combine(rows: Vec<ComboRow>, opts: V) -> str {
+    let seed: str = opts.get("seed").text()
+    let seed_at: Option<u64> = .None
+    let pool: Vec<u64> = []
+    for i in 0..rows.len() {
+        if !seed.is_empty() && rows[i].id == seed {
+            seed_at = .Some(i)
+        } else {
+            pool.push(i)
+        }
+    }
+    if !seed.is_empty() && seed_at.is_none() {
+        return "[]"
+    }
+    let wildness: f64 = opts.get("wildness").num0()
+    let out: Vec<Candidate> = []
+    let seen: Map<str, bool> = Map.new()
+    for size in opts.get("sizes").list() {
+        let want: f64 = size.num0() - (if seed.is_empty() { 0.0 } else { 1.0 })
+        if want < 1.0 || want > pool.len().to_f64() {
+            continue
+        }
+        let c: Vec<u64> = []
+        for i in 0..want.to_u64() {
+            c.push(i)
+        }
+        while true {
+            let idx: Vec<u64> = []
+            if seed_at is .Some(s) {
+                idx.push(s)
+            }
+            for i in c {
+                idx.push(pool[i])
+            }
+            let ids: Vec<str> = []
+            for i in idx {
+                ids.push(rows[i].id.clone())
+            }
+            let sorted: Vec<str> = ids.clone()
+            sorted.sort()
+            let key: str = std.text.join(sorted, "|")
+            if !seen.contains(key) {
+                let _ = seen.put(key, true)
+                let s = score_combo(rows, idx, wildness)
+                out.push(Candidate { idx, ids, s })
+            }
+            if !next_combo(mut c, pool.len()) {
+                break
+            }
+        }
+    }
+    let order: Vec<u64> = []
+    for i in 0..out.len() {
+        order.push(i)
+    }
+    order.sort_by { x, y => rank_order(out[x], out[y]) }
+    let ranked: Vec<Candidate> = []
+    for i in order {
+        let c = out[i].clone()
+        ranked.push(c)
+    }
+    let res: Vec<str> = []
+    for i in diversify(ranked, seed, opts.get("topK").num0(), 0.7) {
+        let o = Obj.new()
+        o.raw("idx", json_idx(ranked[i].idx))
+        o.raw("repoIds", json_list(ranked[i].ids))
+        o.score(ranked[i].s)
+        res.push(o.done())
+    }
+    json_arr(res)
+}
+
+priv fn rank_order(x: Candidate, y: Candidate) -> Ordering {
+    if x.s.score != y.s.score {
+        return if x.s.score > y.s.score { .Less } else { .Greater }
+    }
+    if x.s.disjointness != y.s.disjointness {
+        return if x.s.disjointness > y.s.disjointness { .Less } else { .Greater }
+    }
+    locale_cmp(std.text.join(x.ids, ","), std.text.join(y.ids, ","))
+}

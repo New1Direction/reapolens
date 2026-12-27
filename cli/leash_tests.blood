@@ -1,0 +1,75 @@
+namespace repolen
+
+/// Reads the number the child says first: its own.
+priv fn its_number(mut c: std.sys.IoChild) -> u64 {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..50 {
+        let _ = try c.read_stdout_within(mut out, 100000000)
+        if out.len() > 0 && out.view_of()[out.len() - 1] == 10 { break }
+    }
+    std.num.parse_u64(std.text.from_utf8_lossy(out.view_of()).trim()) ?? 0
+}
+
+priv fn lives(pid: u64) -> bool needs { std.sys.Process } { (try std.sys.Process.kill(pid, 0)) is .Ok(_) }
+
+priv fn gone_soon(pid: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    for _ in 0..50 {
+        if !lives(pid) { return true }
+        std.sys.Clock.sleep(std.time.nanos(100000000))
+    }
+    false
+}
+
+test "what never ends goes when ReapoLens lets go of it, and when it's told to" {
+    provide { std.sys.Host } {
+        if std.os.target() != .MacOs { return }
+        let endless: Vec<str> = ["-c", "echo $$$$; while :; do :; done"]
+        let a = on_leash("/bin/sh", endless, "/")?
+        let one: u64 = its_number(mut a)
+        let there: bool = one > 0 && lives(one)
+        // What happens when ReapoLens itself is killed: its end of the pipe closes.
+        a.close_stdin()
+        let left: bool = gone_soon(one)
+        a.abort()
+        assert there && left
+        let b = on_leash("/bin/sh", endless, "/")?
+        let two: u64 = its_number(mut b)
+        let up: bool = two > 0 && lives(two)
+        b.abort()
+        assert up && gone_soon(two)
+    }
+}
+
+test "on a leash a program says and ends as it would without one" {
+    provide { std.sys.Host } {
+        if std.os.target() != .MacOs { return }
+        let c = on_leash("/bin/sh", ["-c", "cat; echo \"$$1|$$2\"; echo oops >&2; exit 3", "x", "a b", "\"q\" $$HOME"], "/")?
+        let (out, errs): (std.bytes.Bytes, std.bytes.Bytes) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        while (try c.read_stdout_within(mut out, 5000000000)) is .Ok(n) && n > 0 {}
+        let _ = try c.read_stderr_within(mut errs, 1000000000)
+        let code: u64 = match try c.wait_within(5000000000) { .Ok(e) => if e is .Some(x) && x is .Code { code } { code.to_u64() } else { 99 }, .Err(_) => 98 }
+        c.abort()
+        assert std.text.from_utf8_lossy(out.view_of()) == "a b|\"q\" $$HOME\n" && std.text.from_utf8_lossy(errs.view_of()) == "oops\n"
+        assert code == 3
+    }
+}
+
+test "two programs next to one on the leash each have pipes of their own, and all of them go together" {
+    provide { std.sys.Host } {
+        if std.os.target() != .MacOs { return }
+        let dir: str = "/private/tmp/repolen-leash-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(dir)?
+        // Each answers a line with its own word in front, and then never ends.
+        let echo: str = "read -r x; echo \"$$1 $$x\"; while :; do :; done"
+        let sides: Vec<Vec<str>> = [["/bin/sh", "-c", echo.clone(), "x", "one"], ["/bin/sh", "-c", echo, "x", "two"]]
+        let c = on_leash_beside("/bin/sh", ["-c", "echo a b >&4; echo c >&6; read -r x <&5; read -r y <&7; echo \"$$x|$$y|$$1\"; exit 3", "x", "\"q\""], sides, dir)?
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        while (try c.read_stdout_within(mut out, 5000000000)) is .Ok(n) && n > 0 {}
+        let code: u64 = match try c.wait_within(5000000000) { .Ok(e) => if e is .Some(x) && x is .Code { code } { code.to_u64() } else { 99 }, .Err(_) => 98 }
+        c.abort()
+        let left: u64 = (std.sys.Fs.list(dir) ?? []).len()
+        let _ = try std.sys.Fs.remove_tree(dir)
+        assert std.text.from_utf8_lossy(out.view_of()) == "one a b|two c|\"q\"\n"
+        assert code == 3 && left == 0
+    }
+}

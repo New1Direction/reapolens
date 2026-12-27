@@ -1,0 +1,354 @@
+namespace repolen
+
+// The question that showed what was wrong: ReapoLens built a program that somebody had already linked to in the answers.
+// The pages are recorded in eval/research/issue-414.json. What's right isn't written in the engine anywhere; it has to
+// come out of the pages, so it has to come out differently when the pages are different.
+
+const THREAD: str = "https://github.com/open-source-ideas/ideas/issues/414"
+
+priv struct Tape { from: str, pages: Vec<(str, u64, str)> }
+
+priv fn tape() -> Tape needs { std.sys.Fs } fails { std.sys.IoError, rl.Thrown } {
+    let v = rl.V.of(rl.json_parse(std.sys.Fs.read_text("eval/research/issue-414.json")?) catch { _ => fail thrown("the recording can't be read") })
+    let t = Tape { from: v.get("from").text(), pages: [] }
+    for k in v.get("pages").keys() { t.pages.push((k.clone(), workshop.whole(v.get("pages").get(k).get("status")), v.get("pages").get(k).get("body").text())) }
+    t
+}
+
+/// Plays the recording instead of the internet. What isn't on it doesn't exist.
+priv fn play(t: Tape) needs { http.ClientStubCtrl } {
+    for p in t.pages { http.ClientStubCtrl.on(.Get, .Url { url: p.0.clone() }, p.1.to_u16(), p.2) }
+}
+
+priv fn swapped(t: Tape, from: str, to: str) -> Tape {
+    let o = Tape { from: t.from.clone(), pages: [] }
+    for p in t.pages { o.pages.push((p.0.replace(from, to), p.1, p.2.replace(from, to))) }
+    o
+}
+
+/// The same recording with the pages whose address has these words answered differently.
+priv fn without(t: Tape, words: str, status: u64, body: str) -> Tape {
+    let o = Tape { from: t.from.clone(), pages: [] }
+    for p in t.pages { if p.0.contains(words) { o.pages.push((p.0.clone(), status, body.clone())) } else { o.pages.push(p.clone()) } }
+    o
+}
+
+priv fn asked_about(needs: Vec<(str, str)>) -> research.Subject { research.Subject { id: "77", title: "", link: THREAD, needs: needs.clone() } }
+
+priv fn look(t: Tape, q: research.Subject) -> research.Study needs { std.sys.Fs } fails { rl.Thrown } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, http.LiteralLookup, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status: 404 })) } {
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns: 1798300000000000000 })
+        play(t)
+        research_it(q, "/home/shelf", "", workshop.Guard { names: [] }, false, { f => true })?.study
+    }
+}
+
+/// Which of these a study says that this solution can do.
+priv fn does(s: research.Study, id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in s.of(.Need) { if s.cell(n.id, id) is .Some(c) { if c.fit.meets() { out.push(n.says.clone()) } } }
+    out
+}
+
+const TOOL: str = "simoncraf/coauthorcheck"
+
+test "the answers under a question are read, the tool somebody linked there is found, and it's recommended instead of a build" {
+    provide { std.sys.SystemFs } {
+        let s: research.Study = look(tape()?, asked_about([]))?
+        let r: research.Ruling = research.decide(s, s.at)
+        assert r.verdict == .UseExisting || r.verdict == .Extend
+        assert r.uses[0] == TOOL && s.holes.is_empty()
+        // It was found where a person looks: in what somebody answered.
+        let .Some(x) = s.rival(TOOL) else { fail thrown("it wasn't found") }
+        assert x.found.contains("comment") && x.license == "MIT" && x.version == "v0.7.0"
+        // What's needed comes from the question, and each is held against what the tool's own pages say.
+        assert s.of(.Need).len() >= 6
+        for n in s.of(.Need) { assert !n.proofs.is_empty() && s.cell(n.id, TOOL).is_some() }
+        for c in s.cells {
+            if c.rival != TOOL || !c.fit.meets() { continue }
+            assert !c.proofs.is_empty()
+            for p in c.proofs { assert p.url.starts_with("https://github.com/$TOOL") && !p.said.is_empty() && p.got > 0 }
+        }
+        // Being right that nothing has to be built is a full answer, and it opens no build.
+        assert research.may_build(s.id, .Some(s.clone()), .None, s.at) is .No { .. }
+    }
+}
+
+test "what the tool can do is read from its pages: command line, hooks, Actions, suggested fixes, comments on pull requests" {
+    provide { std.sys.SystemFs } {
+        let five: Vec<(str, str)> = []
+        for w in ["CLI validation", "Git hooks", "GitHub Actions", "suggested corrections", "PR commenting"] { five.push((w.clone(), w.clone())) }
+        let s: research.Study = look(tape()?, asked_about(five))?
+        let can: Vec<str> = does(s, TOOL)
+        assert can.len() == 5
+        assert s.of(.Can).len() >= 5
+    }
+}
+
+test "the answer comes from the pages and not from the engine" {
+    provide { std.sys.SystemFs } {
+        let t: Tape = tape()?
+        // Under another name it's found just the same.
+        let other: research.Study = look(swapped(swapped(t, "coauthorcheck", "zebralint"), "simoncraf", "marlowe"), asked_about([]))?
+        let r: research.Ruling = research.decide(other, other.at)
+        assert (r.verdict == .UseExisting || r.verdict == .Extend) && r.uses[0] == "marlowe/zebralint"
+        // Nobody links to it: then it takes a search.
+        let unsaid: Tape = without(t, "/issues/414/comments", 200, "[]")
+        let quiet: research.Study = look(unsaid, asked_about([]))?
+        assert quiet.rival(TOOL) is .Some(x) && x.found.contains("searching")
+        // And when the search doesn't know it either, nothing is made up, and "I didn't find it" isn't "build it".
+        let empty: research.Study = look(without(unsaid, "/search/repositories", 200, "{\"total_count\":0,\"items\":[]}"), asked_about([]))?
+        let nothing: research.Ruling = research.decide(empty, empty.at)
+        assert empty.rival(TOOL).is_none() && nothing.uses.is_empty() && nothing.verdict != .Build && !nothing.lacks.is_empty()
+        // Its pages say nothing of the kind: then it isn't recommended.
+        let bare: research.Study = look(without(t, "raw.githubusercontent.com/$TOOL", 200, "# A thing\n\nIt paints fences.\n"), asked_about([]))?
+        assert !research.decide(bare, bare.at).uses.contains(TOOL)
+        // The answers don't come: that's a hole, and with a hole nothing is built.
+        let deaf: research.Study = look(without(t, "/issues/414/comments", 500, ""), asked_about([]))?
+        assert !deaf.holes.is_empty() && research.may_build(deaf.id, .Some(deaf.clone()), .None, deaf.at) is .No { .. }
+    }
+}
+
+test "no line of the engine names the tool that this is tested with" {
+    provide { std.sys.SystemFs } {
+        for d in ["core/research", "core/workshop", "cli", "app"] {
+            for e in std.sys.Fs.list(d)? {
+                if e.name.starts_with(".") || !e.name.ends_with(".blood") || e.name.ends_with("_tests.blood") { continue }
+                let text: str = std.text.ascii_lower_str(std.sys.Fs.read_text("$d/${e.name}")?)
+                for w in ["coauthorcheck", "simoncraf", "co-authored-by", "ideas/issues/414"] { assert !text.contains(w) }
+            }
+        }
+    }
+}
+
+// ---- The gate ----
+
+const NOW: u64 = 1798300000
+
+/// A study that says "build" with everything that's needed for it.
+priv fn proven(id: str) -> research.Study {
+    let gone: research.Cell = research.Cell { need: "need-1", rival: "a/other", fit: .Unsupported, gap: .Missing, standing: .Inferred, second: "unsupported" }
+    research.Study {
+        id: id.clone(), title: "Counts sheep", at: NOW - 60, reader: "a second reader",
+        claims: [research.Claim { id: "need-1", kind: .Need, says: "counts sheep in a photo", standing: .Supported }],
+        rivals: [research.Rival { id: "a/other", name: "other", url: "https://github.com/a/other", what: "Counts cows", found: "searching", listed: true, whole: true }],
+        cells: [gone],
+        case_: research.Case { who: "a shepherd with a phone", outcome: "the number of sheep in a photo", advantage: "counts sheep, and the other only cows", how: "a part that finds shapes, then a count", assumptions: ["the photo is sharp"], success: "right in 9 of 10 photos", falsify: "wrong in half of ten photos", today: "counting by hand" },
+    }
+}
+
+test "only evidence opens the gate: every reason it needs closes it when it's gone" {
+    let s: research.Study = proven("1")
+    assert research.may_build("1", .Some(s.clone()), .None, NOW) is .Yes
+    let all: Vec<research.Study> = []
+    // No second reader who saw the same gap, a gap somebody only guessed, a page that didn't come, an old look.
+    let a: research.Study = s.clone(); a.cells[0].second = ""; all.push(a)
+    let b: research.Study = s.clone(); b.cells[0].standing = .Speculative; all.push(b)
+    let c: research.Study = s.clone(); c.holes = ["the comments didn't come"]; all.push(c)
+    let d: research.Study = s.clone(); d.at = NOW - research.GOOD_FOR - 1; all.push(d)
+    // Nobody it's for, nothing that's better, no plan, nothing it rests on, no measure, no way to be wrong.
+    let e: research.Study = s.clone(); e.case_.who = ""; all.push(e)
+    let f: research.Study = s.clone(); f.case_.advantage = ""; all.push(f)
+    let g: research.Study = s.clone(); g.case_.how = ""; all.push(g)
+    let h: research.Study = s.clone(); h.case_.assumptions = []; all.push(h)
+    let i: research.Study = s.clone(); i.case_.success = "people like it"; all.push(i)
+    let j: research.Study = s.clone(); j.case_.falsify = ""; all.push(j)
+    // Something does it after all.
+    let k: research.Study = s.clone(); k.cells[0].fit = .Full; k.cells[0].gap = .Nothing; k.cells[0].standing = .Verified; all.push(k)
+    for x in all { assert research.may_build("1", .Some(x.clone()), .None, NOW) is .No { .. } }
+    // Research about another idea, and none at all.
+    assert research.may_build("2", .Some(s.clone()), .None, NOW) is .No { .. }
+    assert research.may_build("1", .None, .None, NOW) is .No { .. }
+}
+
+test "a verdict that's only written down opens nothing" {
+    let s: research.Study = proven("1")
+    s.cells[0].second = ""
+    s.rulings = [research.Ruling { verdict: .Build, at: NOW, why: "The model said so." }]
+    let .Some(back) = research.study_from(research.study_json(s)) else { fail thrown("it can't be read back") }
+    assert back.rulings.len() == 1 && back.rulings[0].verdict == .Build
+    assert research.may_build("1", .Some(back.clone()), .None, NOW) is .No { .. }
+}
+
+test "the user's word opens one idea for a while, as an experiment" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns: 1798300000000000000 })
+        let shelf: str = "/home/shelf"
+        assert permit_for(shelf, "1") is .No { .. } && permit_for(shelf, "") is .No { .. }
+        give_leave(shelf, "1", NOW)?
+        assert need_permit(shelf, "1")? && permit_for(shelf, "2") is .No { .. }
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns: 4 * 3600 * 1000000000 })
+        assert permit_for(shelf, "1") is .No { .. }
+        // Research that says so opens it without a mark, until it's old.
+        let s: research.Study = proven("2")
+        s.at = now_secs()
+        keep_study(shelf, s)?
+        assert !need_permit(shelf, "2")?
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns: 15 * 86400 * 1000000000 })
+        assert permit_for(shelf, "2") is .No { why } && why.contains("two weeks")
+        // A file that somebody wrote in by hand isn't the user's word, and neither is one that broke.
+        for bad in ["{\"idea\":\"1\",\"at\":${now_secs()}}", "{\"idea\":\"1\"", "yes"] {
+            std.sys.Fs.write_atomic(leave_path(shelf), std.bytes.of_str(bad))?
+            assert permit_for(shelf, "1") is .No { .. }
+        }
+    }
+}
+
+test "a private question is never read or searched for, and neither is one that GitHub doesn't answer for" {
+    for (status, meta) in [(200u64, "{\"full_name\":\"me/plans\",\"private\":true,\"visibility\":\"private\"}"), (200u64, "{\"message\":\"what?\"}"), (404u64, ""), (500u64, "")] {
+        let asked: Vec<str> = []
+        let q = research.Subject { id: "5", title: "Secret rocket scheduler", link: "https://github.com/me/plans/issues/3", needs: [("plans the launch of a secret rocket", "plans the launch of a secret rocket")], searches: ["rocket scheduler"], like: ["Launchpad"] }
+        let l: research.Looked = research.look_into(q, workshop.Guard { names: [] }, NOW, { f =>
+            asked.push(f.url.clone())
+            research.Fetched { came: if status == 200 { .Fresh } else if status == 404 { .Empty } else { .Silent }, text: meta.clone(), at: NOW }
+        })
+        // One question about the repo itself, to the only place that knows, and then nothing.
+        assert asked == ["https://api.github.com/repos/me/plans"]
+        assert l.talk.is_empty() && l.study.kept_back > 0 && !l.study.holes.is_empty()
+        assert research.may_build("5", .Some(l.study.clone()), .None, NOW) is .No { .. }
+    }
+    // The user's own ideas don't even ask that.
+    let n: u64 = 0
+    let mine: research.Looked = research.look_into(research.Subject { id: "6", title: "Mine", own: true, needs: [("sorts my letters", "sorts my letters")] }, workshop.Guard { names: [] }, NOW, { f => n += 1; research.Fetched { came: .Fresh, text: "{}", at: NOW } })
+    assert n == 0 && mine.study.kept_back > 0
+}
+
+test "a page is asked for once while it's fresh, an old one is better than none, and says so" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, http.LiteralLookup, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status: 500 })) } {
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns: 1798300000000000000 })
+        let shelf: str = "/home/shelf"
+        let f: research.Fetch = research.repo_ask("a/open")
+        http.ClientStubCtrl.on(.Get, .Url { url: f.url.clone() }, 200, "{\"full_name\":\"a/open\",\"private\":false,\"visibility\":\"public\"}")
+        assert research_page(f, shelf, "", false).came == .Fresh
+        let kept: research.Fetched = research_page(f, shelf, "", false)
+        assert kept.came == .Kept && kept.at == NOW && kept.text.contains("a/open")
+        // GitHub stops answering, and the copy is too old to pass for new.
+        http.ClientStubCtrl.clear_routes()
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns: 20 * 86400 * 1000000000 })
+        let old: research.Fetched = research_page(f, shelf, "", false)
+        assert old.came == .Old && old.at == NOW && !old.note.is_empty()
+        // What it says about a private repo isn't kept next to what's open to all.
+        let p: research.Fetch = research.repo_ask("a/shut")
+        http.ClientStubCtrl.on(.Get, .Url { url: p.url.clone() }, 200, "{\"full_name\":\"a/shut\",\"private\":true,\"visibility\":\"private\"}")
+        let _ = research_page(p, shelf, "t0ken", false)
+        assert kept_page(shelf, p.url).is_none()
+    }
+}
+
+test "when a place wants no more questions it gets none until then" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, http.LiteralLookup, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status: 429 })) } {
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns: 1798300000000000000 })
+        let shelf: str = "/home/shelf"
+        let f: research.Fetch = research.repo_ask("a/open")
+        assert research_page(f, shelf, "", false).came == .Limited && closed_until(shelf, desk(f.url)) > NOW
+        // It would answer now, but it said when.
+        http.ClientStubCtrl.on(.Get, .Url { url: f.url.clone() }, 200, "{\"full_name\":\"a/open\",\"private\":false,\"visibility\":\"public\"}")
+        assert research_page(f, shelf, "", false).came == .Limited
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns: 2 * 3600 * 1000000000 })
+        assert research_page(f, shelf, "", false).came == .Fresh
+    }
+}
+
+test "an idea is read up on by itself, by a second reader, and what they find is kept: nothing gets built" {
+    provide { std.sys.Host, http.LiteralLookup, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status: 404 })) } {
+        if std.os.target() != .MacOs { return }
+        let home: str = "${std.sys.Fs.resolve("/tmp") ?? ""}/repolen-look-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let shelf: str = "$home/shelf"
+        std.sys.Fs.make_dir_all(shelf)?
+        play(tape()?)
+        // Stands in for Claude: it writes down what it's asked, and answers that nothing does it.
+        std.sys.write_text("$home/pretender", "#!/bin/sh\ncat >> \"$home/asked.txt\"\necho ==== >> \"$home/asked.txt\"\ncat \"$home/answer.json\"\n")?
+        may_run("$home/pretender", home)?
+        let cells: Vec<str> = []
+        for i in 1..9 { cells.push("{\"solution\":\"$TOOL\",\"need\":\"need-$i\",\"fit\":\"unsupported\",\"gap\":\"missing\"}") }
+        std.sys.write_text("$home/answer.json", "{\"result\":${rl.jstr("{\"verdict\":\"BUILD\",\"cells\":[${std.text.join(cells, ",")}]}")},\"is_error\":false}")?
+        let set = Settings { github_token: "", provider: "", keys: [], models: [], model_timeout_ms: 1000, report_dir: "", chosen_dir: false, open_reports: false, shelf: shelf.clone(), me: [] }
+        let p = workshop.Pitch { name: "Trailer check", does: "Checks who is named in a commit", who: "somebody who looks after a repo", plan: "Reads the commits and checks each line", ask: .Some(workshop.Question { id: "1", url: THREAD.clone(), title: "Check the format", words: "", site: "GitHub" }) }
+        let m: workshop.Made = workshop.unbuilt(p, "100", 0, "")
+        let steps: Vec<str> = []
+        let .Some(s) = study_idea(Ai { brain: .Claude, path: "$home/pretender" }, m, set, false, { x => let w: str = match x { .Names => "names", .Reading { .. } => "reading", .Second => "second" }; if !steps.contains(w) { steps.push(w) }; true })? else { fail thrown("it was stopped") }
+        assert steps == ["reading", "names", "second"] && s.rival(TOOL).is_some()
+        // The reader is wrong and says "build". The pages say otherwise, so it doesn't get its way.
+        assert permit_for(shelf, m.id) is .No { .. } && s.verdict(now_secs()) != .Build
+        assert read_study(shelf, m.id) is .Some(k) && !k.rulings.is_empty() && !k.reader.is_empty()
+        // All it was asked is to read. Stopping is stopping.
+        assert !std.sys.Fs.read_text("$home/asked.txt")?.contains("show_idea")
+        assert study_idea(Ai { brain: .Claude, path: "$home/pretender" }, m, set, false, { x => false })?.is_none()
+        // A reader who says nothing leaves a hole, and through a hole nothing is built.
+        std.sys.write_text("$home/answer.json", "oops")?
+        let .Some(q) = study_idea(Ai { brain: .Claude, path: "$home/pretender" }, m, set, false, { x => true })? else { fail thrown("it was stopped") }
+        assert !q.holes.is_empty() && permit_for(shelf, m.id) is .No { .. }
+    }
+}
+
+test "that there was nothing last week doesn't say that there's nothing now" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, http.LiteralLookup, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status: 404 })) } {
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns: 1798300000000000000 })
+        let shelf: str = "/home/shelf"
+        let f: research.Fetch = research.repo_ask("a/open")
+        assert research_page(f, shelf, "", false).came == .Empty
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 500 }))
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns: 5 * 86400 * 1000000000 })
+        assert research_page(f, shelf, "", false).came == .Silent
+        // A search that a place can't make sense of has no answer either.
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 422 }))
+        assert research_page(research.name_ask("x"), shelf, "", false).came == .Silent
+    }
+}
+
+test "the chat's searches stop at a key and a place on this Mac" {
+    let g: workshop.Guard = workshop.guard_for(["me/ml"], workshop.no_one(), [])
+    for bad in ["sk-ant-abc123def456ghi789 rejected", "/Volumes/ClientX/billing", "me/ml alternatives"] {
+        assert (try { may_search(bad, g)?; "" } catch { rl.Thrown { msg } => msg }).contains("doesn't send it")
+    }
+    may_search("language:rust terminal/tui stars:>50", g)?
+}
+
+// ---- Names first ----
+
+test "an AI is asked what it knows before anything is searched, and what it names is looked up and read" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, http.LiteralLookup, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status: 404 })) } {
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns: 1798300000000000000 })
+        let q = research.Subject { id: "1", title: "Software to count hives in photos", needs: [("count hives in photos", "count hives in photos")], like: ["Hive Counter"] }
+        let turns: Vec<str> = []
+        let r: Option<research.Looked> = study_with(q, { t => match t {
+            .Look { q: x, short } => { turns.push(if short { "question" } else { "look: ${std.text.join(x.like, ", ")}" }); .Some(.Looked { l: research.look_into(x, workshop.Guard { names: [] }, NOW, { f => research.Fetched { came: .Empty, at: NOW } }, short) }) },
+            .Say { step, words, .. } => {
+                turns.push(match step { .Names => "names", .Second => "read", .Reading { .. } => "?" })
+                assert words.contains("count hives in photos")
+                .Some(.Said { text: match step { .Names => "{\"names\":[\"bees/count\",\"Hive Counter\"]}", _ => "{\"cells\":[],\"names\":[\"Late One\"]}" }, who: "a model" })
+            },
+        } })
+        // The one that it remembers while it reads gets one more look. Nothing new came of that, so it isn't asked again.
+        assert turns == ["question", "names", "look: Hive Counter, bees/count", "read", "look: Hive Counter, bees/count, Late One"]
+        let .Some(l) = r else { fail thrown("it was stopped") }
+        // What was named and couldn't be found may be real, so nothing gets built past it.
+        assert l.study.holes.len() >= 2 && l.study.verdict(NOW) != .Build
+        // Stopping at any turn is stopping.
+        for at in 0..5u64 {
+            let n: u64 = 0
+            let s: Option<research.Looked> = study_with(q, { t =>
+                n += 1
+                if n > at { .None } else { match t {
+                    .Look { q: x, short } => .Some(.Looked { l: research.look_into(x, workshop.Guard { names: [] }, NOW, { f => research.Fetched { came: .Empty, at: NOW } }, short) }),
+                    .Say { .. } => .Some(.Said { text: "{\"cells\":[],\"names\":[\"Late One\"]}", who: "a model" }),
+                } }
+            })
+            assert s.is_none() || at == 4
+        }
+    }
+}
+
+test "the questions whose answer is known are read from their file, and a look sees only what it may" {
+    let qs: Vec<Known> = known_from("{\"questions\":[{\"id\":7,\"group\":\"there\",\"half\":\"sealed\",\"right\":\"a/b\",\"asked\":\"2020-01-02\"},{\"id\":0,\"right\":\"a/b\"},{\"id\":8,\"right\":\"\"}]}")
+    assert qs.len() == 1 && qs[0].there && qs[0].sealed && known_from("oops").is_empty()
+    let answers = research.Fetch { url: "https://api.stackexchange.com/2.3/questions/7/answers?site=softwarerecs", kind: .Thread, place: "Stack Exchange" }
+    let said = research.Fetched { came: .Kept, text: "{\"items\":[{\"body\":\"github.com/a/b\"}]}", at: NOW }
+    assert seen_in(.Whole, answers, said).text == said.text && !seen_in(.Alone, answers, said).text.contains("a/b") && !seen_in(.Before { day: "2020-01-02" }, answers, said).text.contains("a/b")
+    // What was made later isn't there yet, and what has no date isn't trusted to be older.
+    let search = research.Fetch { url: "https://api.github.com/search/repositories?q=x", kind: .Search, place: "GitHub" }
+    let found = research.Fetched { came: .Kept, text: "{\"items\":[{\"full_name\":\"a/old\",\"created_at\":\"2019-05-01T00:00:00Z\"},{\"full_name\":\"a/new\",\"created_at\":\"2021-05-01T00:00:00Z\"},{\"full_name\":\"a/undated\"}]}", at: NOW }
+    let then: str = seen_in(.Before { day: "2020-01-02" }, search, found).text
+    assert then.contains("a/old") && !then.contains("a/new") && !then.contains("a/undated") && seen_in(.Alone, search, found).text.contains("a/new")
+}

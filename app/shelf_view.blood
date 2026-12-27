@@ -1,0 +1,360 @@
+namespace app
+
+// Every part of every project, on a pegboard. A click opens the drawer with everything there is to know.
+
+const DRAWER_W: f32 = 372.0
+
+pub fn shelf_view(s: State, mut v: ui.View<Msg>, w: f32, h: f32) needs { Skin } {
+    let page: ui.Box = page_box(mut v)
+    let open: Option<u64> = if s.open.is_empty() { .None } else { s.part(s.open) }
+    let wall: f32 = if open.is_some() { w - DRAWER_W } else { w }
+    v.row("page", page) { mut v =>
+        v.col("wall", ui.Box { w: .Fixed(wall), h: .Fill }) { mut v =>
+            v.col("head", ui.Box { w: .Fill, gap: 12.0, pad: ui.Insets { left: 28.0, right: 28.0, top: 26.0, bottom: 12.0 } }) { mut v =>
+                v.row("top", ui.Box { w: .Fill, h: .Fixed(40.0), align: .Center, gap: 14.0 }) { mut v =>
+                    let tight: bool = wall < 520.0
+                    big_tabs(mut v, shelf_tabs(s), if tight { 21.0 } else { 30.0 })
+                    v.space()
+                    if !s.parts.is_empty() { box_field(mut v, "ask", "What should it do?", s.asked, .Fixed(std.num.clamp(wall - (if tight { 270.0 } else { 410.0 }), 110.0, 300.0)), 34.0, |move t| .Ask(move t)) }
+                }
+                if s.all.len() > 1 { project_chips(s, mut v, wall - 56.0, "") }
+                if !s.parts.is_empty() { try_row(s, mut v, wall < 520.0) }
+                for i in 0..std.num.min(s.bad.len(), 2) { note(mut v, "bad$i", s.bad[i], false, true) }
+            }
+            v.scroll("cards", ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets { left: 28.0, right: 28.0, top: 4.0, bottom: 28.0 } }) { mut v => cards(s, mut v, wall - 56.0) }
+        }
+        if open is .Some(at) { drawer(s, mut v, s.parts[at], h) }
+    }
+}
+
+/// How many parts run, and the button that finds out.
+priv fn try_row(s: State, mut v: ui.View<Msg>, tight: bool) needs { Skin } {
+    let (works, done, left, all) = s.tried()
+    v.row("tries", ui.Box { w: .Fill, h: .Fixed(30.0), gap: 10.0, align: .Center }) { mut v =>
+        if s.trying is .Some(t) {
+            let (repo, n, of) = t
+            push(mut v, "stop", if s.try_stop { "Stopping…" } else { "Stop" }, if s.try_stop { .Off } else { .Quiet }, .StopTrying)
+            let what: str = if of == 0 { "Getting ready…" } else if n == 0 { "Getting the packages for ${halves(repo).1}…" } else { "Trying ${halves(repo).1}: $n of $of" }
+            v.text("w", what, say(mut v, 12.5, ui.FACE_REGULAR, soft_ink()))
+            return
+        }
+        if done > 0 { chip(mut v, "runs", if tight { "Runs $works" } else { "Runs ${workshop.grouped(works)} of ${workshop.grouped(all)}" }, s.runs_only, .OnlyRuns) }
+        let sure: u64 = s.proven()
+        if sure > 0 { chip(mut v, "sure", "${if tight { "Proven" } else { "Does what it says" }} ${workshop.grouped(sure)}", s.sure_only, .OnlySure) }
+        if left > 0 {
+            push(mut v, "try", if done > 0 { "Try ${workshop.grouped(left)} more" } else { "Try the parts" }, .Quiet, .TryParts)
+            if done == 0 { v.text("w", "Finds out which ones really run, in the sandbox.", say(mut v, 12.5, ui.FACE_REGULAR, faint_ink())) }
+        }
+        if !s.try_failed.is_empty() { one_line(mut v, "bad", s.try_failed, 12.0, ui.FACE_REGULAR, bad_ink()) }
+    }
+}
+
+/// The sides of the shelf: the parts, how they work together in their repo, and what that repo comes down to.
+pub fn shelf_tabs(s: State) -> Vec<(str, bool, Msg)> {
+    [("Parts", s.page == .Shelf, .Go(.Shelf)), ("Map", s.page == .Map, .Go(.Map)), ("Basics", s.page == .Roots, .Go(.Roots))]
+}
+
+/// The projects as chips, as many as fit in a row; the biggest first. `on` is the one the map shows; without it, all of them can be chosen.
+pub fn project_chips(s: State, mut v: ui.View<Msg>, w: f32, on: str) needs { Skin } {
+    let chosen_one: str = if on.is_empty() { s.only.clone() } else { on.clone() }
+    let order: Vec<(u64, u64)> = []
+    for i in 0..s.all.len() {
+        if !s.all[i].teardown.parts.is_empty() {
+            order.push((s.all[i].teardown.parts.len(), i))
+        }
+    }
+    order.sort_by { a, b => b.0.cmp(a.0) }
+    let (rows, left) = chip_rows(s, mut v, order, w)
+    if !chosen_one.is_empty() && !shows(s, rows, chosen_one) {
+        // The chosen project has to show, or the shelf looks emptier than it is.
+        let first: Vec<(u64, u64)> = []
+        for chosen in [true, false] {
+            for o in order {
+                if (s.all[o.1].teardown.repo == chosen_one) == chosen { first.push(o) }
+            }
+        }
+        let again = chip_rows(s, mut v, first, w)
+        rows = again.0.clone()
+        left = again.1
+    }
+    v.col("projects", ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
+        for r in 0..rows.len() {
+            v.row_ix(r, ui.Box { w: .Fill, gap: 7.0, align: .Center }) { mut v =>
+                if r == 0 && on.is_empty() { chip(mut v, "all", "All", s.only.is_empty(), .Only("")) }
+                for i in rows[r] {
+                    let t: view workshop.Teardown = s.all[i].teardown
+                    let (_, name) = halves(t.repo)
+                    chip(mut v, t.repo, chip_words(s.all[i]), chosen_one == t.repo, if on.is_empty() { .Only(t.repo.clone()) } else if s.page == .Roots { .SeeRoots(t.repo.clone()) } else { .SeeMap(t.repo.clone()) })
+                }
+                if r + 1 == rows.len() && left > 0 { v.text("more", "and $left more", say(mut v, 12.0, ui.FACE_REGULAR, faint_ink())) }
+            }
+        }
+    }
+}
+
+priv fn shows(s: State, rows: Vec<Vec<u64>>, repo: str) -> bool {
+    for r in rows {
+        for i in r {
+            if s.all[i].teardown.repo == repo {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// A project's name and how many parts it has. Only the name is ever cut short.
+pub fn chip_words(x: repolen.Shelved) -> str { "${trimmed(halves(x.teardown.repo).1, 170.0, 12.0, 1)}  ${workshop.grouped(x.teardown.parts.len())}" }
+
+/// A row of projects, and how many are left over.
+priv fn chip_rows(s: State, mut v: ui.View<Msg>, order: Vec<(u64, u64)>, w: f32) -> (Vec<Vec<u64>>, u64) {
+    let rows: Vec<Vec<u64>> = [[]]
+    let used: f32 = 60.0
+    let left: u64 = order.len()
+    for o in order {
+        let (_, name) = halves(s.all[o.1].teardown.repo)
+        let wide: f32 = (v.measure_text(chip_words(s.all[o.1]), ui.Font.sized(12.0, ui.FACE_MEDIUM)) + 34.0).ceil()
+        if used + wide > w {
+            if rows.len() == 1 {
+                break
+            }
+            rows.push([])
+            used = 0.0
+        }
+        used += wide
+        left -= 1
+        rows[rows.len() - 1].push(o.1)
+    }
+    (rows, left)
+}
+
+/// Between two cards, across and down.
+priv const CARD_GAP: f32 = 14.0
+
+priv fn cards(s: State, mut v: ui.View<Msg>, w: f32) needs { Skin } {
+    if s.parts.is_empty() {
+        if s.loaded { v.col("first", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => starter_row(s, mut v, std.num.min(w - 40.0, 520.0)) } }
+        return
+    }
+    if s.hits.is_empty() {
+        if !s.only.is_empty() {
+            empty(mut v, "magnifyingglass", "Nothing in ${halves(s.only).1} does that", "Click All to search the whole shelf.")
+            return
+        }
+        empty(mut v, "magnifyingglass", "No part does that yet", "Try fewer or other words, such as \"schedule\", \"read markdown\" or \"draw\".")
+        if s.ai.is_some() { v.row("ask", ui.Box { w: .Fill, justify: .Center }) { mut v => push(mut v, "claude", "Ask in the chat", .Warm, .AskShelf) } }
+        return
+    }
+    if s.closest {
+        v.row("near", ui.Box { w: .Fill, align: .Center, gap: 12.0 }) { mut v =>
+            v.text("w", "Nothing here does all of that. These come closest.", say(mut v, 13.0, ui.FACE_REGULAR, soft_ink()))
+            if s.ai.is_some() { push(mut v, "claude", "Ask in the chat", .Quiet, .AskShelf) }
+        }
+    }
+    let columns: u64 = std.num.max(((w + CARD_GAP) / 264.0).to_u64(), 1)
+    let wide: f32 = (w - (columns - 1).to_f32() * CARD_GAP) / columns.to_f32()
+    let n: u64 = std.num.min(s.hits.len(), s.shown)
+    for r in 0..(n + columns - 1) / columns {
+        v.row_ix(r, ui.Box { w: .Fill, gap: CARD_GAP }) { mut v =>
+            for i in r * columns..std.num.min((r + 1) * columns, n) {
+                let p: view workshop.Part = s.parts[s.hits[i]]
+                part_card(mut v, i, p, wide, s.open == p.id, .Show(p.id.clone()))
+            }
+        }
+    }
+    if n < s.hits.len() {
+        v.row("more", ui.Box { w: .Fill, justify: .Center, pad: ui.Insets.xy(0.0, 6.0) }) { mut v => push(mut v, "m", "Show more (${workshop.grouped(s.hits.len() - n)} left)", .Quiet, .More) }
+    }
+}
+
+// ---- The drawer ----
+
+priv fn label(mut v: ui.View<Msg>, key: str, words: str) needs { Skin } { v.text(key, words, say(mut v, 11.5, ui.FACE_SEMIBOLD, faint_ink())) }
+
+priv fn body(mut v: ui.View<Msg>, key: str, words: str) needs { Skin } { v.text_box(key, words, .Fill, .Hug, say(mut v, 12.5, ui.FACE_REGULAR, soft_ink())) }
+
+/// Where the code of a part is: on GitHub at the version that was taken apart, or in a folder here.
+pub fn address(s: State, p: workshop.Part) -> str {
+    for x in s.all {
+        if x.teardown.repo == p.repo {
+            if !x.source.is_empty() {
+                return x.source.clone()
+            }
+            let at: str = if x.teardown.commit.is_empty() { "HEAD" } else { x.teardown.commit.clone() }
+            if p.files.is_empty() {
+                return "https://github.com/${p.repo}"
+            }
+            let path: Vec<str> = []
+            for b in p.files[0].path.split("/") {
+                path.push(rl.encode_uri(b))
+            }
+            return "https://github.com/${p.repo}/blob/$at/${std.text.join(path, "/")}${if p.gives.is_empty() || p.gives[0].line == 0 { "" } else { "#L${p.gives[0].line}" }}"
+        }
+    }
+    "https://github.com/${p.repo}"
+}
+
+priv fn drawer(s: State, mut v: ui.View<Msg>, p: workshop.Part, h: f32) needs { Skin } {
+    v.row("drawer", ui.Box { w: .Fixed(DRAWER_W), h: .Fill, style: v.style(ui.Style { bg: .Some(card_ink()), clip_children: true }) }) { mut v =>
+        v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(line_ink()) }) })
+        v.col("in", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("top", ui.Box { w: .Fill, gap: 5.0, pad: ui.Insets { left: 20.0, right: 16.0, top: 26.0, bottom: 14.0 } }) { mut v =>
+                v.row("name", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("n", trimmed(p.name, 260.0, 19.0, 1), say(mut v, 17.0, ui.FACE_MONO, text_ink()))
+                    v.space()
+                    push(mut v, "x", "Close", .Bare, .Hide)
+                }
+                one_line(mut v, "repo", "${p.repo}  ·  ${p.lang.label()}", 12.0, ui.FACE_REGULAR, faint_ink())
+                v.spacer("g", .Fill, .Fixed(3.0))
+                v.text_box("about", trimmed(about_part(p), 330.0, 13.0, 5), .Fill, .Hug, say(mut v, 13.0, ui.FACE_REGULAR, text_ink()))
+                v.spacer("g2", .Fill, .Fixed(5.0))
+                v.row("do", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                    if !workshop.can_run(p) {
+                        brick_buttons(s, mut v, p)
+                    } else {
+                        if workshop.bricks_of(p).is_empty() { push(mut v, "map", "See it in the map", .Hot, .SeeMap(p.repo.clone())) } else { push(mut v, "add", "Add to build", .Hot, .Craft(.Part { id: p.id.clone() })) }
+                        push(mut v, "code", "See the code", .Quiet, .Open(address(s, p)))
+                    }
+                }
+            }
+            v.scroll("more", ui.Box { w: .Fill, h: .Fill, gap: 16.0, pad: ui.Insets { left: 20.0, right: 20.0, top: 4.0, bottom: 28.0 } }) { mut v =>
+                if workshop.can_run(p) { drawer_tried(mut v, p) } else { brick_words(s, mut v, p) }
+                let f = workshop.Five { what: "", ..s.five_of(p) }
+                v.col("five", ui.Box { w: .Fill, gap: 8.0 }) { mut v => five_rows(mut v, f, 330.0, 12.5) }
+                if s.brick_of(p) is .Some(b) {
+                    brick_plugs(mut v, b, p.bricks.len() > 1)
+                } else {
+                    drawer_plugs(mut v, p)
+                    goes_with(s, mut v, p)
+                }
+                drawer_facts(mut v, p)
+            }
+        }
+    }
+}
+
+/// What came of trying it.
+priv fn drawer_tried(mut v: ui.View<Msg>, p: workshop.Part) needs { Skin } {
+    if p.fared.is_none() { return }
+    v.col("tried", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        sure_row(mut v, p, 330.0)
+        // What its author expects and it didn't do.
+        if p.own is .Some(o) {
+            let n: u64 = 0
+            for r in o.rows {
+                if r.how != "x" || n >= 3 { continue }
+                n += 1
+                v.col_ix(40 + n, ui.Box { w: .Fill }) { mut v => v.text_box("x", trimmed("${r.name}: ${r.why}", 330.0, 12.0, 3), .Fill, .Hug, say(mut v, 12.0, ui.FACE_REGULAR, bad_ink())) }
+            }
+        }
+        if !p.proof.is_empty() {
+            v.text_box("p", trimmed(p.proof, 310.0, 13.6, 2), .Fill, .Hug, say(mut v, 11.5, ui.FACE_MONO, faint_ink()))
+            v.text_box("g", trimmed("gave ${p.gave}", 310.0, 13.6, 2), .Fill, .Hug, say(mut v, 11.5, ui.FACE_MONO, text_ink()))
+        }
+    }
+}
+
+priv fn drawer_plugs(mut v: ui.View<Msg>, p: workshop.Part) needs { Skin } {
+    if p.gives.is_empty() {
+        return
+    }
+    v.col("gives", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+        label(mut v, "l", "How you use it")
+        for i in 0..std.num.min(p.gives.len(), 3) {
+            let g: view workshop.Give = p.gives[i]
+            let (maker, takes): (str, Vec<workshop.Port>) = workshop.way_in(g)
+            let st = v.style(ui.Style { bg: .Some(floor_ink()), radius: 7.0, pad: ui.Insets.xy(11.0, 9.0), clip_children: true })
+            v.col_ix(i, ui.Box { w: .Fill, gap: 6.0, style: st }) { mut v =>
+                v.text_box("sig", trimmed(if !maker.is_empty() { "${g.name}.$maker" } else if g.sig.is_empty() { g.name } else { g.sig }, 300.0, 13.6, 3), .Fill, .Hug, say(mut v, 11.5, ui.FACE_MONO, text_ink()))
+                for k in 0..std.num.min(takes.len(), 5) { port_row(mut v, k, "in", takes[k]) }
+                if g.gives.shape != .Unknown && g.gives.shape != .Nothing { port_row(mut v, 90, "out", g.gives) }
+            }
+        }
+        if p.gives.len() > 3 { body(mut v, "more", "and ${workshop.count(p.gives.len() - 3, "more thing")} it offers") }
+    }
+}
+
+/// The same for a part that was written again: what goes into the brick and what comes out.
+priv fn brick_plugs(mut v: ui.View<Msg>, b: workshop.Rewrite, both: bool) needs { Skin } {
+    v.col("gives", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+        label(mut v, "l", "How you use it, in ${if both { "JavaScript or Python" } else { lang_word(b.lang) }}")
+        let st = v.style(ui.Style { bg: .Some(floor_ink()), radius: 7.0, pad: ui.Insets.xy(11.0, 9.0), clip_children: true })
+        v.col("one", ui.Box { w: .Fill, gap: 6.0, style: st }) { mut v =>
+            v.text_box("sig", trimmed(b.name, 300.0, 13.6, 2), .Fill, .Hug, say(mut v, 11.5, ui.FACE_MONO, text_ink()))
+            for k in 0..std.num.min(b.takes.len(), 6) { port_row(mut v, k, "in", b.takes[k]) }
+            if b.gives != .Nothing { port_row(mut v, 90, "out", workshop.Port { name: "", ty: "", shape: b.gives, guess: false }) }
+        }
+    }
+}
+
+priv fn port_row(mut v: ui.View<Msg>, i: u64, way: str, p: workshop.Port) needs { Skin } {
+    let k: Kind = kind_of(p.shape)
+    v.row_ix(i, ui.Box { w: .Fill, align: .Center, gap: 7.0 }) { mut v =>
+        v.canvas_static("c", ui.Size { w: 15.0, h: 14.0 }) { mut c => connector(mut c, k, 7.5, 7.0, 4.6, way == "in", floor_ink()) }
+        v.decorative()
+        v.text("w", if way == "in" { trimmed(p.name, 150.0, 11.5, 1) } else { "comes out" }, say(mut v, 11.5, ui.FACE_REGULAR, soft_ink()))
+        v.space()
+        v.text("s", in_words(p.shape), say(mut v, 11.5, ui.FACE_MEDIUM, kind_ink(k)))
+    }
+}
+
+/// Neighbours from the shelf, best fit first, each with a button.
+priv fn goes_with(s: State, mut v: ui.View<Msg>, p: workshop.Part) needs { Skin } {
+    v.col("with", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+        label(mut v, "l", "Goes with")
+        if s.matching {
+            body(mut v, "w", "Trying it against ${workshop.count(s.parts.len(), "part")}…")
+        } else if s.mates.is_empty() {
+            body(mut v, "w", "Nothing on the shelf plugs into it. More projects give it more chances.")
+        }
+        for i in 0..std.num.min(s.mates.len(), 4) { mate_row(s, mut v, i, s.mates[i], 306.0) }
+    }
+}
+
+/// One suggestion: which part, on which side, and how it connects.
+pub fn mate_row(s: State, mut v: ui.View<Msg>, i: u64, m: Mate, w: f32) needs { Skin } {
+    let .Some(at) = s.part(m.id) else { return }
+    let p: view workshop.Part = s.parts[at]
+    let st = v.style(ui.Style { bg: .Some(floor_ink()), hover_bg: .Some(wall_ink()), radius: 7.0, pad: ui.Insets.xy(11.0, 9.0) })
+    v.col_ix(i, ui.Box { w: .Fixed(w + 22.0), gap: 4.0, style: st }) { mut v =>
+        v.on_click(.Show(m.id.clone()))
+        v.row("t", ui.Box { w: .Fill, align: .Center, gap: 7.0 }) { mut v =>
+            v.text("n", trimmed(p.name, w - 120.0, 13.5, 1), say(mut v, 12.0, ui.FACE_MONO, text_ink()))
+            v.space()
+            v.text("side", if m.after { "goes after" } else { "goes before" }, say(mut v, 11.0, ui.FACE_MEDIUM, glow_ink()))
+        }
+        one_line(mut v, "r", p.repo, 11.0, ui.FACE_REGULAR, faint_ink())
+        v.text_box("h", trimmed(m.how, w, 11.5, 3), .Fill, .Hug, say(mut v, 11.5, ui.FACE_REGULAR, soft_ink()))
+    }
+}
+
+/// The five Ws of a part, with what its repo's map knows about it.
+pub fn State.five_of(s: State, p: workshop.Part) -> workshop.Five {
+    for x in s.all { if x.teardown.repo == p.repo { return workshop.part_five(p, x.teardown.map) } }
+    workshop.part_five(p, workshop.RepoMap {})
+}
+
+/// How many of the parts that are showing were seen doing what they say.
+pub fn State.proven(s: State) -> u64 {
+    let n: u64 = 0
+    for p in s.parts { if (s.only.is_empty() || p.repo == s.only) && workshop.sure_of(p) == .Proven { n += 1 } }
+    n
+}
+
+priv fn drawer_facts(mut v: ui.View<Msg>, p: workshop.Part) needs { Skin } {
+    // A brick brings all it needs.
+    if p.bricks.is_empty() { drawer_removal(mut v, p) }
+    if !p.verdict.is_empty() { body(mut v, "ver", "ReapoLens's verdict on the project: ${p.verdict}") }
+}
+
+priv fn drawer_removal(mut v: ui.View<Msg>, p: workshop.Part) needs { Skin } {
+    v.col("out", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        label(mut v, "l", "Taking it out")
+        v.row("r", ui.Box { w: .Fill, align: .Center, gap: 7.0 }) { mut v =>
+            dot(mut v, "d", removal_ink(p.removal))
+            v.text("t", match p.removal { "easy" => "Easy to take out", "medium" => "Takes some work", _ => "Hard to take out" }, say(mut v, 12.5, ui.FACE_MEDIUM, text_ink()))
+        }
+        for i in 0..std.num.min(p.why.len(), 4) { v.col_ix(i, ui.Box { w: .Fill }) { mut v => body(mut v, "w", trimmed(p.why[i], 330.0, 12.5, 3)) } }
+        if !p.carries.is_empty() { body(mut v, "with", "Brings ${workshop.count(p.carries.len(), "shared file")} along.") }
+    }
+}

@@ -1,0 +1,907 @@
+namespace repolen
+
+// The Java that runs next to a build. It has no idea what the parts are before it's asked for one, and finds its way by what
+// their classes say about themselves.
+
+const SIDE_JAVA: str = r#"
+package repolen;
+
+// The Java parts of a build, by ReapoLens. The rest of it runs in another program and asks for one thing after the other,
+// a line each. Plain data goes over as it is; everything else stays here, and what goes over is a copy to look at.
+
+import java.io.*;
+import java.lang.reflect.*;
+import java.lang.reflect.Proxy;
+import java.math.*;
+import java.net.*;
+import java.nio.*;
+import java.nio.charset.*;
+import java.nio.file.*;
+import java.time.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.*;
+import java.util.regex.Pattern;
+import java.util.stream.*;
+
+public final class Side {
+    /** Something doesn't fit, said in words for whoever put it there. */
+    static final class Wrong extends RuntimeException {
+        Wrong(String what) { super(what, null, false, false); }
+    }
+
+    /** A function of the rest of the build. */
+    record Back(long n) {}
+
+    /** One of the parts here, handed over by its name. */
+    record Brick(String home, String key) {}
+
+    /** The last thing of the right kind that was made here. Only the tryouts ask for that. */
+    enum Any { ONE }
+
+    static final long EXACT = 1L << 53;
+    static final int MOST = 100_000;
+    static File base;
+    static BufferedReader asked;
+    static OutputStream answers;
+    static volatile boolean busy;
+    static final Map<String, ClassLoader> loaders = new HashMap<>();
+    static final TreeMap<Long, Object> things = new TreeMap<>();
+    static long made;
+
+    public static void main(String[] words) throws Exception {
+        base = new File(words[0]);
+        InputStream in = words.length > 1 ? new FileInputStream(words[1]) : new FileInputStream(FileDescriptor.in);
+        asked = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8), 1 << 16);
+        answers = new FileOutputStream(FileDescriptor.out);
+        // What the parts print is no answer, so it goes where the errors go.
+        System.setOut(System.err);
+        System.setIn(new ByteArrayInputStream(new byte[0]));
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> { if (busy) say("{\"how\":\"x\",\"why\":\"it ends the whole program\"}"); }));
+        // A stack of its own, so that code which goes deep has the room it has elsewhere.
+        Thread work = new Thread(null, () -> {
+            for (String line; (line = hear()) != null;) serve(object(new Json(line).all()));
+            busy = false;
+            Runtime.getRuntime().halt(0);
+        }, "build", 64L << 20);
+        work.start();
+    }
+
+    static String hear() {
+        try { return asked.readLine(); } catch (IOException e) { return null; }
+    }
+
+    static synchronized void say(String what) {
+        try { answers.write((what + "\n").getBytes(StandardCharsets.UTF_8)); } catch (IOException e) { Runtime.getRuntime().halt(1); }
+    }
+
+    static void serve(Map<String, Object> said) {
+        String out;
+        boolean before = busy;
+        busy = true;
+        try {
+            out = "{\"ok\":" + answer(said) + "}";
+        } catch (Throwable e) {
+            StringBuilder o = new StringBuilder("{\"how\":\"x\",\"why\":");
+            text(o, why(e));
+            out = o.append("}").toString();
+        }
+        busy = before;
+        say(out);
+    }
+
+    static String why(Throwable e) {
+        while ((e instanceof InvocationTargetException || e instanceof ExceptionInInitializerError || e instanceof UndeclaredThrowableException || e instanceof ExecutionException) && e.getCause() != null) e = e.getCause();
+        if (e instanceof Wrong) return e.getMessage();
+        if (e instanceof StackOverflowError) return "it says: it calls itself without end";
+        if (e instanceof OutOfMemoryError) return "it says: it wants more memory than a build has";
+        if (e instanceof UnsatisfiedLinkError) return "it needs a native library of its project, which isn't in this part";
+        if (e instanceof NoClassDefFoundError || e instanceof ClassNotFoundException) return "it needs " + String.valueOf(e.getMessage()).replace('/', '.').replace("Could not initialize class ", "") + ", which isn't in this part";
+        String m = e.getMessage() == null ? null : e.getMessage().strip().split("\\R", 2)[0], kind = e.getClass().getSimpleName();
+        return "it says: " + (m == null || m.isBlank() ? kind : e instanceof RuntimeException && e.getClass().getName().startsWith("java.") ? kind + ": " + m : m);
+    }
+
+    // ---- What's asked ----
+
+    static String answer(Map<String, Object> said) throws Throwable {
+        if (said.get("gone") instanceof List<?> gone) for (Object n : gone) things.remove(((Number) n).longValue());
+        List<Object> args = new ArrayList<>();
+        if (said.get("args") instanceof List<?> all) for (Object one : all) args.add(unwrap(one));
+        Map<String, Object> named = new LinkedHashMap<>();
+        if (said.get("named") instanceof Map<?, ?> all) for (var e : object(all).entrySet()) named.put(e.getKey(), unwrap(e.getValue()));
+        if (said.get("value") instanceof Map<?, ?> ref) {
+            Brick b = (Brick) unwrap(ref);
+            return wrap(find(b).read());
+        }
+        if (said.get("call") instanceof List<?> at) return find(new Brick((String) at.get(0), (String) at.get(1))).call(args, named);
+        Object on = unwrap(said.get("on"));
+        if (on instanceof Brick b) return find(b).call(args, named);
+        if (on == null) throw new Wrong("it takes something of the project's own, and this is nothing");
+        if (said.get("field") instanceof String name) return wrap(new Found(on.getClass(), name, on).read());
+        if (said.get("way") instanceof String name) {
+            Found f = new Found(on.getClass(), name, on);
+            return !f.has() && f.field() != null ? wrap(f.read()) : f.call(args, named);
+        }
+        // A function that somebody here made.
+        Method only = only(on.getClass());
+        if (only == null) throw new Wrong("there is nothing to call on a " + name(on.getClass()));
+        return new Found(on.getClass(), only.getName(), on).call(args, named);
+    }
+
+    /** What a name stands for: a class to make one of, or something in a class. */
+    record Found(Class<?> of, String name, Object on) {
+        boolean has() {
+            for (Method m : ways(of)) if (m.getName().equals(name)) return true;
+            return false;
+        }
+
+        Field field() {
+            for (Class<?> c = of; c != null; c = c.getSuperclass()) {
+                for (Field f : c.getDeclaredFields()) if (f.getName().equals(name) && !f.isSynthetic()) return open(f) ? f : null;
+                for (Class<?> i : c.getInterfaces()) for (Field f : i.getDeclaredFields()) if (f.getName().equals(name)) return open(f) ? f : null;
+            }
+            return null;
+        }
+
+        Object read() throws Throwable {
+            if (on != null && name.equals("length") && of.isArray()) return Array.getLength(on);
+            Field f = field();
+            if (f != null && (on != null || Modifier.isStatic(f.getModifiers()))) return f.get(on);
+            for (Method m : ways(of)) if (m.getName().equals(name) && m.getParameterCount() == 0 && (on != null || Modifier.isStatic(m.getModifiers())) && open(m)) return m.invoke(on);
+            throw new Wrong("there is no " + name + " in " + Side.name(of));
+        }
+
+        String call(List<Object> args, Map<String, Object> named) throws Throwable {
+            List<Executable> all = new ArrayList<>();
+            if (name.isEmpty()) {
+                if (of.isInterface() || Modifier.isAbstract(of.getModifiers())) throw new Wrong("there is no " + Side.name(of) + " to make: it's only a plan for others");
+                for (Constructor<?> c : of.getDeclaredConstructors()) if (!c.isSynthetic() && !Modifier.isPrivate(c.getModifiers())) all.add(c);
+                if (all.isEmpty()) throw new Wrong("there is no way to make a " + Side.name(of) + " from outside");
+            } else {
+                for (Method m : ways(of)) if (m.getName().equals(name) && (on != null || Modifier.isStatic(m.getModifiers()))) all.add(m);
+                if (all.isEmpty()) throw new Wrong("there is no " + name + " to call in " + Side.name(of));
+            }
+            // Several can have the same name. The one that takes what's there with the least bending is meant.
+            Fitted best = null;
+            Wrong first = null;
+            for (Executable x : all) {
+                try {
+                    Fitted f = fitted(x, args, named);
+                    if (best == null || f.bent < best.bent) best = f;
+                } catch (Wrong e) {
+                    if (first == null || x.getParameterCount() == args.size() + named.size()) first = e;
+                }
+            }
+            if (best == null) throw first;
+            return best.run(on);
+        }
+    }
+
+    static Found find(Brick b) throws Throwable {
+        int cut = b.home.indexOf(':');
+        ClassLoader from = loaders.get(b.home.substring(0, cut));
+        if (from == null) {
+            from = new URLClassLoader(new URL[] { new File(base, "java/out/" + b.home.substring(0, cut)).toURI().toURL() }, Side.class.getClassLoader());
+            loaders.put(b.home.substring(0, cut), from);
+        }
+        Thread.currentThread().setContextClassLoader(from);
+        String pack = b.home.substring(cut + 1);
+        String[] names = b.key.split("\\.");
+        for (int n = names.length; n > 0; n--) {
+            String full = (pack.isEmpty() ? "" : pack + ".") + String.join("$", Arrays.copyOf(names, n));
+            Class<?> c;
+            // To a Mac, `Json$obj.class` and `Json$Obj.class` are one file; Java notices that it's the other one.
+            try { c = Class.forName(full, false, from); } catch (ClassNotFoundException e) { continue; } catch (NoClassDefFoundError e) { if (String.valueOf(e.getMessage()).contains("wrong name")) continue; throw e; }
+            if (n < names.length - 1) break;
+            return new Found(c, n == names.length ? "" : names[n], null);
+        }
+        throw new Wrong("there is no " + b.key + " to call");
+    }
+
+    /** Everything that can be called on a class, its own first. */
+    static List<Method> ways(Class<?> of) {
+        List<Method> out = new ArrayList<>();
+        Set<String> had = new HashSet<>();
+        Deque<Class<?>> left = new ArrayDeque<>(List.of(of));
+        while (!left.isEmpty()) {
+            Class<?> c = left.poll();
+            for (Method m : c.getDeclaredMethods()) if (!m.isSynthetic() && !Modifier.isPrivate(m.getModifiers()) && had.add(m.getName() + Arrays.toString(m.getParameterTypes()))) out.add(m);
+            if (c.getSuperclass() != null) left.add(c.getSuperclass());
+            left.addAll(Arrays.asList(c.getInterfaces()));
+        }
+        return out;
+    }
+
+    static boolean open(AccessibleObject x) {
+        try { return x.trySetAccessible(); } catch (RuntimeException e) { return false; }
+    }
+
+    /** One way to call something, with everything in the shape it wants. */
+    static final class Fitted {
+        Executable what;
+        Object[] with;
+        int bent;
+        /** Lists and places for text that were made for this call: what's in them afterwards is part of the answer. */
+        final List<Object> rooms = new ArrayList<>();
+        final List<String> were = new ArrayList<>();
+
+        String run(Object on) throws Throwable {
+            if (!open(what)) throw new Wrong("there is no way to call " + what.getName() + " from outside");
+            for (Object r : rooms) were.add(shown(r));
+            if (what instanceof Constructor<?> c) return keep(c.newInstance(with), false);
+            Method m = (Method) what;
+            Object got = m.invoke(on, with);
+            if (m.getReturnType() != void.class) return wrap(got);
+            // It gives nothing back, so what it changed is the answer.
+            List<String> out = new ArrayList<>();
+            for (int i = 0; i < rooms.size(); i++) if (!shown(rooms.get(i)).equals(were.get(i))) out.add(wrap(rooms.get(i)));
+            return out.isEmpty() ? "null" : out.size() == 1 ? out.get(0) : "[" + String.join(",", out) + "]";
+        }
+
+        static String shown(Object r) {
+            try { return wrap(r); } catch (Throwable e) { return ""; }
+        }
+    }
+
+    static Fitted fitted(Executable x, List<Object> args, Map<String, Object> named) {
+        Parameter[] want = x.getParameters();
+        Type[] types = x.getGenericParameterTypes();
+        // The class around an inner one isn't always listed.
+        if (types.length != want.length) types = x.getParameterTypes();
+        Fitted f = new Fitted();
+        f.what = x;
+        f.with = new Object[want.length];
+        int fixed = x.isVarArgs() ? want.length - 1 : want.length;
+        for (int i = 0; i < want.length; i++) {
+            boolean rest = i == fixed;
+            if (rest && !(args.size() == want.length && (args.get(i) instanceof List || args.get(i) instanceof byte[] || args.get(i) != null && args.get(i).getClass().isArray()))) {
+                List<Object> more = args.size() > i ? args.subList(i, args.size()) : named.containsKey(want[i].getName()) ? List.of(named.get(want[i].getName())) : List.of();
+                f.with[i] = fit(new ArrayList<>(more), types[i], f);
+                f.bent += 3;
+                continue;
+            }
+            if (i < args.size()) f.with[i] = fit(args.get(i), types[i], f);
+            else if (named.containsKey(want[i].getName())) f.with[i] = fit(named.get(want[i].getName()), types[i], f);
+            else throw new Wrong(called(x) + " takes " + things(want.length) + " and got " + (args.size() + named.size()));
+        }
+        // JavaScript often gives a function more than it asked for. What was given by a name it doesn't have is worse.
+        if (!x.isVarArgs() && args.size() > want.length) f.bent += 20 * (args.size() - want.length);
+        for (String k : named.keySet()) if (Arrays.stream(want).noneMatch(p -> p.getName().equals(k))) f.bent += 100;
+        return f;
+    }
+
+    static String called(Executable x) { return x instanceof Constructor<?> c ? name(c.getDeclaringClass()) : x.getName(); }
+
+    static String things(int n) { return n == 0 ? "nothing" : n == 1 ? "one thing" : n + " things"; }
+
+    static String name(Class<?> c) {
+        String s = c.getSimpleName();
+        return s.isEmpty() ? c.getName().substring(c.getName().lastIndexOf('.') + 1) : s;
+    }
+
+    // ---- What goes in ----
+
+    static Object unwrap(Object v) {
+        if (v instanceof List<?> all) {
+            List<Object> out = new ArrayList<>(all.size());
+            for (Object one : all) out.add(unwrap(one));
+            return out;
+        }
+        if (!(v instanceof Map<?, ?> m)) return v;
+        if (!(m.get("$") instanceof String what)) {
+            Map<String, Object> out = new LinkedHashMap<>();
+            for (var e : object(m).entrySet()) out.put(e.getKey(), unwrap(e.getValue()));
+            return out;
+        }
+        Object is = m.get("v");
+        switch (what) {
+            case "number": return ((String) is).matches("-?\\d+") ? small(new BigInteger((String) is)) : (Object) Double.valueOf((String) is);
+            case "bytes": return Base64.getDecoder().decode((String) is);
+            case "time": return time((String) is);
+            case "table": {
+                Map<String, Object> out = new LinkedHashMap<>();
+                for (Object row : (List<?>) is) out.put((String) ((List<?>) row).get(0), unwrap(((List<?>) row).get(1)));
+                return out;
+            }
+            case "call": return new Back(((Number) is).longValue());
+            case "brick": return new Brick((String) ((List<?>) is).get(0), (String) ((List<?>) is).get(1));
+            case "any": return Any.ONE;
+            default: {
+                long n = ((Number) is).longValue();
+                // The number 0 is whatever was made last.
+                Object thing = n == 0 && !things.isEmpty() ? things.lastEntry().getValue() : things.get(n);
+                if (thing == null) throw new Wrong("it isn't there any more");
+                return thing;
+            }
+        }
+    }
+
+    static Instant time(String s) {
+        if (!s.contains("T")) return LocalDate.parse(s).atStartOfDay().toInstant(ZoneOffset.UTC);
+        return s.matches(".*T.*(Z|[+-]\\d\\d:?\\d\\d)") ? OffsetDateTime.parse(s).toInstant() : LocalDateTime.parse(s).toInstant(ZoneOffset.UTC);
+    }
+
+    static Number small(BigInteger n) { return n.bitLength() < 64 ? (Number) n.longValue() : n; }
+
+    static Class<?> raw(Type t) {
+        if (t instanceof Class<?> c) return c;
+        if (t instanceof ParameterizedType p) return raw(p.getRawType());
+        if (t instanceof GenericArrayType a) return Array.newInstance(raw(a.getGenericComponentType()), 0).getClass();
+        if (t instanceof TypeVariable<?> v) return raw(v.getBounds()[0]);
+        if (t instanceof WildcardType w) return raw(w.getUpperBounds()[0]);
+        return Object.class;
+    }
+
+    static Type inside(Type t, int n) { return t instanceof ParameterizedType p && p.getActualTypeArguments().length > n ? p.getActualTypeArguments()[n] : Object.class; }
+
+    static Wrong not(String wanted, Object v) { return new Wrong("it takes " + wanted + ", and this is " + kind(v)); }
+
+    static String kind(Object v) {
+        if (v == null) return "nothing";
+        if (v instanceof String) return "text";
+        if (v instanceof Boolean) return "yes or no";
+        if (v instanceof Number) return "a number";
+        if (v instanceof List) return "a list";
+        if (v instanceof Map) return "a table";
+        if (v instanceof byte[]) return "bytes";
+        if (v instanceof Instant) return "a time";
+        if (v instanceof Back || v instanceof Brick) return "a function";
+        return "a " + name(v.getClass());
+    }
+
+    static String a(Class<?> c) { return ("AEIOU".indexOf(name(c).charAt(0)) < 0 ? "a " : "an ") + name(c); }
+
+    static Object whole(Object v, Class<?> c, Fitted f) {
+        if (v instanceof String s && s.matches("-?\\d{1,18}")) { v = Long.valueOf(s); f.bent += 6; }
+        if (!(v instanceof Number n)) throw not("a whole number", v);
+        BigInteger w;
+        try { w = v instanceof BigInteger b ? b : v instanceof Double d ? new BigDecimal(d).toBigIntegerExact() : BigInteger.valueOf(n.longValue()); }
+        catch (ArithmeticException | NumberFormatException e) { throw new Wrong(n + " doesn't fit: this takes whole numbers"); }
+        int bits = c == byte.class || c == Byte.class ? 8 : c == short.class || c == Short.class ? 16 : c == int.class || c == Integer.class ? 32 : 64;
+        // 200 is a byte to everybody but Java.
+        if (w.bitLength() >= bits && !(bits == 8 && w.signum() > 0 && w.bitLength() == 8)) throw new Wrong(w + " doesn't fit: this takes " + BigInteger.TWO.pow(bits - 1).negate() + " to " + BigInteger.TWO.pow(bits - 1).subtract(BigInteger.ONE));
+        f.bent += bits == 32 ? 0 : bits == 64 ? 1 : 2;
+        return bits == 8 ? (Object) w.byteValue() : bits == 16 ? (Object) w.shortValue() : bits == 32 ? (Object) w.intValue() : (Object) w.longValue();
+    }
+
+    static Object plain(Object v) {
+        if (v instanceof Long n && n == n.intValue()) return n.intValue();
+        return v;
+    }
+
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    static Object fit(Object v, Type t, Fitted f) {
+        Class<?> c = raw(t);
+        if (v == Any.ONE) return some(t, 0, f);
+        if (c == boolean.class || c == Boolean.class) {
+            if (v instanceof Boolean || v == null && c == Boolean.class) return v;
+            throw not("yes or no", v);
+        }
+        if (c == char.class || c == Character.class) {
+            if (v instanceof String s && s.length() == 1) return s.charAt(0);
+            if (v == null && c == Character.class) return null;
+            if (v instanceof Long n && n >= 0 && n < 65536) { f.bent += 3; return (char) n.intValue(); }
+            throw not("one letter", v);
+        }
+        if (c == double.class || c == Double.class || c == float.class || c == Float.class) {
+            if (v == null && !c.isPrimitive()) return null;
+            if (v instanceof String s && s.matches("-?\\d+(\\.\\d+)?")) { v = Double.valueOf(s); f.bent += 6; }
+            if (!(v instanceof Number n)) throw not("a number", v);
+            f.bent += (v instanceof Double ? 0 : 2) + (c == float.class || c == Float.class ? 1 : 0);
+            return c == double.class || c == Double.class ? (Object) n.doubleValue() : (Object) n.floatValue();
+        }
+        if (c.isPrimitive()) return whole(v, c, f);
+        if (v == null) {
+            // Somewhere to write to that nobody gave: it's made here, and what's in it comes out.
+            Object room = c == OutputStream.class || c == ByteArrayOutputStream.class ? new ByteArrayOutputStream() : c == Writer.class || c == Appendable.class || c == StringWriter.class ? new StringWriter() : c == StringBuilder.class ? new StringBuilder() : c == PrintWriter.class ? new Printed() : null;
+            if (room != null) f.rooms.add(room);
+            return room;
+        }
+        if (c == Integer.class || c == Long.class || c == Short.class || c == Byte.class) return whole(v, c, f);
+        if (c == Object.class) { f.bent += 4; return v instanceof Back || v instanceof Brick ? v.toString() : plain(v); }
+        if (c.isInstance(v) && !(v instanceof List || v instanceof Map)) return v;
+        if (c == Number.class && v instanceof Number) return plain(v);
+        if (c == BigInteger.class) return BigInteger.valueOf((Long) whole(v, long.class, f));
+        if (c == BigDecimal.class && (v instanceof Number || v instanceof String)) {
+            try { return new BigDecimal(v.toString()); } catch (NumberFormatException e) { throw not("a number", v); }
+        }
+        if (c.isArray()) return array(v, t, c, f);
+        if (v instanceof String s) {
+            Object got = fromText(s, c, f);
+            if (got != null) return got;
+        }
+        if (v instanceof byte[] b) {
+            if (c == String.class || c == CharSequence.class) { f.bent += 5; return new String(b, StandardCharsets.UTF_8); }
+            if (c.isAssignableFrom(ByteArrayInputStream.class)) return new ByteArrayInputStream(b);
+            if (c.isAssignableFrom(ByteBuffer.class)) return ByteBuffer.wrap(b);
+        }
+        if (v instanceof Instant i) {
+            if (c == Date.class) return Date.from(i);
+            if (c == LocalDate.class) return LocalDate.ofInstant(i, ZoneOffset.UTC);
+            if (c == LocalDateTime.class) return LocalDateTime.ofInstant(i, ZoneOffset.UTC);
+            if (c == ZonedDateTime.class) return i.atZone(ZoneOffset.UTC);
+            if (c == OffsetDateTime.class) return i.atOffset(ZoneOffset.UTC);
+            if (c == Calendar.class) return GregorianCalendar.from(i.atZone(ZoneOffset.UTC));
+        }
+        if (v instanceof Number n) {
+            if (c == Duration.class) return Duration.ofNanos((long) (n.doubleValue() * 1e9));
+            if (c == Random.class) return new Random(n.longValue());
+            if (c == Instant.class) return Instant.ofEpochMilli(n.longValue());
+            if (c == Date.class) return new Date(n.longValue());
+        }
+        if (c == Optional.class) return Optional.of(fit(v, inside(t, 0), f));
+        if (v instanceof List<?> all) {
+            Object got = many(all, t, c, f);
+            if (got != null) return got;
+        }
+        if (Map.class.isAssignableFrom(c) && v instanceof Map<?, ?> m) {
+            Map out = c.isAssignableFrom(LinkedHashMap.class) ? new LinkedHashMap() : c.isAssignableFrom(TreeMap.class) ? new TreeMap() : c.isAssignableFrom(ConcurrentHashMap.class) ? new ConcurrentHashMap() : (Map) blank(c);
+            Type key = inside(t, 0), of = inside(t, 1);
+            for (var e : m.entrySet()) out.put(fit(e.getKey(), key, f), fit(e.getValue(), of, f));
+            f.rooms.add(out);
+            return out;
+        }
+        if (v instanceof Back || v instanceof Brick) return function(v, c);
+        if (c.isEnum()) {
+            for (Object one : c.getEnumConstants()) if (v instanceof String s && ((Enum<?>) one).name().equalsIgnoreCase(s.replace(' ', '_').replace('-', '_'))) return one;
+            throw new Wrong("it takes one of " + Arrays.stream(c.getEnumConstants()).limit(12).map(x -> ((Enum<?>) x).name()).collect(Collectors.joining(", ")) + ", and this is " + (v instanceof String s ? s : kind(v)));
+        }
+        if (c.getClassLoader() != null && !c.isInterface()) {
+            Object got = own(v, c, f);
+            if (got != null) return got;
+        }
+        throw not(a(c), v);
+    }
+
+    static Object fromText(String s, Class<?> c, Fitted f) {
+        if (c == CharSequence.class || c == Comparable.class) return s;
+        f.bent += 3;
+        try {
+            if (c == StringBuilder.class || c == Appendable.class) {
+                StringBuilder room = new StringBuilder(s);
+                f.rooms.add(room);
+                return room;
+            }
+            if (c.isAssignableFrom(ByteArrayInputStream.class)) return new ByteArrayInputStream(s.getBytes(StandardCharsets.UTF_8));
+            if (c == BufferedReader.class) return new BufferedReader(new StringReader(s));
+            if (c.isAssignableFrom(StringReader.class)) return new StringReader(s);
+            if (c == Scanner.class) return new Scanner(s);
+            if (c == ByteBuffer.class) return ByteBuffer.wrap(s.getBytes(StandardCharsets.UTF_8));
+            if (c == CharBuffer.class) return CharBuffer.wrap(s);
+            if (c == File.class) return new File(s);
+            if (c == Path.class) return Path.of(s);
+            if (c == URI.class) return new URI(s);
+            if (c == URL.class) return new URI(s).toURL();
+            if (c == UUID.class) return UUID.fromString(s);
+            if (c == Locale.class) return Locale.forLanguageTag(s.replace('_', '-'));
+            if (c == Charset.class) return Charset.forName(s);
+            if (c == Pattern.class) return Pattern.compile(s);
+            if (c == ZoneId.class) return ZoneId.of(s);
+            if (c == TimeZone.class) return TimeZone.getTimeZone(s);
+            if (c == Duration.class) return Duration.parse(s);
+            if (c == Period.class) return Period.parse(s);
+            if (c == LocalDate.class) return LocalDate.parse(s);
+            if (c == LocalTime.class) return LocalTime.parse(s);
+            if (c == LocalDateTime.class) return LocalDateTime.parse(s);
+            if (c == ZonedDateTime.class) return ZonedDateTime.parse(s);
+            if (c == OffsetDateTime.class) return OffsetDateTime.parse(s);
+            if (c == Instant.class) return Instant.parse(s);
+            if (c == Date.class) return Date.from(Instant.parse(s));
+        } catch (RuntimeException | URISyntaxException | IOException e) {
+            throw new Wrong("it takes " + a(c) + ", and this text isn't one: " + (s.length() > 40 ? s.substring(0, 40) + "…" : s));
+        }
+        return null;
+    }
+
+    static Object array(Object v, Type t, Class<?> c, Fitted f) {
+        Class<?> one = c.getComponentType();
+        Type of = t instanceof GenericArrayType g ? g.getGenericComponentType() : one;
+        if (one == byte.class && v instanceof String s) { f.bent += 5; return s.getBytes(StandardCharsets.UTF_8); }
+        if (one == char.class && v instanceof String s) { f.bent += 4; char[] room = s.toCharArray(); f.rooms.add(room); return room; }
+        if (v instanceof byte[] b && one != byte.class) {
+            List<Object> all = new ArrayList<>();
+            for (byte x : b) all.add((long) (x & 255));
+            v = all;
+        }
+        if (v instanceof byte[] b) { byte[] room = b.clone(); f.rooms.add(room); return room; }
+        if (!(v instanceof List<?> all)) throw not("a list", v);
+        Object out = Array.newInstance(one, all.size());
+        for (int i = 0; i < all.size(); i++) Array.set(out, i, fit(all.get(i), of, f));
+        f.rooms.add(out);
+        return out;
+    }
+
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    static Object many(List<?> all, Type t, Class<?> c, Fitted f) {
+        if (c == IntStream.class) return all.stream().mapToInt(x -> (Integer) whole(x, int.class, f));
+        if (c == LongStream.class) return all.stream().mapToLong(x -> (Long) whole(x, long.class, f));
+        if (c == DoubleStream.class) return all.stream().mapToDouble(x -> (Double) fit(x, double.class, f));
+        boolean row = Iterable.class.isAssignableFrom(c) && (c.getClassLoader() == null || Collection.class.isAssignableFrom(c));
+        if (!row && c != Iterator.class && c != Stream.class) return null;
+        Collection out = !row || c.isAssignableFrom(ArrayList.class) ? new ArrayList() : c.isAssignableFrom(LinkedHashSet.class) ? new LinkedHashSet() : c.isAssignableFrom(TreeSet.class) ? new TreeSet() : c.isAssignableFrom(ArrayDeque.class) ? new ArrayDeque() : c.isAssignableFrom(LinkedBlockingQueue.class) ? new LinkedBlockingQueue() : (Collection) blank(c);
+        Type of = inside(t, 0);
+        for (Object x : all) out.add(fit(x, of, f));
+        if (c == Iterator.class) return out.iterator();
+        if (c == Stream.class) return out.stream();
+        f.rooms.add(out);
+        return out;
+    }
+
+    static Object blank(Class<?> c) {
+        try {
+            Constructor<?> k = c.getDeclaredConstructor();
+            if (!Modifier.isPrivate(k.getModifiers()) && open(k)) return k.newInstance();
+        } catch (ReflectiveOperationException e) { }
+        throw new Wrong("it takes " + a(c) + ", which can't be made from nothing");
+    }
+
+    /** One of the project's own classes out of plain data: a table with its fields, or the one thing it's made of. */
+    static Object own(Object v, Class<?> c, Fitted f) {
+        f.bent += 8;
+        List<Constructor<?>> all = new ArrayList<>();
+        for (Constructor<?> k : c.getDeclaredConstructors()) if (!Modifier.isPrivate(k.getModifiers()) && !k.isSynthetic() && !Modifier.isAbstract(c.getModifiers())) all.add(k);
+        all.sort(Comparator.comparingInt(k -> -k.getParameterCount()));
+        if (v instanceof Map<?, ?> m) {
+            Map<String, Object> table = object(m);
+            for (Constructor<?> k : all) {
+                boolean fits = k.getParameterCount() > 0;
+                for (Parameter p : k.getParameters()) fits = fits && table.containsKey(p.getName());
+                if (!fits) continue;
+                try { Fitted g = fitted(k, List.of(), table); if (open(k)) return k.newInstance(g.with); } catch (Wrong | ReflectiveOperationException e) { }
+            }
+            Object out = blank(c);
+            for (var e : table.entrySet()) {
+                Field at = new Found(c, e.getKey(), out).field();
+                if (at == null) throw new Wrong(a(c) + " has no " + e.getKey());
+                try { at.set(out, fit(e.getValue(), at.getGenericType(), f)); } catch (IllegalAccessException x) { throw new Wrong(e.getKey() + " of " + a(c) + " can't be set"); }
+            }
+            return out;
+        }
+        for (Constructor<?> k : all) if (k.getParameterCount() == 1) {
+            try { Fitted g = fitted(k, Collections.singletonList(v), Map.of()); if (g.with[0] != null && open(k)) return k.newInstance(g.with); } catch (Wrong | ReflectiveOperationException e) { }
+        }
+        for (Method m : c.getDeclaredMethods()) {
+            if (!Modifier.isStatic(m.getModifiers()) || Modifier.isPrivate(m.getModifiers()) || m.getReturnType() != c || m.getParameterCount() != 1 || !Set.of("of", "valueOf", "parse", "from", "fromString", "create").contains(m.getName())) continue;
+            try { Fitted g = fitted(m, Collections.singletonList(v), Map.of()); Object got = open(m) ? m.invoke(null, g.with) : null; if (got != null) return got; } catch (Wrong | ReflectiveOperationException e) { }
+        }
+        return null;
+    }
+
+    /** Something of the right kind to try things out with: what was made here last, or one made of the simplest there is. */
+    static Object some(Type t, int deep, Fitted f) {
+        Class<?> c = raw(t);
+        if (c == Object.class || c == String.class || c == CharSequence.class || c == Comparable.class) return "Hello";
+        for (Object x : things.descendingMap().values()) if (c.isInstance(x)) return x;
+        if (c == boolean.class || c == Boolean.class) return true;
+        if (c == char.class || c == Character.class) return 'a';
+        if (c.isPrimitive() || Number.class.isAssignableFrom(c) && c.getClassLoader() == null && !Modifier.isAbstract(c.getModifiers()) && c != AtomicInteger.class) return fit(1L, t, f);
+        if (c.isEnum()) { if (c.getEnumConstants().length > 0) return c.getEnumConstants()[0]; throw new Wrong("it takes " + a(c) + ", and there are none"); }
+        if (deep > 3) throw new Wrong("it takes " + a(c) + ", which needs too much to make up");
+        if (c.isArray()) {
+            Object out = Array.newInstance(c.getComponentType(), 1);
+            Array.set(out, 0, some(t instanceof GenericArrayType g ? g.getGenericComponentType() : c.getComponentType(), deep + 1, f));
+            return out;
+        }
+        if (c == Optional.class) return Optional.of(some(inside(t, 0), deep + 1, f));
+        if (c.getClassLoader() == null) {
+            for (Object plain : new Object[] { null, Map.of(), List.of(), "Hello", 1L, Instant.ofEpochSecond(1767323045) }) {
+                try { Object got = fit(plain, t, f); if (got != null) return got; } catch (Wrong e) { }
+            }
+            if (!c.isInterface()) return blank(c);
+        }
+        Method only = c.isInterface() ? only(c) : null;
+        if (only != null) return Proxy.newProxyInstance(c.getClassLoader() == null ? Side.class.getClassLoader() : c.getClassLoader(), new Class<?>[] { c }, (me, m, args) -> {
+            if (m.getDeclaringClass() == Object.class) return m.getName().equals("equals") ? (Object) (me == args[0]) : m.getName().equals("hashCode") ? (Object) System.identityHashCode(me) : "a function";
+            if (m.isDefault()) return InvocationHandler.invokeDefault(me, m, args);
+            return m.getReturnType() == void.class ? null : like(m, args, deep);
+        });
+        if (c.isInterface() || Modifier.isAbstract(c.getModifiers())) throw new Wrong("it takes " + a(c) + ", and this part has none");
+        List<Constructor<?>> all = new ArrayList<>();
+        for (Constructor<?> k : c.getDeclaredConstructors()) if (!Modifier.isPrivate(k.getModifiers()) && !k.isSynthetic()) all.add(k);
+        all.sort(Comparator.comparingInt(k -> k.getParameterCount()));
+        for (Constructor<?> k : all) {
+            try {
+                Object[] with = new Object[k.getParameterCount()];
+                Type[] types = k.getGenericParameterTypes().length == with.length ? k.getGenericParameterTypes() : k.getParameterTypes();
+                for (int i = 0; i < with.length; i++) with[i] = some(types[i], deep + 1, f);
+                if (open(k)) return k.newInstance(with);
+            } catch (Wrong | ReflectiveOperationException e) { }
+        }
+        for (Method m : c.getDeclaredMethods()) {
+            if (!Modifier.isStatic(m.getModifiers()) || Modifier.isPrivate(m.getModifiers()) || m.getReturnType() != c || m.getParameterCount() != 0) continue;
+            try { Object got = open(m) ? m.invoke(null) : null; if (got != null) return got; } catch (ReflectiveOperationException e) { }
+        }
+        throw new Wrong("it takes " + a(c) + ", which can't be made up");
+    }
+
+    /** What a made-up function gives back: the order of two things, what went in, or something simple. */
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    static Object like(Method m, Object[] args, int deep) {
+        if (args != null && args.length == 2 && m.getReturnType() == int.class && args[0] instanceof Comparable x && args[1] != null && args[0].getClass() == args[1].getClass()) return x.compareTo(args[1]);
+        if (args != null) for (Object x : args) if (!m.getReturnType().isPrimitive() && m.getReturnType().isInstance(x)) return x;
+        return some(m.getGenericReturnType(), deep + 1, new Fitted());
+    }
+
+    /** The one thing an interface leaves open, which makes it a function. */
+    static Method only(Class<?> c) {
+        Method out = null;
+        for (Class<?> i : c.isInterface() ? List.of(c) : faces(c)) {
+            Method one = null;
+            int n = 0;
+            for (Method m : i.getMethods()) if (Modifier.isAbstract(m.getModifiers()) && !(m.getName().equals("equals") || m.getName().equals("hashCode") || m.getName().equals("toString"))) { one = m; n++; }
+            if (n == 1) { if (out != null && c != i) return null; out = one; }
+        }
+        return out;
+    }
+
+    static List<Class<?>> faces(Class<?> c) {
+        List<Class<?>> out = new ArrayList<>();
+        for (; c != null; c = c.getSuperclass()) out.addAll(Arrays.asList(c.getInterfaces()));
+        return out;
+    }
+
+    /** A function of the build, or another part, as what Java calls a function. */
+    static Object function(Object v, Class<?> c) {
+        Method only = c.isInterface() ? only(c) : null;
+        if (only == null) throw not(a(c), v);
+        return Proxy.newProxyInstance(c.getClassLoader() == null ? Side.class.getClassLoader() : c.getClassLoader(), new Class<?>[] { c }, (me, m, args) -> {
+            if (m.getDeclaringClass() == Object.class) return m.getName().equals("equals") ? (Object) (me == args[0]) : m.getName().equals("hashCode") ? (Object) System.identityHashCode(me) : "a function";
+            if (m.isDefault()) return InvocationHandler.invokeDefault(me, m, args);
+            List<String> given = new ArrayList<>();
+            if (args != null) for (Object x : args) given.add(wrap(x));
+            Object got;
+            if (v instanceof Brick b) {
+                got = unwrap(new Json(find(b).call(args == null ? List.of() : Arrays.asList(args), Map.of())).all());
+            } else {
+                say("{\"back\":" + ((Back) v).n + ",\"args\":[" + String.join(",", given) + "]}");
+                for (;;) {
+                    String line = hear();
+                    if (line == null) Runtime.getRuntime().halt(0);
+                    Map<String, Object> said = object(new Json(line).all());
+                    if (said.containsKey("ok")) { got = unwrap(said.get("ok")); break; }
+                    if (said.containsKey("why")) throw new Wrong(String.valueOf(said.get("why")));
+                    serve(said);
+                }
+            }
+            if (m.getReturnType() == void.class) return null;
+            if (got == null && m.getReturnType().isPrimitive()) throw new Wrong("the function it was given has to give something back");
+            return fit(got, m.getGenericReturnType(), new Fitted());
+        });
+    }
+
+    // ---- What comes out ----
+
+    static final class Printed extends PrintWriter {
+        Printed() { super(new StringWriter()); }
+        @Override public String toString() { flush(); return out.toString(); }
+    }
+
+    static String wrap(Object v) throws Throwable { return show(v, new ArrayList<>(), new int[1]); }
+
+    static String quoted(String s) { StringBuilder o = new StringBuilder(); text(o, s); return o.toString(); }
+
+    static String marked(String what, String is) { return "{\"$\":\"" + what + "\",\"v\":" + is + "}"; }
+
+    static String number(Number n) {
+        if (n instanceof Double || n instanceof Float) {
+            double d = n.doubleValue();
+            if (Double.isNaN(d) || Double.isInfinite(d)) return marked("number", quoted(n.toString()));
+            // A whole number reads as one: 3 and not 3.0.
+            return d == Math.rint(d) && Math.abs(d) < 1e15 ? (d == 0 && 1 / d < 0 ? "-0.0" : Long.toString((long) d)) : n.toString();
+        }
+        if (n instanceof BigDecimal b) return b.precision() < 16 ? b.toString() : marked("number", quoted(b.toString()));
+        return n instanceof BigInteger b && b.bitLength() > 53 || Math.abs(n.longValue()) > EXACT ? marked("number", quoted(n.toString())) : n.toString();
+    }
+
+    /** `around` is what this is inside of, `size` how much has been said already. */
+    static String show(Object v, List<Object> around, int[] size) throws Throwable {
+        if (size[0]++ > MOST) throw new Wrong("it gives more than a build can take at once");
+        if (v == null) return "null";
+        if (v instanceof String || v instanceof Character || v instanceof CharSequence || v instanceof Writer || v instanceof UUID || v instanceof URI || v instanceof URL || v instanceof File || v instanceof Path || v instanceof Locale || v instanceof Charset || v instanceof Pattern || v instanceof ZoneId || v instanceof Duration || v instanceof Period || v instanceof LocalTime || v instanceof DayOfWeek || v instanceof Month) return quoted(v.toString());
+        if (v instanceof Boolean) return v.toString();
+        if (v instanceof Number n && v.getClass().getClassLoader() == null) return number(n);
+        // By its name it can go back in where one is wanted.
+        if (v instanceof Enum<?> e) return quoted(e.name());
+        if (v instanceof byte[] b) return marked("bytes", quoted(Base64.getEncoder().encodeToString(b)));
+        if (v instanceof ByteArrayOutputStream b) return marked("bytes", quoted(Base64.getEncoder().encodeToString(b.toByteArray())));
+        if (v instanceof ByteBuffer b) { byte[] all = new byte[b.remaining()]; b.duplicate().get(all); return marked("bytes", quoted(Base64.getEncoder().encodeToString(all))); }
+        if (v instanceof Instant || v instanceof LocalDate || v instanceof LocalDateTime || v instanceof OffsetDateTime || v instanceof ZonedDateTime || v instanceof Date) return keep(v, true);
+        if (v instanceof Optional<?> o) return show(o.orElse(null), around, size);
+        if (v instanceof OptionalInt o) return o.isPresent() ? "" + o.getAsInt() : "null";
+        if (v instanceof OptionalLong o) return o.isPresent() ? number(o.getAsLong()) : "null";
+        if (v instanceof OptionalDouble o) return o.isPresent() ? number(o.getAsDouble()) : "null";
+        if (v instanceof Future<?> later) return show(later.get(30, TimeUnit.SECONDS), around, size);
+        for (Object x : around) if (x == v) return quoted("…");
+        List<Object> in = new ArrayList<>(around);
+        in.add(v);
+        if (in.size() > 40) throw new Wrong("what it gives goes too deep");
+        if (v.getClass().isArray()) {
+            List<String> out = new ArrayList<>();
+            for (int i = 0; i < Array.getLength(v); i++) out.add(show(Array.get(v, i), in, size));
+            return "[" + String.join(",", out) + "]";
+        }
+        boolean theirs = v.getClass().getClassLoader() != null && v.getClass().getClassLoader() != Side.class.getClassLoader();
+        if (v instanceof BaseStream<?, ?> s) v = s.iterator();
+        if (!theirs && (v instanceof Collection || v instanceof Iterator)) return row(v instanceof Collection<?> c ? c.iterator() : (Iterator<?>) v, in, size);
+        if (!theirs && v instanceof Map<?, ?> m) return table(m, in, size);
+        if (!theirs && v instanceof Map.Entry<?, ?> e) return "[" + show(e.getKey(), in, size) + "," + show(e.getValue(), in, size) + "]";
+        if (v.getClass().isHidden() && only(v.getClass()) != null) { things.put(++made, v); return marked("call", "" + made); }
+        return around.isEmpty() || in.size() < 4 ? keep(v, false) : look(v, in, size);
+    }
+
+    static String row(Iterator<?> all, List<Object> in, int[] size) throws Throwable {
+        List<String> out = new ArrayList<>();
+        while (all.hasNext()) out.add(show(all.next(), in, size));
+        return "[" + String.join(",", out) + "]";
+    }
+
+    static String table(Map<?, ?> m, List<Object> in, int[] size) throws Throwable {
+        Map<String, String> out = new LinkedHashMap<>();
+        for (var e : m.entrySet()) out.put(String.valueOf(e.getKey()), show(e.getValue(), in, size));
+        return rows(out);
+    }
+
+    static String rows(Map<String, String> all) {
+        boolean odd = all.containsKey("$") || all.containsKey("__proto__");
+        StringJoiner out = odd ? new StringJoiner(",", "{\"$\":\"table\",\"v\":[", "]}") : new StringJoiner(",", "{", "}");
+        for (var e : all.entrySet()) out.add(odd ? "[" + quoted(e.getKey()) + "," + e.getValue() + "]" : quoted(e.getKey()) + ":" + e.getValue());
+        return out.toString();
+    }
+
+    /** It stays here under a number, and a copy to look at goes over. */
+    static String keep(Object v, boolean time) throws Throwable {
+        things.put(++made, v);
+        long me = made;
+        String show = time ? marked("time", quoted(v instanceof Date d ? d.toInstant().toString() : v instanceof ZonedDateTime z ? z.toOffsetDateTime().toString() : v.toString())) : look(v, new ArrayList<>(List.of(v)), new int[1]);
+        return "{\"$\":\"thing\",\"v\":" + me + ",\"made\":" + quoted(time ? "" : name(v.getClass())) + ",\"show\":" + show + "}";
+    }
+
+    /** What there is to see of a thing: the fields it shows, or how it reads. */
+    static String look(Object v, List<Object> in, int[] size) throws Throwable {
+        if (in.size() > 5 || size[0] > 5000) return quoted(cut(v));
+        if (v instanceof Collection<?> c) return row(c.iterator(), in, size);
+        if (v instanceof Map<?, ?> m) return table(m, in, size);
+        Map<String, String> out = new LinkedHashMap<>();
+        for (Class<?> c = v.getClass(); c != null && c.getClassLoader() != null; c = c.getSuperclass()) {
+            for (Field f : c.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers()) || f.isSynthetic() || out.containsKey(f.getName()) || !shown(f, c) || !open(f)) continue;
+                Object x = f.get(v);
+                boolean plain = x == null || x instanceof String || x instanceof Number || x instanceof Boolean || x instanceof Character || x instanceof Enum<?>;
+                List<Object> deeper = new ArrayList<>(in);
+                if (!plain) for (Object y : in) if (y == x) { x = "…"; break; }
+                deeper.add(f);
+                out.put(f.getName(), plain ? show(x, List.of(), size) : seen(x, deeper, size));
+            }
+        }
+        return out.isEmpty() ? "{\"text\":" + quoted(cut(v)) + "}" : rows(out);
+    }
+
+    /** Something inside a thing. Only a look at it: it isn't handed over, so it gets no number. */
+    static String seen(Object x, List<Object> in, int[] size) throws Throwable {
+        if (x instanceof Collection<?> c) { List<String> out = new ArrayList<>(); for (Object one : c) { if (out.size() == 1000) break; out.add(seen(one, with(in, x), size)); } return "[" + String.join(",", out) + "]"; }
+        if (x instanceof Map<?, ?> m) { Map<String, String> out = new LinkedHashMap<>(); for (var e : m.entrySet()) { if (out.size() == 1000) break; out.put(String.valueOf(e.getKey()), seen(e.getValue(), with(in, x), size)); } return rows(out); }
+        if (x == null || x instanceof CharSequence || x instanceof Number || x instanceof Boolean || x instanceof Character || x instanceof Enum<?> || x.getClass().isArray() && x.getClass().getComponentType().isPrimitive()) return show(x, List.of(), size);
+        if (x.getClass().getClassLoader() == null) return quoted(cut(x));
+        for (Object y : in) if (y == x) return quoted("…");
+        return look(x, with(in, x), size);
+    }
+
+    static List<Object> with(List<Object> in, Object x) { List<Object> out = new ArrayList<>(in); out.add(x); return out; }
+
+    static boolean shown(Field f, Class<?> c) {
+        if (Modifier.isPublic(f.getModifiers()) || c.isRecord()) return true;
+        String n = f.getName(), big = Character.toUpperCase(n.charAt(0)) + n.substring(1);
+        for (Method m : c.getDeclaredMethods()) if (m.getParameterCount() == 0 && !Modifier.isPrivate(m.getModifiers()) && (m.getName().equals(n) || m.getName().equals("get" + big) || m.getName().equals("is" + big))) return true;
+        return false;
+    }
+
+    static String cut(Object v) {
+        String s;
+        try { s = String.valueOf(v); } catch (RuntimeException | StackOverflowError e) { s = "a " + name(v.getClass()); }
+        return s.length() > 2000 ? s.substring(0, 2000) : s;
+    }
+
+    // ---- JSON ----
+
+    @SuppressWarnings("unchecked")
+    static Map<String, Object> object(Object v) {
+        if (v instanceof Map<?, ?> m) return (Map<String, Object>) m;
+        throw new Wrong("this isn't JSON");
+    }
+
+    static void text(StringBuilder o, String s) {
+        o.append('"');
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            boolean alone = Character.isHighSurrogate(c) ? i + 1 == s.length() || !Character.isLowSurrogate(s.charAt(i + 1)) : Character.isLowSurrogate(c) && (i == 0 || !Character.isHighSurrogate(s.charAt(i - 1)));
+            if (c == '"' || c == '\\') o.append('\\').append(c);
+            else if (c < 32 || alone) o.append(String.format("\\u%04x", (int) c));
+            else o.append(c);
+        }
+        o.append('"');
+    }
+
+    static final class Json {
+        final String s;
+        int i;
+
+        Json(String s) { this.s = s; }
+
+        Object all() {
+            Object v = one();
+            gap();
+            if (i < s.length()) throw bad();
+            return v;
+        }
+
+        Wrong bad() { return new Wrong("this isn't JSON"); }
+
+        void gap() { while (i < s.length() && s.charAt(i) <= ' ') i++; }
+
+        boolean at(char c) {
+            gap();
+            if (i >= s.length() || s.charAt(i) != c) return false;
+            i++;
+            return true;
+        }
+
+        Object one() {
+            gap();
+            if (i >= s.length()) throw bad();
+            if (at('{')) {
+                Map<String, Object> out = new LinkedHashMap<>();
+                if (at('}')) return out;
+                do {
+                    gap();
+                    String k = word();
+                    if (!at(':')) throw bad();
+                    out.put(k, one());
+                } while (at(','));
+                if (!at('}')) throw bad();
+                return out;
+            }
+            if (at('[')) {
+                List<Object> out = new ArrayList<>();
+                if (at(']')) return out;
+                do out.add(one()); while (at(','));
+                if (!at(']')) throw bad();
+                return out;
+            }
+            if (s.charAt(i) == '"') return word();
+            int from = i;
+            while (i < s.length() && ",]} \t".indexOf(s.charAt(i)) < 0) i++;
+            String w = s.substring(from, i);
+            if (w.equals("null")) return null;
+            if (w.equals("true") || w.equals("false")) return w.equals("true");
+            try { return w.matches("-?\\d+") && !w.equals("-0") ? small(new BigInteger(w)) : (Object) Double.valueOf(w); } catch (NumberFormatException e) { throw bad(); }
+        }
+
+        String word() {
+            if (!at('"')) throw bad();
+            StringBuilder o = new StringBuilder();
+            for (;;) {
+                if (i >= s.length()) throw bad();
+                char c = s.charAt(i++);
+                if (c == '"') return o.toString();
+                if (c != '\\') { o.append(c); continue; }
+                if (i >= s.length()) throw bad();
+                c = s.charAt(i++);
+                switch (c) {
+                    case 'n': o.append('\n'); break;
+                    case 't': o.append('\t'); break;
+                    case 'r': o.append('\r'); break;
+                    case 'b': o.append('\b'); break;
+                    case 'f': o.append('\f'); break;
+                    case 'u':
+                        if (i + 4 > s.length()) throw bad();
+                        o.append((char) Integer.parseInt(s.substring(i, i + 4), 16));
+                        i += 4;
+                        break;
+                    default: o.append(c);
+                }
+            }
+        }
+    }
+}
+"#

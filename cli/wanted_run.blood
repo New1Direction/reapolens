@@ -1,0 +1,116 @@
+namespace repolen
+
+// "Find real problems": asks three public places what people want and didn't get, and Claude which of it can be built
+// from the shelf. Only on a click or a command. Nothing is written there, and nobody is contacted.
+
+/// How far a look is.
+pub enum LookStep {
+    /// Fetching from this place.
+    Asking { site: str },
+    /// Claude is reading this many questions.
+    Choosing { n: u64 },
+    Found { n: u64 },
+}
+
+/// What a look found.
+pub struct Looked {
+    pub court: Court,
+    /// Which questions were read, so that the next look goes on to others.
+    pub ids: Vec<str> = [],
+    /// What was said to be needed and that nobody wrote.
+    pub unsaid: u64 = 0,
+    /// Places that didn't answer, and why.
+    pub silent: Vec<str> = [],
+}
+
+const LOOK_MINUTES: u64 = 10
+const MOST_PROBLEMS: u64 = 6
+
+/// Fetches the questions of all places. One that doesn't answer isn't the end.
+pub fn fetch_asks(topic: str, token: str, g: workshop.Guard, on: (LookStep) -> bool) -> Option<(Vec<workshop.Question>, Vec<str>)> needs { http.Client, std.sys.Clock } fails { rl.Thrown } {
+    may_search(topic, g)?
+    let all: Vec<workshop.Question> = []
+    let silent: Vec<str> = []
+    let places: Vec<workshop.Place> = workshop.ask_places(topic, (std.time.wall_ns() / 86400000000000).to_u64())
+    for p in places {
+        if !on(.Asking { site: p.site.clone() }) { return .None }
+        let said: str = try { if p.kind == "gh" { github_says(p.url, token)? } else { public_says(p.url, p.site)? } } catch { rl.Thrown { msg } => { silent.push(msg); "" } }
+        for a in workshop.asks_in(said, p.kind) { all.push(a.clone()) }
+    }
+    if silent.len() == places.len() { fail thrown(silent[0]) }
+    .Some((all, silent))
+}
+
+/// A public answer as text. No token and nothing about the user goes along.
+priv fn public_says(url: str, site: str) -> str needs { http.Client } fails { rl.Thrown } {
+    let r: http.ClientResponse = answer_of(url, "", site, 20000, 6000000)?
+    if r.status == 429 || r.status == 400 || r.status == 502 { fail thrown("$site wants no more questions for now. Try again later") }
+    if r.status != 200 { fail thrown("$site answered HTTP ${r.status}") }
+    std.text.from_utf8_lossy(r.bytes())
+}
+
+/// The questions that were read in earlier looks.
+pub fn read_before(shelf: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(rounds_dir(shelf)) ?? [] {
+        if !e.name.ends_with(".json") { continue }
+        for id in rl.V.of(rl.json_parse(std.sys.Fs.read_text("${rounds_dir(shelf)}/${e.name}") ?? "{}") ?? "{}").get("looked").strs() { out.push(id.clone()) }
+    }
+    out
+}
+
+/// The whole look. None when it was stopped. Nothing is kept: the caller does that.
+pub fn find_problems(ai: Ai, parts: Vec<workshop.Part>, shelf: str, topic: str, token: str, g: workshop.Guard, on: (LookStep) -> bool) -> Option<Looked> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { rl.Thrown } {
+    let mine: Vec<workshop.Part> = shown_parts(parts, .Practical, shelf, token)
+    let .Some(got) = fetch_asks(topic, token, g, on)? else { return .None }
+    let (all, silent) = got
+    let asks: Vec<(workshop.Question, Vec<u64>)> = workshop.best_asks(all, mine, (std.time.wall_ns() / 86400000000000).to_u64(), read_before(shelf))
+    let r = Looked { court: Court { mode: .Practical, funnel: workshop.Funnel { made: all.len() }, picked: asks.len() }, silent }
+    for a in asks { r.ids.push(a.0.id.clone()) }
+    if asks.is_empty() { return .Some(r) }
+    if !on(.Choosing { n: asks.len() }) { return .None }
+    let .Some(said) = ask_alone(ai, workshop.SCOUT, workshop.scout_words(asks, mine, topic), LOOK_MINUTES, "${workshop.folder_of(shelf)}/chats", "medium", || on(.Choosing { n: asks.len() }))? else { return .None }
+    let (found, unsaid, lost) = workshop.problems_from(said.text, asks, mine, MOST_PROBLEMS)?
+    r.unsaid = unsaid
+    workshop.own_names(mut found)
+    r.court.pitches = found
+    r.court.lost = lost
+    r.court.calls = 1
+    r.court.tokens = said.tokens
+    r.court.model = said.model.clone()
+    for i in 0..r.court.pitches.len() { r.court.chosen.push(i) }
+    if !on(.Found { n: r.court.pitches.len() }) { return .None }
+    .Some(r)
+}
+
+priv fn told_look(s: LookStep) -> bool needs { std.sys.Stdio } {
+    if s is .Asking { site } { std.sys.Stdio.eprintln("repolen: asking $site ...") }
+    true
+}
+
+/// `repolen problems [topic]`: what people ask for. `--raw` shows the questions themselves, without Claude.
+pub fn problems_command(args: Vec<str>, words: Vec<str>, set: Settings) -> str needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { rl.Thrown } {
+    let topic: str = std.text.join(words, " ")
+    let bad: Vec<str> = []
+    let parts: Vec<workshop.Part> = all_parts(read_shelf(set.shelf, mut bad))
+    if args.contains("--raw") {
+        let .Some(got) = fetch_asks(topic, set.github_token, own_guard(set.shelf, set.me), { s => told_look(s) })? else { fail thrown("stopped") }
+        let asks: Vec<(workshop.Question, Vec<u64>)> = workshop.best_asks(got.0, shown_parts(parts, .Practical, set.shelf, set.github_token), (std.time.wall_ns() / 86400000000000).to_u64(), read_before(set.shelf))
+        if args.contains("--json") { return "${workshop.asks_json(asks, parts)}\n" }
+        let o: str = "\n  ${workshop.count(got.0.len(), "question")} from people, the likeliest first\n"
+        for a in asks { o.push("\n  ${a.0.title}\n    ${a.0.told()} ${workshop.count(a.1.len(), "part")} of yours may help.\n    ${a.0.url}\n") }
+        for s in got.1 { o.push("\n  $s\n") }
+        return "$o\n"
+    }
+    let ai: Ai = the_ai()?
+    std.sys.Stdio.eprintln("repolen: looking for what people ask for. Then ${ai.name()} reads it, on ${ai.bill()} ...")
+    let .Some(r) = find_problems(ai, parts, set.shelf, topic, set.github_token, own_guard(set.shelf, set.me), { s => told_look(s) })? else { fail thrown("stopped") }
+    let now: u64 = (std.time.wall_ns() / 1000000000).to_u64()
+    keep_round(set.shelf, "$now", r.court, r.ids)?
+    if args.contains("--json") { return "${std.sys.Fs.read_text("${rounds_dir(set.shelf)}/$now.json") ?? "{}"}" }
+    let o: str = "\n  ${workshop.count(r.court.funnel.made, "question")} from people, ${r.court.picked} read, ${workshop.count(r.court.pitches.len(), "problem")} that can be solved here\n"
+    for i in 0..r.court.pitches.len() { o.push(workshop.problem_text(r.court.pitches[i], i + 1)) }
+    for s in r.silent { o.push("\n  $s\n") }
+    if r.unsaid > 0 { o.push("\n  ${workshop.count(r.unsaid, "need")} left out, because nobody wrote ${if r.unsaid == 1 { "it" } else { "them" }}.\n") }
+    "$o\n  ${r.court.tokens / 1000}k tokens. Nothing of this is built yet: open ReapoLens's Build page and press “Build it”.\n\n"
+}

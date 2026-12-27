@@ -1,0 +1,288 @@
+namespace workshop
+
+/// Everything a C or C++ file offers, one line each.
+priv fn cpp_shown(path: str, src: str) -> str {
+    let f: FileFacts = read_file(path, src, lang_of(path) ?? .Js, Tables.new())
+    let out: str = ""
+    for m in f.imports { out.push("include ${m.spec}${if m.never { " perhaps" } else { "" }}\n") }
+    for g in f.gives {
+        out.push("${g.kind} ${g.name}")
+        for p in g.takes { out.push(" <${p.name}:${p.ty}>") }
+        if g.kind == "function" { out.push(" -> ${g.gives.ty}") }
+        if !g.ways.is_empty() {
+            out.push(" ways")
+            for w in g.ways { out.push(" ${w.name}") }
+        }
+        if !g.doc.is_empty() { out.push(" // ${g.doc}") }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn cpp_about(repo: str) -> About { About { repo: repo.clone(), commit: "c", license: "MIT", text: "" } }
+
+priv fn cpp_part(t: Teardown, name: str) -> Part {
+    for p in t.parts { if p.id.ends_with("#$name") { return p.clone() } }
+    let all: Vec<str> = []
+    for p in t.parts { all.push(p.id.clone()) }
+    assert "$name in ${std.text.join(all, " ")}" == ""
+    t.parts[0].clone()
+}
+
+priv fn cpp_paths(files: Vec<PartFile>) -> str {
+    let out: Vec<str> = []
+    for f in files { out.push(f.path.clone()) }
+    std.text.join(out, " ")
+}
+
+test "a C++ header: classes, functions, templates and what stands above them" {
+    let src: str = r#"// Copyright 2020 Somebody. All rights reserved.
+#pragma once
+#include <vector>
+#include "base/span.h"
+
+namespace audio {
+
+/// A ring of samples that never grows.
+template <typename T, int N = 4>
+class Ring final : public Base<T> {
+ public:
+  explicit Ring(size_t room);
+  ~Ring();
+  Ring(const Ring&) = delete;
+  Ring& operator=(const Ring&) = delete;
+  // Puts one in.
+  bool push(const T& one);
+  size_t size() const { return count_; }
+ private:
+  void grow();
+  size_t count_ = 0;
+};
+
+// Loudest sample of a block.
+float peak(const float* in, size_t n);
+
+enum class Mode { Slow, Fast };
+namespace detail { int secret(); }
+}  // namespace audio
+"#
+    assert cpp_shown("src/ring.h", src) == """
+    include <vector>
+    include base/span.h
+    class Ring <room:size_t> ways push size // A ring of samples that never grows.
+    function peak <in:const float*> <n:size_t> -> float // Loudest sample of a block.
+    type Mode
+
+    """
+}
+
+test "a C source offers what isn't static, and only one side of an #if" {
+    let src: str = r#"#include "tone.h"
+static int helper(int a) { return a; }
+#ifdef BIG
+int volume(int a) {
+#else
+int volume(int a, int b) {
+#endif
+  return helper(a);
+}
+#if 0
+int gone(void) { return 1; }
+#endif
+const char *name_of(int id) { return "}{"; }
+int main(int argc, char **argv) { return 0; }
+"#
+    assert cpp_shown("src/tone.c", src) == """
+    include tone.h
+    function volume <a:int> -> int
+    function name_of <id:int> -> const char *
+
+    """
+    assert read_file("src/tone.c", src, .C, Tables.new()).starts
+}
+
+test "text that looks like code stays text" {
+    let src: str = "const char* a = R\"x(class Fake { )\" int no(); )x\";\nchar q = '\"';\nint big = 1'000'000;\nint real(int a) { return a; } // class Later {\n"
+    assert cpp_shown("a.cpp", src) == "function real <a:int> -> int\n"
+}
+
+test "code that ends too early or makes no sense still ends" {
+    for s in [
+        "#", "#if", "#if 1\n", "#define A \\", "#define A \\\n", "class", "class A {", "template <", "template <typename T", "int f(", "int f() {", "namespace {", "enum class", "operator",
+        "R\"(", "R\"xx(abc", "'", "\"", "/*", "a::b::", "struct A : B<", "using X =", "typedef struct {", "[[", "extern \"C\"", "extern \"C\" {", "~", "A::~A()", ">>>>", "requires requires", "#else\n#endif\n#endif", "int a[", "f(((((", "}}}}", "template<> template<> struct",
+    ] {
+        let _ = read_file("a.cpp", s, .Cpp, Tables.new())
+        let _ = read_file("a.h", "$s\n$s\n$s", .C, Tables.new())
+    }
+    assert true
+}
+
+test "a header comes out with the source that finishes it" {
+    let y: Yard = yard([
+        ("include/kit/clock.h", "#pragma once\n#include <chrono>\n// Counts beats.\nclass Clock {\n public:\n  void start();\n  int beats() const;\n private:\n  int n_ = 0;\n};\n"),
+        ("src/clock.cpp", "#include \"kit/clock.h\"\n#include \"log.h\"\nvoid Clock::start() { note(\"go\"); }\nint Clock::beats() const { return n_; }\n"),
+        ("src/log.h", "#pragma once\nvoid note(const char* text);\n"),
+        ("src/log.cpp", "#include \"log.h\"\n#include <cstdio>\nvoid note(const char* text) { puts(text); }\n"),
+        ("src/app.cpp", "#include \"kit/clock.h\"\n#include <zlib.h>\nint main() { Clock c; c.start(); return c.beats(); }\n"),
+    ], [])
+    let t: Teardown = tear_down(y, cpp_about("a/beat"), 20)
+    let p: Part = cpp_part(t, "clock")
+    // The log is tiny and nobody else needs it, so it belongs to the clock.
+    assert cpp_paths(p.files) == "include/kit/clock.h src/clock.cpp src/log.h src/log.cpp"
+    assert p.about == "Counts beats." && p.lang == .Cpp
+}
+
+test "one header for a whole library becomes one piece for every source" {
+    let head: str = "#pragma once\n// Makes it smaller.\nint kit_shrink(int a);\n// Turns it round.\nint kit_turn(int a);\n// Cuts it up.\nint kit_cut(int a);\n// Glues it.\nint kit_glue(int a);\n"
+    let files: Vec<Source> = [Source { path: "src/kit.h", text: head }]
+    let all: Vec<str> = ["src/kit.h"]
+    for n in ["shrink", "turn", "cut", "glue"] {
+        let text: str = "#include \"kit.h\"\nint kit_$n(int a) {\n"
+        for i in 0..20u64 { text.push("  a += $i;\n") }
+        text.push("  return a;\n}\n")
+        files.push(Source { path: "src/$n.cpp", text })
+        all.push("src/$n.cpp")
+    }
+    let t: Teardown = tear_down(Yard.open(files, [], all), cpp_about("a/kit"), 20)
+    let p: Part = cpp_part(t, "shrink")
+    assert cpp_paths(p.files) == "src/shrink.cpp" && cpp_paths(p.carries) == "src/kit.h"
+    assert p.about == "Makes it smaller."
+    assert cpp_part(t, "glue").about == "Glues it."
+}
+
+test "a source that finishes two headers doesn't send it round in circles" {
+    let y: Yard = yard([
+        ("src/a.h", "#pragma once\nclass A { public: void go(); };\n"),
+        ("src/b.h", "#pragma once\nclass B { public: void go(); };\n"),
+        ("src/a.cpp", "#include \"a.h\"\n#include \"b.h\"\nvoid A::go() { B b; b.go(); }\nvoid B::go() { A a; a.go(); }\n"),
+        ("src/c.h", "#pragma once\n#include \"b.h\"\nclass C { public: void go(); B b; };\n"),
+        ("src/c.cpp", "#include \"c.h\"\n#include \"a.h\"\nvoid C::go() { A a; a.go(); }\n"),
+    ], [])
+    assert !tear_down(y, cpp_about("a/round"), 20).parts.is_empty()
+}
+
+test "a library in one header needs no source" {
+    let text: str = "#ifndef MATHY_H\n#define MATHY_H\n#define MATHY_API static inline\n// Between two values.\nMATHY_API float Blend(float a, float b, float t) { return a + (b - a) * t; }\n"
+    for i in 0..30u64 { text.push("MATHY_API float Add$i(float a) { return a + $i; }\n") }
+    text.push("#endif\n")
+    let y: Yard = yard([
+        ("src/mathy.h", text),
+        ("src/other.c", "#include \"mathy.h\"\nfloat third(float a) { return Blend(0, a, 0.33f); }\n"),
+        ("src/scene.c", "#define MATHY_API extern\n#include \"mathy.h\"\nfloat half(float a) { return Blend(0, a, 0.5f); }\n"),
+    ], [])
+    let p: Part = cpp_part(tear_down(y, cpp_about("a/scene"), 20), "mathy")
+    assert cpp_paths(p.files) == "src/mathy.h" && p.carries.is_empty() && p.about == "Between two values."
+}
+
+test "what isn't in the repo is a package, the system's, or made by the build" {
+    let y: Yard = yard([
+        ("src/net.cpp", "#include <vector>\n#include <sys/socket.h>\n#include <curl/curl.h>\n#include <spdlog/spdlog.h>\n#include \"wire.pb.h\"\n#include \"../third_party/json/json.hpp\"\nint send_all(int a) { return a; }\n"),
+        ("third_party/json/json.hpp", "class Json {};\n"),
+    ], [])
+    let f: view FileFacts = y.files[y.by_path.lookup("src/net.cpp") ?? 0]
+    assert std.text.join(f.touches, ", ").contains("network") && f.touches.contains(UNBUILT)
+    let packs: str = std.text.join(y.packs[y.by_path.lookup("src/net.cpp") ?? 0], " ")
+    assert packs.contains("spdlog") && packs.contains("curl") && !packs.contains("vector") && !packs.contains("socket")
+}
+
+test "a license, a file note or its own name is not a description" {
+    for x in [
+        ("/* This software is provided 'as-is'. 1. The origin of this software must not be misrepresented. */\nint a(int b);\n", ""),
+        ("// Copyright (c) 2011 The Authors. All rights reserved.\n// Use of this source code is governed by a license.\n\n// Fast hashing of small keys.\n#include <cstdint>\nint a(int b);\n", "Fast hashing of small keys."),
+        ("// This file is part of tool; see tool.h for license details\n#include <math.h>\nint a(int b);\n", ""),
+        ("/**\n * @file ring.h\n * @brief A ring of bytes.\n */\nint a(int b);\n", "A ring of bytes."),
+        ("/* Keeps the last few values.   *\n * Safe between threads.        */\n#include <math.h>\nint a(int b);\n", "Keeps the last few values."),
+        ("// Ring class definition\n#include <math.h>\nint a(int b);\n", ""),
+        ("/****************************\n*\n*   ring - Keeps the last few values\n*\n*   LICENSE: zlib/libpng\n*\n*   This software is provided \"as-is\", without any warranty.\n*\n****************************/\n#include <math.h>\nint a(int b);\n", "ring - Keeps the last few values"),
+    ] {
+        assert read_file("src/ring.h", x.0, .Cpp, Tables.new()).doc == x.1
+    }
+    assert only_names("Processor Factory Class", "ProcessorFactory") && !only_names("Makes processors", "ProcessorFactory") && !only_names("", "A")
+}
+
+test "a C++ class without a word about it is told by what it has" {
+    let y: Yard = yard([
+        ("util/arena.h", "#pragma once\n#include <cstddef>\nclass Arena {\n public:\n  Arena();\n  char* Allocate(size_t bytes);\n  size_t MemoryUsage() const { return used_; }\n private:\n  size_t used_ = 0;\n};\n"),
+        ("util/arena.cc", "#include \"util/arena.h\"\nArena::Arena() {}\nchar* Arena::Allocate(size_t bytes) { used_ += bytes; return new char[bytes]; }\n"),
+        ("db/db.cc", "#include \"util/arena.h\"\nint main() { Arena a; a.Allocate(4); }\n"),
+    ], [])
+    assert cpp_part(tear_down(y, cpp_about("a/db"), 20), "arena").about == "Arena with allocate and memory usage"
+}
+
+test "the same file for every board is shown once near the top" {
+    let files: Vec<Source> = []
+    let all: Vec<str> = []
+    for b in 0..14u64 {
+        let text: str = "#pragma once\n// Sets up the board.\nint board_up(int a);\ninline int board_pin(int a) {\n"
+        for i in 0..40u64 { text.push("  a += $i;\n") }
+        text.push("  return a;\n}\n")
+        files.push(Source { path: "boards/b$b/board_config.h", text })
+        all.push("boards/b$b/board_config.h")
+    }
+    for n in ["filter", "queue", "router", "parser"] {
+        let text: str = "#pragma once\n// The $n everybody uses.\ninline int run_$n(int a) {\n"
+        for i in 0..40u64 { text.push("  a += $i;\n") }
+        text.push("  return a;\n}\n")
+        files.push(Source { path: "src/lib/$n.h", text })
+        all.push("src/lib/$n.h")
+    }
+    let t: Teardown = tear_down(Yard.open(files, [], all), cpp_about("a/fly"), 40)
+    let first: u64 = 0
+    for i in 0..4u64 { if t.parts[i].files[0].path.starts_with("src/lib/") { first += 1 } }
+    assert first == 4
+}
+
+test "on the map a file with main is what sets things off" {
+    let y: Yard = yard([
+        ("src/run.cpp", "#include \"clock.h\"\nint main() { return tick(1); }\n"),
+        ("src/clock.h", "#pragma once\n// Counts.\nint tick(int a);\n"),
+        ("src/clock.cpp", "#include \"clock.h\"\nint tick(int a) { return a + 1; }\n"),
+    ], [])
+    let m: RepoMap = tear_down(y, cpp_about("a/run"), 20).map
+    let seen: str = ""
+    for c in m.cogs { seen.push("${c.name} ${c.duty.label()}; ") }
+    assert (if seen.contains("run driver") { "run driver" } else { seen.clone() }) == "run driver"
+}
+
+test "C++ never pushes what builds can use off the list" {
+    let files: Vec<Source> = []
+    let all: Vec<str> = []
+    for i in ["score", "split", "merge", "rank", "clean", "group", "shorten", "match", "weigh", "pack", "sort", "join"] {
+        let path: str = "words/$i.py"
+        files.push(Source { path: path.clone(), text: "def ${i}_words(text: str) -> int:\n    \"\"\"Takes the words of a text to $i them.\"\"\"\n    total = 0\n    for word in text.split():\n        total += len(word)\n    return total\n" })
+        all.push(path)
+    }
+    let alone: Teardown = tear_down(Yard.open(files.clone(), [], all.clone()), cpp_about("a/mix"), 8)
+    for i in 0..30u64 {
+        let text: str = "#pragma once\n// Keeps a queue, way $i.\ninline int queue_$i(int a) {\n"
+        for k in 0..40u64 { text.push("  a += $k;\n") }
+        text.push("  return a;\n}\n")
+        files.push(Source { path: "words/queue$i.h", text })
+        all.push("words/queue$i.h")
+    }
+    let both: Teardown = tear_down(Yard.open(files, [], all), cpp_about("a/mix"), 8)
+    let py: Vec<str> = []
+    let cpp: u64 = 0
+    for p in both.parts { if p.lang == .Python { py.push(p.id.clone()) } else { cpp += 1 } }
+    let before: Vec<str> = []
+    for p in alone.parts { before.push(p.id.clone()) }
+    assert before.len() == 8
+    assert std.text.join(py, " ") == std.text.join(before, " ")
+    assert cpp == 8
+}
+
+test "what ran stays among the parts when there's room for only a few" {
+    let files: Vec<Source> = []
+    let all: Vec<str> = []
+    for i in 0..8 {
+        let path: str = "src/m$i/thing$i.hpp"
+        // The first one has little to say for itself.
+        let body: str = if i == 0 { "#pragma once\nnamespace a { inline int odd0(int n) { return n * 2; } }\n" } else { "#pragma once\n// Counts what comes in and says when it's enough.\nnamespace a {\n/// Counts what comes in.\nclass Thing$i {\npublic:\n    void add(int n) { all_ += n; }\n    int all() const { return all_; }\n    bool enough(int most) const {\n        return all_ > most;\n    }\n    void clear() { all_ = 0; }\nprivate:\n    int all_ = 0;\n};\n}\n" }
+        files.push(Source { path: path.clone(), text: body })
+        all.push(path)
+    }
+    let few: Teardown = tear_down(Yard.open(files.clone(), [], all.clone()), cpp_about("a/kit"), 3)
+    assert few.parts.len() == 3 && !few.parts.any(|p| p.files[0].path == "src/m0/thing0.hpp")
+    let kept: Teardown = tear_down(Yard.open(files, [], all), cpp_about("a/kit"), 3, ["src/m0/thing0.hpp"])
+    assert kept.parts.len() == 3 && kept.parts[0].files[0].path == "src/m0/thing0.hpp" && name_of_cut(kept.parts[0]) == "src/m0/thing0.hpp"
+}

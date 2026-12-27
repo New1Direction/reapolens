@@ -1,0 +1,398 @@
+namespace workshop
+
+// Bricks in more than one language. A build has a host: JavaScript when any of its bricks is, else Python. Every other
+// language runs in a program of its own next to it, and the host asks that program for one thing after the other over
+// two pipes. Plain data goes over as JSON; a class or an open connection stays where it was made, and the host only gets
+// a copy to look at. ReapoLens starts these programs itself, each in a sandbox like the host's.
+
+/// The host's end when that's JavaScript: `src/other.js`.
+const JS_OTHER: str = r#"
+// The bricks in other languages, by ReapoLens. Each language has a program of its own next to this one, which is asked
+// one thing after the other over two pipes. Plain data goes over as it is. What only exists over there stays there:
+// here it's a copy to look at, and when it goes back unchanged it's the real one again.
+import { execFileSync, spawn } from 'node:child_process';
+import { mkdtempSync, openSync, readSync, rmSync, writeSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const PROGRAMS = { python: ['python3', '-B', 'python_side.py'], native: ['native/side'] };
+const WORDS = { python: 'Python', native: 'C++', java: 'Java', go: 'Go' };
+const HOME = Symbol('home');
+const sides = {};
+// ReapoLens starts them itself, each in a sandbox, and says which pipes are whose.
+for (const one of (process.env.SIDES ?? '').split(',').filter(Boolean)) {
+  const [name, to, from] = one.split(':');
+  sides[name] = { name, to: Number(to), from: Number(from), rest: null, gone: [] };
+}
+
+function start(name) {
+  const dir = mkdtempSync(join(tmpdir(), 'build-'));
+  const [to, from] = [join(dir, 'to'), join(dir, 'from')];
+  execFileSync('mkfifo', [to, from]);
+  spawn('/bin/sh', ['-c', 'exec <"$1" >"$2"; shift 2; exec "$@"', 'sh', to, from, ...PROGRAMS[name]], { cwd: fileURLToPath(new URL('..', import.meta.url)), stdio: ['ignore', 'ignore', 'inherit'] }).unref();
+  const side = { name, to: openSync(to, 'w'), from: openSync(from, 'r'), rest: null, gone: [] };
+  rmSync(dir, { recursive: true });
+  return side;
+}
+
+function stopped(side) {
+  return new Error(`the ${WORDS[side.name]} side of this build has stopped, or couldn't start`);
+}
+
+function say(side, what) {
+  let rest = Buffer.from(`${JSON.stringify(what)}\n`);
+  try {
+    while (rest.length) rest = rest.subarray(writeSync(side.to, rest));
+  } catch {
+    throw stopped(side);
+  }
+}
+
+function hear(side) {
+  const bits = side.rest?.length ? [side.rest] : [];
+  let end = side.rest?.indexOf(10) ?? -1;
+  while (end < 0) {
+    const room = Buffer.allocUnsafe(65536);
+    const n = readSync(side.from, room);
+    if (!n) throw stopped(side);
+    bits.push(room.subarray(0, n));
+    end = bits.at(-1).indexOf(10);
+  }
+  const last = bits.pop();
+  side.rest = last.subarray(end + 1);
+  return JSON.parse(Buffer.concat([...bits, last.subarray(0, end)]).toString());
+}
+
+const handed = [];
+function wrap(v, side) {
+  if (v === null || v === undefined) return null;
+  if (typeof v === 'string' || typeof v === 'boolean') return v;
+  if (typeof v === 'number') return Number.isFinite(v) ? v : { $: 'number', v: String(v) };
+  if (typeof v === 'bigint') return { $: 'number', v: String(v) };
+  const home = v[HOME];
+  if (home?.side === side && (typeof v === 'function' || JSON.stringify(v) === home.was)) return home.ref;
+  if (typeof v === 'function') {
+    if (!handed.includes(v)) handed.push(v);
+    return { $: 'call', v: handed.indexOf(v) };
+  }
+  if (typeof v !== 'object') return String(v);
+  if (v instanceof Date) return { $: 'time', v: v.toISOString() };
+  if (v instanceof URL) return v.href;
+  if (v instanceof ArrayBuffer) return { $: 'bytes', v: Buffer.from(v).toString('base64') };
+  if (v instanceof Uint8Array || v instanceof DataView) return { $: 'bytes', v: Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString('base64') };
+  if (Array.isArray(v) || v instanceof Set || ArrayBuffer.isView(v)) return Array.from(v, (one) => wrap(one, side));
+  const rows = (v instanceof Map ? [...v] : Object.entries(v)).filter(([, one]) => one !== undefined).map(([k, one]) => [String(k), wrap(one, side)]);
+  return rows.some(([k]) => k === '$' || k === '__proto__') ? { $: 'table', v: rows } : Object.fromEntries(rows);
+}
+
+const forget = new FinalizationRegistry(({ side, n }) => side.gone.push(n));
+const kinds = {};
+function unwrap(v, side) {
+  if (v === null || typeof v !== 'object') return v;
+  if (Array.isArray(v)) return v.map((one) => unwrap(one, side));
+  if (v.$ === undefined) {
+    for (const k of Object.keys(v)) v[k] = unwrap(v[k], side);
+    return v;
+  }
+  if (v.$ === 'number') return /^-?\d+$/.test(v.v) ? BigInt(v.v) : Number(v.v);
+  if (v.$ === 'time') return new Date(v.v);
+  if (v.$ === 'bytes') return new Uint8Array(Buffer.from(v.v, 'base64'));
+  if (v.$ === 'table') return Object.fromEntries(v.v.map(([k, one]) => [k, unwrap(one, side)]));
+  if (v.$ === 'call') return at(side.name, { on: { $: 'thing', v: v.v } }, { $: 'thing', v: v.v });
+  // A thing of its own kind.
+  let copy = unwrap(v.show, side);
+  if (copy === null || typeof copy !== 'object') copy = { value: copy };
+  if (v.made) {
+    kinds[v.made] ??= { [v.made]: class {} }[v.made];
+    if (Object.getPrototypeOf(copy) === Object.prototype) Object.setPrototypeOf(copy, kinds[v.made].prototype);
+  }
+  Object.defineProperty(copy, HOME, { value: { side, ref: { $: 'thing', v: v.v }, was: JSON.stringify(copy) } });
+  forget.register(copy, { side, n: v.v });
+  return copy;
+}
+
+function ask(name, what, args) {
+  const side = (sides[name] ??= start(name));
+  const named = args.at(-1) instanceof Named ? args.at(-1).all : undefined;
+  if (named) args = args.slice(0, -1);
+  say(side, { ...what, args: args.map((one) => wrap(one, side)), named: named && wrap(named, side), gone: side.gone.splice(0) });
+  for (;;) {
+    const said = hear(side);
+    if (said.back !== undefined) {
+      // It calls a function it was given.
+      let answer;
+      try {
+        const got = handed[said.back](...said.args.map((one) => unwrap(one, side)));
+        if (typeof got?.then === 'function') throw new Error('it was given a function that takes its time, and it can\'t wait for that');
+        answer = { ok: wrap(got, side) };
+      } catch (e) {
+        answer = { why: String(e?.message ?? e) };
+      }
+      say(side, answer);
+      continue;
+    }
+    if (said.why !== undefined) throw Object.assign(new Error(said.why), { how: said.how });
+    return unwrap(said.ok, side);
+  }
+}
+
+class Named {
+  constructor(all) {
+    this.all = all;
+  }
+}
+
+function at(name, what, ref) {
+  const call = (...args) => ask(name, what, args);
+  Object.defineProperty(call, HOME, { value: { get side() { return (sides[name] ??= start(name)); }, ref } });
+  return call;
+}
+
+/** A brick of another language as a function: `other('python', 'dates.parse', 'parse_date')`. */
+export const other = (name, home, key) => at(name, { call: [home, key] }, { $: 'brick', v: [home, key] });
+
+/** What goes in by its name, as the last thing between the brackets. */
+export const named = (all) => new Named(all);
+
+/** Something that's written down over there and only has to be read. */
+export const value = (brick) => ask(brick[HOME].side.name, { value: brick[HOME].ref }, []);
+
+/** Has a thing from over there do something. */
+export const method = (thing, way, ...args) => ask(homeOf(thing, way).side.name, { on: wrap(thing, thing[HOME].side), way }, args);
+
+/** Reads something off a thing from over there. */
+export const field = (thing, way) => ask(homeOf(thing, way).side.name, { on: wrap(thing, thing[HOME].side), field: way }, []);
+
+function homeOf(thing, way) {
+  if (!thing?.[HOME]) throw new Error(`there is no "${way}" on this`);
+  return thing[HOME];
+}
+"#
+
+/// The Python end: `python_side.py`.
+const PY_SIDE: str = r#"
+"""The Python bricks of this build, by ReapoLens. The rest of it runs in JavaScript and asks for one thing after the other
+over two pipes. Plain data goes over as it is; everything else stays here, and what goes over is a copy to look at."""
+import base64
+import datetime
+import enum
+import importlib
+import inspect
+import json
+import os
+import pathlib
+import re
+import signal
+import sys
+import threading
+import time
+import traceback
+import types
+import typing
+
+@LOADER@
+
+roots = @ROOTS@
+ours = {"wiring"}
+waiting = set()
+@TROUBLE@
+
+for folder in ["packs", *roots]:
+    sys.path.insert(0, str(HERE / folder))
+
+# What the parts print is no answer, so it goes where the errors go.
+ASKED, ANSWERS = os.fdopen(os.dup(0), "rb"), os.dup(1)
+os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
+os.dup2(2, 1)
+
+things = {}
+PLAIN = (str, bool, int, float)
+
+
+def say(what):
+    rest = json.dumps(what).encode() + b"\n"
+    while rest:
+        rest = rest[os.write(ANSWERS, rest):]
+
+
+def hear():
+    line = ASKED.readline()
+    if not line:
+        os._exit(0)
+    return json.loads(line)
+
+
+def keep(v, made, show):
+    things.setdefault(id(v), [v, 0])[1] += 1
+    return {"$": "thing", "v": id(v), "made": made, "show": show}
+
+
+def look(v, around):
+    """What there is to see of a thing: its own fields, or how it reads."""
+    if id(v) in around or len(around) > 5:
+        return str(v)[:200]
+    around = (*around, id(v))
+    if isinstance(v, enum.Enum):
+        return {"name": v.name, "value": look(v.value, around)}
+    if isinstance(v, (list, tuple, set, frozenset)):
+        return [look(x, around) for x in v]
+    if isinstance(v, dict):
+        return table({str(k): look(x, around) for k, x in v.items()})
+    if hasattr(v, "tolist") and type(v).__module__.split(".")[0] in ("numpy", "torch"):
+        return look(v.tolist(), around)
+    if v is None or type(v) in PLAIN or isinstance(v, (bytes, bytearray, datetime.date, pathlib.PurePath)):
+        return wrap(v)
+    slots = [k for c in type(v).__mro__ for k in getattr(c, "__slots__", ()) if isinstance(k, str)]
+    names = [k for k in [*getattr(v, "__dict__", {}), *slots] if not k.startswith("_") and hasattr(v, k)]
+    return table({k: look(getattr(v, k), around) for k in names}) if names else {"text": str(v)[:2000]}
+
+
+def table(v):
+    return {"$": "table", "v": list(v.items())} if "$" in v or "__proto__" in v else v
+
+
+def wrap(v):
+    if v is None or type(v) in (str, bool):
+        return v
+    if type(v) is int:
+        return v if abs(v) < 2**53 else {"$": "number", "v": str(v)}
+    if type(v) is float:
+        return v if v == v and abs(v) != float("inf") else {"$": "number", "v": "NaN" if v != v else "Infinity" if v > 0 else "-Infinity"}
+    if type(v) is list:
+        return [wrap(x) for x in v]
+    if type(v) is dict and all(type(k) is str for k in v):
+        return table({k: wrap(x) for k, x in v.items()})
+    if type(v) in (bytes, bytearray):
+        return {"$": "bytes", "v": base64.b64encode(v).decode()}
+    if isinstance(v, datetime.datetime):
+        return keep(v, "", {"$": "time", "v": v.isoformat()})
+    if isinstance(v, datetime.date):
+        return keep(v, "", {"$": "time", "v": v.isoformat()})
+    if isinstance(v, pathlib.PurePath):
+        return str(v)
+    if isinstance(v, str) and not isinstance(v, enum.Enum):
+        return str(v)
+    if callable(v) and not getattr(v, "__dict__", None):
+        things.setdefault(id(v), [v, 1])
+        return {"$": "call", "v": id(v)}
+    return keep(v, "" if isinstance(v, (list, tuple, set, frozenset, dict)) else type(v).__name__, look(v, ()))
+
+
+def unwrap(v):
+    if isinstance(v, list):
+        return [unwrap(x) for x in v]
+    if not isinstance(v, dict):
+        return v
+    if "$" not in v:
+        return {k: unwrap(x) for k, x in v.items()}
+    what, v = v["$"], v["v"]
+    if what == "number":
+        return int(v) if re.fullmatch(r"-?\d+", v) else float(v)
+    if what == "bytes":
+        return base64.b64decode(v)
+    if what == "time":
+        return datetime.datetime.fromisoformat(v.replace("Z", "+00:00"))
+    if what == "table":
+        return {k: unwrap(x) for k, x in v}
+    if what == "thing":
+        return things[v][0]
+    if what == "brick":
+        return find(v)
+
+    def back(*args, **_):
+        say({"back": v, "args": [wrap(x) for x in args]})
+        while True:
+            said = hear()
+            if "ok" in said:
+                return unwrap(said["ok"])
+            if "why" in said:
+                raise RuntimeError(said["why"])
+            serve(said)
+    return back
+
+
+def find(key):
+    ours.add(key[0].split(".")[0])
+    at = importlib.import_module(key[0])
+    for name in key[1].split("."):
+        at = getattr(at, name)
+    return at
+
+
+def fit(t, v):
+    """JavaScript has fewer kinds of values than Python, so what a function says it takes decides."""
+    base, inside = typing.get_origin(t) or t, typing.get_args(t)
+    if base is typing.Annotated:
+        return fit(inside[0], v)
+    if base in (typing.Union, types.UnionType):
+        real = [x for x in inside if x is not type(None)]
+        if v is None or any(isinstance(typing.get_origin(x) or x, type) and isinstance(v, typing.get_origin(x) or x) for x in real):
+            return v
+        return fit(real[0], v) if real else v
+    if not isinstance(base, type):
+        return v
+    if isinstance(v, list) and inside and base in (list, set, frozenset):
+        v = [fit(inside[0], x) for x in v]
+    if isinstance(v, list) and base in (set, frozenset, tuple):
+        return base(v)
+    if isinstance(v, str) and issubclass(base, pathlib.PurePath):
+        return pathlib.Path(v)
+    if isinstance(v, str) and issubclass(base, (datetime.date, datetime.time)):
+        return base.fromisoformat(v)
+    if isinstance(v, datetime.datetime) and base is datetime.date:
+        return v.date()
+    if type(v) is int and base is float:
+        return float(v)
+    if not isinstance(v, base) and issubclass(base, enum.Enum):
+        return base(v)
+    return v
+
+
+def fitted(call, args, named):
+    try:
+        params = inspect.signature(call).parameters.values()
+        order = [p for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+        # JavaScript often gives a function more than it asked for.
+        if not any(p.kind is p.VAR_POSITIONAL for p in params):
+            args = args[:len(order)]
+        hints = typing.get_type_hints(call.__init__ if isinstance(call, type) else call)
+        for i, p in enumerate(order[:len(args)]):
+            args[i] = fit(hints.get(p.name, object), args[i])
+        for k in named:
+            named[k] = fit(hints.get(k, object), named[k])
+    except (TypeError, ValueError, NameError, AttributeError):
+        pass
+    return args, named
+
+
+def serve(said):
+    from wiring.plain import settle
+    try:
+        for n in said.get("gone", ()):
+            if n in things:
+                things[n][1] -= 1
+                if things[n][1] <= 0:
+                    del things[n]
+        if "value" in said:
+            got = find(said["value"]["v"])
+        elif "field" in said:
+            got = getattr(unwrap(said["on"]), said["field"])
+        else:
+            call = find(said["call"]) if "call" in said else unwrap(said["on"])
+            if "way" in said:
+                call = getattr(call, said["way"])
+            args, named = fitted(call, [unwrap(x) for x in said["args"]], unwrap(said.get("named")) or {})
+            got = settle(call(*args, **named))
+        answer = {"ok": wrap(got)}
+    except (Exception, SystemExit) as e:
+        how, why = trouble(e, False)
+        answer = {"how": how, "why": why}
+    say(answer)
+
+
+# When the rest of the build is gone, this goes too, whatever it's busy with.
+threading.Thread(target=watch, args=(os.getppid(),), daemon=True).start()
+while True:
+    serve(hear())
+"#

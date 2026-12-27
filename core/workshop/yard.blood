@@ -1,0 +1,628 @@
+namespace workshop
+
+// The yard: a repo laid out as files that need other files. Each language finds its files its own
+// way; the result is one graph.
+
+pub struct Source {
+    pub path: str,
+    pub text: str,
+}
+
+pub struct Yard {
+    pub files: Vec<FileFacts>,
+    by_path: Map<str, u64>,
+    /// Every path in the repo, code or not.
+    all: Set<str>,
+    /// The data files by their bare names.
+    data: Map<str, Vec<str>> = Map.new(),
+    /// For each file, the files it needs to run, seen through files that only pass things on.
+    pub links: Vec<Vec<u64>>,
+    /// Files it needs only for their types.
+    pub soft: Vec<Vec<u64>>,
+    /// What each file loads when it runs. A type it only mentions isn't there any more by then.
+    pub run: Vec<Vec<u64>>,
+    /// Files it names itself, the ones that pass things on included. Used for copying.
+    pub direct: Vec<Vec<u64>>,
+    /// Files next to the code that it loads, such as JSON or shaders.
+    pub assets: Vec<Vec<str>>,
+    /// Outside packages it needs.
+    pub packs: Vec<Vec<str>>,
+    /// For each import of each file, where it leads: (name asked for, file).
+    pub hits: Vec<Vec<Vec<(str, u64)>>>,
+    /// C and C++: the sources that keep what a header promises, and the files that stay together for it.
+    pub finish: Vec<Vec<u64>> = [],
+    /// Go: the other files with methods of its types, and the folders it only imports for what they do on loading. Without
+    /// them it doesn't compile, but they don't make it one part with them.
+    pub also: Vec<Vec<u64>> = [],
+    pub mates: Vec<Vec<u64>> = [],
+    /// For each file, the tests that use it.
+    pub tests: Vec<Vec<str>>,
+    pub parts_list: Manifests,
+    /// The statements of all files, and what each of them needs.
+    pub cuts: Cuts = Cuts.none(),
+    pub tables: Tables,
+    pub known: Map<str, str>,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Role {
+    Code,
+    Test,
+    Skip,
+}
+
+const SKIP_DIRS: [str; 41] = [
+    "node_modules", "vendor", "third_party", "thirdparty", "dist", "build", "out", "examples", "example", "demo",
+    "demos", "docs", "doc", "website", "site", "benchmark", "benchmarks", "bench", "fixtures", "scripts",
+    "coverage", "generated", "mocks", "__mocks__", "stories", "samples", "sample", "playground", "tools", "ci",
+    "migrations", "locales", "i18n", "testdata", "templates", "template", "sandbox", "bower_components", "benches", "typings",
+    "deps",
+]
+
+/// Written small in most repos, with a capital in those for Apple and Windows.
+const SHOWN: [str; 14] = ["example", "examples", "demo", "demos", "sample", "samples", "benchmark", "benchmarks", "docs", "documentation", "playground", "playgrounds", "fixtures", "node_modules"]
+
+/// Names a project also gives to its own code: `src/sandbox` is a part of it, `sandbox` at the top a place to play.
+const MAYBE_CODE: [str; 10] = ["sandbox", "tools", "template", "templates", "i18n", "build", "docs", "doc", "site", "deps"]
+
+/// At the top of a repo these hold how it gets shipped, not what it's made of.
+const SHIPPING: [str; 7] = ["deploy", "deployment", "packaging", "installer", "docker", "vagrant", "release"]
+
+const SOURCE_DIRS: [str; 6] = ["src", "lib", "source", "app", "internal", "pkg"]
+
+const TEST_DIRS: [str; 10] = ["test", "tests", "__tests__", "spec", "specs", "e2e", "testing", "test-utils", "integration", "integration-tests"]
+
+/// A `scripts` folder is a repo's own chores, except next to a SKILL.md: there it's the code of an agent's skill.
+/// `all` holds every path in the repo.
+pub fn is_chore(path: str, all: Set<str>) -> bool {
+    let at: str = ""
+    for d in folder_of(path).split("/") {
+        if d == "scripts" && !all.contains("${at}SKILL.md") {
+            return true
+        }
+        at = "$at$d/"
+    }
+    false
+}
+
+/// What a source file is for, by its path. With `scripts`, the folders of that name count as code.
+pub fn role_of(path: str, scripts: bool = false) -> Role {
+    let name: str = file_name(path)
+    let low: str = std.text.ascii_lower_str(name)
+    let is_test: bool = low.contains(".test.") || low.contains(".spec.") || low.contains("_test.") || low.contains("_tests.") || low.contains("-test.") || low.starts_with("test_") || low == "conftest.py" || low == "tests.rs" || low == "test.js" || low == "test.ts"
+    let inside: bool = false
+    let see: bool = is_c_file(path)
+    if see {
+        // `RingTest.cpp` and `ring_unittest.cc`.
+        let stem: str = stem_of(name)
+        is_test = is_test || one_of(std.text.ascii_lower_str(stem), ["testutil", "testutils", "test_util", "test_utils", "testharness", "test_harness", "test_helper", "test_helpers", "testing"])
+        for end in ["Test", "Tests", "_unittest", "_unittests", "_gtest", "Benchmark", "_benchmark"] { is_test = is_test || (stem.ends_with(end) && stem != end) }
+    }
+    let far: bool = if lang_of(path) is .Some(l) { l.is_tongue() } else { false }
+    if far {
+        // `RingTest.java`, `RingTests.swift`, `ring_spec.rb` and `RingSpec.scala`.
+        let stem: str = stem_of(name)
+        is_test = is_test || one_of(std.text.ascii_lower_str(stem), ["test", "tests", "spec", "runtests", "testsuite"])
+        for end in ["Test", "Tests", "TestCase", "TestSuite", "Spec", "Specs", "_spec", "Benchmark"] { is_test = is_test || (stem.ends_with(end) && stem != end) }
+        if one_of(low, ["package.swift", "mix.exs", "rakefile.rb", "build.zig", "build.sc", "test_helper.exs", "spec_helper.rb", "rails_helper.rb", "assemblyinfo.cs", "setup.hs", "podfile.rb"]) || low.ends_with(".designer.cs") || low.ends_with(".g.dart") || low.ends_with(".freezed.dart") || low.ends_with(".pb.swift") || low.ends_with(".g.cs") { return .Skip }
+    }
+    // Below `src/main/java` every folder is a package, whatever it's called.
+    let deep: bool = false
+    if one_of(path[0..path.find("/") ?? 0].clone(), SHIPPING) { return .Skip }
+    for d in folder_of(path).split("/") {
+        if d.starts_with(".") && d.len() > 1 {
+            return .Skip
+        }
+        if deep { continue }
+        if far {
+            let small: str = std.text.ascii_lower_str(d)
+            // `pgtap--1.2.0--1.3.0.sql` only says what changed since.
+            if low.ends_with(".sql") && (low.rfind("--") ?? 0) > (low.find("--") ?? 0) { return .Skip }
+            // `Formula/tool.rb` only says where Homebrew gets a tool.
+            if one_of(d, ["Formula", "Casks"]) || one_of(small, SHOWN) || one_of(d, ["Pods", "Carthage", "DerivedData", "_build", "elm-stuff", "dist-newstyle", "zig-cache", "zig-out"]) { return .Skip }
+            if one_of(small, ["androidtest", "commontest", "jvmtest", "iostest", "integrationtest", "testfixtures", "unittest", "nativetest", "jstest"]) || small.ends_with(".test") || small.ends_with("_test") { is_test = true }
+            deep = one_of(d, ["java", "kotlin", "scala", "groovy"]) && inside
+        }
+        if one_of(d, SKIP_DIRS) && !(scripts && d == "scripts") && !(inside && one_of(d, MAYBE_CODE)) {
+            return .Skip
+        }
+        if (see || far) && one_of(std.text.ascii_lower_str(d), BORROWED) { return .Skip }
+        inside = inside || one_of(d, SOURCE_DIRS)
+        let small: str = std.text.ascii_lower_str(d)
+        if one_of(small, TEST_DIRS) || one_of(small, ["fakes", "mocks", "stubs", "fixtures"]) || (small.ends_with("tests") && d != small) {
+            is_test = true
+        }
+    }
+    if is_test {
+        return .Test
+    }
+    if low.starts_with(".") || low.contains(".d.ts") || low.contains(".d.mts") || low.contains(".min.") || low.contains(".config.") || low.contains(".stories.") || low.contains(".bundle.") || low.contains(".generated.") || low.ends_with("_pb2.py") || one_of(low, ["setup.py", "gulpfile.js", "gruntfile.js", "build.rs", "webpack.js", "karma.conf.js", "wasm-bytes.js"]) {
+        return .Skip
+    }
+    .Code
+}
+
+/// Code that a tool wrote or squeezed. Nobody takes parts out of that.
+pub fn is_generated(text: str) -> bool {
+    let head: str = text[0..text.floor_char_boundary(std.num.min(text.len(), 1500))].clone()
+    if head.contains("@generated") || head.contains("DO NOT EDIT") || head.contains("Code generated") || head.contains("auto-generated") {
+        return true
+    }
+    let lines: u64 = 1
+    let longest: u64 = 0
+    let from: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == 10 {
+            longest = std.num.max(longest, i - from)
+            from = i + 1
+            lines += 1
+        }
+    }
+    text.len() > 5000 && (text.len() / lines > 220 || (longest > 20000 && text.len() / lines > 120))
+}
+
+/// `a/b` and `../c` make `a/c`; nothing when it leaves the repo.
+pub fn join_path(folder: str, spec: str) -> Option<str> {
+    let out: Vec<str> = []
+    for p in folder.split("/") {
+        if !p.is_empty() {
+            out.push(p.clone())
+        }
+    }
+    for p in spec.split("/") {
+        if p.is_empty() || p == "." {
+            continue
+        }
+        if p == ".." {
+            if out.is_empty() {
+                return .None
+            }
+            out.truncate(out.len() - 1)
+        } else {
+            out.push(p.clone())
+        }
+    }
+    .Some(std.text.join(out, "/"))
+}
+
+/// The data file that `name` stands for in the file at `path`: next to it, in a folder above it, or the only one
+/// in the repo that's called that (`HERE.parent / "shared" / "themes.json"` only leaves the last bit).
+pub fn Yard.data_at(y: Yard, path: str, name: str) -> Option<str> {
+    let dir: str = folder_of(path)
+    while !dir.is_empty() {
+        let p: str = "$dir/$name"
+        if y.all.contains(p) { return .Some(p) }
+        dir = folder_of(dir)
+    }
+    if y.all.contains(name) { return .Some(name.clone()) }
+    let one: Option<str> = .None
+    for p in y.data.lookup(file_name(name)) ?? [] {
+        if !p.ends_with("/$name") { continue }
+        if one.is_some() { return .None }
+        one = .Some(p.clone())
+    }
+    one
+}
+
+/// Lays out a repo. `sources` holds code and tests, `papers` the package files, `all` every path.
+pub fn Yard.open(sources: Vec<Source>, papers: Vec<Source>, all: Vec<str>) -> Yard {
+    let y = Yard {
+        files: [], by_path: Map.new(), all: Set.new(), links: [], soft: [], run: [], direct: [], assets: [], packs: [], hits: [], tests: [],
+        parts_list: Manifests.read(papers), tables: Tables.new(), known: Map.new(),
+    }
+    for p in all {
+        let _ = y.all.insert(p.clone())
+        if is_data(p) {
+            let same: Vec<str> = y.data.lookup(file_name(p)) ?? []
+            same.push(p.clone())
+            y.data.insert(file_name(p), move same)
+        }
+    }
+    let tests: Vec<FileFacts> = []
+    let mixed: bool = false
+    let chores: bool = about_chores(sources)
+    for s in sources { mixed = mixed || (lang_of(s.path) == .Some(.Cpp) && extension(s.path) != "h" && role_of(s.path) != .Skip) }
+    for s in sources {
+        let lang: Lang = lang_of(s.path) ?? continue
+        // `.h` is C where nothing is C++, or where it belongs to a `.c`.
+        if extension(s.path) == "h" && (!mixed || (y.all.contains("${stem_of(s.path)}.c") && !y.all.contains("${stem_of(s.path)}.cpp"))) { lang = .C }
+        // `.m`, `.v` and a few others mean two languages, and only the text says which.
+        lang = settled(lang, s.path, s.text) ?? continue
+        if lang.is_chore() && !chores { continue }
+        let role: Role = role_of(s.path, !is_chore(s.path, y.all))
+        // A Go folder is compiled as a whole, tables that a tool wrote and all. They come along, and are never a part.
+        let made: bool = is_generated(s.text) || s.path.ends_with(".pb.go") || s.path.ends_with(".gen.go")
+        if role == .Skip || (made && lang != .Go) {
+            continue
+        }
+        let f: FileFacts = read_file(s.path, s.text, lang, y.tables, role == .Test)
+        if made {
+            f.made = true
+            f.gives = []
+        }
+        if role == .Test {
+            tests.push(move f)
+            continue
+        }
+        for k in f.known {
+            if !y.known.contains(k.0) {
+                y.known.insert(k.0.clone(), k.1.clone())
+            }
+        }
+        y.by_path.insert(f.path.clone(), y.files.len())
+        y.files.push(move f)
+        y.tests.push([])
+        y.finish.push([])
+        y.mates.push([])
+    }
+    let finder = Finder.new(y, all)
+    let outside: Map<str, str> = outside_of()
+    for i in 0..y.files.len() {
+        let hits: Vec<Vec<(str, u64)>> = []
+        let assets: Vec<str> = []
+        let packs: Vec<str> = []
+        for m in y.files[i].imports {
+            hits.push(finder.find(y, y.files[i], m, mut assets, mut packs))
+        }
+        if y.files[i].lang.is_c() {
+            if finder.waits(y, y.files[i]) { touch(mut y.files[i], UNBUILT) }
+            for t in c_touches(y.files[i], outside) { touch(mut y.files[i], t) }
+        }
+        y.hits.push(move hits)
+        for n in y.files[i].reads { if y.data_at(y.files[i].path, n.clone()) is .Some(p) && !assets.contains(p) { assets.push(p) } }
+        y.assets.push(move assets)
+        y.packs.push(move packs)
+    }
+    let spaces: Map<str, Vec<u64>> = by_space(y)
+    for i in 0..y.files.len() {
+        let hard: Vec<u64> = []
+        let soft: Vec<u64> = []
+        let run: Vec<u64> = []
+        let direct: Vec<u64> = []
+        for k in 0..y.files[i].imports.len() {
+            if y.files[i].lang.is_c() || (y.files[i].lang.is_tongue() && !y.files[i].lang.is_page()) {
+                for h in y.hits[i][k] {
+                    put(mut hard, h.1, i)
+                    put(mut run, h.1, i)
+                    put(mut direct, h.1, i)
+                }
+                continue
+            }
+            // Passing something on isn't needing it.
+            let on: bool = y.files[i].imports[k].again && !y.files[i].barrel
+            if y.files[i].lang.is_rust() && (on || y.files[i].imports[k].spec.starts_with("mod::")) {
+                for h in y.hits[i][k] {
+                    put(mut direct, h.1, i)
+                }
+                continue
+            }
+            let gone: bool = y.files[i].imports[k].soft || on
+            for h in y.hits[i][k] {
+                put(mut direct, h.1, i)
+                let found: Vec<u64> = []
+                y.providers(h.1, h.0, 0, mut found)
+                let never: bool = y.files[i].imports[k].never
+                // It offers this in a way ReapoLens can't see. The file is needed all the same.
+                if found.is_empty() && !never && !y.files[h.1].barrel && (y.files[i].lang == .Js || y.files[i].lang == .Python || y.files[i].lang.is_page()) {
+                    found.push(h.1)
+                }
+                if !never && (y.files[i].lang == .Js || y.files[i].lang == .Python || y.files[i].lang.is_page()) {
+                    let ways: Vec<u64> = []
+                    y.doorway(h.1, h.0, 0, mut ways)
+                    for x in ways { put(mut run, x, i) }
+                }
+                for x in found {
+                    if !never { put(mut run, x, i) }
+                    if gone || (y.files[i].lang == .Js && !h.0.is_empty() && y.is_type(x, h.0)) {
+                        put(mut soft, x, i)
+                    } else {
+                        put(mut hard, x, i)
+                    }
+                }
+            }
+        }
+        for x in if y.files[i].lang.is_tongue() { finder.names.users(y, y.files[i]) } else { neighbours(y, i, spaces) } {
+            put(mut hard, x, i)
+            put(mut run, x, i)
+            put(mut direct, x, i)
+        }
+        let only: Vec<u64> = []
+        for x in soft {
+            if !hard.contains(x) {
+                only.push(x)
+            }
+        }
+        y.links.push(move hard)
+        y.soft.push(move only)
+        y.run.push(move run)
+        y.direct.push(move direct)
+        y.also.push(if y.files[i].lang == .Go { go_rest(y, i, spaces) } else { [] })
+    }
+    finish_headers(mut y)
+    finish_pairs(mut y)
+    let cuts: Cuts = Cuts.open(y, finder)
+    for t in tests {
+        let seen: Vec<u64> = []
+        let no_assets: Vec<str> = []
+        let no_packs: Vec<str> = []
+        for m in t.imports {
+            for h in finder.find(y, t, m, mut no_assets, mut no_packs) {
+                y.providers(h.1, h.0, 0, mut seen)
+            }
+        }
+        for x in if t.lang.is_tongue() { finder.names.users(y, t) } else { neighbours_of(y, t, spaces) } {
+            put(mut seen, x, y.files.len())
+        }
+        cuts.hear_tests(y, finder, t)
+        // A test that uses half the project says little about one part.
+        if seen.len() <= 12 {
+            for x in seen {
+                if y.tests[x].len() < 6 && !y.tests[x].contains(t.path) {
+                    y.tests[x].push(t.path.clone())
+                }
+            }
+        }
+    }
+    y.cuts = move cuts
+    y
+}
+
+/// Whether the repo is about its scripts: shell, SQL and editor settings are only parts where they're most of the code.
+fn about_chores(sources: Vec<Source>) -> bool {
+    let (mine, all): (u64, u64) = (0, 0)
+    for s in sources {
+        let lang: Lang = lang_of(s.path) ?? continue
+        if role_of(s.path, true) != .Code { continue }
+        all += s.text.len()
+        if lang.is_chore() { mine += s.text.len() }
+    }
+    mine * 3 > all
+}
+
+priv fn put(mut xs: Vec<u64>, x: u64, me: u64) {
+    if x != me && !xs.contains(x) {
+        xs.push(x)
+    }
+}
+
+/// The files with code of their own that are loaded on the way to `name`. Index files can be cut down, these can't.
+priv fn Yard.doorway(y: Yard, file: u64, name: str, depth: u64, mut out: Vec<u64>) {
+    if !y.files[file].barrel {
+        if !out.contains(file) { out.push(file) }
+        return
+    }
+    if depth > 12 { return }
+    for k in 0..y.hits[file].len() {
+        let m: view Import = y.files[file].imports[k]
+        if m.never { continue }
+        for n in 0..std.num.max(m.outs.len(), 1) {
+            if !name.is_empty() && !m.star && (n >= m.outs.len() || m.outs[n] != name) { continue }
+            let want: str = if m.star || name.is_empty() || n >= m.names.len() { name.clone() } else { m.names[n].clone() }
+            for h in y.hits[file][k] {
+                if !m.star && !name.is_empty() && h.0 != want { continue }
+                let there: Vec<u64> = []
+                y.providers(h.1, want, depth + 1, mut there)
+                if !there.is_empty() { y.doorway(h.1, want, depth + 1, mut out) }
+            }
+        }
+    }
+}
+
+/// Whether the name this file gives is only a type.
+priv fn Yard.is_type(y: Yard, file: u64, name: str) -> bool {
+    for g in y.files[file].gives {
+        if g.slot == name {
+            return g.kind == "type" && !g.sig.starts_with("enum") && !g.sig.starts_with("namespace")
+        }
+    }
+    false
+}
+
+/// The files that really hold `name`, following files that pass it on. An empty name is everything.
+pub fn Yard.providers(y: Yard, file: u64, name: str, depth: u64, mut out: Vec<u64>) {
+    let f: view FileFacts = y.files[file]
+    if depth > 12 {
+        return
+    }
+    if name.is_empty() {
+        if !f.barrel {
+            if !out.contains(file) {
+                out.push(file)
+            }
+            return
+        }
+        for k in 0..y.hits[file].len() {
+            for h in y.hits[file][k] {
+                y.providers(h.1, if y.files[file].imports[k].star { "" } else { h.0 }, depth + 1, mut out)
+            }
+        }
+        return
+    }
+    for g in f.gives {
+        if g.slot == name {
+            if !out.contains(file) {
+                out.push(file)
+            }
+            return
+        }
+    }
+    for k in 0..f.imports.len() {
+        let m: view Import = f.imports[k]
+        if !m.again {
+            continue
+        }
+        for n in 0..m.outs.len() {
+            if m.outs[n] == name {
+                for h in y.hits[file][k] {
+                    if m.star || h.0.is_empty() || (n < m.names.len() && h.0 == m.names[n]) {
+                        y.providers(h.1, if m.star { "" } else { h.0 }, depth + 1, mut out)
+                    }
+                }
+                return
+            }
+        }
+    }
+    for k in 0..f.imports.len() {
+        if f.imports[k].again && f.imports[k].star && f.imports[k].outs.is_empty() {
+            for h in y.hits[file][k] {
+                if y.holds(h.1, name, 0) {
+                    y.providers(h.1, name, depth + 1, mut out)
+                    return
+                }
+            }
+        }
+    }
+    if !out.contains(file) {
+        out.push(file)
+    }
+}
+
+/// Whether `name` can be had from this file.
+priv fn Yard.holds(y: Yard, file: u64, name: str, depth: u64) -> bool {
+    if depth > 12 {
+        return false
+    }
+    let f: view FileFacts = y.files[file]
+    for g in f.gives {
+        if g.slot == name {
+            return true
+        }
+    }
+    for k in 0..f.imports.len() {
+        let m: view Import = f.imports[k]
+        if m.again && m.outs.contains(name) {
+            return true
+        }
+        if m.again && m.star && m.outs.is_empty() {
+            for h in y.hits[file][k] {
+                if y.holds(h.1, name, depth + 1) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+// ---- Names shared without imports (Go and Blood) ----
+
+/// "space name" -> the files that define it.
+priv fn by_space(y: Yard) -> Map<str, Vec<u64>> {
+    let out: Map<str, Vec<u64>> = Map.new()
+    for i in 0..y.files.len() {
+        for d in y.files[i].defines {
+            let key: str = "${y.files[i].space} $d"
+            let had: Vec<u64> = out.lookup(key) ?? []
+            // The methods of one Go type can be spread over many files.
+            if had.len() < (if d.ends_with(".") { 60 } else { 4 }) {
+                had.push(i)
+                out.insert(key, had)
+            }
+        }
+    }
+    out
+}
+
+priv fn go_rest(y: Yard, i: u64, spaces: Map<str, Vec<u64>>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let f: view FileFacts = y.files[i]
+    for d in f.defines { if !d.ends_with(".") { for x in spaces.lookup("${f.space} $d.") ?? [] { put(mut out, x, i) } } }
+    for m in f.imports {
+        if m.names.is_empty() || (m.names[0] != "_" && m.names[0] != ".") { continue }
+        let home: str = y.parts_list.go_folder(m.spec) ?? continue
+        for x in 0..y.files.len() { if y.files[x].lang == .Go && y.files[x].space == home { put(mut out, x, i) } }
+    }
+    out
+}
+
+priv fn neighbours(y: Yard, i: u64, spaces: Map<str, Vec<u64>>) -> Vec<u64> { neighbours_of(y, y.files[i], spaces) }
+
+priv fn neighbours_of(y: Yard, f: FileFacts, spaces: Map<str, Vec<u64>>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if f.space.is_empty() && f.lang != .Go {
+        return out
+    }
+    let look: Vec<str> = []
+    for u in f.uses {
+        look.push("${f.space} $u")
+        if f.lang == .Blood {
+            // `rl.V.of`: the name space, then the name.
+            for at in 1..u.len() {
+                if u.byte(at) == 46 {
+                    look.push("${u[0..at]} ${u[at + 1..u.len()]}")
+                }
+            }
+        } else {
+            let dot: u64 = u.find(".") ?? continue
+            for m in f.imports {
+                let home: str = y.parts_list.go_folder(m.spec) ?? continue
+                let said: str = if m.names.is_empty() { "" } else { m.names[0].clone() }
+                let its: bool = if said.is_empty() { file_name(m.spec) == u[0..dot] || spaces.contains("$home package ${u[0..dot]}") } else { said == u[0..dot] }
+                if its { look.push("$home ${u[dot + 1..u.len()]}") }
+            }
+        }
+    }
+    for k in look {
+        for x in spaces.lookup(k) ?? [] {
+            if y.files[x].path != f.path && y.files[x].lang == f.lang && !out.contains(x) {
+                out.push(x)
+            }
+        }
+    }
+    out
+}
+
+/// Everything these files need, themselves first.
+/// What has to come along for these files to run, and the types they mention as long as that stays small.
+pub fn Yard.carry(y: Yard, from: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = y.spread_over(from, false)
+    let all: Vec<u64> = y.spread_over(from, true)
+    if all.len() <= out.len() + 30 { all } else { out }
+}
+
+priv fn Yard.spread_over(y: Yard, from: Vec<u64>, types: bool) -> Vec<u64> {
+    let seen: Set<u64> = Set.new()
+    let out: Vec<u64> = []
+    for x in from {
+        if seen.insert(x) { out.push(x) }
+        for s in y.finish[x] { if seen.insert(s) { out.push(s) } }
+    }
+    let i: u64 = 0
+    while i < out.len() {
+        let at: u64 = out[i]
+        for x in y.run[at] { if seen.insert(x) { out.push(x) } }
+        for x in y.also[at] { if seen.insert(x) { out.push(x) } }
+        if types { for x in y.soft[at] { if seen.insert(x) { out.push(x) } } }
+        i += 1
+    }
+    out
+}
+
+pub fn Yard.reach(y: Yard, from: Vec<u64>, soft: bool) -> Vec<u64> {
+    let seen: Set<u64> = Set.new()
+    let out: Vec<u64> = []
+    for x in from {
+        if seen.insert(x) {
+            out.push(x)
+        }
+        for s in y.finish[x] { if seen.insert(s) { out.push(s) } }
+    }
+    let i: u64 = 0
+    while i < out.len() {
+        let at: u64 = out[i]
+        for x in y.links[at] {
+            if seen.insert(x) {
+                out.push(x)
+            }
+        }
+        if soft {
+            for x in y.soft[at] {
+                if seen.insert(x) {
+                    out.push(x)
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}

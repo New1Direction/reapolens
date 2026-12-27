@@ -1,0 +1,664 @@
+namespace workshop
+
+// What keeps a build on: the loop that runs it again whenever something sets it off, and the page of its Screen
+// brick. Like the everyday steps, a project that was kept has these as files of its own.
+
+const JS_LIVE: str = r#"
+// Keeps a build on: runs it again whenever something sets it off, shows its page and answers its address. By ReapoLens.
+import { randomBytes } from 'node:crypto';
+import { readFileSync, statSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { networkInterfaces } from 'node:os';
+import * as steps from './plain.js';
+
+const HEADERS = {
+  'cache-control': 'no-store',
+  'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'",
+  'referrer-policy': 'no-referrer',
+  'x-content-type-options': 'nosniff',
+};
+
+/** `round` runs the build once. `say` hears where its page is. `flat` makes plain data of anything. */
+export async function stay(when, { round, say, flat, port }) {
+  const line = [];
+  let busy = false;
+  const go = async () => {
+    if (busy) return;
+    busy = true;
+    while (line.length) {
+      const one = line.shift();
+      steps.ask?.(one.question ?? {});
+      const got = await round();
+      one.answer?.(got);
+    }
+    busy = false;
+  };
+  const again = (one = {}) => {
+    // "Once more" only has to be in the line once. Everyone who asks something gets an answer of their own.
+    if (!one.answer && line.some((x) => !x.answer)) return;
+    line.push(one);
+    go();
+  };
+  // Looks every second, and sets the build off when it sees something else than before.
+  const watch = async (look) => {
+    let old = await look();
+    const next = async () => {
+      const seen = await look();
+      if (seen !== old) {
+        old = seen;
+        again();
+      }
+      setTimeout(next, 1000);
+    };
+    setTimeout(next, 1000);
+  };
+  if (when.screen || when.asked) say(await open(when, { again, flat, port, full: () => line.length > 20 }));
+  for (const path of when.files ?? []) await watch(() => stamp(path));
+  if (when.agents) await watch(() => steps.agents().then(JSON.stringify, String));
+  for (const minutes of when.every ?? []) setInterval(() => again(), Math.min(Math.max(minutes * 60000, 5000), 2 ** 31 - 1));
+  // A build that only answers has nothing to do before somebody asks.
+  if (!when.asked || when.files || when.agents || when.every) again();
+}
+
+const stamp = (path) => {
+  try {
+    const s = statSync(path);
+    return `${s.mtimeMs} ${s.size} ${s.ino}`;
+  } catch (e) {
+    return e.code;
+  }
+};
+
+// Whoever isn't on this computer has to know this part of the address. It stays the same from one start to the next.
+const secret = () => {
+  const file = new URL('../.code', import.meta.url);
+  try {
+    const had = readFileSync(file, 'utf8').trim();
+    if (/^\w{8,}$/.test(had)) return had;
+  } catch {}
+  const code = randomBytes(6).toString('hex');
+  try {
+    writeFileSync(file, code, { mode: 0o600 });
+  } catch {}
+  return code;
+};
+
+const nearby = () => {
+  const all = Object.entries(networkInterfaces()).flatMap(([name, at]) => at.map((x) => ({ name, ...x }))).filter((x) => x.family === 'IPv4' && !x.internal);
+  return (all.find((x) => /^(en|eth|wl)/.test(x.name)) ?? all[0])?.address ?? '';
+};
+
+async function open(when, { again, flat, port: first = 4811, full }) {
+  const wifi = Boolean(when.screen?.wifi);
+  const near = wifi ? nearby() : '';
+  const code = wifi ? secret() : '';
+  const names = new Set(['localhost', '127.0.0.1', '[::1]', ...(near ? [near] : [])]);
+  const page = when.screen ? readFileSync(new URL('./screen.html', import.meta.url), 'utf8') : '';
+  const feeds = new Set();
+  const news = () => `data: ${JSON.stringify({ now: Date.now(), at: steps.board.at, title: steps.board.title, what: flat(steps.board.what) })}\n\n`;
+  if (when.screen) {
+    steps.board.tell = () => {
+      const text = news();
+      for (const a of feeds) a.write(text);
+    };
+    setInterval(() => {
+      for (const a of feeds) a.write(`data: ${JSON.stringify({ now: Date.now() })}\n\n`);
+    }, 8000);
+  }
+
+  const answer = (q, a) => {
+    const send = (status, text, type = 'text/plain') => {
+      if (a.headersSent) return;
+      a.writeHead(status, { ...HEADERS, 'content-type': `${type}; charset=utf-8` });
+      a.end(text);
+    };
+    const url = URL.canParse(q.url, 'http://localhost') ? new URL(q.url, 'http://localhost') : new URL('http://localhost/-');
+    const here = /^(::ffff:)?127\.|^::1$/.test(q.socket.remoteAddress ?? '');
+    const known = code !== '' && url.pathname.startsWith(`/${code}/`);
+    const path = known ? url.pathname.slice(code.length + 1) : url.pathname;
+    const host = String(q.headers.host ?? '');
+    // Only this computer, and screens that have the code. And nobody through a web page that's open in a browser here.
+    const foreign = (q.headers.origin && q.headers.origin !== `http://${host}`) || /^(cross|same)-site$/.test(q.headers['sec-fetch-site'] ?? '');
+    if (!names.has(host.replace(/:\d+$/, '')) || !(here || known) || foreign) return send(403, 'Not from there.');
+    if (path === '/' && page) return send(200, page, 'text/html');
+    if (path === '/feed' && page) {
+      if (feeds.size >= 20) return send(503, 'Too many screens.');
+      a.writeHead(200, { ...HEADERS, 'content-type': 'text/event-stream' });
+      a.write(news());
+      feeds.add(a);
+      a.on('close', () => feeds.delete(a));
+      return;
+    }
+    if (path !== '/call' || !when.asked) return send(404, 'There is nothing here.');
+    if (full()) return send(503, 'Too much at once.');
+    let body = '';
+    q.setEncoding('utf8');
+    q.on('data', (bit) => {
+      body += bit;
+      if (body.length > 1e6) {
+        send(413, 'That is too much.');
+        q.destroy();
+      }
+    });
+    q.on('end', () => {
+      let more = {};
+      try {
+        const got = JSON.parse(body);
+        more = got && typeof got === 'object' && !Array.isArray(got) ? got : { body: got };
+      } catch {
+        if (body) more = { text: body };
+      }
+      again({
+        question: { ...Object.fromEntries(url.searchParams), ...more },
+        answer: ({ out, why }) => (why ? send(500, why) : typeof out === 'string' ? send(200, out) : send(200, JSON.stringify(flat(out)), 'application/json')),
+      });
+    });
+  };
+  const listen = (host, port) => new Promise((done) => {
+    const server = createServer(answer);
+    server.once('error', done);
+    server.listen(port, host, () => done(null));
+  });
+
+  for (const port of [first, first + 10, first + 20]) {
+    // A door for this computer, and one on this Wi-Fi only: on another network the page isn't there.
+    const trouble = (await listen('127.0.0.1', port)) ?? (near ? await listen(near, port) : null);
+    if (!trouble) {
+      return {
+        page: page ? `http://localhost:${port}/` : '',
+        call: when.asked ? `http://localhost:${port}/call` : '',
+        near: near && page ? `http://${near}:${port}/${code}/` : '',
+      };
+    }
+    if (trouble.code !== 'EADDRINUSE') throw trouble;
+  }
+  throw new Error(`other programs already use the addresses ${first}, ${first + 10} and ${first + 20}`);
+}
+"#
+
+const PY_LIVE: str = r#"
+"""Keeps a build on: runs it again whenever something sets it off, shows its page and answers its address. By ReapoLens."""
+import ctypes
+import json
+import os
+import pathlib
+import queue
+import re
+import secrets
+import socket
+import sys
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from wiring import plain as steps
+
+HERE = pathlib.Path(__file__).resolve().parent
+HEADERS = {
+    "cache-control": "no-store",
+    "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'",
+    "referrer-policy": "no-referrer",
+    "x-content-type-options": "nosniff",
+}
+
+
+def stay(when, round, say, flat, port=4811):
+    """`round` runs the build once. `say` hears where its page is. `flat` makes plain data of anything."""
+    line = queue.Queue()
+    more = threading.Event()
+
+    def again():
+        # "Once more" only has to be in the line once.
+        if not more.is_set():
+            more.set()
+            line.put(None)
+
+    def watch(look):
+        old = look()
+
+        def loop():
+            nonlocal old
+            while True:
+                time.sleep(1)
+                seen = look()
+                if seen != old:
+                    old = seen
+                    again()
+        threading.Thread(target=loop, daemon=True).start()
+
+    def every(seconds):
+        while True:
+            time.sleep(seconds)
+            again()
+
+    if when.get("screen") or when.get("asked"):
+        say(open_page(when, line, flat, port))
+    for path in when.get("files", []):
+        watch(lambda path=path: stamp(path))
+    if when.get("agents"):
+        watch(seen_agents)
+    for minutes in when.get("every", []):
+        threading.Thread(target=every, args=(max(minutes * 60, 5),), daemon=True).start()
+    # A build that only answers has nothing to do before somebody asks.
+    if not when.get("asked") or when.get("files") or when.get("agents") or when.get("every"):
+        again()
+    while True:
+        one = line.get()
+        if one is None:
+            more.clear()
+            round()
+            continue
+        question, answer = one
+        steps.ask(question)
+        answer.put(round())
+        steps.ask({})
+
+
+def seen_agents():
+    try:
+        return json.dumps(steps.agents())
+    except OSError as e:
+        return str(e)
+
+
+def stamp(path):
+    try:
+        s = os.stat(path)
+        return f"{s.st_mtime_ns} {s.st_size} {s.st_ino}"
+    except OSError as e:
+        return str(e.errno)
+
+
+def secret():
+    """Whoever isn't on this computer has to know this part of the address. It stays the same from one start to the next."""
+    file = HERE.parent / ".code"
+    try:
+        had = file.read_text().strip()
+        if re.fullmatch(r"\w{8,}", had):
+            return had
+    except OSError:
+        pass
+    code = secrets.token_hex(6)
+    try:
+        file.write_text(code)
+        file.chmod(0o600)
+    except OSError:
+        pass
+    return code
+
+
+def nearby():
+    """This computer's address on the Wi-Fi."""
+    try:
+        # No packet leaves: this only asks which address would be used.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))
+            return s.getsockname()[0]
+    except OSError:
+        pass
+    if sys.platform != "darwin":
+        return ""
+
+    class Link(ctypes.Structure):
+        pass
+    Link._fields_ = [("next", ctypes.POINTER(Link)), ("name", ctypes.c_char_p), ("flags", ctypes.c_uint), ("address", ctypes.POINTER(ctypes.c_ubyte * 8))]
+    first = ctypes.POINTER(Link)()
+    if ctypes.CDLL(None).getifaddrs(ctypes.byref(first)):
+        return ""
+    while first:
+        one = first.contents
+        if one.name.startswith(b"en") and one.address and one.address.contents[1] == socket.AF_INET:
+            return ".".join(str(b) for b in one.address.contents[4:8])
+        first = one.next
+    return ""
+
+
+def open_page(when, line, flat, first):
+    wifi = bool((when.get("screen") or {}).get("wifi"))
+    near = nearby() if wifi else ""
+    code = secret() if wifi else ""
+    names = {"localhost", "127.0.0.1", "[::1]"} | ({near} if near else set())
+    page = (HERE / "screen.html").read_text(encoding="utf-8") if when.get("screen") else ""
+    feeds = []
+
+    def news(whole):
+        said = {"now": round(time.time() * 1000)}
+        if whole:
+            said.update(at=steps.board["at"], title=steps.board["title"], what=flat(steps.board["what"]))
+        return f"data: {json.dumps(said)}\n\n".encode()
+
+    def beat():
+        while True:
+            time.sleep(8)
+            for f in list(feeds):
+                f.put(news(False))
+
+    if page:
+        steps.board["tell"] = lambda: [f.put(news(True)) for f in list(feeds)]
+        threading.Thread(target=beat, daemon=True).start()
+
+    class Door(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_):
+            pass
+
+        def send(self, status, text, kind="text/plain"):
+            body = text.encode()
+            self.send_response(status)
+            for k, v in HEADERS.items():
+                self.send_header(k, v)
+            self.send_header("content-type", f"{kind}; charset=utf-8")
+            self.send_header("content-length", str(len(body)))
+            self.send_header("connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            self.close_connection = True
+
+        def do_GET(self):
+            url = urllib.parse.urlsplit(self.path)
+            here = self.client_address[0].startswith("127.")
+            known = bool(code) and url.path.startswith(f"/{code}/")
+            path = url.path[len(code) + 1:] if known else url.path
+            host = self.headers.get("host", "")
+            origin = self.headers.get("origin")
+            # Only this computer, and screens that have the code. And nobody through a web page that's open in a browser here.
+            foreign = (origin and origin != f"http://{host}") or self.headers.get("sec-fetch-site") in ("cross-site", "same-site")
+            if re.sub(r":\d+$", "", host) not in names or not (here or known) or foreign:
+                return self.send(403, "Not from there.")
+            if path == "/" and page:
+                return self.send(200, page, "text/html")
+            if path == "/feed" and page:
+                return self.feed()
+            if path != "/call" or not when.get("asked"):
+                return self.send(404, "There is nothing here.")
+            if line.qsize() > 20:
+                return self.send(503, "Too much at once.")
+            size = int(self.headers.get("content-length") or 0)
+            if size > 1_000_000:
+                return self.send(413, "That is too much.")
+            body = self.rfile.read(size).decode("utf-8", "replace")
+            question = dict(urllib.parse.parse_qsl(url.query))
+            try:
+                got = json.loads(body)
+                question.update(got if isinstance(got, dict) else {"body": got})
+            except ValueError:
+                if body:
+                    question["text"] = body
+            answer = queue.Queue()
+            line.put((question, answer))
+            out, why = answer.get()
+            if why:
+                return self.send(500, why)
+            return self.send(200, out) if isinstance(out, str) else self.send(200, json.dumps(flat(out)), "application/json")
+
+        do_POST = do_GET
+
+        def feed(self):
+            if len(feeds) >= 20:
+                return self.send(503, "Too many screens.")
+            self.send_response(200)
+            for k, v in HEADERS.items():
+                self.send_header(k, v)
+            self.send_header("content-type", "text/event-stream")
+            self.send_header("connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            mine = queue.Queue()
+            mine.put(news(True))
+            feeds.append(mine)
+            try:
+                while True:
+                    self.wfile.write(mine.get())
+                    self.wfile.flush()
+            except OSError:
+                pass
+            finally:
+                feeds.remove(mine)
+
+    class Server(ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+        def server_bind(self):
+            # The usual one looks this computer's name up on the network first.
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.socket.bind(self.server_address)
+            self.server_name, self.server_port = "localhost", self.server_address[1]
+
+        def handle_error(self, *_):
+            pass
+
+    for port in (first, first + 10, first + 20):
+        # A door for this computer, and one on this Wi-Fi only: on another network the page isn't there.
+        try:
+            doors = [Server((host, port), Door) for host in ["127.0.0.1", near] if host]
+        except OSError as e:
+            if e.errno in (48, 98):
+                continue
+            raise
+        for door in doors:
+            threading.Thread(target=door.serve_forever, daemon=True).start()
+        return {
+            "page": f"http://localhost:{port}/" if page else "",
+            "call": f"http://localhost:{port}/call" if when.get("asked") else "",
+            "near": f"http://{near}:{port}/{code}/" if near and page else "",
+        }
+    raise OSError(f"other programs already use the addresses {first}, {first + 10} and {first + 20}")
+"#
+
+/// The page that every screen opens. It says when it lost touch, so an old picture never passes for the news.
+const SCREEN_PAGE: str = r#"
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Screen</title>
+<style>
+  /* The page a Screen brick shows. Plain enough for the browser of an old tablet. */
+  :root { --floor: #14171a; --card: #23282d; --text: #eceff1; --soft: #a3adb6; --glow: transparent; }
+  * { box-sizing: border-box; margin: 0; }
+  html, body { height: 100%; }
+  body { display: flex; flex-direction: column; padding: 4vmin 5vmin; overflow-x: hidden; background: var(--floor); color: var(--text); font: 500 3vmin/1.35 -apple-system, "Helvetica Neue", Roboto, sans-serif; transition: background-color .5s, color .5s; }
+  body::before { content: ""; position: fixed; left: 0; right: 0; top: 0; height: 70vh; background: radial-gradient(ellipse at 50% 0, var(--glow), transparent 70%); opacity: .22; pointer-events: none; }
+  body > * { position: relative; }
+  .waiting { --floor: #ffb02e; --card: #1d1914; --text: #1c1300; --soft: #5e4712; }
+  .working { --glow: #6fb7d6; }
+  .done { --glow: #62d08f; }
+  .bad { --floor: #d9503f; --card: #1d1412; --text: #fff4f1; --soft: #ffd3cb; }
+  header { display: flex; justify-content: space-between; font-size: 2.8vmin; color: var(--soft); min-height: 4vmin; }
+  main { flex: 1; display: flex; flex-direction: column; justify-content: center; padding: 3vmin 0; }
+  h1 { font-size: 13vmin; line-height: 1.02; font-weight: 700; letter-spacing: -.02em; overflow-wrap: anywhere; }
+  h1.long { font-size: 8vmin; line-height: 1.1; }
+  h1.essay { font-size: 4.2vmin; line-height: 1.4; font-weight: 500; letter-spacing: 0; white-space: pre-wrap; }
+  h2 { font-size: 5.6vmin; font-weight: 500; margin-top: 2vmin; font-variant-numeric: tabular-nums; }
+  ul { list-style: none; padding: 0; margin-top: 5vmin; }
+  h1:empty, h2:empty, ul:empty { display: none; }
+  h1:empty ~ ul { margin-top: 0; }
+  li { display: flex; align-items: center; background: var(--card); color: #eceff1; border-radius: 2vmin; padding: 2.2vmin 3vmin; margin-top: 1.6vmin; font-size: 4vmin; }
+  li b { font-weight: 600; overflow-wrap: anywhere; }
+  li span { margin-left: 2.4vmin; color: #a3adb6; font-size: 3vmin; overflow-wrap: anywhere; }
+  li.two { display: block; }
+  li.two span { display: block; margin: .6vmin 0 0; }
+  li a { color: inherit; text-decoration: none; }
+  li a:hover, li a:focus { text-decoration: underline; }
+  li i { font-style: normal; margin-left: auto; padding-left: 3vmin; white-space: nowrap; font-variant-numeric: tabular-nums; color: #a3adb6; font-size: 3.2vmin; }
+  li u { flex: none; width: 2.6vmin; height: 2.6vmin; margin-right: 2.4vmin; border-radius: 50%; background: #7f8a94; }
+  li.waiting u { background: #ffb02e; } li.waiting i { color: #ffb02e; }
+  li.working u { background: #6fb7d6; animation: breathe 2.4s ease-in-out infinite; }
+  li.done u { background: #62d08f; }
+  li.bad u { background: #ff7a6b; } li.bad i { color: #ff7a6b; }
+  .late h1 { animation: breathe 1.8s ease-in-out infinite; }
+  .off { --floor: #14171a; --card: #23282d; --text: #a3adb6; --soft: #a3adb6; --glow: transparent; }
+  .off ul { opacity: .35; }
+  @keyframes breathe { 50% { opacity: .35; } }
+  @media (prefers-reduced-motion: reduce) { * { animation: none !important; } }
+</style>
+<body>
+<header><div id="title"></div><div id="clock"></div></header>
+<main><h1 id="big"></h1><h2 id="more"></h2><ul id="rows"></ul></main>
+<script>
+(function () {
+  'use strict';
+  var $ = function (id) { return document.getElementById(id); };
+  var shown = null, ahead = 0, heard = 0, lost = false, rows = null;
+  var KINDS = { waiting: 'waiting', working: 'working', busy: 'working', running: 'working', done: 'done', ok: 'done', fine: 'done', up: 'done', bad: 'bad', broken: 'bad', failed: 'bad', error: 'bad', down: 'bad' };
+  // The time over there: this screen's own clock may be off.
+  var now = function () { return Date.now() + ahead; };
+  var kind = function (one) { return KINDS[String(one.state).toLowerCase()] || 'other'; };
+  var text = function (v) { return v === null || v === undefined ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v); };
+  var plain = function (v) { return v === null || typeof v !== 'object'; };
+
+  function since(when) {
+    var s = Math.max(0, Math.round((now() - Date.parse(when)) / 1000));
+    if (isNaN(s)) return '';
+    if (s < 60) return s + ' s';
+    var m = Math.floor(s / 60);
+    if (m < 60) return m + ' min';
+    var h = Math.floor(m / 60);
+    return h < 24 ? h + ' h ' + (m % 60) + ' min' : h < 48 ? '1 day' : Math.floor(h / 24) + ' days';
+  }
+
+  function row(name, note, right, css, link) {
+    var li = document.createElement('li');
+    if (css) { li.className = css; li.appendChild(document.createElement('u')); }
+    var b = document.createElement('b'), to = b;
+    if (link) { to = document.createElement('a'); to.href = link; to.target = '_blank'; to.rel = 'noopener noreferrer'; b.appendChild(to); }
+    to.textContent = name; li.appendChild(b);
+    if (note && !css && !right) li.className = 'two';
+    if (note) { var s = document.createElement('span'); s.textContent = note; li.appendChild(s); }
+    if (right) { var i = document.createElement('i'); i.textContent = right; li.appendChild(i); }
+    rows.appendChild(li);
+  }
+
+  function lights(list) {
+    var by = { waiting: [], bad: [], working: [], done: [], other: [] };
+    list.forEach(function (one) { by[kind(one)].push(one); });
+    var first = by.bad[0] || by.waiting[0], mood = by.bad.length ? 'bad' : by.waiting.length ? 'waiting' : by.working.length ? 'working' : by.done.length ? 'done' : '';
+    var urgent = by[mood === 'bad' ? 'bad' : 'waiting'];
+    if (urgent.length === 1) {
+      $('big').textContent = text(first.name);
+      $('more').textContent = (text(first.note) || text(first.state)) + (first.since ? ', ' + since(first.since) : '');
+    } else if (urgent.length) {
+      $('big').textContent = urgent.length + ' ' + text(first.state);
+      $('more').textContent = first.since ? 'the longest for ' + since(first.since) : '';
+    } else {
+      $('big').textContent = by.working.length ? by.working.length + ' working' : by.done.length ? 'All done' : list.length + ' ' + text(list[0].state);
+    }
+    var late = urgent.some(function (one) { return now() - Date.parse(one.since) > 60000; });
+    document.body.className = mood + (late ? ' late' : '');
+    document.title = urgent.length ? '(' + urgent.length + ') ' + (shown.title || 'Screen') : shown.title || 'Screen';
+    // Whoever is in the big line already needs no row of their own.
+    list.forEach(function (one) {
+      if (urgent.length === 1 && one === first) return;
+      row(text(one.name), kind(one) === 'waiting' || kind(one) === 'bad' ? text(one.note) : [text(one.state), text(one.note)].filter(Boolean).join(', '), one.since ? since(one.since) : '', kind(one));
+    });
+  }
+
+  // Only addresses of web pages: what's shown can come from anywhere.
+  var web = function (v) { return typeof v === 'string' && /^https?:\/\/[^\s]+$/i.test(v); };
+
+  function thing(one) {
+    if (plain(one)) return row(text(one), '', '', '', web(one) ? one : '');
+    var keys = Object.keys(one), name = ['title', 'name', 'text', 'label'].filter(function (k) { return typeof one[k] === 'string'; })[0] || keys.filter(function (k) { return typeof one[k] === 'string'; })[0] || keys[0];
+    var link = ['link', 'url', 'href', 'address', name].filter(function (k) { return web(one[k]); })[0];
+    var rest = keys.filter(function (k) { return k !== name && k !== link && plain(one[k]) && text(one[k]).length < 40 && text(one[k]); }).slice(0, 2).map(function (k) { return k + ' ' + text(one[k]); });
+    row(text(one[name]), rest.join(', '), '', '', link ? one[link] : '');
+  }
+
+  function draw() {
+    var w = shown && shown.what;
+    $('title').textContent = (shown && shown.title) || '';
+    $('clock').textContent = new Date(now()).toTimeString().slice(0, 5);
+    $('big').className = $('big').textContent = $('more').textContent = '';
+    rows = document.createElement('ul');
+    document.body.className = '';
+    document.title = (shown && shown.title) || 'Screen';
+    if (!shown || !shown.at) $('big').textContent = lost ? '' : 'Nothing yet';
+    else if (Array.isArray(w)) {
+      if (!w.length) $('big').textContent = 'Nothing right now';
+      else if (w.every(function (one) { return one && typeof one === 'object' && one.state && one.name; })) lights(w);
+      else w.slice(0, 40).forEach(thing);
+    } else if (w && typeof w === 'object') Object.keys(w).slice(0, 40).forEach(function (k) { row(k, '', text(w[k])); });
+    else {
+      $('big').textContent = text(w) || 'Nothing right now';
+      $('big').className = text(w).length > 220 || text(w).indexOf('\n') >= 0 ? 'essay' : text(w).length > 32 ? 'long' : '';
+    }
+    if (lost) {
+      // What it last knew may be wrong by now, so it doesn't stay lit.
+      document.body.className = 'off';
+      document.title = 'Off';
+      $('big').className = '';
+      $('big').textContent = 'Off';
+      $('more').textContent = 'The build that feeds this screen isn’t running.';
+    }
+    // Rows that didn't change stay: a link that's replaced while it's pressed doesn't open.
+    if (rows.innerHTML !== $('rows').innerHTML) {
+      $('rows').textContent = '';
+      while (rows.firstChild) $('rows').appendChild(rows.firstChild);
+    }
+  }
+
+  var feed = new EventSource('feed');
+  feed.onmessage = function (e) {
+    var got = JSON.parse(e.data);
+    ahead = got.now - Date.now();
+    heard = Date.now();
+    lost = false;
+    if (got.at !== undefined) shown = got;
+    draw();
+  };
+  feed.onerror = function () { lost = true; draw(); };
+  setInterval(function () { if (heard && Date.now() - heard > 25000) lost = true; draw(); }, 1000);
+  var awake = function () { if (navigator.wakeLock && document.visibilityState === 'visible') navigator.wakeLock.request('screen').catch(function () {}); };
+  document.addEventListener('visibilitychange', awake);
+  document.addEventListener('click', awake);
+  awake();
+  draw();
+})();
+</script>
+"#
+
+/// Where a build that stays on can be found.
+pub struct Doors {
+    pub page: str = "",
+    /// Its address for programs.
+    pub call: str = "",
+    /// The page for other screens on the same Wi-Fi.
+    pub near: str = "",
+}
+
+/// What sets a build off again, as the runner wants to know it. "" when it runs once and is done.
+priv fn whens(f: Flow, py: bool) -> str {
+    if !f.stays() { return "" }
+    let yes: str = if py { "True" } else { "true" }
+    let every: Vec<str> = []
+    let files: Vec<str> = []
+    let out: Vec<str> = []
+    for b in f.bricks {
+        if b.kind != .Plain { continue }
+        match b.ref {
+            "every" => every.push(literal(b.holes[0].port, if b.holes[0].open() { b.holes[0].port.base } else { b.holes[0].value }, py)),
+            "changed" => files.push(rl.jstr(b.holes[0].value.trim())),
+            "agents" | "asked" => add_once(mut out, "${key(b.ref, py)}$yes"),
+            "screen" => out.push("${key("screen", py)}${braced("${key("wifi", py)}${if shares(b) { yes } else if py { "False" } else { "false" }}", py)}"),
+            _ => {},
+        }
+    }
+    if !every.is_empty() { out.push("${key("every", py)}[${std.text.join(every, ", ")}]") }
+    if !files.is_empty() { out.push("${key("files", py)}[${std.text.join(files, ", ")}]") }
+    braced(std.text.join(out, ", "), py)
+}
+
+priv fn braced(s: str, py: bool) -> str { if py { "{$s}" } else { "{ $s }" } }
+
+priv fn key(k: str, py: bool) -> str { if py { "\"$k\": " } else { "$k: " } }
+
+/// Whether this Screen may be opened from other devices.
+priv fn shares(b: Brick) -> bool { b.ref == "screen" && b.holes.len() > 2 && b.holes[2].from == 0 && one_of(std.text.ascii_lower_str(b.holes[2].value.trim()), ["yes", "true"]) }
+
+pub fn Flow.shared(f: Flow) -> bool {
+    for b in f.bricks { if b.kind == .Plain && shares(b) { return true } }
+    false
+}

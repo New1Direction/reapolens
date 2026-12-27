@@ -1,0 +1,150 @@
+namespace workshop
+
+priv fn came(kind: Shape, text: str, size: u64) -> Told { Told { at: 3, how: "+", kind, size, text: text.clone(), short: text.clone() } }
+
+priv fn amiss(c: str, t: Told) -> str {
+    let .Some(k) = want_from(rl.V.of(c)) else { return "unreadable" }
+    let others: Map<str, str> = Map.new()
+    others.insert("the plain one", "a\nB c")
+    k.wrong(t, others)
+}
+
+test "each kind of check says yes when it's right and what's wrong when it isn't" {
+    let t: Told = came(.Text, "Hello  World\nkey: [hidden]\nkey: x", 33)
+    for c in ["{\"has\":\"hello world\"}", "{\"lacks\":\"sk-1\"}", "{\"before\":[\"hello\",\"hidden\"]}", "{\"times\":[\"key\",2]}", "{\"lines\":3}", "{\"filled\":true}"] { assert "$c ${amiss(c, t)}" == "$c " }
+    for c in ["{\"has\":\"bye\"}", "{\"lacks\":\"HIDDEN\"}", "{\"before\":[\"hidden\",\"hello\"]}", "{\"times\":[\"key\",3]}", "{\"lines\":2}", "{\"empty\":true}", "{\"items\":2}", "{\"is\":\"hello\"}", "{\"same\":\"nobody\"}"] {
+        assert "$c ${amiss(c, t).is_empty()}" == "$c false"
+    }
+    assert amiss("{\"same\":\"the plain one\"}", came(.Text, "A  b\nc", 6)).is_empty()
+    assert amiss("{\"empty\":true}", came(.List, "[]", 0)).is_empty()
+    // Two things at once, or a yes that isn't one: only half of it would be looked at.
+    for c in ["{\"has\":\"hello\",\"lacks\":\"bye\"}", "{\"empty\":false}", "{\"filled\":\"no\"}", "{}"] { assert "$c ${amiss(c, t)}" == "$c unreadable" }
+    assert amiss("{\"what\":1}", t) == "unreadable" && amiss("{\"has\":\"\"}", t) == "unreadable"
+}
+
+test "a list is compared by its values, and counted" {
+    let t: Told = came(.List, "[{\"name\":\"Phase 1\",\"state\":\"green\",\"n\":2},{\"name\":\"Say \\\"hi\\\"\",\"state\":\"red\"}]", 2)
+    assert plain_result(t) == "name: Phase 1\nstate: green\nn: 2\nname: Say \"hi\"\nstate: red\n"
+    for c in ["{\"items\":2}", "{\"has\":\"state: green\"}", "{\"has\":\"say \\\"hi\\\"\"}", "{\"before\":[\"phase 1\",\"red\"]}"] { assert "$c ${amiss(c, t)}" == "$c " }
+}
+
+test "when the result was cut nobody claims that something is gone" {
+    let t: Told = came(.Text, "abc", 90000)
+    t.cut = true
+    for c in ["{\"lacks\":\"secret\"}", "{\"times\":[\"abc\",1]}", "{\"lines\":1}", "{\"same\":\"the plain one\"}", "{\"is\":\"abc\"}"] { assert "$c ${amiss(c, t)}".contains("too long to be sure") }
+    assert amiss("{\"has\":\"abc\"}", t).is_empty()
+    // Cut-off data never gets past the brick that reads it, so that test is left out and the other one stays.
+    let web = flow_from(rl.V.of("{\"name\":\"Web\",\"bricks\":[{\"id\":1,\"plain\":\"web-data\",\"in\":{\"address\":{\"value\":\"https://example.com/a.json\"}}}]}"), [])?
+    let (stay, gone) = cases_from("{\"tests\":[{\"name\":\"cut\",\"put\":{\"1\":\"[{\\\"a\\\":\"},\"expect\":[{\"has\":\"a\"}]},{\"name\":\"whole\",\"put\":{\"1\":[{\"a\":\"b\"}]},\"expect\":[{\"has\":\"b\"}]}]}", web)?
+    assert stay.len() == 1 && stay[0].name == "whole" && gone == 1
+    // A test that can only be read in part would hold without having looked at the rest.
+    let (cases, lost) = cases_from("{\"tests\":[{\"name\":\"half\",\"put\":{\"1\":\"x\"},\"expect\":[{\"has\":\"x\"},{\"sings\":1}]}]}", pasted()?)?
+    assert cases.is_empty() && lost == 1
+}
+
+test "one that breaks has failed, whatever was expected" {
+    let x = Case { name: "a", sort: "broken", put: "{}", checks: [Want { kind: "filled" }] }
+    let none: Map<str, str> = Map.new()
+    x.mark(.Some(came(.Text, "fine", 4)), "it hit a wall", none)
+    assert !x.held && x.why == "it broke: it hit a wall"
+    x.mark(.None, "", none)
+    assert !x.held && x.ran
+    x.mark(.Some(came(.Text, "fine", 4)), "", none)
+    assert x.held && x.got == "fine" && x.why.is_empty()
+}
+
+priv fn pasted() -> Flow fails { rl.Thrown } {
+    let p: Part = toy("a/b#shout", "function", "string", "string", "MIT", .Js, "words", "write")
+    p.fared = .Some(Fared.Works)
+    p.proven = [(p.name.clone(), "")]
+    flow_from(rl.V.of("{\"name\":\"Loud\",\"bricks\":[{\"id\":1,\"plain\":\"text\",\"in\":{}},{\"id\":2,\"brick\":\"a/b#shout\",\"use\":\"shout\",\"in\":{\"it\":{\"from\":1}}}]}"), [p])?
+}
+
+test "the examiner gets the promise and what goes in, and nothing about the inside" {
+    let m = Made { who: "Somebody who whispers", does: "Makes it loud", flow: pasted()?, text: "HELLO" }
+    let s: str = examiner_words(m)
+    assert s.contains("Somebody who whispers") && s.contains("- \"1\": ") && s.contains("HELLO")
+    assert !s.contains("shout") && !s.contains("a/b")
+}
+
+test "tests that can't be used are left out and counted" {
+    let good: str = "{\"name\":\"one\",\"sort\":\"usual\",\"put\":{\"1\":\"hi\"},\"expect\":[{\"has\":\"HI\"}]}"
+    let all: str = "$good,{\"name\":\"no input\",\"put\":{},\"expect\":[{\"has\":\"x\"}]},{\"name\":\"no check\",\"put\":{\"1\":\"x\"},\"expect\":[{\"sings\":1}]},{\"name\":\"like what\",\"put\":{\"1\":\"x\"},\"expect\":[{\"same\":\"nobody\"}]},{\"name\":\"two\",\"sort\":\"rule\",\"put\":{\"1\":\" hi\"},\"expect\":[{\"same\":\"one\"}]},$good"
+    let (cases, lost) = cases_from("Here they are:\n```json\n{\"tests\":[$all]}\n```", pasted()?)?
+    assert cases.len() == 2 && lost == 4 && cases[1].checks[0].what == "one"
+    assert (try cases_from("no", pasted()?)).is_err()
+}
+
+test "a build is called tested only when every one of enough tests held, for this very version" {
+    let t = HardTest { of: "v1" }
+    for i in 0..12 { t.cases.push(Case { name: "$i", sort: "usual", put: "{}", checks: [], ran: true, held: true }) }
+    assert proven_by(.Some(t.clone()), "v1") == .Behaved && proven_by(.Some(t.clone()), "v2") == .Ran && proven_by(.None, "v1") == .Ran
+    t.again = .Some(true)
+    assert proven_by(.Some(t.clone()), "v1") == .Again && t.score() == "Held 12 of 12"
+    t.cases[3].held = false
+    assert proven_by(.Some(t.clone()), "v1") == .Ran && t.score() == "Held 11 of 12"
+    let few = HardTest { of: "v1", cases: [t.cases[0].clone()] }
+    assert proven_by(.Some(few), "v1") == .Ran
+    // Kept and read again it's the same.
+    let back: HardTest = hard_from(rl.V.of(hard_json(t))) ?? fail rl.Thrown { msg: "not read" }
+    assert hard_json(back) == hard_json(t)
+}
+
+test "a brick can be taken out of a build, so that what it's for shows" {
+    let f: Flow = pasted()?
+    f.loosen()
+    let g: Flow = without_brick(f, 2) ?? fail rl.Thrown { msg: "not taken out" }
+    assert g.bricks[1].kind == .Own && g.bricks[1].holes[0].from == 1 && g.gaps().is_empty()
+    // What only starts it has nothing to pass on.
+    assert without_brick(f, 1).is_none()
+}
+
+test "a brick that's handed over can be taken out, and so can the one that uses it" {
+    let one = Port { name: "it", ty: "", shape: .Text, guess: false }
+    let f: Flow = pasted()?
+    let split: Brick = own_brick("split", "", .Js, [one.clone()], .List, "export default (it) => it.split(',');\n")?
+    let count: Brick = own_brick("count", "", .Js, [one.clone(), Port { name: "by", ty: "", shape: .Unknown, guess: false }], .Text, "export default (it, by) => '' + by(it).length;\n")?
+    split.id = 2
+    count.id = 3
+    count.holes[0].from = 1
+    count.holes[1].from = 2
+    count.holes[1].how = .Itself
+    f.bricks = [f.bricks[0].clone(), split, count]
+    f.loosen()
+    assert f.handed(2) && f.gaps().is_empty()
+    // In its place comes one that does nothing to what it gets, and still gives a list.
+    let g: Flow = without_brick(f, 2) ?? fail rl.Thrown { msg: "not taken out" }
+    assert g.handed(2) && g.bricks[1].code.contains("=> [it]") && g.gaps().is_empty()
+    // Without the one that uses it nothing waits for a text that never comes.
+    let h: Flow = without_brick(f, 3) ?? fail rl.Thrown { msg: "not taken out" }
+    assert h.bricks[2].holes[0].from == 1 && h.gaps().is_empty()
+}
+
+test "spec-first examiner excludes implementation internals and verification_summary separates demonstrated vs uncertain vs human" {
+    let f: Flow = pasted()?
+    let m = Made { id: "m1", who: "RL engineers on Apple Silicon", does: "Detects MPS CPU fallbacks", flow: f }
+    let suite = spec.SpecSuite {
+        id: "m1",
+        title: "MPS Fallback Watchdog",
+        evidence: [spec.EvidenceRef { id: "EV-001", url: "https://example.com/1", source: "GitHub", date: "2026-12-01", quote: "Silent CPU fallback slowed PPO 8x", verified: true, quote_only: true }],
+        problems: [spec.ProblemDef { id: "PROB-1", title: "Silent fallback", statement: "Fallback is silent", intended_outcome: "Detect within 50ms", evidence_ids: ["EV-001"] }],
+        requirements: [spec.Requirement { id: "REQ-1", story_id: "US-1", title: "Detect", statement: "Report op name and step", problem_ids: ["PROB-1"], evidence_ids: ["EV-001"] }],
+        acceptance: [spec.AcceptanceCriterion { id: "AC-1", req_ids: ["REQ-1"], given: "Trace with 2 fallbacks", when_: "Scanned", then_: "Outputs count 2", metric: "100% recall in <=50ms" }],
+        decisions: [spec.DesignDecision { id: "DEC-1", title: "Secret internal design", approach: "SECRET_INTERNAL_TOKEN_XYZ", rationale: "Fast", req_ids: ["REQ-1"], ac_ids: ["AC-1"] }],
+        implementations: [spec.ImplComponent { id: "IMPL-1", name: "scanner", artifact: "src/secret_impl.py", summary: "Scanner", decision_ids: ["DEC-1"], req_ids: ["REQ-1"] }],
+        tests: [spec.TestCaseSpec { id: "TEST-1", name: "Fallback count", ac_ids: ["AC-1"], req_ids: ["REQ-1"], impl_ids: ["IMPL-1"], input_summary: "2 fallbacks", expected_observable: "count=2" }],
+    }
+    let prompt: str = examiner_words_from_spec(m, suite)
+    assert prompt.contains("REQ-1") && prompt.contains("AC-1") && prompt.contains("EV-001") && !prompt.contains("SECRET_INTERNAL_TOKEN_XYZ") && !prompt.contains("secret_impl.py")
+    let t = HardTest {
+        of: "abc", at: 1000, by: "examiner",
+        cases: [Case { name: "usual 1", sort: "usual", put: "{}", checks: [], ran: true, held: true }, Case { name: "edge 1", sort: "edge", put: "{}", checks: [], ran: true, held: true }],
+        again: .Some(true), latency_ms: 14, peak_rss_kb: 8192, hardware: "Apple M4 (Mac16,10), 16 GB unified memory", reference_note: "3.4x faster than baseline",
+    }
+    record_results_to_spec(t, mut suite, 1000)
+    assert suite.results.len() == 1 && suite.results[0].passed && spec.validate_suite(suite).software_verified == .Pass
+    let rep: VerificationReport = verification_summary(t, .Some(suite))
+    let txt: str = verification_text(rep)
+    assert txt.contains("Demonstrated:") && txt.contains("Uncertain / Not yet proven:") && txt.contains("Requires real human evaluation:")
+    assert txt.contains("fanless base Apple M4 MacBook Air was not directly measured") && txt.contains("3.4x faster than baseline")
+}

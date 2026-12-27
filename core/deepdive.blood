@@ -1,0 +1,389 @@
+namespace rl
+
+// Port of deepdive.js: Atomic Deconstruction, Causal Lineage, Feynman Validation. Each stage
+// is one AI call fed by the previous stage's output.
+
+const MAX_KEY_FILES: u64 = 8
+
+/// Filenames that most reveal a project's shape, in priority order.
+const PRIORITY_FILES: [str; 25] = [
+    "package.json", "pyproject.toml", "Cargo.toml", "go.mod", "requirements.txt",
+    "setup.py", "pom.xml", "build.gradle", "composer.json", "Gemfile",
+    "src/index.ts", "src/index.js", "src/index.tsx", "index.ts", "index.js",
+    "src/main.ts", "src/main.js", "src/main.py", "main.py", "app.py",
+    "src/lib.rs", "src/main.rs", "main.go", "src/app.ts", "src/App.tsx",
+]
+
+const CODE_EXT: [str; 17] = [
+    ".ts", ".tsx", ".js", ".jsx", ".py", ".rs", ".go", ".java", ".rb", ".php", ".c", ".cc",
+    ".cpp", ".h", ".hpp", ".kt", ".swift",
+]
+
+pub fn deepdive_call(f: str, a: V) -> Option<str> fails { Thrown } {
+    if f == "extractJsonObject" {
+        return .Some(extract_json(a.at(0))?)
+    }
+    if f == "selectKeyFiles" {
+        return .Some(json_list(select_key_files(a.at(0).strs())))
+    }
+    if f == "factsBlock" {
+        return .Some(as_text(facts_block(a.at(0))))
+    }
+    if f == "buildAtomsPrompt" {
+        return .Some(as_text(build_atoms_prompt(a.at(0), a.at(1), a.at(2))))
+    }
+    if f == "parseAtoms" {
+        return .Some(parse_atoms(a.at(0))?)
+    }
+    if f == "buildLineagePrompt" {
+        return .Some(as_text(build_lineage_prompt(a.at(0))))
+    }
+    if f == "parseLineage" {
+        return .Some(parse_lineage(a.at(0))?)
+    }
+    if f == "buildFeynmanPrompt" {
+        return .Some(as_text(build_feynman_prompt(a.at(0), a.at(1), a.at(2))))
+    }
+    if f == "parseFeynman" {
+        return .Some(parse_feynman(a.at(0))?)
+    }
+    .None
+}
+
+/// The first JSON object in a model response (tolerates code fences), as validated JSON text.
+pub fn extract_json(raw: V) -> str fails { Thrown } {
+    let .Some(t) = brace_span(strip_fences(raw.or(""))) else { fail Thrown { msg: "No JSON object found in response" } }
+    json_parse(t)?
+}
+
+/// The most revealing files in the tree: the priority list, then shallow source files.
+pub fn select_key_files(paths: Vec<str>) -> Vec<str> {
+    let picked: Vec<str> = []
+    for p in PRIORITY_FILES {
+        if paths.contains(p) {
+            picked.push(p.clone())
+        }
+        if picked.len() >= MAX_KEY_FILES {
+            return picked
+        }
+    }
+    let shallow: Vec<(u64, u64, str)> = []
+    for p in paths {
+        let depth: u64 = p.split("/").len()
+        if depth <= 2 && is_code(p) && !picked.contains(p) {
+            shallow.push((depth, utf16_len(p), p.clone()))
+        }
+    }
+    shallow.sort_by { x, y => if x.0 != y.0 { x.0.cmp(y.0) } else { x.1.cmp(y.1) } }
+    for s in shallow {
+        picked.push(s.2.clone())
+        if picked.len() >= MAX_KEY_FILES {
+            break
+        }
+    }
+    picked
+}
+
+priv fn is_code(path: str) -> bool {
+    let p: str = std.text.ascii_lower_str(path)
+    for e in CODE_EXT {
+        if p.ends_with(e) {
+            return true
+        }
+    }
+    false
+}
+
+/// `File tree (truncated): …`, or `none` when the source has no tree.
+pub fn tree_block(source: V, none: str) -> str {
+    if source.get("tree").len() == 0 {
+        return none.clone()
+    }
+    "File tree (truncated):\n${source.get("tree").join("\n")}"
+}
+
+pub fn files_block(source: V) -> str {
+    if source.get("files").len() == 0 {
+        return "(no source files available)"
+    }
+    let out: Vec<str> = []
+    for f in source.get("files").list() {
+        out.push("=== ${f.get("path").show()} ===\n${f.get("content").show()}")
+    }
+    std.text.join(out, "\n\n")
+}
+
+const ECOSYSTEMS: [str; 4] = ["npm", "cargo", "pip", "go"]
+
+/// A compact "measured facts" block for the atoms prompt; "" without runner facts.
+pub fn facts_block(facts: V) -> str {
+    if !facts.truthy() {
+        return ""
+    }
+    let langs: Vec<str> = []
+    for l in facts.get("languages").list() {
+        if langs.len() < 6 {
+            langs.push("${l.get("name").show()} ${l.get("code").show()}")
+        }
+    }
+    let deps: Vec<str> = []
+    let scale: Vec<str> = []
+    for k in ECOSYSTEMS {
+        let d: V = facts.get("dependencies").get(k)
+        if d.len() > 0 {
+            deps.push("$k: ${d.join(", ", 12)}")
+        }
+        let g: V = facts.get("depGraph").get(k)
+        if g.get("total").truthy() {
+            scale.push("$k ${g.get("direct").show()} direct / ${g.get("total").show()} total")
+        }
+    }
+    let lang_line: str = std.text.join(langs, ", ")
+    let dep_line: str = std.text.join(deps, "; ")
+    let manifests: str = facts.get("manifests").join(", ")
+    let ci: V = facts.get("ci")
+    let lines: Vec<str> = [
+        "- ${facts.get("fileCount").show()} files. LOC by language: ${if lang_line.is_empty() { "—" } else { lang_line }}.",
+        "- Manifests: ${if manifests.is_empty() { "none" } else { manifests }}.${if dep_line.is_empty() { "" } else { " Direct deps — $dep_line." }}",
+        "- Tests: ${if facts.get("tests").get("present").truthy() { "present" } else { "none detected" }}. CI: ${if ci.get("present").truthy() { ci.get("files").join(", ") } else { "none detected" }}.",
+    ]
+    if !scale.is_empty() {
+        lines.push("- Dependency scale (from lockfile): ${std.text.join(scale, "; ")}.")
+    }
+    let license: V = facts.get("license")
+    if license.truthy() {
+        lines.push("- License: ${license.get("spdx").show()} (${license.get("file").show()}).")
+    }
+    let arch: V = facts.get("architecture")
+    let bits: Vec<str> = []
+    if arch.get("monorepo").truthy() {
+        let ws: V = arch.get("workspaces")
+        bits.push("monorepo${if ws.len() > 0 { " (${ws.join(", ", 4)})" } else { "" }}")
+    }
+    if arch.get("entryPoints").len() > 0 {
+        bits.push("entry points: ${arch.get("entryPoints").join(", ", 4)}")
+    }
+    if arch.get("containerized").truthy() {
+        bits.push("containerized (Dockerfile)")
+    }
+    if !bits.is_empty() {
+        lines.push("- Architecture: ${std.text.join(bits, "; ")}.")
+    }
+    if facts.get("secrets").len() > 0 {
+        lines.push("- Static secret-scan flags: ${facts.get("secrets").len()} (review).")
+    }
+    let graph: V = if facts.get("codeGraph").truthy() { facts.get("codeGraph") } else { facts.get("graph") }
+    if graph.truthy() {
+        code_graph(mut lines, graph)
+    }
+    "\nMEASURED FACTS (from a real checkout via the runner — ground truth; prefer these over inference):\n${std.text.join(lines, "\n")}\n"
+}
+
+/// What the local runner's code graph measured: size, routes, hotspots and dead code.
+priv fn code_graph(mut lines: Vec<str>, g: V) {
+    let bits: Vec<str> = []
+    for k in ["node", "edge"] {
+        let n: str = g.get("${k}s").or(g.get("${k}Count").or(""))
+        if !n.is_empty() {
+            bits.push("$n ${k}s")
+        }
+    }
+    for k in ["functions", "classes", "methods", "routes"] {
+        if g.get("symbols").get(k).truthy() {
+            bits.push("${g.get("symbols").get(k).show()} $k")
+        }
+    }
+    let routes: Vec<str> = graph_items(g.get("routes"), 6)
+    if !routes.is_empty() {
+        bits.push("routes: ${std.text.join(routes, ", ")}")
+    }
+    if !bits.is_empty() {
+        lines.push("- Code graph: ${std.text.join(bits, "; ")}.")
+    }
+    let hot: Vec<str> = graph_items(if g.get("hotspots").truthy() { g.get("hotspots") } else { g.get("hotSpots") }, 5)
+    if !hot.is_empty() {
+        lines.push("- Graph hotspots: ${std.text.join(hot, "; ")}.")
+    }
+    let dead: V = if g.get("deadCode").truthy() { g.get("deadCode") } else { g.get("dead_code") }
+    if dead.len() > 0 {
+        let some: Vec<str> = graph_items(dead, 4)
+        lines.push("- Potential dead code: ${dead.len()} symbols flagged${if some.is_empty() { "" } else { " — ${std.text.join(some, ", ")}" }}.")
+    }
+}
+
+/// `name (file) in:3 out:2` for the first `max` entries, without empty ones.
+priv fn graph_items(v: V, max: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let all: Vec<V> = v.list()
+    for i in 0..std.num.min(max, all.len()) {
+        let x: V = all[i]
+        if x.is_str() {
+            if x.truthy() {
+                out.push(x.text())
+            }
+            continue
+        }
+        let name: str = x.get("name").or(x.get("qualifiedName").or(x.get("qualified_name").or(x.get("route").or(x.get("path").or("")))))
+        let file: V = if x.get("file").truthy() { x.get("file") } else { x.get("path") }
+        let parts: Vec<str> = []
+        if !name.is_empty() {
+            parts.push(name.clone())
+        }
+        if file.truthy() && file.show() != name {
+            parts.push("(${file.show()})")
+        }
+        if x.get("inbound").truthy() {
+            parts.push("in:${x.get("inbound").show()}")
+        }
+        if x.get("outbound").truthy() {
+            parts.push("out:${x.get("outbound").show()}")
+        }
+        if !parts.is_empty() {
+            out.push(std.text.join(parts, " "))
+        }
+    }
+    out
+}
+
+pub fn build_atoms_prompt(repo: V, source: V, facts: V) -> str {
+    let data: str = """
+Repository: ${repo.get("repoId").show()}
+Description: ${repo.get("description").or("—")}
+Language: ${repo.get("language").or("Unknown")}
+
+${tree_block(source, "(no file tree available — work from the README + description)")}
+
+Key source files:
+${files_block(source)}
+${facts_block(facts)}
+"""
+"""
+You are reverse-engineering a software repository into its ATOMIC SEMANTIC UNITS — the smallest set of self-contained concepts/subsystems that, taken together, explain how the project works.
+
+${fenced(data)}
+Decompose the project into 5–10 atomic units. For each, give a stable short id (kebab-case), a human name, a kind, a one-sentence purpose, and the files/paths it lives in.
+
+Return ONLY valid JSON, no markdown fences:
+{
+  "atoms": [
+    { "id": "kebab-id", "name": "Human Name", "kind": "subsystem|module|concept|entrypoint|data", "purpose": "One sentence on what it does and why it exists.", "files": ["path/one", "path/two"] }
+  ]
+}
+"""
+}
+
+pub fn parse_atoms(raw: V) -> str fails { Thrown } {
+    let t: str = extract_json(raw)?
+    let out: Vec<str> = []
+    for x in V.of(t).get("atoms").list() {
+        let n: u64 = out.len() + 1
+        let o = Obj.new()
+        o.raw("id", x.get("id").json_or("\"atom-$n\""))
+        o.raw("name", x.get("name").json_or(x.get("id").json_or("\"Unit $n\"")))
+        o.raw("kind", x.get("kind").json_or("\"module\""))
+        o.raw("purpose", x.get("purpose").json_or("\"\""))
+        o.raw("files", x.get("files").json_list())
+        out.push(o.done())
+    }
+    "{\"atoms\":${json_arr(out)}}"
+}
+
+pub fn build_lineage_prompt(atoms: V) -> str {
+    let out: Vec<str> = []
+    for x in atoms.list() {
+        out.push("- ${x.get("id").show()}: ${x.get("name").show()} — ${x.get("purpose").show()}")
+    }
+"""
+Given these atomic units of a software project, map the CAUSAL LINEAGE between them — the directed cause→effect / dependency relationships.
+
+Atomic units:
+${fenced(std.text.join(out, "\n"))}
+
+For every meaningful relationship, emit a directed link using the unit ids above. Identify the "roots" (foundational units everything traces back to) and "leaves" (user-facing outcomes that depend on the rest).
+
+Return ONLY valid JSON, no markdown fences:
+{
+  "links": [ { "from": "id", "to": "id", "relation": "depends-on|enables|triggers|derives-from", "why": "One clause explaining the link." } ],
+  "roots": ["id"],
+  "leaves": ["id"]
+}
+"""
+}
+
+pub fn parse_lineage(raw: V) -> str fails { Thrown } {
+    let t: str = extract_json(raw)?
+    let d: V = V.of(t)
+    let links: Vec<str> = []
+    for l in d.get("links").list() {
+        if l.get("from").truthy() && l.get("to").truthy() {
+            let o = Obj.new()
+            o.val("from", l.get("from"))
+            o.val("to", l.get("to"))
+            o.raw("relation", l.get("relation").json_or("\"depends-on\""))
+            o.raw("why", l.get("why").json_or("\"\""))
+            links.push(o.done())
+        }
+    }
+    let o = Obj.new()
+    o.raw("links", json_arr(links))
+    o.raw("roots", d.get("roots").json_list())
+    o.raw("leaves", d.get("leaves").json_list())
+    o.done()
+}
+
+pub fn build_feynman_prompt(repo: V, atoms: V, lineage: V) -> str {
+    let units: Vec<str> = []
+    for x in atoms.list() {
+        units.push("- ${x.get("name").show()}: ${x.get("purpose").show()}")
+    }
+    let links: Vec<str> = []
+    for l in lineage.get("links").list() {
+        links.push("- ${l.get("from").show()} ${l.get("relation").show()} ${l.get("to").show()} (${l.get("why").show()})")
+    }
+"""
+Apply the FEYNMAN PROTOCOL to validate an understanding of ${named(repo.get("repoId"))}.
+
+${fenced("Atomic units:\n${std.text.join(units, "\n")}\n\nCausal lineage:\n${std.text.join(links, "\n")}")}
+
+Do four things:
+1. explanation — explain the whole project from scratch in plain language a smart beginner would follow (3–5 sentences). No jargon left unexplained.
+2. gaps — list the points where this explanation is weakest or where the model lacks evidence.
+3. assumptions — list claims that are inferred rather than directly verified from the source.
+4. questions — 3 self-test questions (with answers) a reader could use to check their own understanding.
+Then rate confidence per major claim.
+
+Return ONLY valid JSON, no markdown fences:
+{
+  "explanation": "Plain-language explanation.",
+  "gaps": ["..."],
+  "assumptions": ["..."],
+  "questions": [ { "q": "Question?", "a": "Answer." } ],
+  "confidence": [ { "claim": "...", "level": "high|medium|low", "note": "Why." } ]
+}
+"""
+}
+
+pub fn parse_feynman(raw: V) -> str fails { Thrown } {
+    let t: str = extract_json(raw)?
+    let d: V = V.of(t)
+    let o = Obj.new()
+    o.raw("explanation", d.get("explanation").json_or("\"\""))
+    o.raw("gaps", d.get("gaps").json_list())
+    o.raw("assumptions", d.get("assumptions").json_list())
+    o.raw("questions", pick_all(d.get("questions"), [("q", ""), ("a", "")]))
+    o.raw("confidence", pick_all(d.get("confidence"), [("claim", ""), ("level", "medium"), ("note", "")]))
+    o.done()
+}
+
+/// `arr(v).map(x => ({ key: x.key || fallback, … }))`
+pub fn pick_all(v: V, fields: Vec<(str, str)>) -> str {
+    let out: Vec<str> = []
+    for x in v.list() {
+        let o = Obj.new()
+        for f in fields {
+            o.raw(f.0, x.get(f.0).json_or(jstr(f.1)))
+        }
+        out.push(o.done())
+    }
+    json_arr(out)
+}

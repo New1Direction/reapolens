@@ -1,0 +1,269 @@
+namespace workshop
+
+// What the workshop remembers about inventing: what was shown, what the user liked or turned down and why, what broke,
+// what held. It's a list of small events, one line each, that only ever grows by itself; only the user takes something
+// out. From it comes how the next round leans, and that lean stays small, so that it never goes in circles.
+
+/// One thing that happened.
+pub struct Event {
+    pub id: str,
+    /// Seconds since 1970.
+    pub at: u64,
+    pub kind: str,
+    /// The idea's name, and which one it is among the made ones, if it's one of them.
+    pub name: str,
+    pub made: str = "",
+    pub parts: Vec<str> = [],
+    pub angle: str = "",
+    pub why: str = "",
+    /// How many projects were on the shelf then: more parts can turn a no into a yes.
+    pub shelf: u64 = 0,
+    /// It's about the user's own projects, so it's only told in a round about those.
+    pub own: bool = false,
+    /// Optional Phase 7 history fields: evidence fingerprint for reconsideration checks, rival count, and measured benchmark metric.
+    pub evidence_hash: str = "",
+    pub rival_count: u64 = 0,
+    pub metric: str = "",
+}
+
+/// Whether whoever invents may hear of it in a round of this kind.
+pub fn Event.may_go(e: Event, mode: Mode, open: Openly) -> bool { mode == .Personal || (!e.own && may_mention(e.parts, mode, open)) }
+
+/// What the user can say about an idea, and what else is noted. The number is how the next round leans.
+const KINDS: [(str, str, i64); 21] = [
+    ("build", "Build this", 6), ("save", "Saved", 5), ("more", "More like this", 6), ("obvious", "Too obvious", -5), ("exists", "Already exists", -4), ("useless", "Not useful", -6),
+    ("costly", "Too expensive", -2), ("early", "Interesting but premature", 1), ("shown", "Shown", 0), ("broke", "Broke when it was built", -2), ("held", "Held in a hard test", 3), ("fell", "Fell in a hard test", -2),
+    ("project", "Became a project", 6), ("wrong", "An assumption that was wrong", -2),
+    // Phase 7 extended invention memory kinds:
+    ("rejected", "Rejected hypothesis", -3),
+    ("rival_checked", "Investigated existing alternative", 0),
+    ("reusable_part", "Reusable component verified", 4),
+    ("benchmark", "Benchmark result recorded", 2),
+    ("spec_failed", "Specification audit failed", -2),
+    ("evidence_shift", "New evidence changed decision", 1),
+    ("user_feedback", "Real user feedback", 3),
+]
+
+/// The ones that are the user's to say.
+pub const VERDICTS: [str; 8] = ["build", "save", "more", "obvious", "exists", "useless", "costly", "early"]
+
+pub fn kind_said(kind: str) -> str {
+    for k in KINDS { if k.0 == kind { return k.1.clone() } }
+    ""
+}
+
+priv fn lean_of(kind: str) -> i64 {
+    for k in KINDS { if k.0 == kind { return k.2 } }
+    0
+}
+
+pub fn event_json(e: Event) -> str {
+    let o = rl.Obj.new()
+    o.int("v", 1)
+    o.text("id", e.id)
+    o.int("at", e.at)
+    o.text("kind", e.kind)
+    o.text("name", e.name)
+    if !e.made.is_empty() { o.text("made", e.made) }
+    if !e.parts.is_empty() { o.raw("parts", rl.json_list(e.parts)) }
+    if !e.angle.is_empty() { o.text("strategy", e.angle) }
+    if !e.why.is_empty() { o.text("why", e.why) }
+    if e.shelf > 0 { o.int("shelf", e.shelf) }
+    if e.own { o.bool("own", true) }
+    if !e.evidence_hash.is_empty() { o.text("evidenceHash", e.evidence_hash) }
+    if e.rival_count > 0 { o.int("rivalCount", e.rival_count) }
+    if !e.metric.is_empty() { o.text("metric", e.metric) }
+    o.done()
+}
+
+/// Reads the list. A line that can't be read is counted, never dropped from the file.
+pub fn events_from(text: str) -> (Vec<Event>, u64) {
+    let out: Vec<Event> = []
+    let bad: u64 = 0
+    for l in text.lines() {
+        if l.trim().is_empty() { continue }
+        let v = rl.V.of(rl.json_parse(l) ?? "{}")
+        let kind: str = v.get("kind").text()
+        if kind_said(kind).is_empty() || v.get("id").text().is_empty() { bad += 1; continue }
+        out.push(Event {
+            id: v.get("id").text(), at: std.num.max(v.get("at").num0(), 0.0).to_u64(), kind, name: rl.one_line(v.get("name").text(), 160), made: v.get("made").text(), parts: v.get("parts").strs(),
+            angle: v.get("strategy").text(), why: rl.one_line(v.get("why").text(), 400), shelf: std.num.max(v.get("shelf").num0(), 0.0).to_u64(), own: v.get("own").truthy(),
+            evidence_hash: v.get("evidenceHash").text(), rival_count: whole(v.get("rivalCount")), metric: rl.one_line(v.get("metric").text(), 240),
+        })
+    }
+    (out, bad)
+}
+
+const ONE_DAY: u64 = 86400
+
+/// A no that may be asked again: when it was too early and time has passed, or too expensive and there are new parts.
+priv fn open_again(e: Event, now: u64, repos: u64) -> bool {
+    match e.kind { "early" => now > e.at + 60 * ONE_DAY, "costly" => repos > e.shelf, "broke" => now > e.at + 14 * ONE_DAY || repos > e.shelf, _ => false }
+}
+
+/// How the next round leans. A part or a strategy moves by 15 at most, whatever was said about it.
+pub fn learned(events: Vec<Event>, now: u64, repos: u64) -> Known {
+    let k = Known {}
+    let part_at: Map<str, u64> = Map.new()
+    let angle_at: Map<str, u64> = Map.new()
+    for e in events {
+        let by: i64 = lean_of(e.kind)
+        if by != 0 {
+            for p in e.parts {
+                let i: u64 = part_at.lookup(p) ?? k.parts.len()
+                if i == k.parts.len() { k.parts.push((p.clone(), 0)); part_at.insert(p.clone(), i) }
+                k.parts[i].1 = std.num.clamp(k.parts[i].1 + by, -15, 15)
+            }
+            if !e.angle.is_empty() {
+                let i: u64 = angle_at.lookup(e.angle) ?? k.angles.len()
+                if i == k.angles.len() { k.angles.push((e.angle.clone(), 0)); angle_at.insert(e.angle.clone(), i) }
+                k.angles[i].1 = std.num.clamp(k.angles[i].1 + by, -15, 15)
+            }
+        }
+        // What was shown, liked or turned down doesn't come again as the same combination.
+        if !e.parts.is_empty() && !open_again(e, now, repos) { k.tried.push(e.parts.clone()) }
+    }
+    k
+}
+
+/// The last thing the user said about an idea, "" when nothing.
+pub fn verdict_on(events: Vec<Event>, made: str) -> str {
+    let out: str = ""
+    for e in events { if e.made == made && one_of(e.kind, VERDICTS) { out = e.kind.clone() } }
+    out
+}
+
+/// What whoever invents should know: what was turned down and why, what's liked, what broke. The newest first, and as
+/// much as there's room for; how much was left out is said.
+pub fn memory_text(events: Vec<Event>, room: u64) -> str {
+    let o: str = ""
+    let left: u64 = 0
+    let told: Vec<str> = []
+    for n in 0..events.len() {
+        let e: view Event = events[events.len() - 1 - n]
+        if e.kind == "shown" || e.name.is_empty() { continue }
+        let line: str = "- ${kind_said(e.kind)}: ${e.name}${if e.why.is_empty() { "" } else { " (${e.why})" }}\n"
+        if told.contains(line) { continue }
+        if o.len() + line.len() > room { left += 1; continue }
+        o.push(line)
+        told.push(line)
+    }
+    if left > 0 { o.push("- and ${count(left, "older note")} not shown here\n") }
+    o
+}
+
+/// The memory for people.
+pub fn events_said(events: Vec<Event>) -> str {
+    let o: str = ""
+    for n in 0..events.len() {
+        let e: view Event = events[events.len() - 1 - n]
+        o.push("  ${e.id}  ${kind_said(e.kind)}: ${e.name}${if e.why.is_empty() { "" } else { " (${e.why})" }}\n")
+    }
+    o
+}
+
+// ---- The same idea again ----
+
+/// How much two ideas say the same, up to 100: the share of telling words they have in common.
+pub fn echoes(a: str, b: str) -> u64 {
+    let x: Vec<str> = telling_roots(a)
+    let y: Vec<str> = telling_roots(b)
+    if x.is_empty() || y.is_empty() { return 0 }
+    let both: u64 = 0
+    for w in x { if y.contains(w) { both += 1 } }
+    both * 100 / std.num.min(x.len(), y.len())
+}
+
+/// The words that say what something is about, each once, in their plain form.
+pub fn telling_roots(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in words_of(s) {
+        if w.len() < 3 || one_of(w, FILLER) { continue }
+        let r: str = word_root(w)
+        if !out.contains(r) { out.push(r) }
+    }
+    out
+}
+
+/// The earlier idea that this one says again, if there's one. Two short ideas share a few words quickly, so both the
+/// words and the parts are looked at.
+pub fn seen_before(says: str, parts: Vec<str>, before: Vec<(str, Vec<str>)>) -> Option<u64> {
+    for i in 0..before.len() {
+        let same: u64 = 0
+        for p in parts { if before[i].1.contains(p) { same += 1 } }
+        let near: u64 = echoes(says, before[i].0)
+        if near >= 75 || (near >= 50 && same > 0 && same * 2 >= std.num.min(parts.len(), before[i].1.len())) { return .Some(i) }
+    }
+    .None
+}
+
+// ---- Phase 7: Reproducible History Consultation & Reconsideration ----
+
+pub enum Reconsider {
+    /// Previously investigated/rejected under identical evidence and shelf state — skip duplicate work.
+    Skip { why: str, event_id: str },
+    /// Previously investigated, but new evidence, shelf components, or technology window justifies revisiting.
+    Reconsider { why: str },
+    /// Never investigated before.
+    Fresh,
+}
+
+priv fn is_stop_kind(kind: str) -> bool {
+    one_of(kind, ["rejected", "exists", "useless", "obvious", "costly", "early", "spec_failed"])
+}
+
+priv fn same_idea_event(e: Event, name: str, parts: Vec<str>) -> bool {
+    if echoes(e.name, name) >= 70 { return true }
+    if !parts.is_empty() && !e.parts.is_empty() && echoes(e.name, name) >= 45 {
+        let shared: u64 = 0
+        for p in parts { if e.parts.contains(p) { shared += 1 } }
+        if shared > 0 && shared * 2 >= std.num.min(parts.len(), e.parts.len()) { return true }
+    }
+    false
+}
+
+/// Consult invention history before repeating research or building an idea.
+/// Prevents repeated investigation of unchanged ideas while allowing reconsideration when
+/// evidence changes (`evidence_hash` differs or a newer `evidence_shift` occurred) or shelf/technology evolves.
+pub fn should_reconsider(events: Vec<Event>, name: str, parts: Vec<str>, now: u64, repos: u64, evidence_hash: str) -> Reconsider {
+    let last_stop: Option<Event> = .None
+    let last_shift_at: u64 = 0
+    for e in events {
+        if !same_idea_event(e, name, parts) { continue }
+        if e.kind == "evidence_shift" && e.at > last_shift_at { last_shift_at = e.at }
+        if is_stop_kind(e.kind) { last_stop = .Some(e.clone()) }
+    }
+    let .Some(s) = last_stop else { return .Fresh }
+    if last_shift_at > s.at {
+        return .Reconsider { why: "New evidence shift recorded after ${s.id} (${kind_said(s.kind)})" }
+    }
+    if !evidence_hash.is_empty() && !s.evidence_hash.is_empty() && evidence_hash != s.evidence_hash {
+        return .Reconsider { why: "Evidence fingerprint changed since ${s.id} (${s.evidence_hash} -> $evidence_hash)" }
+    }
+    if open_again(s, now, repos) {
+        return .Reconsider { why: "Shelf or time conditions changed since ${s.id} (${kind_said(s.kind)})" }
+    }
+    .Skip {
+        why: "Already recorded in ${s.id} (${kind_said(s.kind)}${if s.why.is_empty() { "" } else { ": ${s.why}" }}) under unchanged evidence and shelf.",
+        event_id: s.id.clone(),
+    }
+}
+
+/// Retrieve topic-relevant history (investigated rivals, rejected hypotheses, wrong assumptions,
+/// spec failures, benchmarks, reusable parts, and user feedback) within a strict character budget.
+pub fn memory_consult(events: Vec<Event>, topic: str, room: u64) -> str {
+    let o: str = ""
+    let kept: Vec<str> = []
+    for n in 0..events.len() {
+        let e: view Event = events[events.len() - 1 - n]
+        if e.kind == "shown" || e.name.is_empty() { continue }
+        let rel: bool = topic.trim().is_empty() || echoes(topic, "${e.name} ${e.why} ${e.metric}") >= 25
+        if !rel { continue }
+        let line: str = "- [${e.id}] ${kind_said(e.kind)}: ${e.name}${if e.why.is_empty() { "" } else { " — ${e.why}" }}${if e.metric.is_empty() { "" } else { " [metric: ${e.metric}]" }}\n"
+        if kept.contains(line) { continue }
+        if o.len() + line.len() > room { break }
+        o.push(line)
+        kept.push(line)
+    }
+    o
+}

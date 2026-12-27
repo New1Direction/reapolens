@@ -1,0 +1,478 @@
+namespace workshop
+
+// Runs the author's own tests against a JavaScript part that was taken out of its repo. The part is all there is: whatever
+// else a test wants from the project is a ghost, and a test that touches one says nothing about the part. Only tests that
+// really call the part and compare something count.
+
+const JS_AUTHOR: str = r#"
+import realAssert from 'node:assert';
+import { existsSync, readFileSync, statSync, writeSync } from 'node:fs';
+import * as nodeModule from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { Worker } from 'node:worker_threads';
+
+const from = Number(process.argv.find((x) => x.startsWith('--from='))?.slice(7) ?? 0);
+@LOADER@
+
+@TROUBLE@
+
+@KIND@
+
+const { gives, tests } = JSON.parse(readFileSync(root + 'own.json', 'utf8'));
+const quit = process.kill.bind(process, process.pid, 'SIGKILL');
+process.exit = process.abort = process.reallyExit = () => { throw new Error('it tried to end the program'); };
+process.stdout.write = process.stderr.write = () => true;
+process.on('uncaughtException', () => {});
+process.on('unhandledRejection', () => {});
+const later = setTimeout, never = clearTimeout;
+
+class Skip extends Error {}
+const skip = (why) => { throw new Skip(why); };
+
+// What's being run right now: a test, or a test file while it loads.
+let now = { ghosts: new Set(), used: new Map(), checks: 0 };
+let file = null;
+
+// ---- What the part doesn't have ----
+
+const GHOST = Symbol('ghost');
+const ghost = (name) => {
+  const touch = () => { now.ghosts.add(name); };
+  return new Proxy(function () {}, {
+    get(_, k) {
+      if (k === GHOST) return name;
+      if (k === 'then') return undefined;
+      if (k === Symbol.toPrimitive) { touch(); return () => ''; }
+      if (k === Symbol.iterator) { touch(); return function* () {}; }
+      touch();
+      return ghost(typeof k === 'string' ? `${name}.${k}` : name);
+    },
+    apply() { touch(); return ghost(name); },
+    construct() { touch(); return ghost(name); },
+    has: () => true,
+    set: () => true,
+  });
+};
+const isGhost = (v) => typeof v === 'function' && v[GHOST] !== undefined;
+
+// ---- What it does have, watched ----
+
+const short = (v) => {
+  try { return (typeof v === 'string' ? JSON.stringify(v) : JSON.stringify(v, (_, x) => (typeof x === 'bigint' ? String(x) : typeof x === 'function' ? '[function]' : x === undefined ? null : x instanceof Map ? Object.fromEntries(x) : x instanceof Set ? [...x] : x instanceof RegExp ? String(x) : x)) ?? '').replaceAll(root, ''); } catch { return ''; }
+};
+const offers = new Map(gives.map((g) => [`${g.path}|${g.slot}`, g]));
+const note = (slot, way, given, call) => {
+  const key = `${slot}|${way}`;
+  const first = !now.used.has(key);
+  if (first) now.used.set(key, { slot, way, given: '', got: '', gave: 'nothing' });
+  const row = now.used.get(key);
+  const said = first ? given.map(short).join(', ') : '';
+  const out = call();
+  const heard = (v) => { if (first) Object.assign(row, { given: said, got: short(v), gave: kind(v), made: kind(v) === 'own type' ? v?.constructor?.name ?? '' : '' }); };
+  if (out && typeof out.then === 'function') { out.then(heard, () => {}); return out; }
+  heard(out);
+  return out;
+};
+const watched = new Map();
+const hold = (mod, name, path) => {
+  if (!(name in mod)) return ghost(name);
+  const v = mod[name];
+  const g = offers.get(`${path}|${name}`);
+  if (!g || typeof v !== 'function') return v;
+  if (watched.has(v)) return watched.get(v);
+  if (g.kind === 'class') {
+    for (const w of g.ways) {
+      const at = w.direct ? v : v.prototype;
+      const was = at && Object.getOwnPropertyDescriptor(at, w.name);
+      if (w.field || typeof was?.value !== 'function' || !was.configurable) continue;
+      Object.defineProperty(at, w.name, { ...was, value: function (...a) { return note(g.slot, w.name, a, () => was.value.apply(this, a)); } });
+    }
+  }
+  const out = new Proxy(v, {
+    apply: (f, self, a) => note(g.slot, '', a, () => Reflect.apply(f, self, a)),
+    construct: (f, a, to) => note(g.slot, '', a, () => Reflect.construct(f, a, to === out ? f : to)),
+  });
+  watched.set(v, out);
+  return out;
+};
+
+// ---- Comparing ----
+
+const ODD = Symbol('odd');
+const odd = (says, fits) => ({ [ODD]: fits, toJSON: () => says });
+const plainKeys = (o, strict) => Reflect.ownKeys(o).filter((k) => Object.prototype.propertyIsEnumerable.call(o, k) && (strict || o[k] !== undefined));
+const same = (a, b, strict = false, some = false, seen = []) => {
+  if (isGhost(a) || isGhost(b)) { a?.x; b?.x; return false; }
+  if (b && b[ODD]) return b[ODD](a);
+  if (a && a[ODD]) return a[ODD](b);
+  if (Object.is(a, b)) return true;
+  if (typeof a !== 'object' || typeof b !== 'object' || !a || !b) return false;
+  if (seen.some((x) => x[0] === a && x[1] === b)) return true;
+  const deep = [...seen, [a, b]];
+  const go = (x, y) => same(x, y, strict, some, deep);
+  if (a instanceof Date && b instanceof Date) return Object.is(+a, +b);
+  if (a instanceof RegExp && b instanceof RegExp) return String(a) === String(b);
+  if (a instanceof Error && b instanceof Error) return a.message === b.message && (!strict || a.name === b.name);
+  if (strict && Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
+  if (Object.prototype.toString.call(a) !== Object.prototype.toString.call(b)) return false;
+  if (ArrayBuffer.isView(a) || Array.isArray(a)) return a.length === b.length && (a.byteLength === b.byteLength) && Array.prototype.every.call(a, (x, i) => (some && !Array.isArray(x) ? same(x, b[i], strict, true, deep) : go(x, b[i])));
+  if (a instanceof ArrayBuffer) return same(new Uint8Array(a), new Uint8Array(b));
+  if (a instanceof Map) return b instanceof Map && a.size === b.size && [...a].every(([k, v]) => (b.has(k) ? go(v, b.get(k)) : [...b].some(([x, y]) => go(k, x) && go(v, y))));
+  if (a instanceof Set) return b instanceof Set && a.size === b.size && [...a].every((x) => b.has(x) || [...b].some((y) => go(x, y)));
+  const [x, y] = [plainKeys(a, strict), plainKeys(b, strict)];
+  if (some) return y.every((k) => k in a && go(a[k], b[k]));
+  return x.length === y.length && x.every((k) => Object.prototype.hasOwnProperty.call(b, k) && go(a[k], b[k]));
+};
+const at_ = (o, path) => {
+  let v = o;
+  for (const k of Array.isArray(path) ? path : String(path).replace(/\[(\w+)\]/g, '.$1').split('.').filter(Boolean)) { if (v === null || v === undefined || !(k in Object(v))) return { there: false }; v = v[k]; }
+  return { there: true, v };
+};
+const thrown = (f) => { try { f(); } catch (e) { return { e }; } return null; };
+const fitsError = (got, want) => {
+  if (!got) return false;
+  if (want === undefined) return true;
+  const said = String(got.e?.message ?? got.e);
+  if (typeof want === 'string') return said.includes(want);
+  if (want instanceof RegExp) return want.test(said);
+  if (typeof want === 'function') return got.e instanceof want;
+  if (want?.[ODD]) return want[ODD](got.e);
+  return want instanceof Error ? said === want.message : same(got.e, want, false, true);
+};
+const calls = (f) => f?.mock?.calls ?? skip('compares something this check can\'t');
+const MATCH = {
+  toBe: (a, b) => Object.is(a, b) || (watched.get(b) === a && a !== undefined) || (watched.get(a) === b && b !== undefined),
+  toEqual: (a, b) => same(a, b), toStrictEqual: (a, b) => same(a, b, true), toMatchObject: (a, b) => same(a, b, false, true),
+  toBeNull: (a) => a === null, toBeUndefined: (a) => a === undefined, toBeDefined: (a) => a !== undefined, toBeNaN: (a) => Number.isNaN(a),
+  toBeTruthy: (a) => !!a, toBeFalsy: (a) => !a, toBeTrue: (a) => a === true, toBeFalse: (a) => a === false, toBeNullable: (a) => a === null || a === undefined,
+  toBeGreaterThan: (a, b) => a > b, toBeGreaterThanOrEqual: (a, b) => a >= b, toBeLessThan: (a, b) => a < b, toBeLessThanOrEqual: (a, b) => a <= b,
+  toBeCloseTo: (a, b, n = 2) => a === b || Math.abs(a - b) < 10 ** -n / 2,
+  toContain: (a, b) => (typeof a === 'string' ? a.includes(b) : [...a].some((x) => Object.is(x, b))), toContainEqual: (a, b) => [...a].some((x) => same(x, b)),
+  toHaveLength: (a, n) => a?.length === n, toMatch: (a, b) => (typeof b === 'string' ? a.includes(b) : b.test(a)),
+  toBeInstanceOf: (a, b) => a instanceof b, toBeTypeOf: (a, b) => typeof a === b, toSatisfy: (a, f) => !!f(a), toBeOneOf: (a, all) => [...all].some((x) => same(a, x)),
+  toHaveProperty: (a, path, ...v) => { const x = at_(a, path); return x.there && (!v.length || same(x.v, v[0])); },
+  toThrow: (f, want) => fitsError(typeof f === 'function' ? thrown(f) : f?.[THREW], want), toThrowError: (f, want) => fitsError(typeof f === 'function' ? thrown(f) : f?.[THREW], want),
+  toHaveBeenCalled: (f) => calls(f).length > 0, toHaveBeenCalledTimes: (f, n) => calls(f).length === n, toHaveBeenCalledOnce: (f) => calls(f).length === 1,
+  toHaveBeenCalledWith: (f, ...a) => calls(f).some((c) => same(c, a)), toHaveBeenLastCalledWith: (f, ...a) => same(calls(f).at(-1), a), toHaveBeenNthCalledWith: (f, n, ...a) => same(calls(f)[n - 1], a),
+  toHaveBeenCalledExactlyOnceWith: (f, ...a) => calls(f).length === 1 && same(calls(f)[0], a), toHaveReturnedWith: (f, v) => f.mock.results.some((r) => same(r.value, v)),
+};
+MATCH.toBeCalled = MATCH.toHaveBeenCalled; MATCH.toBeCalledTimes = MATCH.toHaveBeenCalledTimes; MATCH.toBeCalledWith = MATCH.toHaveBeenCalledWith; MATCH.lastCalledWith = MATCH.toHaveBeenLastCalledWith;
+const THREW = Symbol('threw');
+class Wrong extends Error {}
+const words = (name) => name.replace(/^to/, '').replace(/([A-Z])/g, ' $1').toLowerCase().trim();
+const wrong = (name, no, got, want) => {
+  if (['toBe', 'toEqual', 'toStrictEqual', 'toMatchObject'].includes(name) && !no) return new Wrong(`it should give ${short(want[0])}, and gave ${short(got) || typeof got}`);
+  if (name.startsWith('toThrow')) return new Wrong(no ? 'it stops with an error, and shouldn\'t' : 'it should stop with an error, and didn\'t');
+  return new Wrong(`${short(got) || typeof got} should ${no ? 'not ' : ''}${words(name)} ${want.map(short).join(', ')}`);
+};
+const matchers = (got, no, how) => new Proxy({}, {
+  get(_, name) {
+    if (name === 'then') return undefined;
+    if (name === 'not') return matchers(got, !no, how);
+    if (name === 'resolves' || name === 'rejects') return matchers(got, no, name);
+    const f = MATCH[name];
+    if (!f) return () => skip(`compares with ${String(name)}`);
+    const judge = (v, want) => {
+      now.checks += 1;
+      for (const x of [v, ...want]) if (isGhost(x)) x.y;
+      if (!!f(v, ...want) === no) throw wrong(name, no, v?.[THREW] ? v[THREW].e : v, want);
+    };
+    if (!how) return (...want) => judge(got, want);
+    return async (...want) => {
+      let v, bad = null;
+      try { v = await (typeof got === 'function' ? got() : got); } catch (e) { bad = { e }; }
+      if (how === 'resolves' && bad) throw bad.e;
+      if (how === 'rejects' && !bad) throw new Wrong('it should stop with an error, and didn\'t');
+      judge(how === 'rejects' ? (name.startsWith('toThrow') ? { [THREW]: bad } : bad.e) : v, want);
+    };
+  },
+});
+const oddOnes = {
+  anything: () => odd('anything', (x) => x !== null && x !== undefined),
+  any: (k) => odd(`any ${k?.name}`, (x) => (k === String ? typeof x === 'string' : k === Number ? typeof x === 'number' : k === Boolean ? typeof x === 'boolean' : k === Function ? typeof x === 'function' : k === Object ? typeof x === 'object' : k === BigInt ? typeof x === 'bigint' : x instanceof k)),
+  objectContaining: (o) => odd(o, (x) => !!x && Reflect.ownKeys(o).every((k) => k in Object(x) && same(x[k], o[k]))),
+  arrayContaining: (l) => odd(l, (x) => Array.isArray(x) && l.every((y) => x.some((z) => same(z, y)))),
+  stringContaining: (s) => odd(`…${s}…`, (x) => typeof x === 'string' && x.includes(s)),
+  stringMatching: (r) => odd(String(r), (x) => typeof x === 'string' && new RegExp(r).test(x)),
+  closeTo: (n, d = 2) => odd(n, (x) => Math.abs(x - n) < 10 ** -d / 2),
+};
+const expect = Object.assign((got) => matchers(got, false, ''), oddOnes, {
+  not: Object.fromEntries(Object.entries(oddOnes).map(([k, f]) => [k, (...a) => { const o = f(...a); return odd(`not ${k}`, (x) => !o[ODD](x)); }])),
+  assertions() {}, hasAssertions() {}, extend: () => skip('brings its own way to compare'), unreachable: (m) => { throw new Wrong(m ?? 'it got somewhere it shouldn\'t'); }, fail: (m) => { throw new Wrong(m ?? 'it failed'); },
+  soft: (got) => matchers(got, false, ''), addSnapshotSerializer() {},
+  poll: (f) => new Proxy({}, { get: (_, name) => async (...want) => { for (let n = 0; ; n += 1) { try { return matchers(await f(), false, '')[name](...want); } catch (e) { if (n > 40) throw e; await new Promise((ok) => later(ok, 25)); } } } }),
+});
+
+// Node's own comparing, counted.
+const counted = (f) => new Proxy(f, {
+  apply(t, self, a) { now.checks += 1; for (const x of a) if (isGhost(x)) x.y; return Reflect.apply(t, self, a); },
+  get(t, k) { const v = t[k]; return typeof v === 'function' && !/^[A-Z]/.test(String(k)) ? counted(v) : v; },
+});
+const assert = counted(realAssert.strict);
+// Vitest and Chai have a few more names for it.
+const more = {
+  isTrue: (v, m) => assert(v === true, m), isFalse: (v, m) => assert(v === false, m), isNull: (v, m) => assert(v === null, m), isNotNull: (v, m) => assert(v !== null, m), isUndefined: (v, m) => assert(v === undefined, m), isDefined: (v, m) => assert(v !== undefined, m),
+  isOk: (v, m) => assert(v, m), isNotOk: (v, m) => assert(!v, m), isEmpty: (v, m) => assert(!(v?.length ?? v?.size ?? Object.keys(v ?? {}).length), m), lengthOf: (v, n, m) => assert.equal(v.length ?? v.size, n, m), include: (v, x, m) => assert(typeof v === 'string' || Array.isArray(v) ? v.includes(x) : same(v, x, false, true), m),
+  notInclude: (v, x, m) => assert(!v.includes(x), m), instanceOf: (v, k, m) => assert(v instanceof k, m), isAbove: (a, b, m) => assert(a > b, m), isBelow: (a, b, m) => assert(a < b, m), isAtLeast: (a, b, m) => assert(a >= b, m), isAtMost: (a, b, m) => assert(a <= b, m), exists: (v, m) => assert(v !== null && v !== undefined, m),
+  sameMembers: (a, b, m) => assert(a.length === b.length && a.every((x) => b.includes(x)), m), isArray: (v, m) => assert(Array.isArray(v), m), closeTo: (a, b, d, m) => assert(Math.abs(a - b) <= d, m), deepInclude: (v, x, m) => assert(Array.isArray(v) ? v.some((y) => same(y, x)) : same(v, x, false, true), m),
+};
+const chai = new Proxy(assert, { get: (t, k) => more[k] ?? t[k] ?? (() => skip(`compares with ${String(k)}`)) });
+
+// ---- Stand-ins ----
+
+const MADE = new Set();
+const fn = (first) => {
+  let base = first, once = [];
+  const f = function (...a) {
+    f.mock.calls.push(a); f.mock.instances.push(this); f.mock.contexts.push(this); f.mock.lastCall = a;
+    const go = once.length ? once.shift() : base;
+    try { const value = new.target ? (go ? Reflect.construct(go, a) : this) : go?.apply(this, a); f.mock.results.push({ type: 'return', value }); return value; } catch (e) { f.mock.results.push({ type: 'throw', value: e }); throw e; }
+  };
+  const clear = () => { f.mock = { calls: [], results: [], instances: [], contexts: [], lastCall: undefined }; };
+  clear();
+  const set = (g) => { base = g; return f; };
+  const next = (g) => { once.push(g); return f; };
+  Object.assign(f, {
+    mockClear: () => { clear(); return f; }, mockReset: () => { clear(); base = first; once = []; return f; }, mockRestore: () => { clear(); base = first; once = []; f.back?.(); },
+    mockImplementation: set, mockImplementationOnce: next, mockReturnValue: (v) => set(() => v), mockReturnValueOnce: (v) => next(() => v), mockReturnThis: () => set(function () { return this; }),
+    mockResolvedValue: (v) => set(async () => v), mockResolvedValueOnce: (v) => next(async () => v), mockRejectedValue: (e) => set(async () => { throw e; }), mockRejectedValueOnce: (e) => next(async () => { throw e; }),
+    mockThrow: (e) => set(() => { throw e; }), mockName: () => f, getMockName: () => 'mock', getMockImplementation: () => base,
+  });
+  MADE.add(f);
+  return f;
+};
+const undo = [];
+const spyOn = (o, name, how) => {
+  if (isGhost(o)) return o[name];
+  const was = Object.getOwnPropertyDescriptor(o, name), v = o[name];
+  if (how || typeof v !== 'function') skip('watches a value');
+  if (v.mock) return v;
+  const f = fn(v);
+  f.back = () => { if (was) Object.defineProperty(o, name, was); else delete o[name]; };
+  undo.push(f.back);
+  Object.defineProperty(o, name, { configurable: true, writable: true, enumerable: was?.enumerable ?? true, value: f });
+  return f;
+};
+let clock = null;
+const timers = async () => { clock ??= (await import('node:test')).mock.timers; };
+const soon = async () => { for (let n = 0; n < 12; n += 1) await Promise.resolve(); };
+let faked = false;
+const fake = (o = {}) => { if (!clock) skip('stops the clock'); if (!faked) clock.enable({ apis: ['setInterval', 'setTimeout', 'setImmediate', 'Date'], now: +(o.now ?? Date.now()) }); faked = true; return vi; };
+const real = () => { if (faked) clock.reset(); faked = false; return vi; };
+const tick = (ms) => { if (!faked) skip('moves a clock it never stopped'); clock.tick(ms); return vi; };
+const vi = new Proxy({
+  fn, spyOn, mocked: (x) => x, hoisted: (f) => f(), isMockFunction: (f) => !!f?.mock,
+  clearAllMocks: () => { for (const f of MADE) f.mockClear(); return vi; }, resetAllMocks: () => { for (const f of MADE) f.mockReset(); return vi; }, restoreAllMocks: () => { while (undo.length) undo.pop()(); return vi; },
+  useFakeTimers: fake, useRealTimers: real, isFakeTimers: () => faked, setSystemTime: (t) => { fake(); clock.setTime(+new Date(t)); return vi; }, getMockedSystemTime: () => new Date(),
+  advanceTimersByTime: tick, advanceTimersByTimeAsync: async (ms) => { await soon(); tick(ms); await soon(); return vi; }, runAllTimers: () => { clock.runAll(); return vi; }, runAllTimersAsync: async () => { await soon(); clock.runAll(); await soon(); return vi; },
+  runOnlyPendingTimers: () => { clock.runAll(); return vi; }, runOnlyPendingTimersAsync: async () => { await soon(); clock.runAll(); await soon(); return vi; },
+  stubGlobal: (k, v) => { const was = Object.getOwnPropertyDescriptor(globalThis, k); undo.push(() => { if (was) Object.defineProperty(globalThis, k, was); else delete globalThis[k]; }); Object.defineProperty(globalThis, k, { configurable: true, writable: true, value: v }); return vi; },
+  unstubAllGlobals: () => vi.restoreAllMocks(), stubEnv: (k, v) => { const was = process.env[k]; undo.push(() => { if (was === undefined) delete process.env[k]; else process.env[k] = was; }); if (v === undefined) delete process.env[k]; else process.env[k] = String(v); return vi; }, unstubAllEnvs: () => vi.restoreAllMocks(),
+  mock: () => { file.mocks = true; return vi; }, doMock: () => { file.mocks = true; return vi; }, unmock: () => vi, doUnmock: () => vi, resetModules: () => { file.mocks = true; return vi; }, setConfig: () => vi, resetConfig: () => vi, setTimeout: () => vi,
+  waitFor: async (f) => { for (let n = 0; ; n += 1) { try { return await f(); } catch (e) { if (n > 40) throw e; await new Promise((ok) => later(ok, 25)); } } },
+  waitUntil: async (f) => { for (let n = 0; n < 40; n += 1) { const v = await f(); if (v) return v; await new Promise((ok) => later(ok, 25)); } throw new Wrong('it waits for something that never comes'); },
+}, { get: (o, k) => (k in o ? o[k] : ghost(`vi.${String(k)}`)) });
+
+// ---- Collecting the tests ----
+
+let scope = null, found = [];
+const layer = (name, up) => ({ name, up, first: [], last: [], before: [], after: [], began: false, skip: up?.skip ?? false });
+const title = (t, row, i) => {
+  let n = 0;
+  const all = Array.isArray(row) ? row : [row];
+  return String(t).replace(/%[sdifjoOp#%]/g, (m) => (m === '%%' ? '%' : m === '%#' ? i : n < all.length ? (m === '%s' ? (typeof all[n] === 'object' ? short(all[n++]) : String(all[n++])) : short(all[n++])) : m)).replace(/\$([\w.]+)/g, (m, p) => { const x = at_(row, p); return x.there ? short(x.v) : m; });
+};
+const table = (a, b) => {
+  if (!Array.isArray(a) || !Array.isArray(a.raw)) return a;
+  const cols = a[0].split('|').map((x) => x.trim()).filter(Boolean), rows = [];
+  for (let i = 0; i < b.length; i += cols.length) rows.push(Object.fromEntries(cols.map((c, k) => [c, b[i + k]])));
+  return rows;
+};
+const maker = (add) => {
+  const f = (name, a, b) => add(name, typeof a === 'function' ? a : b, false);
+  const each = (spread) => (t, ...v) => (name, a, b) => { const g = typeof a === 'function' ? a : b; [...table(t, v)].forEach((row, i) => add(title(name, row, i), (...c) => (spread && Array.isArray(row) ? g(...row, ...c) : g(row, ...c)), false)); };
+  Object.assign(f, { each: each(true), for: each(false), skip: Object.assign((name, a, b) => add(name, typeof a === 'function' ? a : b, true), { each: () => () => {}, for: () => () => {} }), todo() {}, fails: () => {}, failing: () => {} });
+  f.only = f.concurrent = f.sequential = f.serial = f.shuffle = f;
+  f.skipIf = (no) => (no ? f.skip : f); f.runIf = (yes) => (yes ? f : f.skip);
+  f.extend = () => skip('brings its own tools');
+  return new Proxy(f, { get: (o, k) => (k in o ? o[k] : () => () => {}) });
+};
+const describe = maker((name, f, no) => {
+  const was = scope;
+  scope = layer(name?.name ?? name, was);
+  scope.skip ||= no;
+  try { f?.(); } finally { scope = was; }
+});
+const it = maker((name, f, no) => { if (f) found.push({ name: name?.name ?? name, f, scope, skip: no || !!scope?.skip }); });
+const hook = (k) => (a, b) => { const f = typeof a === 'function' ? a : b; if (f) scope[k].push(f); };
+const frame = {
+  describe, suite: describe, context: describe, it, test: it, specify: it, expect, vi, jest: vi, mock: Object.assign((f) => fn(f), { fn, method: () => skip('watches a method'), module: () => { file.mocks = true; }, restore: () => vi.restoreAllMocks(), timers: new Proxy({}, { get: (_, k) => (...a) => clock[k](...a) }) }), spyOn, assert: chai, setSystemTime: (t) => vi.setSystemTime(t),
+  beforeAll: hook('first'), before: hook('first'), beforeEach: hook('before'), afterEach: hook('after'), afterAll: hook('last'), after: hook('last'), setDefaultTimeout() {}, bench() {}, expectTypeOf: () => new Proxy(() => {}, { get: (_, k, me) => (k === 'then' ? undefined : me), apply: (_, __, ___) => expectTypeOfAny }), assertType() {}, onTestFinished() {}, onTestFailed() {},
+};
+const expectTypeOfAny = new Proxy(() => expectTypeOfAny, { get: (_, k) => (k === 'then' ? undefined : expectTypeOfAny) });
+frame.expectTypeOf = () => expectTypeOfAny;
+Object.assign(globalThis, { describe, it, test: it, expect, vi, jest: vi, context: describe, suite: describe, before: frame.before, after: frame.after, beforeAll: frame.beforeAll, beforeEach: frame.beforeEach, afterEach: frame.afterEach, afterAll: frame.afterAll });
+
+// What a test is handed: Ava and Tape compare with it, Node starts more tests with it, and older ones call it when done.
+const handed = (say) => {
+  const t = (e) => say(e);
+  const is = (ok, why) => { now.checks += 1; if (!ok) throw new Wrong(why); };
+  const eq = (a, b) => is(same(a, b), `it should give ${short(b)}, and gave ${short(a)}`);
+  Object.assign(t, {
+    is: (a, b) => is(Object.is(a, b), `it should give ${short(b)}, and gave ${short(a)}`), not: (a, b) => is(!Object.is(a, b), `it shouldn't give ${short(b)}`), deepEqual: eq, same: eq, like: (a, b) => is(same(a, b, false, true), `it should be like ${short(b)}, and is ${short(a)}`), notDeepEqual: (a, b) => is(!same(a, b), `it shouldn't give ${short(b)}`),
+    equal: (a, b) => is(a === b, `it should give ${short(b)}, and gave ${short(a)}`), equals: (a, b) => is(a === b, `it should give ${short(b)}, and gave ${short(a)}`), strictEqual: (a, b) => is(a === b, `it should give ${short(b)}, and gave ${short(a)}`), notEqual: (a, b) => is(a !== b, `it shouldn't give ${short(b)}`),
+    true: (a) => is(a === true, `it should be true, and is ${short(a)}`), false: (a) => is(a === false, `it should be false, and is ${short(a)}`), truthy: (a) => is(a, `it should be there, and is ${short(a)}`), falsy: (a) => is(!a, `it should be empty, and is ${short(a)}`), ok: (a) => is(a, `it should be there, and is ${short(a)}`), notOk: (a) => is(!a, `it should be empty, and is ${short(a)}`),
+    regex: (a, r) => is(r.test(a), `${short(a)} should match ${r}`), match: (a, r) => is(r.test(a), `${short(a)} should match ${r}`), pass() {}, fail: (m) => is(false, m ?? 'it failed'), plan() {}, end: () => say(), log() {}, comment() {}, timeout() {}, diagnostic() {}, skip: () => skip('is left out'), todo: () => skip('is left out'), signal: new AbortController().signal,
+    throws: (f, want) => { const x = thrown(f); is(x, 'it should stop with an error, and didn\'t'); if (want && !(want.message || want.instanceOf || want.code) && !fitsError(x, want)) is(false, `it stops with another error: ${x.e?.message}`); return x.e; }, notThrows: (f) => { const x = thrown(f); is(!x, `it stops with an error: ${x?.e?.message}`); }, doesNotThrow: (f) => { const x = thrown(f); is(!x, `it stops with an error: ${x?.e?.message}`); },
+    throwsAsync: async (f) => { try { await (typeof f === 'function' ? f() : f); } catch (e) { now.checks += 1; return e; } is(false, 'it should stop with an error, and didn\'t'); }, notThrowsAsync: async (f) => { await (typeof f === 'function' ? f() : f); now.checks += 1; },
+    test: async (name, a, b) => { await (typeof a === 'function' ? a : b)(handed(() => {})); }, assert: chai, mock: frame.mock, expect, onTestFinished() {}, task: {}, before: () => {}, after: () => {}, beforeEach: () => {}, afterEach: () => {}, teardown() {}, context: {},
+  });
+  return t;
+};
+
+// ---- Leading each import of a test to the part, to a stand-in, or to a ghost ----
+
+globalThis.__own = { hold, ghost, frame, assert, chai };
+const FRAMES = /^(vitest|@jest\/globals|bun:test|node:test|ava|tape|mocha|uvu|vite-plus\/test|@effect\/vitest)$/;
+const names = (parent, spec) => {
+  const text = readFileSync(fileURLToPath(parent), 'utf8'), out = new Set();
+  for (const m of text.matchAll(/\b(import|export)\s+(type\s+)?((?:[\w$*\s,]|\{[^}]*\})+?)\s*from\s*(['"])([^'"\n]+)\4/g)) {
+    if (m[2] || m[5] !== spec) continue;
+    const list = /\{([^}]*)\}/.exec(m[3])?.[1];
+    for (const x of (list ?? '').replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, '').split(',')) { const n = /^\s*(type\s+)?([\w$]+)/.exec(x); if (n && !n[1]) out.add(n[2]); }
+    const rest = m[3].replace(/\{[^}]*\}/, '');
+    if (/\*/.test(rest)) out.add('*');
+    if (/^\s*[\w$]+/.test(rest)) out.add('default');
+  }
+  if (text.includes(`import('${spec}')`) || text.includes(`import("${spec}")`)) out.add('*');
+  return [...out];
+};
+const LINKS = new Map(tests.map((t) => [at(t.path), new Map(t.links)]));
+const made = (what) => ({ url: `own:${encodeURIComponent(JSON.stringify(what))}`, shortCircuit: true });
+nodeModule.registerHooks({
+  resolve(spec, context, next) {
+    const links = LINKS.get(context.parentURL);
+    if (!links) return next(spec, context);
+    const want = names(context.parentURL, spec);
+    if (/^(node:)?assert(\/strict)?$/.test(spec)) return made({ assert: true, want });
+    if (FRAMES.test(spec) || (!links.has(spec) && !spec.startsWith('.') && want.some((n) => ['describe', 'it', 'test', 'expect'].includes(n)))) return made({ frame: true, want });
+    const path = links.get(spec);
+    if (path !== undefined) {
+      const url = at(path);
+      if (LINKS.has(url)) return { url, shortCircuit: true };
+      return made(existsSync(root + path) ? { path, url, want } : { ghost: spec, want });
+    }
+    if (spec.startsWith('.') || spec.startsWith('/') || spec.startsWith('#') || spec.startsWith('~') || spec.startsWith('@/')) return made({ ghost: spec, want });
+    try { return next(spec, context); } catch { return made({ ghost: spec, want }); }
+  },
+  load(url, context, next) {
+    if (!url.startsWith('own:')) return next(url, context);
+    const x = JSON.parse(decodeURIComponent(url.slice(4)));
+    const plain = x.want.filter((n) => n !== '*' && n !== 'default');
+    const rows = ['const o = globalThis.__own;'];
+    if (x.assert) rows.push(...plain.map((n) => `export const ${n} = o.assert[${JSON.stringify(n)}];`), 'export default o.assert;');
+    else if (x.frame) rows.push(...plain.map((n) => `export const ${n} = o.frame[${JSON.stringify(n)}] ?? o.ghost(${JSON.stringify(n)});`), 'export default o.frame.test;');
+    else if (x.url) {
+      const slots = x.want.includes('*') ? gives.filter((g) => g.path === x.path && /^[\w$]+$/.test(g.slot) && g.slot !== 'default').map((g) => g.slot) : [];
+      rows.push(`import * as real from ${JSON.stringify(x.url)};`, `export * from ${JSON.stringify(x.url)};`, ...new Set([...plain, ...slots]).values().map((n) => `export const ${n} = o.hold(real, ${JSON.stringify(n)}, ${JSON.stringify(x.path)});`), `export default o.hold(real, 'default', ${JSON.stringify(x.path)});`);
+    } else rows.push(...plain.map((n) => `export const ${n} = o.ghost(${JSON.stringify(n)});`), `export default o.ghost(${JSON.stringify(x.ghost.split('/').pop())});`);
+    return { format: 'module', source: rows.join('\n'), shortCircuit: true };
+  },
+});
+
+// ---- Running them ----
+
+const SOON = 2500;
+const timed = async (v) => {
+  if (!v || typeof v.then !== 'function') return v;
+  let timer;
+  const late = new Promise((_, no) => { timer = later(() => no(new Skip('it waits for something that never comes')), SOON); });
+  try { return await Promise.race([v, late]); } finally { never(timer); }
+};
+const up = (s) => (s ? [...up(s.up), s] : []);
+const fullName = (t) => [...up(t.scope).map((s) => s.name), t.name].filter(Boolean).join(': ');
+const run = async (t) => {
+  const row = { name: fullName(t), how: '+', why: '' };
+  now = { ghosts: new Set(), used: new Map(), checks: 0 };
+  const all = up(t.scope);
+  try {
+    for (const s of all) if (!s.began) { s.began = true; for (const f of s.first) await timed(f()); }
+    now.used.clear();
+    for (const s of all) for (const f of s.before) await timed(f());
+    let done;
+    const called = new Promise((ok, no) => { done = (e) => (e ? no(e) : ok()); });
+    called.catch(() => {});
+    const out = t.f(handed(done));
+    if (out && typeof out.then === 'function') await timed(out);
+    else if (/^(async\s+)?(function\s*\w*\s*)?\(?\s*(done|cb|next|end)\b/.test(String(t.f)) || (t.f.length && /\bt\.end\(/.test(String(t.f)))) await timed(called);
+  } catch (e) {
+    const [how, why] = e instanceof Skip ? ['?', e.message] : e instanceof Wrong ? ['x', e.message] : e instanceof realAssert.AssertionError ? ['x', e.generatedMessage && 'expected' in e && ['strictEqual', 'deepStrictEqual', 'equal', 'deepEqual'].includes(e.operator) ? `it should give ${short(e.expected)}, and gave ${short(e.actual)}` : clean(e.message.split('\n')[0])] : trouble(e, false);
+    Object.assign(row, { how, why });
+    // Only an error inside the part speaks against it: here a test often stops for want of the rest of the project.
+    const lines = how === 'x' && !(e instanceof Wrong) && !(e instanceof realAssert.AssertionError) ? String(e?.stack ?? '').split('\n') : [];
+    const spot = lines.find((l) => l.includes(root + 'parts/'));
+    // A package that wants to be set up first, which the project does somewhere else.
+    if (lines.find((l) => /^\s+at /.test(l) && !l.includes('node:'))?.includes('/node_modules/')) Object.assign(row, { how: '?', why: `a package stops here (${why})` });
+    else if (spot !== undefined && tests.some((x) => spot.includes(root + x.path + ':'))) Object.assign(row, { how: '?', why: `the test itself stops here (${why})` });
+  }
+  try { for (const s of all.toReversed()) for (const f of s.after) await timed(f()); } catch { /* The test itself is over. */ }
+  real();
+  while (undo.length) undo.pop()();
+  if (now.ghosts.size) Object.assign(row, { how: '?', why: `needs ${[...now.ghosts][0].split('.')[0]}, which isn't in this part` });
+  return { ...row, checks: now.checks, used: [...now.used.values()].slice(0, 12) };
+};
+if (tests.some((t) => !t.helper && /FakeTimers|setSystemTime|mock\.timers/.test(readFileSync(root + t.path, 'utf8')))) await timers();
+let left = 400;
+for (let n = from; n < tests.length; n += 1) {
+  if (tests[n].helper) continue;
+  allow(20);
+  tell({ now: n });
+  found = [];
+  file = { mocks: false };
+  scope = layer('', null);
+  now = { ghosts: new Set(), used: new Map(), checks: 0 };
+  const top = scope;
+  try { await import(at(tests[n].path)); } catch (e) { tell({ n, load: e instanceof Skip ? e.message : trouble(e, false)[1] }); continue; }
+  for (const t of found) {
+    if (t.skip || left <= 0) continue;
+    allow(12);
+    const row = await run(t);
+    if (!row.used.length) continue;
+    left -= 1;
+    // Where a test stands in for something the part uses, a wrong answer is no proof against the part.
+    if (row.how === 'x' && file.mocks) Object.assign(row, { how: '?', why: 'puts something else in place of what the part uses' });
+    tell({ n, ...row, name: row.name.slice(0, 200), why: row.why.slice(0, 400), used: row.used.map((u) => ({ ...u, given: u.given.slice(0, 160), got: u.got.slice(0, 160) })) });
+  }
+  void top;
+}
+
+// ---- What its own comments promise: `f(1) // => 2` ----
+
+for (const path of new Set(gives.map((g) => g.path))) {
+  if (from > tests.length || !existsSync(root + path)) continue;
+  const text = readFileSync(root + path, 'utf8'), rows = [];
+  for (const m of text.matchAll(/\/\*\*[\s\S]*?\*\//g)) for (const l of m[0].split('\n')) {
+    const x = /^\s*\*?\s*(?:(?:const|let|var)\s+[\w$]+\s*=\s*)?(.+?);?\s*\/\/\s*(?:=>|->|→|⇒|returns:?)\s*(.+?);?\s*(\*\/)?$/.exec(l);
+    if (x && gives.some((g) => g.path === path && g.kind === 'function' && x[1].startsWith(`${g.name}(`))) rows.push([x[1], x[2]]);
+  }
+  if (!rows.length) continue;
+  allow(12);
+  let mod;
+  try { mod = await import(at(path)); } catch { continue; }
+  const mine = gives.filter((g) => g.path === path && g.kind === 'function' && /^[\w$]+$/.test(g.name));
+  for (const [call, want] of rows.slice(0, 20)) {
+    now = { ghosts: new Set(), used: new Map(), checks: 0 };
+    let row;
+    try {
+      const value = (text) => new Function(...mine.map((g) => g.name), `return (${text});`)(...mine.map((g) => hold(mod, g.slot, path)));
+      let hoped;
+      try { hoped = value(want); } catch { continue; }
+      const got = await timed(value(call));
+      row = same(got, hoped) ? { how: '+', why: '' } : { how: 'x', why: `it should give ${short(hoped)}, and gave ${short(got)}` };
+    } catch (e) { if (e instanceof SyntaxError || e instanceof ReferenceError || e instanceof Skip) continue; row = { how: 'x', why: trouble(e, false)[1] }; }
+    if (now.used.size) tell({ doc: path, name: call.slice(0, 200), ...row, checks: 1, used: [...now.used.values()].map((u) => ({ ...u, given: u.given.slice(0, 160), got: u.got.slice(0, 160) })) });
+  }
+}
+tell({ done: true });
+quit();
+"#

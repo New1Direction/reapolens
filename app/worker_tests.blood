@@ -1,0 +1,112 @@
+namespace app
+
+test "a feed survives being written down and read back" {
+    let c = workshop.Climber {
+        repo: "a/b", about: "Says \"hi\"", language: "Rust", stars: 59, born: 1000, posted: true, points: 12, gained: 3, since: 7,
+        pace: workshop.Pace { read: true, today: 39, yesterday: 20, usual: 1, most: 20, days: [0, 0, 20, 39] }, rush: workshop.Rush { read: true, stars: 9, hands: 2, released: 60 },
+    }
+    let f = repolen.Feed { at: 5000, language: "Rust", looked: 653, closely: 38, junk: 99, small: [c.clone()], loud: [c], trouble: ["Hacker News didn't answer."] }
+    let s: str = repolen.feed_json(f)
+    let back: repolen.Feed = repolen.feed_from(s)
+    assert repolen.feed_json(back) == s
+    assert back.small[0].pace.days == [0u64, 0, 20, 39]
+    assert repolen.feed_from("not json").at == 0
+    assert repolen.feed_from("{\"at\":-4,\"small\":[{\"stars\":1e99}]}").at == 0
+}
+
+test "how long ago, in words" {
+    assert repolen.ago(1000, 1010) == "just now"
+    assert repolen.ago(1000, 1000 + 7800) == "2 hours ago"
+    // A clock that was set back is not a reason to crash.
+    assert repolen.ago(2000, 1000) == "just now"
+}
+
+test "progress lines and errors read as sentences" {
+    assert plain("fuzzy's `items` takes list") == "fuzzy's items takes list"
+    assert sentence("no such repo") == "No such repo." || sentence("no such repo") == "no such repo."
+    assert sentence("") == "Something went wrong."
+}
+
+test "trying parts tells how far it is, stops on a click, and leaves its answers on the shelf" {
+    provide { std.sys.Host, http.DnsLookup, http.Client.Live, std.tasks.PoolTasks } {
+        // Without Node there's nothing to try JavaScript with.
+        if std.os.target() != .MacOs || repolen.find_program("node", repolen.ways()).is_none() { return }
+        let home: str = "${std.sys.Fs.resolve("/tmp") ?? ""}/repolen-worker-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        std.sys.Fs.make_dir_all("$home/code/src")?
+        std.sys.Fs.write_atomic("$home/code/package.json", std.bytes.of_str("{\"name\":\"say\",\"type\":\"module\"}"))?
+        for n in ["one", "two", "three"] { std.sys.Fs.write_atomic("$home/code/src/$n.js", std.bytes.of_str("/** Says $n. */\nexport function $n(text) {\n  const a = text + '$n';\n  return a.toUpperCase();\n}\n"))? }
+        let _ = repolen.shelve("$home/code", "$home/shelf", "", false)?
+        let env: std.sys.EnvMap = std.sys.EnvMap.set(std.sys.Env.snapshot(), "REPOLEN_HOME", home)?
+        let jobs = std.sync.Channel.unbounded<Job>()
+        let news = std.sync.Channel.unbounded<News>()
+        let heard: u64 = 0
+        let why: str = "never over"
+        scope {
+            let t = fork { try_work(jobs, news, env) }
+            // The click on Stop is there before the first part is done.
+            let _ = jobs.send(.TryParts { repo: "" })
+            let _ = jobs.send(.StopTry)
+            loop { let n = news.recv() catch { _ => break }; if n is .TriesOver { why: w } { why = w.clone(); break } }
+            let bad: Vec<str> = []
+            assert why == "" && repolen.untried(repolen.read_shelf("$home/shelf", mut bad)[0]) == 3
+            let _ = jobs.send(.TryParts { repo: "" })
+            loop { let n = news.recv() catch { _ => break }; if n is .Tried { .. } { heard += 1 }; if n is .TriesOver { why: w } { why = w.clone(); break } }
+            assert why == "" && heard > 0 && repolen.untried(repolen.read_shelf("$home/shelf", mut bad)[0]) == 0
+            let _ = jobs.send(.Stop)
+            t.join_ok()
+        }
+        jobs.release()
+        news.release()
+    }
+}
+
+test "asking who has a problem knows the shelf, and nothing of the user's own goes out" {
+    provide { std.sys.Host, http.DnsLookup, http.Client.Live, std.tasks.PoolTasks } {
+        if std.os.target() != .MacOs { return }
+        let home: str = "${std.sys.Fs.resolve("/tmp") ?? ""}/repolen-who-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        std.sys.Fs.make_dir_all("$home/code/src")?
+        std.sys.Fs.write_atomic("$home/code/package.json", std.bytes.of_str("{\"name\":\"say\",\"type\":\"module\"}"))?
+        std.sys.Fs.write_atomic("$home/code/src/one.js", std.bytes.of_str("/** Says one. */\nexport function one(text) {\n  const a = text + 'one';\n  return a.toUpperCase();\n}\n"))?
+        let _ = repolen.shelve("$home/code", "$home/shelf", "", false)?
+        let bad: Vec<str> = []
+        let id: str = repolen.all_parts(repolen.read_shelf("$home/shelf", mut bad))[0].id.clone()
+        std.sys.Fs.make_dir_all("$home/made")?
+        std.sys.Fs.write_atomic("$home/made/55.json", std.bytes.of_str("{\"round\":\"54\",\"who\":\"me\",\"does\":\"Says one\",\"build\":{\"name\":\"One\",\"bricks\":[{\"id\":1,\"plain\":\"text\",\"in\":{}},{\"id\":2,\"brick\":\"$id\",\"use\":\"one\",\"in\":{\"text\":{\"from\":1}}}]}}"))?
+        let env: std.sys.EnvMap = std.sys.EnvMap.set(std.sys.Env.snapshot(), "REPOLEN_HOME", home)?
+        let jobs = std.sync.Channel.unbounded<Job>()
+        let news = std.sync.Channel.unbounded<News>()
+        let why: str = "never over"
+        scope {
+            let t = fork { work(jobs, news, env) }
+            let _ = jobs.send(.Who { id: "55" })
+            loop { let n = news.recv() catch { _ => break }; if n is .Asked { why: w, .. } { why = w.clone(); break } }
+            let _ = jobs.send(.Stop)
+            t.join_ok()
+        }
+        assert why.contains("your own projects")
+        jobs.release()
+        news.release()
+    }
+}
+
+test "safe_to_open allows verified public hosts and local PROOF_BUNDLE.md files while blocking untrusted paths" {
+    provide { std.sys.Host } {
+        let dir: str = "${std.sys.Fs.resolve("/tmp") ?? ""}/repolen-open-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.make_dir_all(dir)?
+        let bundle: str = "$dir/PROOF_BUNDLE.md"
+        let secret: str = "$dir/script.sh"
+        std.sys.Fs.write_atomic(bundle, std.bytes.of_str("# Proof Bundle\n"))?
+        std.sys.Fs.write_atomic(secret, std.bytes.of_str("echo hi\n"))?
+        assert safe_to_open("https://github.com/New1Direction/repolen")
+        assert safe_to_open("https://news.ycombinator.com/item?id=12345")
+        assert safe_to_open("https://www.reddit.com/r/MachineLearning/comments/abc/")
+        assert safe_to_open(dir)
+        assert safe_to_open(bundle)
+        assert !safe_to_open(secret)
+        assert !safe_to_open("https://evil.example.com/phish")
+        assert !safe_to_open("javascript:alert(1)")
+    }
+}

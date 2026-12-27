@@ -1,0 +1,202 @@
+namespace spec
+
+// Regression tests for Phase 5: Seihon-inspired engineering discipline, fixing all three known
+// Seihon limitations (US-999 nonexistent reference, skipped traceability passing overall,
+// English vague acceptance criteria), plus bidirectional traceability, glossary preservation of
+// direct quotations, change impact analysis, and separation of doc compliance vs runtime truth.
+
+const T0: u64 = 1798300000
+
+priv fn clean_suite() -> SpecSuite {
+    SpecSuite {
+        id: "demo-1",
+        title: "Apple Silicon MPS Fallback Watchdog",
+        complexity: .Small,
+        created_at: T0,
+        glossary: [
+            GlossaryEntry { canonical: "fallback event", definition: "A runtime dispatch from Apple Metal MPS to CPU execution.", aliases: ["cpu fallback"], deprecated: ["silent slowdown"] },
+        ],
+        evidence: [
+            EvidenceRef { id: "EV-001", url: "https://github.com/org/rl/issues/1", source: "GitHub", date: "2026-12-01", quote: "PyTorch MPS causes a silent slowdown when ops fall back to CPU on 16 GB M4.", verified: true, quote_only: true },
+        ],
+        problems: [
+            ProblemDef { id: "PROB-1", title: "Undetected MPS CPU fallback", statement: "Developers lose hours because MPS falls back to CPU silently during local RL rollouts.", intended_outcome: "Detect and report every fallback event within 50 ms locally.", non_goals: ["Hosted cloud monitoring dashboard"], evidence_ids: ["EV-001"], modified_at: T0 },
+        ],
+        requirements: [
+            Requirement { id: "REQ-1", story_id: "US-1", title: "Detect fallback event", statement: "Report operator name and step index whenever a fallback event occurs during training.", problem_ids: ["PROB-1"], evidence_ids: ["EV-001"], modified_at: T0 },
+        ],
+        acceptance: [
+            AcceptanceCriterion { id: "AC-1", req_ids: ["REQ-1"], given: "A synthetic RL rollout trace containing 2 fallback events", when_: "The watchdog analyzes the trace offline", then_: "Output reports exactly 2 fallback events with operator names and step indices", metric: "100% recall on 2 injected fallback events in <=50 ms", modified_at: T0 },
+        ],
+        decisions: [
+            DesignDecision { id: "DEC-1", title: "Offline trace scanner", approach: "Deterministic single-pass local CLI scanner reading JSONL trace events.", rationale: "Zero server overhead and <16 MB peak RSS on Apple M4.", rejected_alternatives: ["Remote SaaS APM"], req_ids: ["REQ-1"], ac_ids: ["AC-1"], modified_at: T0 },
+        ],
+        implementations: [
+            ImplComponent { id: "IMPL-1", name: "fallback_scanner", artifact: "src/scanner.py", summary: "Scans trace events and flags fallback events.", decision_ids: ["DEC-1"], req_ids: ["REQ-1"], modified_at: T0 },
+        ],
+        tests: [
+            TestCaseSpec { id: "TEST-1", name: "Detects injected MPS CPU fallbacks", ac_ids: ["AC-1"], req_ids: ["REQ-1"], impl_ids: ["IMPL-1"], input_summary: "Trace JSONL with 2 cpu_fallback ops and 100 mps ops", expected_observable: "Exit code 0 with JSON count=2 listing both operator names", independent: true, modified_at: T0 },
+        ],
+        results: [],
+    }
+}
+
+test "small invention generates only 6 core docs plus glossary (never forcing all 21)" {
+    let s: SpecSuite = clean_suite()
+    let docs: Vec<RenderedDoc> = render_suite(s)
+    assert docs.len() == 7
+    let a: SpecAudit = validate_suite(s)
+    // Doc compliance passes, while software verification stays Skipped (strictly separated!).
+    assert a.overall == .Pass && a.doc_compliant && a.traceability_pct == 100
+    assert a.software_verified == .Skipped
+    // Note EV-001 contains deprecated glossary phrase "silent slowdown", and MUST NOT be flagged because direct quotes are preserved verbatim!
+    assert a.findings.is_empty()
+    // Roundtrip JSON persistence.
+    assert spec_from(spec_json(s)) is .Some(back) && back.title == s.title && back.requirements.len() == 1
+}
+
+test "regression seihon-A: nonexistent reference US-999 must fail in both IR and Markdown" {
+    let s: SpecSuite = clean_suite()
+    s.acceptance[0].req_ids = ["US-999"]
+    let a: SpecAudit = validate_suite(s)
+    assert a.overall == .Fail && !a.doc_compliant
+    let caught: bool = false
+    for f in a.findings { if f.kind == .BrokenReference && f.message.contains("US-999") { caught = true } }
+    assert caught
+    // Wrong-type reference (AC pointing to TEST-1 instead of REQ-1).
+    let s2: SpecSuite = clean_suite()
+    s2.acceptance[0].req_ids = ["TEST-1"]
+    let a2: SpecAudit = validate_suite(s2)
+    let caught_type: bool = false
+    for f in a2.findings { if f.kind == .InvalidLinkType { caught_type = true } }
+    assert a2.overall == .Fail && caught_type
+    // Markdown table with nonexistent US-999 must ALSO fail!
+    let md: str = "## Acceptance Scenarios\n\nGiven X, When Y, Then output count is 2 within 50 ms.\n\n## Traceability\n\n| Scenario | Story ID |\n| --- | --- |\n| AC-1 | US-999 |\n"
+    let ma: SpecAudit = check_markdown_doc(md, .AcceptanceCriteria, ["US-1", "REQ-1"])
+    assert ma.overall == .Fail && !ma.doc_compliant
+}
+
+test "regression seihon-B: required skipped traceability check must NEVER count as PASS" {
+    // Prose under Traceability without a table causes traceability check to be Skipped -> overall MUST NOT be Pass!
+    let md: str = "## Acceptance Scenarios\n\nGiven X, When Y, Then output count is 2 within 50 ms.\n\n## Traceability\n\nSee Jira ticket.\n"
+    let ma: SpecAudit = check_markdown_doc(md, .AcceptanceCriteria, ["US-1"])
+    assert ma.overall != .Pass && !ma.doc_compliant
+    let saw_skipped: bool = false
+    for c in ma.checks { if c.name == "traceability" && c.status == .Skipped { saw_skipped = true } }
+    assert saw_skipped
+    // Aggregate law directly: required Pass + required Skipped -> Unknown (never Pass); required Pass + optional NotApplicable -> Pass.
+    assert aggregate_checks([CheckOutcome { name: "h", required: true, status: .Pass }, CheckOutcome { name: "t", required: true, status: .Skipped }]) == .Unknown
+    assert aggregate_checks([CheckOutcome { name: "h", required: true, status: .Pass }, CheckOutcome { name: "g", required: false, status: .NotApplicable }]) == .Pass
+}
+
+test "regression seihon-C: english vague acceptance criteria must fail vocabulary check" {
+    let s: SpecSuite = clean_suite()
+    s.acceptance[0].then_ = "Then the dashboard displays properly and works correctly and is user-friendly"
+    let a: SpecAudit = validate_suite(s)
+    assert a.overall == .Fail
+    let caught: bool = false
+    for f in a.findings { if f.kind == .UnmeasurableAC { caught = true } }
+    assert caught
+    // Also on Markdown directly:
+    let md: str = "## Acceptance Scenarios\n\nThen the UI displays properly and is handled appropriately.\n\n## Traceability\n\n| Scenario | Story ID |\n| --- | --- |\n| AC-1 | US-1 |\n"
+    let ma: SpecAudit = check_markdown_doc(md, .AcceptanceCriteria, ["US-1"])
+    assert ma.overall == .Fail
+}
+
+test "detects all spec defects: invented req, contradiction, unnecessary feature, HOW leak, glossary drift, weak test, orphan impl, stale result" {
+    // 1. Invented requirement (no problem or evidence).
+    let s1: SpecSuite = clean_suite()
+    s1.requirements.push(Requirement { id: "REQ-2", title: "Dark mode", statement: "Add animated neon themes", problem_ids: [], evidence_ids: [], modified_at: T0 })
+    let a1: SpecAudit = validate_suite(s1)
+    let has_inv: bool = false
+    for f in a1.findings { if f.kind == .InventedRequirement && f.item_id == "REQ-2" { has_inv = true } }
+    assert a1.overall == .Fail && has_inv
+
+    // 2. Contradictory requirements.
+    let s2: SpecSuite = clean_suite()
+    s2.requirements.push(Requirement { id: "REQ-2", title: "Suppress fallback", statement: "Do not report operator name and step index whenever a fallback event occurs during training.", problem_ids: ["PROB-1"], evidence_ids: ["EV-001"], modified_at: T0 })
+    let a2: SpecAudit = validate_suite(s2)
+    let has_con: bool = false
+    for f in a2.findings { if f.kind == .ContradictoryRequirement { has_con = true } }
+    assert a2.overall == .Fail && has_con
+
+    // 3. Unnecessary feature overlapping Non-Goal + HOW implementation leak.
+    let s3: SpecSuite = clean_suite()
+    s3.requirements[0].statement = "Build a hosted cloud monitoring dashboard using a btree sqlite table"
+    let a3: SpecAudit = validate_suite(s3)
+    let (has_ng, has_leak): (bool, bool) = (false, false)
+    for f in a3.findings { if f.kind == .UnnecessaryFeature { has_ng = true }; if f.kind == .ImplementationLeak { has_leak = true } }
+    assert has_ng && has_leak
+
+    // 4. Glossary drift in prose fails, while direct quoted text is ignored!
+    let s4: SpecSuite = clean_suite()
+    s4.requirements[0].statement = "Detect every silent slowdown during training."
+    let a4: SpecAudit = validate_suite(s4)
+    let has_gloss: bool = false
+    for f in a4.findings { if f.kind == .AmbiguousTerminology { has_gloss = true } }
+    assert has_gloss
+    // Inside quotes: preserved verbatim and NOT flagged!
+    assert check_glossary_prose("User wrote: \"it causes a silent slowdown\" in their report.", s4.glossary).is_empty()
+
+    // 5. Weak test + Orphaned implementation component.
+    let s5: SpecSuite = clean_suite()
+    s5.tests[0].expected_observable = "passes"
+    s5.implementations.push(ImplComponent { id: "IMPL-9", name: "unused_helper", artifact: "src/unused.py", summary: "Orphan", decision_ids: [], req_ids: [] })
+    let a5: SpecAudit = validate_suite(s5)
+    let (has_weak, has_orph): (bool, bool) = (false, false)
+    for f in a5.findings { if f.kind == .WeakTest { has_weak = true }; if f.kind == .OrphanComponent { has_orph = true } }
+    assert has_weak && has_orph
+
+    // 6. Change impact analysis & stale verification result detection!
+    let s6: SpecSuite = clean_suite()
+    s6.results.push(ObservedResult { id: "RES-1", test_id: "TEST-1", passed: true, observed_output: "count=2", measured_at: T0 + 100, latency_ms: 12, peak_rss_kb: 8192, hardware: "Apple M4" })
+    let fresh: SpecAudit = validate_suite(s6)
+    assert fresh.overall == .Pass && fresh.software_verified == .Pass
+    // Now modify REQ-1 at T0 + 200 (after RES-1 was measured at T0 + 100!).
+    s6.requirements[0].modified_at = T0 + 200
+    let imp: ImpactReport = impact_of(s6, "REQ-1")
+    assert imp.affected_acs == ["AC-1"] && imp.affected_decisions == ["DEC-1"] && imp.affected_impls == ["IMPL-1"] && imp.affected_tests == ["TEST-1"] && imp.stale_results == ["RES-1"]
+    let stale: SpecAudit = validate_suite(s6)
+    assert stale.overall == .Fail && stale.software_verified == .Fail
+    let has_stale: bool = false
+    for f in stale.findings { if f.kind == .StaleResult && f.item_id == "RES-1" { has_stale = true } }
+    assert has_stale
+}
+
+test "from_study produces 100% traced suite, complexity scales doc count, and japanese vague ACs fail" {
+    let st: research.Study = research.Study {
+        id: "mps-rl",
+        title: "Local MPS RL Watchdog",
+        claims: [
+            research.Claim {
+                id: "need-1",
+                kind: .Need,
+                says: "Developers hit silent PyTorch MPS CPU fallbacks during RL training",
+                proofs: [
+                    research.Proof { sort: .Thread, url: "https://github.com/org/rl/issues/42", who: "dev1", date: "2026-12-01", said: "PyTorch MPS silently falls back to CPU and slows PPO training by 8x on 16GB M4." },
+                ],
+            },
+        ],
+    }
+    let suite: SpecSuite = from_study(st, .None, .None, .Small, T0)
+    assert suite.evidence.len() == 1 && suite.evidence[0].id == "EV-001"
+    let a: SpecAudit = validate_suite(suite)
+    assert a.overall == .Pass && a.doc_compliant && a.traceability_pct == 100 && a.software_verified == .Skipped
+    let txt: str = audit_text(suite, a)
+    let js: str = audit_json(a)
+    assert txt.contains("Document compliance:   PASS") && txt.contains("Software verification: SKIPPED") && js.contains("\"traceabilityPct\":100")
+
+    // Complexity scales docs proportionally without forcing all 21 document types.
+    assert docs_for_complexity(.Small).len() == 7
+    assert docs_for_complexity(.Medium).len() == 9
+    assert docs_for_complexity(.Large).len() == 13
+    assert docs_for_complexity(.Large).len() < 21
+
+    // Japanese vague AC terms must also fail.
+    let sjp: SpecSuite = clean_suite()
+    sjp.acceptance[0].then_ = "画面に適切に表示されるなど"
+    let ajp: SpecAudit = validate_suite(sjp)
+    let caught_jp: bool = false
+    for f in ajp.findings { if f.kind == .UnmeasurableAC { caught_jp = true } }
+    assert ajp.overall == .Fail && caught_jp
+}

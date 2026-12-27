@@ -1,0 +1,88 @@
+namespace decision
+
+priv fn repo_case(slug: str, production: str, split: str = "train") -> OutcomeCase {
+    OutcomeCase { slug: slug.clone(), production: production.clone(), prototype: if production == "use" { "use" } else { "" }, why: "test", group: slug.clone(), split: split.clone(), registry: "npm", package: slug.clone(), dependents: 100, before: "2025-12-23" }
+}
+
+priv fn saved_repo(slug: str, world: str, archived: bool, pushed: str, status: str = "") -> SavedCase {
+    let e: Evidence = Evidence.unknown("{\"full_name\":\"$slug\",\"stargazers_count\":5000,\"license\":{\"spdx_id\":\"MIT\"},\"archived\":$archived,\"pushed_at\":\"$pushed\",\"created_at\":\"2015-01-01\"}", civil_days(2026, 12, 23))
+    e.recent_authors = 6
+    e.vulns_current = 0
+    e.malicious_ever = 0
+    SavedCase { slug: slug.clone(), world: world.clone(), bytes: 2000, status: status.clone(), evidence: e }
+}
+
+test "a view hides the field that gave the label" {
+    let s: SavedCase = saved_repo("a/old", "now", true, "2026-12-20", "# Old\n\nThis project is deprecated.")
+    s.evidence.registry_deprecated = "gone"
+    s.evidence.yanked = true
+    s.evidence.last_release_days = 20
+    let prof = Profile.production()
+    let calls: Vec<str> = []
+    for v in all_views() {
+        let .Some((f, readme, e)) = shown(s, v) else {
+            calls.push("nothing")
+            continue
+        }
+        calls.push("${decide(f, readme, e, prof).call}")
+        if v != .Everything {
+            assert !f.archived && e.registry_deprecated.is_empty() && !e.yanked && e.released_days() == -1
+        }
+    }
+    // The README still says it when the field is hidden; without its words the repo looks fine.
+    assert std.text.join(calls, " ") == "Call.Avoid Call.Avoid Call.Use nothing"
+    // A year before, release dates are evidence like any other.
+    s.world = "before"
+    assert shown(s, .Before).map_or(-1, { move x => x.2.last_release_days }) == 20
+    s.world = "now"
+    // OSV's malware record is a label too, and it can't be read as "no advisories" once hidden.
+    s.evidence.malicious_ever = 1
+    s.evidence.malware_now = true
+    let .Some((_, _, e)) = shown(s, .Hidden) else {
+        assert false
+        return
+    }
+    assert !e.malware_now && e.malicious_ever == -1 && e.vulns_current == -1
+}
+
+priv fn j(split: str, want: Call, got: Call, risk: i64) -> Judged { Judged { slug: "a/b", split: split.clone(), want, got, risk, asks: got == .Caution } }
+
+test "outcome scores: balanced accuracy, cost and ranking" {
+    let js: Vec<Judged> = [
+        j("train", .Avoid, .Avoid, 80),
+        j("train", .Avoid, .Use, 20),
+        j("train", .Avoid, .Caution, 40),
+        j("train", .Avoid, .Avoid, 90),
+        j("train", .Use, .Use, 10),
+        j("train", .Use, .Avoid, 60),
+        j("test", .Use, .Avoid, 60),
+    ]
+    let s = score_outcomes(js, "train")
+    assert s.bad == 4 && s.good == 2
+    assert s.bad_avoid == 2 && s.bad_use == 1 && s.bad_caution == 1
+    assert s.balanced() == 50
+    assert s.cost() == 3 + 1 + 2
+    assert s.asks == 1
+    // Of the 8 pairs, 80, 90 beat both; 20 and 40 beat only 10.
+    assert s.rank == 0.75
+    assert score_outcomes(js, "validation").rank == 0.0
+}
+
+test "the table shows only the splits asked for" {
+    let cases: Vec<OutcomeCase> = [repo_case("a/old", "avoid"), repo_case("b/new", "use"), repo_case("c/kept", "avoid", "test")]
+    let saved: Vec<SavedCase> = [saved_repo("a/old", "now", true, "2019-01-01"), saved_repo("b/new", "now", false, "2026-12-20"), saved_repo("c/kept", "now", true, "2019-01-01")]
+    let out: str = render_outcomes(cases, saved, Profile.production(), ["train", "validation"])
+    assert out.contains("train") && !out.contains("test  ") && !out.contains("validation")
+    // An archived repo says nothing about a prototype.
+    assert judge_outcomes(cases, saved, .Everything, Profile.prototype(), true).len() == 1
+    assert factor_lines(cases, saved, ["train"]).contains("\"archived\"")
+    assert !factor_lines(cases, saved, ["train"]).contains("c/kept")
+    assert render_levels(cases, saved, Profile.production(), "train", .Everything).contains("ended badly (100%)")
+}
+
+test "a step of collecting asks for what it lacks, then saves only what a verdict needs" {
+    let first = rl.V.of(collect_step("{\"slug\":\"a/b\",\"world\":\"now\",\"day\":20813,\"replies\":[]}"))
+    assert first.get("ask").len() == 2
+    let gone: str = "{\"url\":\"https://api.github.com/repos/a/b\",\"post\":\"\",\"status\":404,\"body\":\"\"},{\"url\":\"https://api.github.com/repos/a/b/readme\",\"post\":\"\",\"status\":404,\"body\":\"\"}"
+    assert rl.V.of(collect_step("{\"slug\":\"a/b\",\"world\":\"now\",\"day\":20813,\"replies\":[$gone]}")).get("failed").text().contains("not found")
+}

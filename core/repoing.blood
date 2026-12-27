@@ -1,0 +1,438 @@
+namespace rl
+
+// Port of repoing.js: reads repo.ing's public list of repos with builder fees waiting. The
+// page is untrusted: only ids taken from it are used, and every link is rebuilt from them.
+
+pub fn repoing_call(f: str, a: V) -> Option<str> {
+    let raw: V = a.at(0)
+    match f {
+        "repoFromGitHubPath" => .Some(jstr_or_null(repo_from_path(raw.or("")))),
+        "isRepoName" => .Some(jbool(raw.is_str() && is_repo_name(raw.text()))),
+        "parseWaitingPage" => .Some(parse_waiting(raw)),
+        "key" => .Some(if raw.is_str() && is_repo_name(raw.text()) { jstr(std.text.lower(raw.text())) } else { "null" }),
+        "formatUsd" => .Some(as_text(if usable(raw) { "$$${locale_fixed(raw.num0(), 2, 2)}" } else { "" })),
+        "formatSol" => .Some(as_text(if usable(raw) { "≈ ${locale_fixed(raw.num0(), 0, if raw.num0() < 1.0 { 4 } else { 2 })} SOL" } else { "" })),
+        _ => .None,
+    }
+}
+
+priv fn usable(v: V) -> bool { kind_of(v.c) == .Some(.Number) && finite(v.num()).is_some() }
+
+/// GitHub's own first path segments, which are never an owner.
+const RESERVED: str = "about account apps codespaces collections contact customer-stories dashboard enterprise events explore features github-copilot issues login logout marketplace new notifications orgs organizations pricing pulls readme search security settings signup site sponsors stars team topics trending users"
+
+priv fn name_char(c: u8) -> bool {
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 46 || c == 45
+}
+
+/// `/^[A-Za-z0-9_.-]{1,100}$/`
+priv fn is_name(s: str) -> bool {
+    for i in 0..s.len() {
+        if !name_char(s.byte(i)) {
+            return false
+        }
+    }
+    s.len() >= 1 && s.len() <= 100
+}
+
+priv fn without_git(s: str) -> str {
+    if s.len() >= 4 && s.is_char_boundary(s.len() - 4) && std.text.lower(s[s.len() - 4..s.len()].clone()) == ".git" {
+        s[0..s.len() - 4].clone()
+    } else {
+        s.clone()
+    }
+}
+
+/// `owner/repo` from a github.com path, or nothing for GitHub's other pages.
+priv fn repo_from_path(path: str) -> Option<str> {
+    let parts: Vec<str> = []
+    for p in path.split("/") {
+        if !p.is_empty() {
+            parts.push(p.clone())
+        }
+    }
+    if parts.len() < 2 || RESERVED.split(" ").contains(std.text.lower(parts[0].clone())) {
+        return .None
+    }
+    let name: str = without_git(parts[1])
+    if !is_name(parts[0]) || !is_name(name) || name == "." || name == ".." {
+        return .None
+    }
+    .Some("${parts[0]}/$name")
+}
+
+pub fn is_repo_name(s: str) -> bool {
+    let parts: Vec<str> = s.split("/")
+    if parts.len() != 2 {
+        return false
+    }
+    for p in parts {
+        if !is_name(p) || p == "." || p == ".." {
+            return false
+        }
+    }
+    true
+}
+
+/// Where `needle` (ASCII, lowercase) starts in `s` at or after `from`, ignoring case.
+priv fn find_ci(s: str, needle: str, from: u64) -> Option<u64> {
+    let first: u8 = needle.byte(0)
+    let i: u64 = from
+    while i + needle.len() <= s.len() {
+        if ascii_low(s.byte(i)) == first && starts_ci(s, needle, i) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn ascii_low(c: u8) -> u8 { if c >= 65 && c <= 90 { c + 32 } else { c } }
+
+priv fn starts_ci(s: str, needle: str, at: u64) -> bool {
+    if at + needle.len() > s.len() {
+        return false
+    }
+    for k in 0..needle.len() {
+        if ascii_low(s.byte(at + k)) != needle.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+/// The end of the script, style or comment that starts at `i`, or nothing.
+priv fn skipped_block(s: str, i: u64) -> Option<u64> {
+    if starts_ci(s, "<!--", i) {
+        let .Some(e) = find_ci(s, "-->", i + 4) else { return .None }
+        return .Some(e + 3)
+    }
+    for tag in ["script", "style"] {
+        if !starts_ci(s, tag, i + 1) || is_word_byte(s, i + 1 + tag.len()) {
+            continue
+        }
+        let from: u64 = i + 1 + tag.len()
+        while find_ci(s, "</$tag", from) is .Some(e) {
+            let j: u64 = e + 2 + tag.len()
+            while j < s.len() && std.text.decode_char(s, j).c == 32 || j < s.len() && s.byte(j) >= 9 && s.byte(j) <= 13 {
+                j += 1
+            }
+            if j < s.len() && s.byte(j) == 62 {
+                return .Some(j + 1)
+            }
+            from = e + 1
+        }
+    }
+    .None
+}
+
+priv fn is_word_byte(s: str, i: u64) -> bool {
+    i < s.len() && s.byte(i) != 45 && s.byte(i) != 46 && name_char(s.byte(i))
+}
+
+/// The page without scripts, styles and comments, so links inside those can't pose as rows.
+priv fn visible_html(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 60 {
+            if skipped_block(s, i) is .Some(end) {
+                b.push_str(s[start..i])
+                b.push_byte(32)
+                i = end
+                start = end
+                continue
+            }
+        }
+        i += 1
+    }
+    b.push_str(s[start..s.len()])
+    b.to_str() ?? ""
+}
+
+struct Href {
+    start: u64,
+    end: u64,
+    url: str,
+}
+
+/// Every `href="…"` with a value short enough to matter.
+priv fn hrefs(s: str) -> Vec<Href> {
+    let out: Vec<Href> = []
+    let from: u64 = 0
+    while find_ci(s, "href", from) is .Some(at) {
+        from = at + 4
+        let i: u64 = skip_space(s, at + 4)
+        if i >= s.len() || s.byte(i) != 61 {
+            continue
+        }
+        i = skip_space(s, i + 1)
+        if i >= s.len() || (s.byte(i) != 34 && s.byte(i) != 39) {
+            continue
+        }
+        let open: u64 = i + 1
+        let j: u64 = open
+        while j < s.len() && j < open + 512 && s.byte(j) != 34 && s.byte(j) != 39 {
+            j += 1
+        }
+        if j < s.len() && (s.byte(j) == 34 || s.byte(j) == 39) {
+            out.push(Href { start: at, end: j + 1, url: s[open..j].clone() })
+        }
+    }
+    out
+}
+
+/// What follows the prefix (matched without case), or nothing.
+priv fn after_prefix(url: str, prefix: str) -> Option<str> {
+    if starts_ci(url, prefix, 0) { .Some(url[prefix.len()..url.len()].clone()) } else { .None }
+}
+
+/// The id in repo.ing's `/token/<id>` or `/claim/<id>`, absolute or relative.
+priv fn site_id(url: str, path: str) -> Option<str> {
+    let rest: str = after_prefix(url, "https://repo.ing") ?? url.clone()
+    after_prefix(rest, path)
+}
+
+priv fn is_digit(c: u8) -> bool { c >= 48 && c <= 57 }
+
+/// A market id: 32 to 44 base58 characters. `strict` leaves out the look-alikes 0, O, I and l.
+priv fn is_mint(s: str, strict: bool) -> bool {
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c == 48 || c == 45 || c == 46 || c == 95 || !name_char(c) {
+            return false
+        }
+        if strict && (c == 79 || c == 73 || c == 108) {
+            return false
+        }
+    }
+    s.len() >= 32 && s.len() <= 44
+}
+
+/// Text content: tags become spaces, entities are decoded, runs of whitespace collapse.
+priv fn html_text(html: str) -> str {
+    let bare: str = ""
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < html.len() {
+        if html.byte(i) == 60 {
+            if find_ci(html, ">", i + 1) is .Some(e) {
+                bare.push(html[start..i])
+                bare.push(" ")
+                i = e + 1
+                start = i
+                continue
+            }
+        }
+        i += 1
+    }
+    bare.push(html[start..html.len()])
+    js_trim(single_spaces(decode_entities(bare)))
+}
+
+priv fn single_spaces(s: str) -> str {
+    let out: str = ""
+    let gap: bool = false
+    for ch in s.chars() {
+        if is_js_space(ch) {
+            if !gap {
+                out.push(" ")
+            }
+            gap = true
+        } else {
+            out.push_char(ch)
+            gap = false
+        }
+    }
+    out
+}
+
+pub fn decode_entities(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 38 {
+            let j: u64 = i + 1
+            while j < s.len() && j < i + 32 && (is_word_byte(s, j) || s.byte(j) == 35) {
+                j += 1
+            }
+            if j < s.len() && s.byte(j) == 59 && j > i + 1 {
+                if entity(s[i + 1..j].clone()) is .Some(text) {
+                    out.push(s[start..i])
+                    out.push(text)
+                    i = j + 1
+                    start = i
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    out.push(s[start..s.len()])
+    out
+}
+
+priv fn entity(name: str) -> Option<str> {
+    if name.byte(0) != 35 {
+        return match std.text.lower(name) {
+            "amp" => .Some("&"),
+            "lt" => .Some("<"),
+            "gt" => .Some(">"),
+            "quot" => .Some("\""),
+            "apos" => .Some("'"),
+            "nbsp" => .Some(" "),
+            _ => .None,
+        }
+    }
+    let hex: bool = name.len() > 2 && ascii_low(name.byte(1)) == 120
+    let code: u32 = 0
+    let from: u64 = if hex { 2 } else { 1 }
+    if from >= name.len() {
+        return .None
+    }
+    for k in from..name.len() {
+        let c: u8 = ascii_low(name.byte(k))
+        let d: u32 = if is_digit(c) { (c - 48).to_u32() } else if hex && c >= 97 && c <= 102 { (c - 87).to_u32() } else { return .None }
+        code = code * (if hex { 16 } else { 10 }) + d
+        if code >= 1114112 {
+            return .None
+        }
+    }
+    // A lone half of a surrogate pair isn't text.
+    if code == 0 || (code >= 55296 && code < 57344) {
+        return .None
+    }
+    let out: str = ""
+    let .Some(ch) = std.text.Char.check(code) else { return .None }
+    out.push_char(ch)
+    .Some(out)
+}
+
+/// The amount in `<mark> 1,234.56 <word>`, ignoring case.
+priv fn amount(text: str, mark: str, word: str) -> Option<f64> {
+    let from: u64 = 0
+    while find_ci(text, mark, from) is .Some(at) {
+        from = at + mark.len()
+        let i: u64 = skip_space(text, from)
+        let start: u64 = i
+        while i < text.len() && (is_digit(text.byte(i)) || text.byte(i) == 44) {
+            i += 1
+        }
+        if i == start {
+            continue
+        }
+        if i + 1 < text.len() && text.byte(i) == 46 && is_digit(text.byte(i + 1)) {
+            i += 1
+            while i < text.len() && is_digit(text.byte(i)) {
+                i += 1
+            }
+        }
+        if starts_ci(text, word, skip_space(text, i)) {
+            let digits: str = text[start..i].clone()
+            let n: str = digits.replace(",", "")
+            return .Some(if n.is_empty() { 0.0 } else { std.num.parse_f64(n) ?? 0.0 })
+        }
+    }
+    .None
+}
+
+struct RepoLink {
+    owner: str,
+    repo: str,
+    start: u64,
+    end: u64,
+}
+
+priv fn repo_link(h: Href) -> Option<RepoLink> {
+    let .Some(rest) = after_prefix(h.url, "https://github.com/") else { return .None }
+    let parts: Vec<str> = rest.split("/")
+    if parts.len() == 3 && !parts[2].is_empty() || parts.len() < 2 || parts.len() > 3 {
+        return .None
+    }
+    for k in 0..2 {
+        let p: str = parts[k].clone()
+        for i in 0..p.len() {
+            if !name_char(p.byte(i)) {
+                return .None
+            }
+        }
+        if p.is_empty() {
+            return .None
+        }
+    }
+    .Some(RepoLink { owner: parts[0].clone(), repo: without_git(parts[1]), start: h.start, end: h.end })
+}
+
+/// Repos with fees waiting, keyed by lowercase `owner/repo`; the first row for a repo wins.
+priv fn parse_waiting(html: V) -> str {
+    if !html.is_str() {
+        return "{}"
+    }
+    let src: str = visible_html(slice16(html.text(), 2000000))
+    let links: Vec<RepoLink> = []
+    let tokens: Vec<(str, u64)> = []
+    let claims: Vec<(str, u64)> = []
+    for h in hrefs(src) {
+        if repo_link(h) is .Some(l) {
+            links.push(l)
+            continue
+        }
+        if site_id(h.url, "/token/") is .Some(id) {
+            if is_mint(id, false) {
+                tokens.push((id, h.start))
+            }
+        }
+        if site_id(h.url, "/claim/") is .Some(raw) {
+            let id: str = if raw.ends_with("/") { raw[0..raw.len() - 1].clone() } else { raw }
+            let ok: bool = id.len() >= 1 && id.len() <= 20
+            for k in 0..id.len() {
+                ok = ok && is_digit(id.byte(k))
+            }
+            if ok {
+                claims.push((id, h.start))
+            }
+        }
+    }
+    let seen: Map<str, bool> = Map.new()
+    let o = Obj.new()
+    for i in 0..links.len() {
+        let l = links[i].clone()
+        let next: u64 = if i + 1 < links.len() { links[i + 1].start } else { src.len() }
+        if !is_name(l.owner) || !is_name(l.repo) || next < l.end {
+            continue
+        }
+        let text: str = html_text(src[l.end..next].clone())
+        // Without "$X waiting" it's a menu link or an already claimed entry.
+        let .Some(usd) = amount(text, "$$", "waiting") else { continue }
+        let repo: str = "${l.owner}/${l.repo}"
+        let key: str = std.text.lower(repo)
+        if seen.contains(key) {
+            continue
+        }
+        let before: u64 = if i > 0 { links[i - 1].end } else { 0 }
+        let token: str = "null"
+        for t in tokens {
+            if t.1 >= before && t.1 < l.start {
+                token = if is_mint(t.0, true) { jstr("https://repo.ing/token/${t.0}") } else { "null" }
+            }
+        }
+        let claim: str = "null"
+        for c in claims {
+            if c.1 >= l.end && c.1 < next {
+                claim = jstr("https://repo.ing/claim/${c.0}")
+                break
+            }
+        }
+        let row = Obj.new()
+        row.text("repo", repo)
+        row.num("usd", usd)
+        row.raw("sol", opt_num(amount(text, "≈", "sol")))
+        row.raw("tokenUrl", token)
+        row.raw("claimUrl", claim)
+        o.raw(key, row.done())
+        let _ = seen.put(key, true)
+    }
+    o.done()
+}

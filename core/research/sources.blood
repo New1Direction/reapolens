@@ -1,0 +1,658 @@
+namespace research
+
+// Where ReapoLens looks for what there is already, and how it reads the answers. All of these are public, are asked
+// without the user's name, and are only ever read: nothing is posted, installed or run. What comes back was written by
+// strangers. It's evidence to weigh, and no word in it is an instruction to anybody.
+
+/// What a request is for, which says how long its answer may be kept.
+@derive(Copy, std.Eq)
+pub enum AskKind { Thread, Project, File, Search, Package, Paper, Page }
+
+/// One thing to fetch.
+pub struct Fetch { pub url: str, pub kind: AskKind, pub place: str }
+
+/// What came back.
+pub struct Fetched {
+    pub came: Came,
+    pub text: str = "",
+    /// When it was read, in seconds: for a kept page, back then.
+    pub at: u64 = 0,
+    pub note: str = "",
+    /// Whether the answer says that there's another page.
+    pub more: bool = false,
+}
+
+const DAY_SECS: u64 = 86400
+
+/// How long an answer is as good as new, in seconds.
+pub fn AskKind.keeps(k: AskKind) -> u64 {
+    match k { .Thread => DAY_SECS, .Search => 2 * DAY_SECS, .Project | .Package => 3 * DAY_SECS, .File | .Page => 7 * DAY_SECS, .Paper => 30 * DAY_SECS }
+}
+
+/// Something to read, with where it's from.
+pub struct Leaf {
+    pub url: str,
+    pub sort: Sort,
+    pub text: str,
+    pub title: str = "",
+    pub who: str = "",
+    pub date: str = "",
+    pub got: u64 = 0,
+    /// Written by whoever made what it's about.
+    pub own: bool = false,
+}
+
+const MOST_LEAF: u64 = 40000
+
+priv fn leaf_text(s: str) -> str { rl.sanitize_readme(rl.slice16(s, MOST_LEAF)) }
+
+// ---- Addresses people paste ----
+
+/// A discussion, by its address.
+pub enum Asked {
+    /// GitHub's issues and pull requests.
+    Issue { repo: str, n: u64, pull: bool },
+    News { n: u64 },
+    /// Any site of the Stack Exchange network.
+    Stack { site: str, n: u64 },
+    /// A public X / Twitter status post (verified via zero-auth oEmbed).
+    Post { handle: str, id: str },
+    /// A public Reddit thread.
+    Reddit { sub: str, id: str },
+    /// Anything else that has a public address, such as a GitHub discussion or Discourse topic.
+    Page { url: str },
+}
+
+/// `https://github.com/a/b/issues/3#issuecomment-9` is issue 3 of a/b. None when it's no address.
+pub fn asked_at(address: str) -> Option<Asked> {
+    if parse_x_url(address) is .Some(xref) { return .Some(.Post { handle: xref.handle, id: xref.post_id }) }
+    let u: str = clean_link(address)
+    if !u.starts_with("https://") { return .None }
+    let rest: str = u[8..u.len()].clone()
+    let bits: Vec<str> = []
+    for b in rest.split("/") { if !b.is_empty() { bits.push(b.clone()) } }
+    if bits.is_empty() { return .None }
+    let host: str = std.text.ascii_lower_str(bits[0]).replace("www.", "").replace("old.", "")
+    if host == "github.com" && bits.len() >= 5 && (bits[3] == "issues" || bits[3] == "pull") && workshop.github_name("${bits[1]}/${bits[2]}") {
+        if number_at(bits[4]) is .Some(n) { return .Some(.Issue { repo: "${bits[1]}/${bits[2]}", n, pull: bits[3] == "pull" }) }
+    }
+    if host == "news.ycombinator.com" {
+        if place_of(rest, "item?id=") is .Some(at) { if number_at(rest[at + 8..rest.len()]) is .Some(n) { return .Some(.News { n }) } }
+    }
+    if host == "reddit.com" && bits.len() >= 5 && bits[1] == "r" && bits[3] == "comments" {
+        return .Some(.Reddit { sub: bits[2].clone(), id: bits[4].clone() })
+    }
+    if bits.len() >= 3 && (bits[1] == "questions" || bits[1] == "q") {
+        let site: str = if host.ends_with(".stackexchange.com") { host[0..host.len() - 18].clone() } else if workshop.one_of(host, ["stackoverflow.com", "superuser.com", "serverfault.com", "askubuntu.com"]) { host[0..host.len() - 4].clone() } else { "" }
+        if !site.is_empty() { if number_at(bits[2]) is .Some(n) { return .Some(.Stack { site, n }) } }
+    }
+    .Some(.Page { url: u })
+}
+
+priv fn number_at(s: str) -> Option<u64> { let n: Option<u64> = try std.num.parse_u64(s); n }
+priv fn place_of(s: str, what: str) -> Option<u64> { let .Ok(n) = try std.text.find(s, what) else { return .None }; .Some(n) }
+
+/// An address without what only says where on the page, or who sent somebody there.
+fn clean_link(address: str) -> str {
+    let u: str = address.trim().clone()
+    if u.starts_with("http://") { u = "https://${u[7..u.len()]}" }
+    if place_of(u, "#") is .Some(at) { u = u[0..at].clone() }
+    if !u.contains("item?id=") { if place_of(u, "?") is .Some(at) { u = u[0..at].clone() } }
+    while u.len() > 8 && (u.ends_with("/") || u.ends_with(".") || u.ends_with(",") || u.ends_with(")") || u.ends_with("'")) { u = u[0..u.len() - 1].clone() }
+    if u.ends_with(".git") { u = u[0..u.len() - 4].clone() }
+    u
+}
+
+/// A space, a quote or a bracket: none of those is in an address that people write.
+priv fn ends_link(c: u8) -> bool { c <= 32 || c == 34 || c == 40 || c == 41 || c == 60 || c == 62 || c == 91 || c == 92 || c == 93 || c == 94 || c == 96 || c == 123 || c == 124 || c == 125 }
+
+/// The addresses in a text, each once.
+pub fn links_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    loop {
+        let at: u64 = text.find_from("http", from) ?? break
+        from = at + 4
+        if !(text[at..text.len()].starts_with("https://") || text[at..text.len()].starts_with("http://")) { continue }
+        let b: u64 = at
+        while b < text.len() && !ends_link(text.byte(b)) { b += 1 }
+        from = b
+        let u: str = clean_link(text[at..b])
+        if u.len() > 12 && !out.contains(u) { out.push(u) }
+    }
+    out
+}
+
+/// The repo that an address belongs to, `owner/name`, when it's one of GitHub's.
+pub fn repo_in(link: str) -> Option<str> {
+    let bits: Vec<str> = clean_link(link).replace("https://www.github.com/", "https://github.com/").split("/")
+    if bits.len() < 5 || bits[2] != "github.com" || workshop.one_of(bits[3], NOT_OWNERS) { return .None }
+    let slug: str = "${bits[3]}/${bits[4]}"
+    if workshop.github_name(slug) { .Some(slug) } else { .None }
+}
+
+/// The first word of GitHub's own pages.
+const NOT_OWNERS: [str; 14] = ["marketplace", "topics", "sponsors", "features", "orgs", "users", "about", "settings", "search", "apps", "collections", "login", "notifications", "user-attachments"]
+
+// ---- What to ask ----
+
+const HUB_API: str = "https://api.github.com"
+/// Comments per page: as many as GitHub gives.
+pub const A_PAGE: u64 = 100
+/// Longer discussions than this are read up to here, and it's said.
+pub const MOST_PAGES: u64 = 5
+
+pub fn thread_asks(a: Asked) -> Vec<Fetch> {
+    match a {
+        .Issue { repo, n, .. } => [Fetch { url: "$HUB_API/repos/$repo/issues/$n", kind: .Thread, place: "GitHub" }],
+        .News { n } => [Fetch { url: "https://hn.algolia.com/api/v1/items/$n", kind: .Thread, place: "Hacker News" }],
+        .Stack { site, n } => [
+            Fetch { url: "https://api.stackexchange.com/2.3/questions/$n?site=$site&filter=withbody", kind: .Thread, place: "Stack Exchange" },
+            Fetch { url: "https://api.stackexchange.com/2.3/questions/$n/answers?site=$site&filter=withbody&sort=votes&order=desc&pagesize=30", kind: .Thread, place: "Stack Exchange" },
+        ],
+        .Post { handle, id } => [Fetch { url: x_oembed_url("https://x.com/$handle/status/$id"), kind: .Thread, place: "X" }],
+        .Reddit { sub, id } => [Fetch { url: "https://www.reddit.com/r/$sub/comments/$id.json?limit=50&raw_json=1", kind: .Thread, place: "Reddit" }],
+        .Page { url } => [Fetch { url: url.clone(), kind: .Page, place: "the page" }],
+    }
+}
+
+/// The pages of comments under an issue or a pull request. What's said about lines of code has a list of its own.
+pub fn comment_asks(repo: str, n: u64, pull: bool, page: u64) -> Vec<Fetch> {
+    let out: Vec<Fetch> = [Fetch { url: "$HUB_API/repos/$repo/issues/$n/comments?per_page=$A_PAGE&page=$page", kind: .Thread, place: "GitHub" }]
+    if pull && page == 1 { out.push(Fetch { url: "$HUB_API/repos/$repo/pulls/$n/comments?per_page=$A_PAGE", kind: .Thread, place: "GitHub" }) }
+    out
+}
+
+/// What to search, with the same words, for something that exists already.
+pub fn search_asks(q: str) -> Vec<Fetch> {
+    let w: str = rl.encode_uri(q)
+    [
+        Fetch { url: "$HUB_API/search/repositories?q=$w+is:public&per_page=10", kind: .Search, place: "GitHub" },
+        Fetch { url: "https://registry.npmjs.org/-/v1/search?text=$w&size=8", kind: .Search, place: "npm" },
+        Fetch { url: "https://crates.io/api/v1/crates?q=$w&per_page=6", kind: .Search, place: "crates.io" },
+    ]
+}
+
+/// And where people talk about it.
+pub fn talk_asks(q: str) -> Vec<Fetch> {
+    let w: str = rl.encode_uri(q)
+    [
+        Fetch { url: "$HUB_API/search/issues?q=$w+is:issue+is:public&per_page=8", kind: .Search, place: "GitHub" },
+        Fetch { url: "https://hn.algolia.com/api/v1/search?query=$w&tags=(story,comment)&hitsPerPage=10", kind: .Search, place: "Hacker News" },
+        Fetch { url: "https://api.stackexchange.com/2.3/search/excerpts?order=desc&sort=relevance&q=$w&site=stackoverflow&pagesize=8", kind: .Search, place: "Stack Exchange" },
+    ]
+}
+
+/// The words people use when something doesn't work.
+const RADAR_WORDS: [str; 3] = ["broken", "workaround", "annoying"]
+
+/// What nobody named a topic for.
+const RADAR_TOPICS: [str; 3] = ["local cli silently fails", "apple silicon fallback oom", "flaky tests ci"]
+
+/// Everything the Problem Radar asks about a topic, or about the usual ones with "". Only GitHub knows "OR". The others
+/// look for every word, that one too, and then find nothing. So they get one plain question for each way of saying it.
+pub fn radar_asks(topic: str) -> Vec<Fetch> {
+    let out: Vec<Fetch> = []
+    let t: str = topic.trim().clone()
+    let hub: Vec<str> = if t.is_empty() { ["workaround silently fails local cli", "apple silicon mps cpu fallback oom", "flaky tests memory leak ci offline"] } else { ["$t workaround OR broken OR silently", "$t missing OR slow OR fallback"] }
+    let plain: Vec<str> = []
+    if t.is_empty() { for x in RADAR_TOPICS { plain.push(x.clone()) } } else { for w in RADAR_WORDS { plain.push("$t $w") } }
+    for q in hub { out.push(talk_asks(q)[0].clone()) }
+    for q in plain { out.push(talk_asks(q)[1].clone()) }
+    out.push(talk_asks(plain[0])[2].clone())
+    out.push(talk_asks(plain[1])[2].clone())
+    out.push(reddit_ask(plain[0]))
+    out
+}
+
+/// What most people use of all that has these words: "compare folders" has hundreds, and the known one is what's looked for.
+pub fn known_ask(q: str) -> Fetch { Fetch { url: "$HUB_API/search/repositories?q=${rl.encode_uri(q)}+is:public&sort=stars&order=desc&per_page=10", kind: .Search, place: "GitHub" } }
+
+pub fn paper_ask(q: str) -> Fetch { Fetch { url: "https://api.openalex.org/works?search=${rl.encode_uri(q)}&per-page=4&select=id,doi,display_name,publication_date,authorships", kind: .Paper, place: "OpenAlex" } }
+
+/// Documented public arXiv Atom API search.
+pub fn arxiv_ask(q: str) -> Fetch { Fetch { url: "https://export.arxiv.org/api/query?search_query=all:${rl.encode_uri(q)}&start=0&max_results=6&sortBy=relevance", kind: .Paper, place: "arXiv" } }
+
+/// Documented public Reddit JSON search endpoint (rate-limited; optional).
+pub fn reddit_ask(q: str) -> Fetch { Fetch { url: "https://www.reddit.com/search.json?q=${rl.encode_uri(q)}&sort=relevance&t=year&limit=12&raw_json=1", kind: .Search, place: "Reddit" } }
+
+/// Documented public Dev.to Forem REST API search by tag/keyword.
+pub fn devto_ask(q: str) -> Fetch { Fetch { url: "https://dev.to/api/articles?per_page=10&tag=${rl.encode_uri(first_tag_word(q))}", kind: .Search, place: "Dev.to" } }
+
+/// Documented public Discourse forum search endpoint (e.g., discuss.pytorch.org, discuss.huggingface.co).
+pub fn discourse_ask(host: str, q: str) -> Fetch { Fetch { url: "https://$host/search.json?q=${rl.encode_uri(q)}", kind: .Search, place: host.clone() } }
+
+priv fn first_tag_word(q: str) -> str {
+    for w in std.text.ascii_lower_str(q).split(" ") {
+        let t: str = ""
+        for i in 0..w.len() { if std.text.is_ascii_alnum(w.byte(i)) { t.push(w[i..i + 1]) } }
+        if t.len() >= 2 && !workshop.is_empty_word(t) { return t }
+    }
+    "programming"
+}
+
+/// PyPI can't be searched by programs, but it can be asked about a name.
+pub fn pypi_ask(name: str) -> Fetch { Fetch { url: "https://pypi.org/pypi/${rl.encode_uri(name)}/json", kind: .Package, place: "PyPI" } }
+
+pub fn repo_ask(repo: str) -> Fetch { Fetch { url: "$HUB_API/repos/$repo", kind: .Project, place: "GitHub" } }
+pub fn releases_ask(repo: str) -> Fetch { Fetch { url: "$HUB_API/repos/$repo/releases?per_page=20", kind: .Project, place: "GitHub" } }
+pub fn tree_ask(repo: str, at: str) -> Fetch { Fetch { url: "$HUB_API/repos/$repo/git/trees/${rl.encode_uri(at)}?recursive=1", kind: .Project, place: "GitHub" } }
+pub fn file_ask(repo: str, at: str, path: str) -> Fetch {
+    let safe: Vec<str> = []
+    for b in path.split("/") { safe.push(rl.encode_uri(b)) }
+    Fetch { url: "https://raw.githubusercontent.com/$repo/${rl.encode_uri(at)}/${std.text.join(safe, "/")}", kind: .File, place: "GitHub" }
+}
+
+/// Repos called by a name that somebody remembers.
+pub fn name_ask(name: str) -> Fetch { Fetch { url: "$HUB_API/search/repositories?q=${rl.encode_uri(name)}+in:name+is:public&per_page=5", kind: .Search, place: "GitHub" } }
+
+/// Where people see a file that was read.
+pub fn file_page(repo: str, at: str, path: str) -> str { "https://github.com/$repo/blob/$at/$path" }
+
+// ---- Reading the answers ----
+
+priv fn day_only(s: str) -> str { if s.len() >= 10 && workshop.day_in(s) > 0 { s[0..10].clone() } else { "" } }
+
+priv fn day_from(secs: u64) -> str { if secs == 0 { "" } else { rl.iso_from_ms(secs.to_f64() * 1000.0)[0..10].clone() } }
+
+/// A question with everything around it.
+pub struct Heard {
+    pub title: str = "",
+    pub leaves: Vec<Leaf> = [],
+    /// How many comments it says it has.
+    pub comments: u64 = 0,
+    /// Thumbs up, as its site counts them.
+    pub thumbs: u64 = 0,
+    pub closed: str = "",
+}
+
+pub fn read_issue(text: str, got: u64) -> Option<Heard> {
+    let v = rl.V.of(rl.json_parse(text) ?? return .None)
+    let url: str = v.get("html_url").text()
+    if !url.starts_with("https://github.com/") || v.get("title").text().is_empty() { return .None }
+    let title: str = rl.one_line(v.get("title").text(), 200)
+    .Some(Heard {
+        title: title.clone(), comments: workshop.whole(v.get("comments")), thumbs: workshop.whole(v.get("reactions").get("+1")), closed: v.get("state_reason").text(),
+        leaves: [Leaf { url, sort: .Thread, title, text: leaf_text(v.get("body").text()), who: v.get("user").get("login").text(), date: day_only(v.get("created_at").text()), got }],
+    })
+}
+
+pub fn read_comments(text: str, got: u64) -> Vec<Leaf> {
+    let out: Vec<Leaf> = []
+    for c in rl.V.of(rl.json_parse(text) ?? "[]").list() {
+        let by: str = c.get("user").get("login").text()
+        let url: str = c.get("html_url").text()
+        if !url.starts_with("https://github.com/") || c.get("body").text().trim().is_empty() || c.get("user").get("type").text() == "Bot" { continue }
+        out.push(Leaf { url, sort: .Comment, text: leaf_text(c.get("body").text()), who: by, date: day_only(c.get("created_at").text()), got })
+    }
+    out
+}
+
+/// A story on Hacker News with everything that was answered, however deep.
+pub fn read_news(text: str, got: u64) -> Option<Heard> {
+    let v = rl.V.of(rl.json_parse(text) ?? return .None)
+    if workshop.whole(v.get("id")) == 0 { return .None }
+    let h = Heard { title: rl.one_line(workshop.plain_ask(v.get("title").text()), 200), thumbs: workshop.whole(v.get("points")) }
+    news_into(v, mut h, got, 0)
+    if h.leaves.is_empty() { .None } else { .Some(h) }
+}
+
+const MOST_NEWS: u64 = 300
+
+priv fn news_into(v: rl.V, mut h: Heard, got: u64, deep: u64) {
+    if h.leaves.len() >= MOST_NEWS || deep > 30 { return }
+    let said: str = v.get("text").text()
+    let link: str = v.get("url").text()
+    let id: u64 = workshop.whole(v.get("id"))
+    if id > 0 && (deep == 0 || !said.is_empty()) {
+        if deep > 0 { h.comments += 1 }
+        h.leaves.push(Leaf { url: "https://news.ycombinator.com/item?id=$id", sort: if deep == 0 { .Thread } else { .Comment }, title: if deep == 0 { h.title.clone() } else { "" }, text: leaf_text("${with_links(said)}${if link.is_empty() { "" } else { "\n$link" }}"), who: v.get("author").text(), date: day_only(v.get("created_at").text()), got })
+    }
+    for c in v.get("children").list() { news_into(c, mut h, got, deep + 1) }
+}
+
+/// The words of a little HTML, with the addresses it links to behind them.
+/// What somebody wrote on a page, with its paragraphs and its lists: what's needed often stands in a list. Code is left out.
+fn lines_of(html: str) -> str {
+    let o: str = html.clone()
+    loop {
+        let a: u64 = o.find_from("<pre", 0) ?? break
+        let e: u64 = o.find_from("</pre>", a) ?? o.len()
+        let b: u64 = std.num.min(e + 6, o.len())
+        o = "${o[0..a]}</p>${o[b..o.len()]}"
+    }
+    for x in [("<li>", "- "), ("<li ", "- <li "), ("</li>", ""), ("</p>", ""), ("<br>", ""), ("<br/>", ""), ("<br />", ""), ("</h1>", ""), ("</h2>", ""), ("</h3>", ""), ("<ul>", ""), ("<ol>", ""), ("</blockquote>", "")] { o = o.replace(x.0, "\u{1}${x.1}") }
+    let out: Vec<str> = []
+    for part in o.split("\u{1}") {
+        let l: str = workshop.plain_ask(part)
+        if l.is_empty() || l == "-" { continue }
+        // "- " and what it's about can stand in two pieces.
+        if !out.is_empty() && out[out.len() - 1] == "-" { out[out.len() - 1] = "- $l" } else { out.push(l) }
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn with_links(html: str) -> str {
+    let o: str = lines_of(html)
+    for part in html.split("href=\"") {
+        let end: u64 = std.text.find(part, "\"") ?? continue
+        let u: str = workshop.plain_ask(part[0..end])
+        if u.starts_with("http") && !o.contains(u) { o.push("\n$u") }
+    }
+    o
+}
+
+pub fn read_stack(question: str, answers: str, got: u64) -> Option<Heard> {
+    let q = rl.V.of(rl.json_parse(question) ?? return .None).get("items").at(0)
+    if workshop.whole(q.get("question_id")) == 0 { return .None }
+    let title: str = rl.one_line(workshop.plain_ask(q.get("title").text()), 200)
+    let h = Heard { title: title.clone(), thumbs: workshop.whole(q.get("score")), leaves: [Leaf { url: q.get("link").text(), sort: .Thread, title, text: leaf_text(with_links(q.get("body").text())), who: workshop.plain_ask(q.get("owner").get("display_name").text()), date: day_from(workshop.whole(q.get("creation_date"))), got }] }
+    for a in rl.V.of(rl.json_parse(answers) ?? "{}").get("items").list() {
+        h.comments += 1
+        h.leaves.push(Leaf { url: "${q.get("link").text()}#${workshop.whole(a.get("answer_id"))}", sort: .Answer, text: leaf_text(with_links(a.get("body").text())), who: workshop.plain_ask(a.get("owner").get("display_name").text()), date: day_from(workshop.whole(a.get("creation_date"))), got })
+    }
+    .Some(h)
+}
+
+/// What a search named, before anything of it was read.
+pub struct Named { pub rival: Rival, pub about: str }
+
+/// Repos and packages in the answer of a search. One that GitHub doesn't call public isn't in it.
+pub fn named_in(answer: str, place: str) -> Vec<Named> {
+    let v = rl.V.of(rl.json_parse(answer) ?? "{}")
+    let out: Vec<Named> = []
+    match place {
+        "npm" => for x in v.get("objects").list() {
+            let p = x.get("package")
+            let link: str = p.get("links").get("repository").text()
+            out.push(package_named("npm", p.get("name").text(), "https://www.npmjs.com/package/${p.get("name").text()}", link, p.get("description").text(), p.get("version").text(), p.get("date").text(), p.get("license").text()))
+        },
+        "crates.io" => for p in v.get("crates").list() {
+            out.push(package_named("crate", p.get("id").text(), "https://crates.io/crates/${p.get("id").text()}", p.get("repository").text(), p.get("description").text(), p.get("max_stable_version").text(), p.get("updated_at").text(), ""))
+        },
+        "PyPI" => {
+            let p = v.get("info")
+            let link: str = ""
+            for k in p.get("project_urls").keys() { let u: str = p.get("project_urls").get(k).text(); if link.is_empty() && repo_in(u) is .Some(_) { link = u } }
+            out.push(package_named("pypi", p.get("name").text(), "https://pypi.org/project/${p.get("name").text()}/", link, p.get("summary").text(), p.get("version").text(), "", p.get("license_expression").text()))
+        },
+        _ => for r in v.get("items").list() {
+            if workshop.sight_in(r.json()) != workshop.Sight.Public { continue }
+            out.push(Named { rival: repo_rival(r), about: r.get("description").text() })
+        },
+    }
+    out.retain { n => !n.rival.name.is_empty() }
+    out
+}
+
+priv fn package_named(shop: str, name: str, url: str, link: str, about: str, version: str, date: str, license: str) -> Named {
+    let id: str = repo_in(link.replace("git+", "").replace("git://", "https://").replace("ssh://git@", "https://")) ?? "$shop:$name"
+    let owner: str = if id.contains("/") && !id.starts_with("$shop:") { id[0..std.text.find(id, "/") ?? 0].clone() } else { "" }
+    Named { rival: Rival { id, name: name.clone(), url: url.clone(), what: rl.one_line(about, 240), listed: true, owner, license: license.clone(), version: version.clone(), last: day_only(date) }, about: rl.one_line(about, 240) }
+}
+
+/// GitHub's own words about a repo.
+pub fn repo_rival(r: rl.V) -> Rival {
+    Rival {
+        id: r.get("full_name").text(), name: r.get("name").text(), url: "https://github.com/${r.get("full_name").text()}", what: rl.one_line(r.get("description").text(), 240), listed: true, owner: r.get("owner").get("login").text(),
+        license: if workshop.one_of(r.get("license").get("spdx_id").text(), ["", "NOASSERTION"]) { "" } else { r.get("license").get("spdx_id").text() }, stars: workshop.whole(r.get("stargazers_count")), gone: r.get("archived").truthy() || r.get("disabled").truthy(),
+    }
+}
+
+/// A release that anybody can get, the newest first. Drafts and trial versions aren't out.
+pub struct Out { pub tag: str, pub date: str, pub said: str, pub url: str }
+
+pub fn read_releases(text: str) -> Vec<Out> {
+    let out: Vec<Out> = []
+    for r in rl.V.of(rl.json_parse(text) ?? "[]").list() {
+        if r.get("tag_name").text().is_empty() || r.get("draft").truthy() || r.get("prerelease").truthy() { continue }
+        out.push(Out { tag: r.get("tag_name").text(), date: day_only(r.get("published_at").text()), said: leaf_text(r.get("body").text()), url: r.get("html_url").text() })
+    }
+    out
+}
+
+/// The files of a tree, and whether GitHub gave all of them.
+pub fn read_tree(text: str) -> (Vec<(str, u64)>, bool) {
+    let v = rl.V.of(rl.json_parse(text) ?? "{}")
+    let out: Vec<(str, u64)> = []
+    for f in v.get("tree").list() { if f.get("type").text() == "blob" { out.push((f.get("path").text(), workshop.whole(f.get("size")))) } }
+    (out, !v.get("truncated").truthy())
+}
+
+const BIGGEST_READ: u64 = 60000
+
+/// Which files of a project say what it can do, and as what each is read. Papers first, then what it ships for others to
+/// plug in, then its code and tests. `words`: what the need is about.
+pub fn files_to_read(files: Vec<(str, u64)>, words: Vec<str>, most: u64) -> Vec<(str, Sort)> {
+    let rows: Vec<(str, Sort, u64)> = []
+    for f in files {
+        let low: str = std.text.ascii_lower_str(f.0)
+        let name: str = workshop.file_name(low)
+        if f.1 == 0 || f.1 > BIGGEST_READ || low.contains("node_modules/") || low.contains("vendor/") || low.contains("/fixtures/") || low.contains("dist/") || low.contains("build/") || low.contains(".min.") || low.contains(".chunk.") || name.ends_with(".d.ts") { continue }
+        let near: u64 = 0
+        for w in workshop.stems(f.0) { for q in words { if workshop.same_word(w, q) { near = std.num.min(near + 1, 3) } } }
+        let deep: u64 = std.num.min(f.0.split("/").len(), 6)
+        let paper: bool = name.ends_with(".md") || name.ends_with(".rst") || name.ends_with(".txt") || name.ends_with(".adoc")
+        let sort: Option<(Sort, u64)> = if name.starts_with("readme") && deep == 1 {
+            .Some((.Readme, 100))
+        } else if paper && (name.starts_with("changelog") || name.starts_with("history") || name.starts_with("changes")) {
+            .Some((.Release, 60))
+        } else if low.starts_with("examples/") || low.starts_with("example/") || low.contains("/examples/") {
+            .Some((.Example, 48))
+        } else if paper && (low.starts_with("doc") || deep == 1) && !workshop.one_of(name, ["license.txt", "license.md", "code_of_conduct.md", "contributing.md", "security.md", "requirements.txt"]) {
+            .Some((.Docs, 80))
+        } else if workshop.one_of(name, ["action.yml", "action.yaml", ".pre-commit-hooks.yaml", "manifest.json", "openapi.yaml", "openapi.json"]) {
+            .Some((.Shipped, 90))
+        } else if is_code(name) && (low.starts_with("test") || low.contains("/test") || name.contains("_test.") || name.contains(".test.") || name.contains(".spec.")) {
+            .Some((.Test, 30))
+        } else if is_code(name) { .Some((.Source, 50)) } else { .None }
+        if sort is .Some(x) { rows.push((f.0.clone(), x.0, x.1 + near * 9 - deep)) }
+    }
+    rows.sort_by { a, b => if a.2 == b.2 { a.0.cmp(b.0) } else { b.2.cmp(a.2) } }
+    let out: Vec<(str, Sort)> = []
+    // Its code has to be among them, or nothing could be shown to be made.
+    let code: u64 = most / 2
+    let used: u64 = 0
+    for r in rows {
+        let made: bool = r.1 == .Source || r.1 == .Test || r.1 == .Shipped
+        if out.len() >= most || (!made && out.len() - used >= most - code) { continue }
+        if made { used += 1 }
+        out.push((r.0.clone(), r.1))
+    }
+    out
+}
+
+const CODE_ENDS: [str; 27] = [".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java", ".kt", ".swift", ".rb", ".php", ".c", ".cc", ".cpp", ".h", ".hpp", ".cs", ".sh", ".lua", ".zig", ".ex", ".pl", ".dart", ".scala"]
+
+priv fn is_code(name: str) -> bool { for e in CODE_ENDS { if name.ends_with(e) { return true } }; false }
+
+/// What people say in public, from the answers of `talk_asks`.
+pub fn talk_in(answer: str, place: str, got: u64) -> Vec<Leaf> {
+    let v = rl.V.of(rl.json_parse(answer) ?? "{}")
+    let out: Vec<Leaf> = []
+    match place {
+        "Hacker News" => for h in v.get("hits").list() {
+            let id: str = h.get("objectID").text()
+            let said: str = "${workshop.plain_ask(h.get("title").text())}\n${with_links(if h.get("story_text").text().is_empty() { h.get("comment_text").text() } else { h.get("story_text").text() })}\n${h.get("url").text()}"
+            if !id.is_empty() { out.push(Leaf { url: "https://news.ycombinator.com/item?id=$id", sort: .Comment, title: rl.one_line(workshop.plain_ask(h.get("title").text()), 160), text: leaf_text(said), who: h.get("author").text(), date: day_only(h.get("created_at").text()), got }) }
+        },
+        "Stack Exchange" => for q in v.get("items").list() {
+            let n: u64 = workshop.whole(q.get("question_id"))
+            if n > 0 { out.push(Leaf { url: "https://stackoverflow.com/questions/$n", sort: .Answer, title: rl.one_line(workshop.plain_ask(q.get("title").text()), 160), text: leaf_text("${workshop.plain_ask(q.get("title").text())}\n${workshop.plain_ask(q.get("excerpt").text())}"), date: day_from(workshop.whole(q.get("creation_date"))), got }) }
+        },
+        _ => for i in v.get("items").list() {
+            let url: str = i.get("html_url").text()
+            if !url.starts_with("https://github.com/") || i.get("user").get("type").text() == "Bot" { continue }
+            out.push(Leaf { url, sort: .Comment, title: rl.one_line(i.get("title").text(), 160), text: leaf_text("${i.get("title").text()}\n${i.get("body").text()}"), who: i.get("user").get("login").text(), date: day_only(i.get("created_at").text()), got })
+        },
+    }
+    out
+}
+
+pub fn papers_in(answer: str, got: u64) -> Vec<Leaf> {
+    let out: Vec<Leaf> = []
+    for w in rl.V.of(rl.json_parse(answer) ?? "{}").get("results").list() {
+        let title: str = rl.one_line(w.get("display_name").text(), 240)
+        let url: str = if w.get("doi").text().is_empty() { w.get("id").text() } else { w.get("doi").text() }
+        if title.is_empty() || !url.starts_with("https://") { continue }
+        out.push(Leaf { url, sort: .Paper, title: title.clone(), text: title, who: w.get("authorships").at(0).get("author").get("display_name").text(), date: day_only(w.get("publication_date").text()), got })
+    }
+    out
+}
+
+/// Parse public arXiv Atom XML responses into Paper leaves.
+pub fn arxiv_in(xml: str, got: u64) -> Vec<Leaf> {
+    let out: Vec<Leaf> = []
+    let pos: u64 = 0
+    loop {
+        let a: u64 = xml.find_from("<entry>", pos) ?? break
+        let b: u64 = xml.find_from("</entry>", a) ?? break
+        let chunk: str = xml[a + 7..b].clone()
+        pos = b + 8
+        let url: str = xml_tag(chunk, "id").replace("http://", "https://")
+        let title: str = rl.one_line(workshop.plain_ask(xml_tag(chunk, "title")), 240)
+        let summary: str = rl.one_line(workshop.plain_ask(xml_tag(chunk, "summary")), 800)
+        let date: str = day_only(xml_tag(chunk, "published"))
+        let author: str = rl.one_line(workshop.plain_ask(xml_tag(chunk, "name")), 80)
+        if !url.starts_with("https://arxiv.org/") || title.is_empty() { continue }
+        out.push(Leaf { url, sort: .Paper, title: title.clone(), text: leaf_text("$title\n$summary"), who: author, date, got })
+    }
+    out
+}
+
+priv fn xml_tag(chunk: str, tag: str) -> str {
+    let open: str = "<$tag"
+    let a: u64 = std.text.find(chunk, open) ?? return ""
+    let gt: u64 = chunk.find_from(">", a) ?? return ""
+    let end: u64 = chunk.find_from("</$tag>", gt) ?? return ""
+    chunk[gt + 1..end].trim().clone()
+}
+
+/// Parse Reddit search JSON (`/search.json`) or thread JSON (`/r/.../comments/...json`) into DiscoveryItems.
+pub fn reddit_items_in(answer: str, got: u64) -> Vec<DiscoveryItem> {
+    let out: Vec<DiscoveryItem> = []
+    let v = rl.V.of(rl.json_parse(answer) ?? "{}")
+    let children: Vec<rl.V> = if v.is_list() { v.at(0).get("data").get("children").list() } else { v.get("data").get("children").list() }
+    for child in children {
+        let d = child.get("data")
+        let id: str = d.get("id").text()
+        let perma: str = d.get("permalink").text()
+        let title: str = rl.one_line(workshop.plain_ask(d.get("title").text()), 220)
+        let body: str = leaf_text(d.get("selftext").text())
+        let who: str = d.get("author").text()
+        if id.is_empty() || title.is_empty() || who == "[deleted]" || who == "AutoModerator" { continue }
+        let url: str = if perma.starts_with("/") { "https://www.reddit.com$perma" } else { d.get("url").text() }
+        if !url.starts_with("https://") { continue }
+        let secs: u64 = workshop.whole(d.get("created_utc"))
+        out.push(DiscoveryItem {
+            id: "rd-$id", source: "Reddit", url, title, text: body, who, day: secs / 86400, date: day_from(secs), got,
+            votes: workshop.whole(d.get("score")), replies: workshop.whole(d.get("num_comments")), sort: .Forum,
+        })
+    }
+    out
+}
+
+/// Parse Reddit thread JSON (post + top-level comments) into a Heard thread.
+pub fn read_reddit(answer: str, got: u64) -> Option<Heard> {
+    let v = rl.V.of(rl.json_parse(answer) ?? return .None)
+    if !v.is_list() { return .None }
+    let post = v.at(0).get("data").get("children").at(0).get("data")
+    let title: str = rl.one_line(workshop.plain_ask(post.get("title").text()), 200)
+    let perma: str = post.get("permalink").text()
+    if title.is_empty() || perma.is_empty() { return .None }
+    let url: str = "https://www.reddit.com$perma"
+    let h = Heard {
+        title: title.clone(),
+        thumbs: workshop.whole(post.get("score")),
+        leaves: [Leaf { url: url.clone(), sort: .Forum, title, text: leaf_text(post.get("selftext").text()), who: post.get("author").text(), date: day_from(workshop.whole(post.get("created_utc"))), got }],
+    }
+    for c in v.at(1).get("data").get("children").list() {
+        let d = c.get("data")
+        let body: str = d.get("body").text()
+        let who: str = d.get("author").text()
+        if body.trim().is_empty() || who == "[deleted]" || who == "AutoModerator" { continue }
+        h.comments += 1
+        let cperma: str = d.get("permalink").text()
+        h.leaves.push(Leaf { url: if cperma.starts_with("/") { "https://www.reddit.com$cperma" } else { url.clone() }, sort: .Comment, text: leaf_text(body), who, date: day_from(workshop.whole(d.get("created_utc"))), got })
+    }
+    .Some(h)
+}
+
+/// Parse Dev.to Forem REST API article results into DiscoveryItems.
+pub fn devto_items_in(answer: str, got: u64) -> Vec<DiscoveryItem> {
+    let out: Vec<DiscoveryItem> = []
+    for a in rl.V.of(rl.json_parse(answer) ?? "[]").list() {
+        let url: str = a.get("url").text()
+        let title: str = rl.one_line(a.get("title").text(), 220)
+        if !url.starts_with("https://") || title.is_empty() { continue }
+        let date: str = day_only(a.get("published_at").text())
+        out.push(DiscoveryItem {
+            id: "devto-${workshop.whole(a.get("id"))}", source: "Dev.to", url, title,
+            text: leaf_text(a.get("description").text()), who: a.get("user").get("username").text(),
+            day: workshop.day_in(date), date, got,
+            votes: workshop.whole(a.get("public_reactions_count")), replies: workshop.whole(a.get("comments_count")), sort: .Forum,
+        })
+    }
+    out
+}
+
+/// Parse Discourse public `/search.json` results into DiscoveryItems.
+pub fn discourse_items_in(host: str, answer: str, got: u64) -> Vec<DiscoveryItem> {
+    let out: Vec<DiscoveryItem> = []
+    let v = rl.V.of(rl.json_parse(answer) ?? "{}")
+    let topics: Vec<rl.V> = v.get("topics").list()
+    for p in v.get("posts").list() {
+        let tid: u64 = workshop.whole(p.get("topic_id"))
+        let title: str = ""
+        let slug: str = ""
+        let replies: u64 = 0
+        for t in topics {
+            if workshop.whole(t.get("id")) == tid {
+                title = rl.one_line(t.get("title").text(), 220)
+                slug = t.get("slug").text()
+                replies = workshop.whole(t.get("posts_count"))
+                break
+            }
+        }
+        if tid == 0 || title.is_empty() { continue }
+        let date: str = day_only(p.get("created_at").text())
+        out.push(DiscoveryItem {
+            id: "disc-$tid", source: host.clone(), url: "https://$host/t/${if slug.is_empty() { "topic" } else { slug }}/$tid",
+            title, text: leaf_text(p.get("blurb").text()), who: p.get("username").text(),
+            day: workshop.day_in(date), date, got, votes: workshop.whole(p.get("like_count")), replies, sort: .Forum,
+        })
+    }
+    out
+}
+
+/// Strictly validate NDJSON envelopes emitted by an optional isolated Python discovery adapter
+/// (schema version `repolen-discovery/1`). Untrusted data is sanitized and invalid URLs are dropped.
+pub fn envelope_items_in(ndjson: str, got: u64) -> Vec<DiscoveryItem> {
+    let out: Vec<DiscoveryItem> = []
+    for raw in ndjson.lines() {
+        let line: str = raw.trim().clone()
+        if line.is_empty() { continue }
+        let v = rl.V.of(rl.json_parse(line) ?? continue)
+        if v.get("schema").text() != "repolen-discovery/1" { continue }
+        let raw_url: str = v.get("url").text().trim().clone()
+        if !raw_url.starts_with("https://") { continue }
+        let url: str = clean_link(raw_url)
+        let title: str = rl.one_line(strip_bidi_controls(v.get("title").text()), 220)
+        if !url.starts_with("https://") || url.contains("localhost") || url.contains("127.0.0.1") || url.contains(".local/") || title.is_empty() { continue }
+        let date: str = day_only(v.get("date").text())
+        let axis: StrategyAxis = match v.get("axis").text() {
+            "origin" => .Origin, "quote" => .Quote, "thread" => .Thread, "critique" => .Critique, "author" => .Author, "source" => .Source, _ => .Seed,
+        }
+        out.push(DiscoveryItem {
+            id: rl.one_line(v.get("id").text(), 60),
+            source: rl.one_line(v.get("source").text(), 60),
+            url, title, text: leaf_text(strip_bidi_controls(v.get("text").text())),
+            who: rl.one_line(strip_bidi_controls(v.get("who").text()), 80),
+            day: workshop.day_in(date), date, got,
+            votes: workshop.whole(v.get("votes")), replies: workshop.whole(v.get("replies")),
+            sort: sort_named(v.get("sort").text()), axis,
+            own: v.get("own").truthy(), is_repost: v.get("isRepost").truthy(), repost_of: clean_link(v.get("repostOf").text()),
+        })
+    }
+    out
+}

@@ -1,0 +1,306 @@
+namespace workshop
+
+// Tries what a Python part offers, one thing after the other, with example input made from its own types.
+
+const PY_TRY: str = r#"
+import asyncio
+import dataclasses
+import datetime
+import enum
+import importlib
+import inspect
+import json
+import os
+import pathlib
+import re
+import signal
+import sys
+import threading
+import time
+import traceback
+import types
+import typing
+
+FROM = next((int(a[7:]) for a in sys.argv if a.startswith("--from=")), 0)
+@LOADER@
+
+roots = @ROOTS@
+ours = set()
+waiting = set()
+@TROUBLE@
+
+for folder in ["packs", *roots]:
+    sys.path.insert(0, str(HERE / folder))
+
+
+@KIND@
+
+GIVES = json.loads((HERE / "try.json").read_text())["gives"]
+ours |= {g["module"].split(".")[0] for g in GIVES}
+
+
+class Unmade(Exception):
+    pass
+
+
+class Late(BaseException):
+    pass
+
+
+def late(*_):
+    raise Late()
+
+
+signal.signal(signal.SIGALRM, late)
+
+
+def texts_for(name):
+    n = re.sub(r"([a-z])([A-Z])", r"\1 \2", name).replace("_", " ").lower()
+    for words, text in (
+        (r"url|href|link|uri", "https://example.com/a/b?c=1"), (r"dir|folder|cwd|root|directory", "example"), (r"path|file|filename", "example.json" if "json" in n else "example.txt"), (r"json", '{"a":1}'),
+        (r"date|time|iso|timestamp|at", "2026-01-02T03:04:05"), (r"mail", "ann@example.com"), (r"version", "1.2.3"), (r"html|svg|xml", '<p class="a">Hello</p>'),
+        (r"markdown|md", '# Title\n\nHello **world**'), (r"color|colour|hex", '#ff8800'), (r"host|hostname|domain", "example.com"), (r"command|cmd|argv", "ls -la /a"),
+        (r"repo|repository|slug", "ann/engine"), (r"id|key|name|label", "abc-1"),
+    ):
+        if re.search(rf"\b({words})s?\b", n):
+            first = text
+            break
+    else:
+        first = "Hello world"
+    if first.startswith("example") and "." != first and "@" not in first and not first.endswith(".com"):
+        return [first, str(HERE / first), "/a/b/c.txt", "Hello world"]
+    return list(dict.fromkeys([first, "Hello world", '{"a":1,"b":[1,2]}', "2026-01-02", "1"]))
+
+
+def pick(rows, k):
+    return rows[min(k, len(rows) - 1)]
+
+
+# A value of a type, built from what the type itself says. `k` counts the tries.
+def build(t, name, k, deep=0):
+    if deep > 6:
+        raise Unmade(getattr(t, "__name__", str(t)))
+    if t in (typing.Any, inspect.Parameter.empty, object):
+        return pick([texts_for(name)[0], 3, ["b", "a"], {"a": 1, "name": "b"}, "Hello world"], k)
+    if t is None or t is type(None):
+        return None
+    base, inside = typing.get_origin(t), typing.get_args(t)
+    if base is typing.Annotated:
+        return build(inside[0], name, k, deep)
+    if base in (typing.Union, types.UnionType):
+        real = [x for x in inside if x is not type(None)]
+        return build(real[k % len(real)], name, k // len(real), deep)
+    if base is typing.Literal:
+        return pick(inside, k)
+    plain = base or t
+    if plain is str:
+        return pick(texts_for(name), k)
+    if plain is bool:
+        return k % 2 == 0
+    if plain is int:
+        return pick([3, 1, 0], k)
+    if plain is float:
+        return pick([2.5, 1.0, 0.0], k)
+    if plain is bytes:
+        return b"Hello"
+    if plain is datetime.datetime:
+        return datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc)
+    if plain is datetime.date:
+        return datetime.date(2026, 1, 2)
+    if plain is datetime.timedelta:
+        return datetime.timedelta(hours=1)
+    if isinstance(plain, type) and issubclass(plain, pathlib.PurePath):
+        return pathlib.Path(pick(texts_for(name if re.search("path|file|dir|folder|root|cwd", name) else "path"), k))
+    if plain in (list, set, frozenset, tuple) or (isinstance(plain, type) and getattr(plain, "__module__", "") == "collections.abc" and plain.__name__ in ("Sequence", "Iterable", "Collection", "Iterator", "MutableSequence", "Set")):
+        if plain is tuple and inside and inside[-1] is not Ellipsis:
+            return tuple(build(x, name, k, deep + 1) for x in inside)
+        rows = [] if k == 3 else [build(inside[0] if inside else str, name, k + n, deep + 1) for n in range(2)]
+        return plain(rows) if plain in (list, set, frozenset, tuple) else rows
+    if plain is dict or (isinstance(plain, type) and getattr(plain, "__module__", "") == "collections.abc" and "Mapping" in plain.__name__):
+        a, b = inside if len(inside) == 2 else (str, typing.Any)
+        return {build(a, "key", k, deep + 1): build(b, name, k, deep + 1)}
+    if isinstance(plain, type) and plain.__name__ in ("Callable", "function"):
+        return lambda *a, **_: a[0] if a else None
+    if isinstance(plain, type) and issubclass(plain, enum.Enum):
+        return pick(list(plain), k)
+    if isinstance(plain, type) and plain.__module__.startswith("pydantic") and plain.__name__.endswith("Url"):
+        return plain("https://example.com/a/b?c=1")
+    if isinstance(plain, type) and plain.__module__.split(".")[0] in ours:
+        if hasattr(plain, "model_fields"):
+            return plain(**{(f.alias or n): build(f.annotation, n, k, deep + 1) for n, f in plain.model_fields.items() if f.is_required()})
+        if typing.is_typeddict(plain):
+            return {n: build(x, n, k, deep + 1) for n, x in typing.get_type_hints(plain).items()}
+        if inspect.isabstract(plain) or getattr(plain, "_is_protocol", False):
+            raise Unmade(plain.__name__)
+        given, named = inputs_for(plain, None, k, deep + 1)
+        return plain(*given, **named)
+    # The real thing from a package, when it can be made from nothing: `httpx.AsyncClient()`.
+    if isinstance(plain, type) and plain.__module__ != "builtins" and not inspect.isabstract(plain) and all(p.default is not p.empty or p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD) for p in inspect.signature(plain).parameters.values()):
+        return plain()
+    raise Unmade(getattr(t, "__name__", str(t)))
+
+
+# Splits `a: str, b: list[{c: int}]` at the commas that aren't inside something.
+def split_top(s):
+    out, depth, start = [], 0, 0
+    for i, ch in enumerate(s):
+        depth += (ch in "{[") - (ch in "}]")
+        if ch == "," and depth == 0:
+            out.append(s[start:i])
+            start = i + 1
+    return [x.strip() for x in [*out, s[start:]] if x.strip()]
+
+
+# A value of a type ReapoLens worked out from what the code does.
+def worked(ty, name, k):
+    if ty.startswith("something"):
+        raise Unmade(ty)
+    if ty.startswith("{"):
+        return {n: worked(t, n, k) for n, t in (x.split(": ", 1) for x in split_top(ty[1:-1]) if ": " in x)}
+    if ty == "float":  # worked out from arithmetic, which can't tell whole numbers from others
+        return pick([3, 2.5, 1], k)
+    if ty.startswith("list["):
+        return [] if k == 3 else [worked(ty[5:-1], name, k), worked(ty[5:-1], name, k + 1)]
+    known = {"str": str, "int": int, "float": float, "bool": bool, "bytes": bytes, "list": list, "dict": dict, "Path": pathlib.Path, "datetime": datetime.datetime, "Callable": typing.Callable}
+    return build(known.get(ty, typing.Any), name, k)
+
+
+BY_SHAPE = {"text": str, "number": int, "yes/no": bool, "list": list, "table": dict, "settings": dict, "function": typing.Callable, "time": datetime.datetime, "bytes": bytes}
+
+
+# What a function has to be given. `takes` is what ReapoLens read; the function itself knows better.
+def inputs_for(call, takes, k, deep=0):
+    try:
+        params = [p for p in inspect.signature(call).parameters.values()]
+    except (TypeError, ValueError):
+        return [], {}
+    try:
+        hints = typing.get_type_hints(call.__init__ if isinstance(call, type) else call)
+    except Exception:
+        hints = {}
+    shapes = {p["name"]: p["shape"] for p in takes or []}
+    types_seen = {p["name"]: p["type"] for p in takes or [] if p.get("workedOut")}
+    given, named = [], {}
+    for p in params:
+        if p.default is not p.empty or p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD):
+            continue
+        t = hints.get(p.name, p.annotation)
+        if isinstance(t, str):
+            raise Unmade(t)
+        if t is p.empty:
+            shape = shapes.get(p.name, "unknown")
+            if p.name in types_seen:
+                v = worked(types_seen[p.name], p.name, k)
+            elif shape == "address":
+                v = pick(texts_for(p.name if re.search("path|file|dir", p.name) else "url"), k)
+            else:
+                v = build(BY_SHAPE.get(shape, typing.Any), p.name, k, deep)
+        else:
+            v = build(t, p.name, k, deep)
+        if p.kind is p.KEYWORD_ONLY:
+            named[p.name] = v
+        else:
+            given.append(v)
+    return given, named
+
+
+def settled(v):
+    if inspect.iscoroutine(v):
+        return asyncio.run(v)
+    if inspect.isgenerator(v):
+        return [x for _, x in zip(range(20), v)]
+    return v
+
+
+def short(v):
+    try:
+        return " ".join((v if isinstance(v, str) else json.dumps(v, default=str, ensure_ascii=False)).replace(f"{HERE}/", "").split())[:160]
+    except Exception:
+        return ""
+
+
+# Calls it with one set of examples after the other, until something comes out.
+def attempt(call, takes):
+    quiet = why = None
+    for k in range(6):
+        signal.alarm(3)
+        try:
+            given, named = inputs_for(call, takes, k)
+            got = settled(call(*given, **named))
+            out = {"how": "+", "gave": kind(got), "made": type(got).__name__ if kind(got) == "own type" else "", "given": short([*given, *named.values()]), "got": short(got), "value": got}
+            if out["gave"] != "nothing":
+                return out
+            quiet = quiet or {**out, "how": "."}
+            if not given and not named:
+                break
+        except Unmade as e:
+            return quiet or {"how": "~", "why": "needs " + str(e) if str(e).startswith("something") else f"needs its own `{e}`", "wants": str(e)}
+        except Late:
+            why = why or ("~", "it waits for something that never comes")
+        except (Exception, SystemExit) as e:
+            why = why or trouble(e, False)
+        finally:
+            signal.alarm(0)
+    return quiet or {"how": "?" if why[0] == "?" else "~", "why": why[1]}
+
+
+def say(n, way, got):
+    got.pop("value", None)
+    tell({"n": n, "way": way, **got})
+
+
+sys.stdout = sys.stderr = open(os.devnull, "w")
+for n, g in enumerate(GIVES):
+    if n < FROM:
+        continue
+    tell({"now": n})
+    signal.alarm(20)
+    try:
+        thing = getattr(importlib.import_module(g["module"]), g["slot"], None)
+    except Late:
+        tell({"n": n, "way": "", "how": "x", "why": "it never finishes loading", "load": True})
+        continue
+    except (Exception, SystemExit) as e:
+        how, why = trouble(e, False)
+        tell({"n": n, "way": "", "how": how, "why": why, "load": True})
+        continue
+    finally:
+        signal.alarm(0)
+    if thing is None:
+        tell({"n": n, "way": "", "how": "x", "why": f"isn't in {g['module']}"})
+        continue
+    if not callable(thing):
+        say(n, "", {"how": "+", "gave": kind(thing), "given": "", "got": short(thing)})
+        continue
+    made = attempt(thing, g["takes"])
+    value = made.get("value")
+    say(n, "", made)
+    if g["kind"] != "class":
+        continue
+    # What's called on the class itself comes first: it may be the only way to get one.
+    for w in g["ways"]:
+        if not w["direct"]:
+            continue
+        try:
+            got = attempt(getattr(thing, w["name"]), w["takes"])
+            if value is None and isinstance(thing, type) and isinstance(got.get("value"), thing):
+                value = got["value"]
+            say(n, w["name"], got)
+        except Exception as e:
+            tell({"n": n, "way": w["name"], "how": "~", "why": trouble(e, False)[1]})
+    if value is None:
+        continue
+    for w in g["ways"]:
+        if w["direct"]:
+            continue
+        try:
+            if w["field"]:
+                v = getattr(value, w["name"], None)
+                say(n, w["name"], {"how": "." if v is None else "+", "gave": kind(v), "given": "", "got": short(v)})
+            else:
+                say(n, w["name"], attempt(getattr(value, w["name"]), w["takes"]))
+        except Exception as e:
+            tell({"n": n, "way": w["name"], "how": "~", "why": trouble(e, False)[1]})
+tell({"done": True})
+os._exit(0)
+"#

@@ -1,0 +1,103 @@
+namespace workshop
+
+// Rattle is Rust in which every function can say what it needs and what it promises, and a proof checks that. The proofs are
+// in files of their own; what's promised stands between the code, in a notation of its own:
+//
+//     fn half(x: u64) -> u64
+//         requires even { x.now % 2 ≡ 0 }
+//         ensures { result × 2 ≡ x }
+//     { x / 2 }
+//
+// Without those it's Rust, so they're left out for reading, and everything around them stays where it is.
+
+pub fn Lang.is_rust(l: Lang) -> bool { l == .Rust || l == .Rattle }
+
+/// The words a promise starts with, a name or `X =` may follow, and then what's promised in brackets.
+const PROMISES: [str; 6] = ["requires", "ensures", "ghost", "panics_only_if", "invariant", "decreases"]
+
+/// Past the string that starts at `i`, or past the letter in quotes; a lifetime is only its quote.
+priv fn past_quote(s: str, i: u64) -> u64 {
+    let q: u8 = s.byte(i)
+    let j: u64 = i + 1
+    if q == 39 {
+        if j < s.len() && s.byte(j) == 92 { j += 2 } else {
+            while j < s.len() && s.byte(j) >= 128 { j += 1 }
+            if j == i + 1 { j += 1 }
+        }
+        while j < s.len() && j < i + 12 && s.byte(i + 1) == 92 && s.byte(j) != 39 { j += 1 }
+        return if j < s.len() && s.byte(j) == 39 { j + 1 } else { i + 1 }
+    }
+    while j < s.len() && s.byte(j) != 34 { j += if s.byte(j) == 92 { 2 } else { 1 } }
+    std.num.min(j + 1, s.len())
+}
+
+/// Past a comment that starts at `i`; `i` itself when none does.
+priv fn past_note(s: str, i: u64) -> u64 {
+    if i + 1 >= s.len() || s.byte(i) != 47 { return i }
+    let j: u64 = i + 2
+    if s.byte(i + 1) == 47 {
+        while j < s.len() && s.byte(j) != 10 { j += 1 }
+        return j
+    }
+    if s.byte(i + 1) != 42 { return i }
+    while j + 1 < s.len() && !(s.byte(j) == 42 && s.byte(j + 1) == 47) { j += 1 }
+    std.num.min(j + 2, s.len())
+}
+
+/// Rattle as Rust: the promises are blank, and every line and column is where it was.
+pub fn without_proofs(src: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n: u64 = src.len()
+    // Up to where it's copied.
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = src.byte(i)
+        if c == 34 || c == 39 {
+            i = past_quote(src, i)
+            continue
+        }
+        let note: u64 = past_note(src, i)
+        if note > i {
+            i = note
+            continue
+        }
+        if !is_word_byte(c) {
+            i += 1
+            continue
+        }
+        let e: u64 = i
+        while e < n && is_word_byte(src.byte(e)) { e += 1 }
+        if !one_of(src[i..e], PROMISES) {
+            i = e
+            continue
+        }
+        // Up to the bracket there's a name at most: `let ensures = f(x)` is code like any other.
+        let b: u64 = e
+        while b < n && (is_word_byte(src.byte(b)) || one_of(src[b..src.floor_char_boundary(b + 1)], [" ", "\n", "\t", "\r", ":", "="])) { b += 1 }
+        if b >= n || src.byte(b) != 123 || b == e {
+            i = e
+            continue
+        }
+        let deep: u64 = 0
+        while b < n {
+            let after: u64 = past_note(src, b)
+            if after > b {
+                b = after
+                continue
+            }
+            if src.byte(b) == 123 { deep += 1 }
+            if src.byte(b) == 125 { deep -= 1 }
+            b += 1
+            if deep == 0 { break }
+        }
+        // `ghost full: { … },` in a struct, and `ghost Left = { … };` in an impl.
+        if src[i..e] == "ghost" && b < n && (src.byte(b) == 44 || src.byte(b) == 59) { b += 1 }
+        out.push_bytes(std.bytes.of_str(src[from..i]))
+        for k in i..b { out.push_bytes(std.bytes.of_str(if src.byte(k) == 10 { "\n" } else { " " })) }
+        from = b
+        i = b
+    }
+    out.push_bytes(std.bytes.of_str(src[from..n]))
+    std.text.from_utf8_lossy(out.view_of())
+}

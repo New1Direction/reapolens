@@ -1,0 +1,132 @@
+namespace repolen
+
+// The last look for rising repos, kept in a file: the app and its chat show it again without asking GitHub.
+
+pub struct Feed {
+    /// Seconds since 1970; 0 means nobody has looked yet.
+    pub at: u64 = 0,
+    /// "" for every language.
+    pub language: str = "",
+    pub looked: u64 = 0,
+    pub closely: u64 = 0,
+    pub junk: u64 = 0,
+    pub small: Vec<workshop.Climber> = [],
+    pub loud: Vec<workshop.Climber> = [],
+    /// What went wrong on the way, in sentences.
+    pub trouble: Vec<str> = [],
+}
+
+/// Where the last look is kept, next to the shelf.
+pub fn feed_path(shelf: str) -> str { "${workshop.folder_of(shelf)}/app-rising.json" }
+
+/// Looks for rising repos now and keeps what it found.
+pub fn look_for_rising(dir: str, language: str, token: str) -> Feed needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { rl.Thrown } {
+    let trouble: Vec<str> = []
+    let c: Climb = climb(KEPT_FOR_TAKING, language, dir, token, mut trouble)?
+    let f = Feed { at: (std.time.wall_ns() / 1000000000).to_u64(), language: language.clone(), looked: c.looked, closely: c.closely, junk: c.junk, small: c.small.clone(), loud: c.loud.clone(), trouble }
+    // Not being able to keep it is no reason to hide what was found.
+    try { write_whole(feed_path(dir), feed_json(f))? } catch { rl.Thrown { .. } => {} }
+    f
+}
+
+/// A look could spend every request GitHub allows in an hour. This many repos can still be inspected after it.
+const KEPT_FOR_TAKING: u64 = 3
+
+priv fn climber_json(c: workshop.Climber) -> str {
+    let o = rl.Obj.new()
+    o.text("repo", c.repo)
+    o.text("about", c.about)
+    o.text("language", c.language)
+    o.int("stars", c.stars)
+    o.int("born", c.born)
+    o.bool("posted", c.posted)
+    o.int("points", c.points)
+    o.int("gained", c.gained)
+    o.int("since", c.since)
+    let days: Vec<str> = []
+    for d in c.pace.days {
+        days.push("$d")
+    }
+    let p = rl.Obj.new()
+    p.int("today", c.pace.today)
+    p.int("yesterday", c.pace.yesterday)
+    p.int("usual", c.pace.usual)
+    p.int("most", c.pace.most)
+    p.raw("days", rl.json_arr(days))
+    o.raw("pace", p.done())
+    let r = rl.Obj.new()
+    r.int("stars", c.rush.stars)
+    r.int("hands", c.rush.hands)
+    r.int("released", c.rush.released)
+    o.raw("rush", r.done())
+    o.done()
+}
+
+priv fn whole_of(v: rl.V) -> u64 {
+    let n: f64 = v.num0()
+    if n > 0.0 && n < 9.0e15 { n.to_u64() } else { 0 }
+}
+
+priv fn climber_from(v: rl.V) -> workshop.Climber {
+    let p = v.get("pace")
+    let r = v.get("rush")
+    let days: Vec<u64> = []
+    for d in p.get("days").list() {
+        days.push(whole_of(d))
+    }
+    workshop.Climber {
+        repo: rl.one_line(v.get("repo").text(), 140), about: v.get("about").text(), language: v.get("language").text(), stars: whole_of(v.get("stars")), born: whole_of(v.get("born")),
+        posted: v.get("posted").truthy(), points: whole_of(v.get("points")), gained: whole_of(v.get("gained")), since: whole_of(v.get("since")),
+        pace: workshop.Pace { read: true, today: whole_of(p.get("today")), yesterday: whole_of(p.get("yesterday")), usual: whole_of(p.get("usual")), most: whole_of(p.get("most")), days },
+        rush: workshop.Rush { read: true, stars: whole_of(r.get("stars")), hands: whole_of(r.get("hands")), released: whole_of(r.get("released")) },
+    }
+}
+
+pub fn feed_json(f: Feed) -> str {
+    let o = rl.Obj.new()
+    o.int("at", f.at)
+    o.text("language", f.language)
+    o.int("looked", f.looked)
+    o.int("closely", f.closely)
+    o.int("junk", f.junk)
+    let small: Vec<str> = []
+    for c in f.small {
+        small.push(climber_json(c))
+    }
+    o.raw("small", rl.json_arr(small))
+    let loud: Vec<str> = []
+    for c in f.loud {
+        loud.push(climber_json(c))
+    }
+    o.raw("loud", rl.json_arr(loud))
+    o.raw("trouble", rl.json_list(f.trouble))
+    o.done()
+}
+
+/// Reads a feed back. A damaged file gives an empty one.
+pub fn feed_from(text: str) -> Feed {
+    let json: str = rl.json_parse(text) ?? "{}"
+    let v = rl.V.of(json)
+    let f = Feed { at: whole_of(v.get("at")), language: v.get("language").text(), looked: whole_of(v.get("looked")), closely: whole_of(v.get("closely")), junk: whole_of(v.get("junk")), trouble: v.get("trouble").strs() }
+    for c in v.get("small").list() {
+        f.small.push(climber_from(c))
+    }
+    for c in v.get("loud").list() {
+        f.loud.push(climber_from(c))
+    }
+    f
+}
+
+/// "just now", "20 minutes ago", "3 hours ago", "2 days ago".
+pub fn ago(at: u64, now: u64) -> str {
+    let s: u64 = if now > at { now - at } else { 0 }
+    if s < 90 {
+        "just now"
+    } else if s < 5400 {
+        "${workshop.count(s / 60, "minute")} ago"
+    } else if s < 172800 {
+        "${workshop.count(s / 3600, "hour")} ago"
+    } else {
+        "${workshop.count(s / 86400, "day")} ago"
+    }
+}

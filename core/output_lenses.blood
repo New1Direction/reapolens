@@ -1,0 +1,1085 @@
+namespace rl
+
+// The analysis page (output-tab.js), part two: the lens tabs. Each function draws one tab from the
+// state the background worker keeps for it: { status, error, result }.
+
+pub fn output_lens_call(f: str, a: V) -> Option<str> {
+    let s: V = a.at(0)
+    let id: V = a.at(1)
+    let html: str = match f {
+        "deepDive" => deep_dive_tab(s),
+        "sktpg" => sktpg_tab(s),
+        "docsQuality" => docs_tab(s),
+        "maintenance" => maintenance_tab(s),
+        "fitsStack" => fits_tab(s),
+        "synergies" => synergies_tab(s, id),
+        "versus" => versus_tab(s, id),
+        "combinator" => combinator_tab(s, id, a.at(2)),
+        "framework" => framework_tab(s.show(), a.at(1)),
+        "techStack" => tech_stack_tab(s),
+        "license" => license_tab(s, a.at(1)),
+        "diff" => diff_tab(s),
+        "ask" => ask_tab(s, a.at(1)),
+        "connections" => connections_tab(s, a.at(1)),
+        "runner" => if s.get("ok").truthy() {
+            "<span class=\"dot-on\"></span>Deeper-scan runner online${if s.get("docker").truthy() { " · Docker ready" } else { "" }} — Deep Dive will use measured facts."
+        } else {
+            """
+<span class="dot-off"></span>Runner offline — Deep Dive falls back to the README. Start it for measured facts: <code>cargo run --release -- serve</code>
+"""
+        },
+        _ => return .None,
+    }
+    .Some(jstr(html))
+}
+
+/// A lens that failed, with a button to go again.
+priv fn failed(title: str, s: V, button: str, label: str) -> str {
+    "<div class=\"dd-cta\"><h3>$title</h3><p>${esc(s.get("error").or("Something went wrong."))}</p><button class=\"dd-run\" id=\"$button\">$label</button></div>"
+}
+
+priv fn working(text: str) -> str { "<div class=\"dd-progress\"><span class=\"dot\"></span>$text</div>" }
+
+priv fn section_title(t: str) -> str { "<div class=\"dd-section-title\">$t</div>" }
+
+// ── Deep Dive ──
+
+priv fn deep_dive_tab(dd: V) -> str {
+    let status: V = dd.get("status")
+    if !status.truthy() {
+        return """
+<div class="dd-cta">
+      <h3>Deep Dive</h3>
+      <p>A rigorous three-stage read of the source. <b>Atomic Deconstruction</b> chunks the repo into its core semantic units, <b>Causal Lineage</b> maps how they depend on and enable each other, and the <b>Feynman Protocol</b> explains it from scratch, flags gaps and assumptions, and self-tests its own understanding.</p>
+      <p class="dd-phase">GitHub repos are analysed from real source; other platforms fall back to the README.</p>
+      <button class="dd-run" id="dd-run">Run Deep Dive</button>
+      <div class="dd-runner" id="dd-runner"><span class="dot-off"></span>Checking deeper-scan runner…</div>
+    </div>
+"""
+    }
+    if status.is("error") {
+        return failed("Deep Dive failed", dd, "dd-run", "Try again")
+    }
+    if !status.is("done") {
+        return deep_dive_progress(status.text())
+    }
+
+    let names: Map<str, V> = Map.new()
+    let atoms: str = ""
+    for x in dd.get("atoms").list() {
+        let _ = names.put(x.get("id").show(), x.get("name"))
+        let files: Vec<str> = []
+        for p in x.get("files").list() {
+            files.push(esv(p))
+        }
+        atoms.push("""
+<div class="atom-card">
+    <div class="atom-head"><span class="atom-name">${esv(x.get("name"))}</span><span class="atom-kind">${esv(x.get("kind"))}</span></div>
+    <div class="atom-purpose">${esv(x.get("purpose"))}</div>
+    ${if files.is_empty() { "" } else { "<div class=\"atom-files\">${std.text.join(files, " · ")}</div>" }}
+  </div>
+"""
+        )
+    }
+    let links: str = ""
+    for l in dd.get("lineage").get("links").list() {
+        links.push("""
+<div class="lin-row">
+        <span class="lin-from">${atom_name(names, l.get("from"))}</span>
+        <span class="lin-rel">${esv(l.get("relation"))}</span>
+        <span class="lin-to">${atom_name(names, l.get("to"))}</span>
+        ${if l.get("why").truthy() { "<span class=\"lin-why\">${esv(l.get("why"))}</span>" } else { "" }}
+      </div>
+"""
+        )
+    }
+    if links.is_empty() {
+        links = "<p class=\"atom-purpose\">No links identified.</p>"
+    }
+
+    let fey: V = dd.get("feynman")
+    let sure: str = ""
+    for c in fey.get("confidence").list() {
+        let note: str = if c.get("note").truthy() { " — <span style=\"color:var(--text-muted)\">${esv(c.get("note"))}</span>" } else { "" }
+        sure.push("<div class=\"conf-row\"><span class=\"conf-level conf-${esv(c.get("level"))}\">${esv(c.get("level"))}</span><span>${esv(c.get("claim"))}$note</span></div>")
+    }
+    let empty: V = V.of("[]")
+    """
+
+    ${if dd.get("facts").truthy() { facts_panel(dd.get("facts")) } else { "" }}
+    <div class="dd-section-title first">Atomic Units</div>
+    ${atoms}
+    <div class="dd-section-title">Causal Lineage</div>
+    ${lineage_svg(if dd.get("atoms").truthy() { dd.get("atoms") } else { empty }, dd.get("lineage").get("links"))}
+    ${links}
+    <div class="dd-section-title">Feynman Validation</div>
+    <p class="dd-explain">${esv(fey.get("explanation"))}</p>
+    ${bullet_section("Gaps", fey.get("gaps"))}
+    ${bullet_section("Assumptions", fey.get("assumptions"))}
+    ${if fey.get("questions").len() == 0 { "" } else { "${section_title("Check your understanding")}<div id=\"dd-understand-check\"></div>" }}
+    ${if sure.is_empty() { "" } else { "${section_title("Confidence")}$sure" }}
+  
+"""
+}
+
+priv fn atom_name(names: Map<str, V>, id: V) -> str {
+    let n: V = names.lookup(id.show()) ?? id
+    if n.truthy() { esv(n) } else { esv(id) }
+}
+
+priv fn bullet_section(title: str, v: V) -> str {
+    if v.len() == 0 { "" } else { "${section_title(title)}<ul class=\"dd-list\">${list_items(v)}</ul>" }
+}
+
+priv fn deep_dive_progress(status: str) -> str {
+    let stages: [(str, str); 4] = [("fetching", "Fetching source"), ("atoms", "Atomic deconstruction"), ("lineage", "Mapping causal lineage"), ("feynman", "Feynman validation")]
+    let step: u64 = 0
+    let label: str = "Working"
+    for i in 0..4 {
+        if stages[i].0 == status {
+            step = i + 1
+            label = stages[i].1.clone()
+        }
+    }
+    let dots: str = ""
+    for i in 1..5 {
+        dots.push("<span class=\"dd-step-dot${if i < step + 0 { " done" } else if i == step { " active" } else { "" }}\"></span>")
+    }
+    """
+<div class="dd-progress">
+    <div class="dd-step-track">${dots}</div>
+    <div class="dd-step-label"><span class="dot"></span>${label}…</div>
+    <div class="dd-step-bar"><div class="dd-step-fill" style="width:${"${step * 25}"}%"></div></div>
+    <div class="dd-step-count">Step ${"$step"} of ${"4"}</div>
+  </div>
+"""
+}
+
+/// What the local runner measured in a real checkout.
+priv fn facts_panel(f: V) -> str {
+    let langs: Vec<V> = []
+    let most: f64 = 1.0
+    for l in f.get("languages").list() {
+        if langs.len() < 6 {
+            most = std.num.max(most, l.get("code").num0())
+            langs.push(l.clone())
+        }
+    }
+    let bars: str = ""
+    for l in langs {
+        bars.push("""
+<div class="df-lang"><span class="df-lname">${esv(l.get("name"))}</span><span class="df-bar"><i style="width:${num_str(js_round(l.get("code").num0() / most * 100.0))}%;background:${lang_color(l.get("name"))}"></i></span><span class="df-loc">${esc(l.get("code").or("0"))}</span></div>
+"""
+        )
+    }
+    let deps: Vec<str> = []
+    for k in ["npm", "cargo", "pip", "go"] {
+        let total: V = f.get("depGraph").get(k).get("total")
+        let direct: u64 = f.get("dependencies").get(k).len()
+        if total.truthy() {
+            deps.push("$k ${total.show()} total")
+        } else if direct > 0 {
+            deps.push("$k $direct")
+        }
+    }
+    let arch: V = f.get("architecture")
+    let secrets: u64 = f.get("secrets").len()
+    let meta: str = ""
+    for x in [
+        if f.get("license").truthy() { "license: ${esv(f.get("license").get("spdx"))}" } else { "" },
+        if f.get("manifests").len() > 0 { "manifests: ${esc(f.get("manifests").join(", "))}" } else { "" },
+        if deps.is_empty() { "" } else { "deps: ${esc(std.text.join(deps, " · "))}" },
+        "tests: ${if f.get("tests").get("present").truthy() { "✓" } else { "—" }}",
+        "CI: ${if f.get("ci").get("present").truthy() { "✓" } else { "—" }}",
+        if arch.get("monorepo").truthy() { "monorepo" } else { "" },
+        if arch.get("containerized").truthy() { "containerized" } else { "" },
+        if secrets > 0 { "<span class=\"df-warn\">⚠ $secrets secret flags</span>" } else { "" },
+    ] {
+        if !x.is_empty() {
+            meta.push("<span>$x</span>")
+        }
+    }
+    """
+<div class="df-panel">
+    <div class="df-head">✓ Measured facts <span class="df-sub">real checkout · ${esc(f.get("fileCount").or("0"))} files</span></div>
+    <div class="df-langs">${bars}</div>
+    <div class="df-meta">${meta}</div>
+    ${graph_facts(f)}
+  </div>
+"""
+}
+
+// ── Systems / Ideate / Prioritize: several frameworks, one report each ──
+
+priv fn framework_tab(slot: str, lens: V) -> str {
+    let all: str = match slot {
+        "systems" => SYSTEMS,
+        "ideate" => IDEATE,
+        _ => HEURISTICS,
+    }
+    let about: (str, str) = match slot {
+        "systems" => ("Systems Analysis", "View the repo as a system in motion. Pick a framework chip to run it — each is its own report. Run as many as you like."),
+        "ideate" => ("Creative Generation", "Invent features or bypass a constraint. Pick a framework chip to run it — each is its own set of ideas. Run as many as you like."),
+        _ => ("Prioritization", "Decide what's even worth solving. Pick a heuristic chip to run it — each is its own triage. Run as many as you like."),
+    }
+    let active: str = lens.get("active").or("")
+    let run: V = lens.get("runs").get(active)
+    let chips: str = ""
+    let left: u64 = 0
+    let label: str = "framework"
+    for x in V.of(all).list() {
+        let key: str = x.get("key").text()
+        let r: V = lens.get("runs").get(key)
+        let status: V = r.get("status")
+        if !r.truthy() {
+            left += 1
+        }
+        if key == active {
+            label = x.get("label").text()
+        }
+        chips.push("""
+<button class="lens-chip ${if !r.truthy() { "todo" } else if status.is("error") { "err" } else if status.is("done") { "done" } else { "busy" }}${if key == active { " active" } else { "" }}" data-fw="${key}" title="${esv(x.get("blurb"))}">${if status.is("done") { "✓ " } else if status.is("error") { "✕ " } else { "" }}${esv(x.get("label"))}${if r.truthy() { "" } else { " +" }}</button>
+"""
+        )
+    }
+    if left > 1 {
+        chips.push("<button class=\"lens-chip runall\" data-runall=\"1\">▶ Run all</button>")
+    }
+
+    let g: V = V.of(GUIDE).get(active)
+    let guide: str = if g.truthy() {
+        """
+<details class="lens-guide"><summary>How to use · Common misconceptions</summary>
+    <div class="lens-guide-grid">
+      <div class="lens-guide-col"><div class="lens-guide-h use">How to use it</div><div style="font-size:12px;color:var(--text-sub);line-height:1.5">${esv(g.get("howToUse"))}</div></div>
+      <div class="lens-guide-col"><div class="lens-guide-h mis">Common misconceptions</div><ul>${list_items(g.get("misconceptions"))}</ul></div>
+    </div></details>
+"""
+    } else {
+        ""
+    }
+
+    let body: str = if active.is_empty() || !run.truthy() {
+        "<div class=\"dd-cta\"><h3>${esc(about.0)}</h3><p>${esc(about.1)}</p></div>"
+    } else if run.get("status").is("error") {
+        "<div class=\"dd-cta\"><h3>${esc(about.0)} failed</h3><p>${esc(run.get("error").or("Something went wrong."))}</p><button class=\"lens-chip\" data-fw=\"${esc(active)}\">Try again</button></div>"
+    } else if !run.get("status").is("done") {
+        working("Working — ${esc(label)}…")
+    } else {
+        framework_body(active, run.get("result"))
+    }
+    "<div class=\"lens-chips\">$chips</div>$guide<div class=\"lens-body\">$body</div>"
+}
+
+/// A { label, body } entry for the shared layouts; `body` is JSON text.
+priv fn stage_json(label: str, body: str) -> str { "{\"label\":${jstr(label)},\"body\":$body}" }
+
+priv fn step(marker: str, label: str, body: str) -> str { "{\"marker\":${jstr(marker)},\"label\":${jstr(label)},\"body\":$body}" }
+
+priv fn draw_flow(nodes: Vec<str>) -> str {
+    let j: str = json_arr(nodes)
+    flow(V.of(j))
+}
+
+priv fn draw_spine(rows: Vec<str>) -> str {
+    let j: str = json_arr(rows)
+    spine(V.of(j))
+}
+
+priv fn note_line(label: str, v: V) -> str {
+    if v.truthy() { "<div class=\"lk-flow-note\" style=\"margin-top:10px\">$label: ${esv(v)}</div>" } else { "" }
+}
+
+priv fn name_why(v: V) -> str { jstr("${v.get("name").or("")} — ${v.get("why").or("")}") }
+
+priv fn framework_body(fw: str, r: V) -> str {
+    let dots: str = " · "
+    let rows: Vec<str> = []
+    match fw {
+        "pdca" => draw_flow([stage_json("Plan", r.get("plan").json()), stage_json("Do", r.get("do").json()), stage_json("Check", r.get("check").json()), stage_json("Act", r.get("act").json())]),
+        "dmaic" => draw_spine([
+            step("D", "Define", r.get("define").json()),
+            step("M", "Measure", jstr(r.get("measure").join(dots))),
+            step("A", "Analyze", r.get("analyze").json()),
+            step("I", "Improve", jstr(r.get("improve").join(dots))),
+            step("C", "Control", jstr(r.get("control").join(dots))),
+        ]),
+        "loops" => loop_cards(r.get("loops")),
+        "toc" => draw_flow([
+            "{\"label\":\"The Constraint\",\"body\":${name_why(r.get("bottleneck"))},\"kind\":\"bottleneck\"}",
+            stage_json("Exploit it", jstr(r.get("exploit").join(dots))),
+            stage_json("Then, the next constraint", name_why(r.get("next_bottleneck"))),
+        ]),
+        "scamper" => {
+            for i in r.get("items").list() {
+                rows.push("{\"marker\":${jstr(slice16(i.get("lens").or("?"), 1))},\"label\":${i.get("lens").json()},\"body\":${i.get("idea").json()}}")
+            }
+            draw_spine(rows)
+        },
+        "lateral" => {
+            rows.push(stage_json("Provocation", r.get("provocation").json()))
+            rows.push(stage_json("The Leap", r.get("leap").json()))
+            let n: u64 = 0
+            for i in r.get("ideas").list() {
+                n += 1
+                rows.push(stage_json("Radical idea $n", i.json()))
+            }
+            draw_flow(rows)
+        },
+        "morph" => option_matrix(r.get("dimensions"), r.get("combinations")),
+        "triz" => {
+            for p in r.get("principles").list() {
+                rows.push("{\"marker\":${jstr("#${p.get("number").text()}")},\"label\":${p.get("name").json()},\"body\":${p.get("application").json()}}")
+            }
+            let c: V = r.get("contradiction")
+            "<div class=\"lk-flow-node lk-bottleneck\"><div class=\"lk-flow-label\">Contradiction</div><div class=\"lk-flow-body\">Improve ${esv(c.get("improving"))} — without worsening ${esv(c.get("worsening"))}</div></div>${draw_spine(rows)}${note_line("Resolution", r.get("idea"))}"
+        },
+        "eisenhower" => {
+            for c in [("Do", "Important · Urgent", "do"), ("Schedule", "Important · Not urgent", "schedule"), ("Delegate", "Urgent · Not important", "delegate"), ("Eliminate", "Neither", "eliminate")] {
+                rows.push("{\"label\":\"${c.0}\",\"sub\":\"${c.1}\",\"items\":${r.get(c.2).json()}}")
+            }
+            let j: str = "{\"axes\":{\"x\":\"Urgent →\"},\"cells\":${json_arr(rows)}}"
+            matrix2x2(V.of(j))
+        },
+        _ => {
+            for x in r.get("vital_few").list() {
+                rows.push("{\"label\":${x.get("factor").json()},\"weight\":${first_number(x.get("share").or(""))},\"body\":${x.get("impact").json()}}")
+            }
+            let j: str = json_arr(rows)
+            "${ranked(V.of(j))}${note_line("The trivial many", r.get("trivial_many"))}"
+        },
+    }
+}
+
+/// The first run of digits ("~80% of…" → 80), else 0.
+priv fn first_number(s: str) -> str {
+    let out: str = ""
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 48 && b <= 57 {
+            out.push(s[i..i + 1])
+        } else if !out.is_empty() {
+            break
+        }
+    }
+    num_str(std.num.parse_f64(out) ?? 0.0)
+}
+
+priv fn loop_cards(loops: V) -> str {
+    let out: str = ""
+    for l in loops.list() {
+        let cycle: Vec<str> = []
+        for x in l.get("cycle").list() {
+            cycle.push(esv(x))
+        }
+        out.push("""
+<div class="loop-card ${if l.get("type").is("balancing") { "balancing" } else { "reinforcing" }}">
+      <div class="loop-head"><span class="loop-name">${esv(l.get("name"))}</span><span class="loop-type">${esv(l.get("type"))}</span></div>
+      ${loop_svg(l.get("cycle"), l.get("type"))}
+      <div class="loop-cycle">${std.text.join(cycle, " → ")}${if cycle.is_empty() { "" } else { " ↺" }}</div>
+      <div class="loop-effect">${esv(l.get("effect"))}</div></div>
+"""
+        )
+    }
+    if out.is_empty() { "<p class=\"atom-purpose\">No loops identified.</p>" } else { out }
+}
+
+// ── SKTPG ──
+
+priv fn sktpg_tab(s: V) -> str {
+    let status: V = s.get("status")
+    if !status.truthy() {
+        return """
+<div class="dd-cta">
+      <h3>SKTPG — Directional Intelligence</h3>
+      <p>Skate where the puck is going. Reads this repo for where it's <i>heading</i>: a reference-class base rate, weak signals, hype vs real motion, the bottleneck shift, a 6–18 month forecast, a pre-mortem, and what to do before consensus.</p>
+      <button class="dd-run" id="sk-run">Run SKTPG</button>
+    </div>
+"""
+    }
+    if status.is("error") {
+        return failed("SKTPG failed", s, "sk-run", "Try again")
+    }
+    if !status.is("done") {
+        return working("Reading the signals — SKTPG…")
+    }
+    let r: V = s.get("result")
+    let weak: str = ""
+    for w in r.get("weak_signals").list() {
+        let next: str = if w.get("forces_next").truthy() { " → <i>${esv(w.get("forces_next"))}</i>" } else { "" }
+        weak.push("<div class=\"sk-row\"><span class=\"main\">${esv(w.get("signal"))}</span>${evidence(w.get("evidence"))}<span class=\"sub\">${esv(w.get("why"))}$next</span></div>")
+    }
+    let hype: str = ""
+    for h in r.get("hype_vs_motion").list() {
+        hype.push(signal_row("idea-badge", h.get("verdict"), h.get("claim"), h.get("evidence")))
+    }
+    let actions: str = ""
+    for x in r.get("actions").list() {
+        actions.push(signal_row("idea-badge", x.get("timeframe"), x.get("action"), x.get("why_now")))
+    }
+    let deaths: str = ""
+    for p in r.get("premortem").list() {
+        let ok: bool = p.get("survives").truthy()
+        deaths.push("<div class=\"sk-row\"><span class=\"flag-pill ${if ok { "green" } else { "red" }}\">${if ok { "survives" } else { "unaddressed" }}</span><span class=\"main\">${esv(p.get("kill_path"))}</span><span class=\"sub\">Likelihood: ${esv(p.get("likelihood"))}</span></div>")
+    }
+    let tracking: str = ""
+    for x in r.get("tracking").list() {
+        tracking.push(signal_row("flag-pill ${esv(x.get("flag"))}", x.get("flag"), x.get("signal"), x.get("why")))
+    }
+
+    let t: V = r.get("thesis")
+    let band: str = if r.get("score").truthy() { r.get("score").get("band").text() } else { "Noise" }
+    let score: str = if r.get("score").truthy() { esc(r.get("score").get("value").show()) } else { "0" }
+    let color: str = match band {
+        "Noise" => "#7e7e7e",
+        "Interesting" => "#60a5fa",
+        "Watchlist" => "#fbbf24",
+        "Actionable" => "#4ade80",
+        "Urgent" => "#f87171",
+        _ => "var(--accent)",
+    }
+    let br: V = r.get("base_rate")
+    let bn: V = r.get("bottleneck")
+    let fc: V = r.get("forecast")
+    """
+
+    <div class="sktpg-thesis">
+      ${thesis_line("This is becoming", t.get("becoming"))}
+      ${thesis_line("Forces next", t.get("forced_next"))}
+      ${thesis_line("Non-obvious opportunity", t.get("opportunity"))}
+      ${thesis_line("Do before consensus", t.get("before_consensus"))}
+      ${thesis_line("Wrong if", t.get("wrong_if"))}
+    </div>
+    <div class="score-wrap">
+      <span class="score-num">${score}</span>
+      <div class="score-track"><div class="score-fill" style="width:${style_pct(r.get("score").get("value"))}%;background:${color}"></div></div>
+      <span class="score-band" style="color:${color};border:1px solid ${color}55">${esc(band)}</span>
+    </div>
+    <div class="dd-section-title">Reference Class & Base Rate</div>
+    <div class="sys-bottleneck"><div class="name">${esv(br.get("reference_class"))} ${evidence(br.get("evidence"))}</div><div class="why">Base rate: ${esv(br.get("rate"))} · Starting prior: ${esv(br.get("prior"))} · Usual cause of death: ${esv(br.get("cause_of_death"))}</div></div>
+    ${section_if("Weak Signals", weak)}
+    ${section_if("Hype vs Real Motion", hype)}
+    <div class="dd-section-title">Bottleneck Shift</div>
+    <div class="sys-bottleneck"><div class="name">Now: ${esv(bn.get("current"))}</div><div class="why">Weakening: ${esv(bn.get("weakening"))} · Next bottleneck: ${esv(bn.get("next"))} · Who profits: ${esv(bn.get("who_profits"))}</div></div>
+    <div class="dd-section-title">6–18 Month Forecast</div>
+    <div class="pdca-grid">${forecast_card("Base case", fc.get("base"))}${forecast_card("Bull case", fc.get("bull"))}${forecast_card("Bear case", fc.get("bear"))}${forecast_card("Wild card", fc.get("wildcard"))}</div>
+    ${section_if("What Becomes Obvious Later", if r.get("becomes_obvious").len() > 0 { "<ul class=\"dd-list\">${list_items(r.get("becomes_obvious"))}</ul>" } else { "" })}
+    ${section_if("Action Map", actions)}
+    ${section_if("Pre-mortem — Kill-paths", deaths)}
+    ${section_if("Tracking Signals", tracking)}
+  
+"""
+}
+
+priv fn evidence(v: V) -> str {
+    let level: str = v.or("Unknown")
+    "<span class=\"ev ev-${esc(std.text.lower(level))}\">${esc(level)}</span>"
+}
+
+priv fn signal_row(cls: str, badge: V, main: V, sub: V) -> str {
+    "<div class=\"sk-row\"><span class=\"$cls\">${esv(badge)}</span><span class=\"main\">${esv(main)}</span><span class=\"sub\">${esv(sub)}</span></div>"
+}
+
+priv fn thesis_line(label: str, v: V) -> str {
+    if v.truthy() { "<div class=\"line\"><b>$label:</b> ${esv(v)}</div>" } else { "" }
+}
+
+priv fn section_if(title: str, html: str) -> str {
+    if html.is_empty() { "" } else { "${section_title(title)}$html" }
+}
+
+priv fn forecast_card(label: str, v: V) -> str { "<div class=\"pdca-card\"><div class=\"step\">$label</div><div class=\"txt\">${esv(v)}</div></div>" }
+
+// ── Docs Quality, Maintenance, Fits MY Stack? ──
+
+priv fn docs_tab(s: V) -> str {
+    let status: V = s.get("status")
+    if !status.truthy() {
+        return """
+<div class="dd-cta">
+      <h3>Docs Quality</h3>
+      <p>Score this repo's documentation: README completeness, quickstart, code examples, API reference, changelog, and contributing guide. Answers: "can I use this without reading the source?"</p>
+      <button class="dd-run" id="dq-run">Run Docs Quality</button>
+    </div>
+"""
+    }
+    if status.is("error") {
+        return failed("Docs Quality failed", s, "dq-run", "Try again")
+    }
+    if !status.is("done") {
+        return working("Scoring the documentation…")
+    }
+    let r: V = s.get("result")
+    let grade: str = one_of(r.get("grade"), "A B C D F", "F")
+    let verdict: str = r.get("overall_verdict").or("no")
+    let rows: str = ""
+    for x in r.get("sections").list() {
+        let n: f64 = x.get("score").num0()
+        let score: str = esc(x.get("score").show())
+        rows.push("""
+
+    <div class="dq-section-row">
+      <div class="dq-section-name">${esv(x.get("name"))}</div>
+      <div class="dq-bar-track"><div class="dq-bar-fill" style="width:${style_pct(x.get("score"))}%;background:${if n >= 75.0 { "var(--ok)" } else if n >= 50.0 { "var(--warn)" } else { "var(--bad)" }}"></div></div>
+      <div class="dq-section-score">${score}</div>
+    </div>
+    ${if x.get("verdict").truthy() { "<div class=\"dq-section-verdict\">${esv(x.get("verdict"))}</div>" } else { "" }}
+  
+"""
+        )
+    }
+    """
+
+    <div class="dq-header">
+      <div class="dq-grade ${grade}">${grade}</div>
+      <div class="dq-meta">
+        <div class="dq-score-line">${num_str(clamp100(r.get("score")))} / 100</div>
+        <span class="dq-verdict-chip ${esc(verdict)}">${match verdict { "yes" => "✓ Usable without source", "partially" => "~ Partially self-documenting", "no" => "✗ Requires reading the source", _ => esc(verdict) }}</span>
+      </div>
+    </div>
+    ${if r.get("summary").truthy() { "<p class=\"dq-summary\">${esv(r.get("summary"))}</p>" } else { "" }}
+    <div class="dd-section-title first">Section breakdown</div>
+    ${rows}
+    <div class="dq-lists">
+      <div class="dq-list-card">
+        <div class="dq-list-title strengths">Strengths</div>
+        ${list_or_dash(r.get("strengths"))}
+      </div>
+      <div class="dq-list-card">
+        <div class="dq-list-title gaps">Gaps</div>
+        ${list_or_dash(r.get("gaps"))}
+      </div>
+    </div>
+  
+"""
+}
+
+priv fn list_or_dash(v: V) -> str {
+    if v.len() > 0 { "<ul>${list_items(v)}</ul>" } else { "<p style=\"color:var(--text-muted);font-size:12px\">—</p>" }
+}
+
+priv fn maintenance_tab(s: V) -> str {
+    let status: V = s.get("status")
+    if !status.truthy() {
+        return """
+<div class="dd-cta">
+      <h3>Maintenance Health</h3>
+      <p>Check commit recency, contributor bus-factor, CI presence, and open-issue trends — signals a README can't fake. Returns: Active / Slowing / Stale / Abandoned.</p>
+      <button class="dd-run" id="maint-run">Run Maintenance Scan</button>
+    </div>
+"""
+    }
+    if status.is("error") {
+        return failed("Maintenance scan failed", s, "maint-run", "Try again")
+    }
+    if !status.is("done") {
+        return working("Checking maintenance signals…")
+    }
+    let r: V = s.get("result")
+    let band: str = one_of(r.get("band"), "active slowing stale abandoned", "unknown")
+    let watch: str = ""
+    for w in r.get("watch_list").list() {
+        watch.push("<div class=\"maint-watch-item\"><span class=\"maint-watch-icon\">⚠</span><span>${esv(w)}</span></div>")
+    }
+    let days: V = r.get("days_since_push")
+    """
+
+    <div class="maint-header">
+      <span class="maint-band ${band}">${match band { "active" => "Active", "slowing" => "Slowing", "stale" => "Stale", "abandoned" => "Abandoned", _ => "Unknown" }}</span>
+      <span class="maint-bus">${match one_of(r.get("bus_factor"), "safe concentrated solo", "unknown") { "safe" => "✓ Safe bus factor", "concentrated" => "⚠ Concentrated", "solo" => "⚠ Solo maintainer", _ => "Bus factor unknown" }}</span>
+      ${if days.nullish() { "" } else { "<span class=\"maint-days\">${esc(days.show())}d since last push</span>" }}
+    </div>
+    ${if r.get("summary").truthy() { "<p class=\"maint-summary\">${esv(r.get("summary"))}</p>" } else { "" }}
+    ${if watch.is_empty() { "" } else { "<div class=\"maint-watch-title\">Watch list</div>$watch" }}
+  
+"""
+}
+
+priv fn fits_tab(s: V) -> str {
+    let status: V = s.get("status")
+    if !status.truthy() {
+        return """
+<div class="dd-cta">
+      <h3>Fits MY Stack?</h3>
+      <p>Checks whether this repo slots in naturally, introduces a paradigm shift, or conflicts with what you already use — grounded in your library's actual tools and patterns.</p>
+      <button class="dd-run" id="fs-run">Run Fits MY Stack?</button>
+    </div>
+"""
+    }
+    if status.is("error") {
+        return failed("Analysis failed", s, "fs-run", "Try again")
+    }
+    if !status.is("done") {
+        return working("Checking your library for context…")
+    }
+    let r: V = s.get("result")
+    let verdict: str = one_of(r.get("verdict"), "slots-in new-paradigm conflict", "new-paradigm")
+    """
+
+    <span class="fs-verdict-chip ${verdict}">${match verdict { "slots-in" => "✓ Slots in", "conflict" => "✗ Conflict", _ => "⟳ New paradigm" }}</span>
+    <p class="fs-summary">${esv(r.get("summary"))}</p>
+    ${fits_list("How it interacts with your stack", r.get("integrations"))}
+    ${fits_list("Risks &amp; friction", r.get("risks"))}
+    ${if r.get("recommendation").truthy() { "<div class=\"fs-recommendation\">${esv(r.get("recommendation"))}</div>" } else { "" }}
+  
+"""
+}
+
+priv fn fits_list(title: str, v: V) -> str {
+    if v.len() > 0 { "<div class=\"fs-section\">$title</div><ul class=\"fs-list\">${list_items(v)}</ul>" } else { "" }
+}
+
+// ── Library lenses: Synergies, Versus, Combine, Connections ──
+
+priv fn synergies_tab(s: V, id: V) -> str {
+    let status: V = s.get("status")
+    if !status.truthy() {
+        return """
+<div class="dd-cta">
+      <h3>Synergies — Pairs Well With</h3>
+      <p>Repos that <i>compose</i> with <b>${esv(id)}</b> — tools you'd use alongside it, not instead of it. Grounded in your library (★), plus a few notable complements worth adding.</p>
+      <button class="dd-run" id="syn-run">Find Synergies</button>
+    </div>
+"""
+    }
+    if status.is("error") {
+        return failed("Synergies failed", s, "syn-run", "Try again")
+    }
+    if !status.is("done") {
+        return working("Finding what pairs with ${esv(id)}…")
+    }
+    let out: str = ""
+    for x in s.get("result").get("synergies").list() {
+        out.push("""
+<div class="idea-card">
+    <div class="head"><span class="title">${esv(x.get("repoId"))}</span>${if x.get("category").truthy() { "<span class=\"idea-badge\">${esv(x.get("category"))}</span>" } else { "" }}${if x.get("in_library").truthy() { "<span class=\"flag-pill green\">★ in library</span>" } else { "<span class=\"flag-pill yellow\">suggested</span>" }}</div>
+    <div class="body">${esv(x.get("synergy"))}</div>
+  </div>
+"""
+        )
+    }
+    if out.is_empty() { "<p class=\"atom-purpose\">No synergies surfaced.</p>" } else { "<div class=\"dd-section-title first\">Pairs well with</div>$out" }
+}
+
+priv fn versus_tab(vs: V, id: V) -> str {
+    let status: V = vs.get("status")
+    if !status.truthy() {
+        return """
+<div style="padding:8px 0">
+      <h3 style="font-size:20px;font-weight:700;color:var(--text);text-align:center;margin-bottom:10px">Versus — Head to Head</h3>
+      <p style="font-size:13px;color:var(--text-sub);line-height:1.6;max-width:540px;margin:0 auto 4px;text-align:center">Put <b>${esv(id)}</b> up against a competitor. Type a repo (<code>owner/name</code> or a URL), or pick one from your library.</p>
+      <div class="vs-chips" id="vs-chips"></div>
+      <div class="vs-input-row">
+        <input class="vs-input" id="vs-input" placeholder="vuejs/vue   ·   or   https://github.com/owner/repo">
+        <button class="dd-run" id="vs-run" style="margin-top:0">Compare</button>
+      </div>
+    </div>
+"""
+    }
+    if status.is("error") {
+        return failed("Comparison failed", vs, "vs-retry", "Try another")
+    }
+    if !status.is("done") {
+        return working("Comparing ${esc(vs.get("a").or(id.text()))} vs ${esc(vs.get("b").or("…"))}…")
+    }
+    let r: V = vs.get("result")
+    let a: str = esc(vs.get("a").or(id.text()))
+    let b: str = esc(vs.get("b").or("B"))
+    let rows: str = ""
+    for x in r.get("dimensions").list() {
+        rows.push("""
+<div class="vs-row">
+    <div class="vs-dim">${esv(x.get("label"))}</div>
+    <div class="vs-cell ${if x.get("winner").is("a") { "win" } else { "" }}">${esv(x.get("a"))}</div>
+    <div class="vs-cell ${if x.get("winner").is("b") { "win" } else { "" }}">${esv(x.get("b"))}</div>
+  </div>
+"""
+        )
+    }
+    """
+
+    <div class="vs-head"><span class="vs-name">${a}</span><span class="vs-vs">VS</span><span class="vs-name">${b}</span>
+      <button class="dd-run" id="vs-again" style="margin:0 0 0 auto;padding:6px 12px;font-size:12px">New compare</button></div>
+    <div class="vs-row head"><div class="vs-dim"></div><div class="vs-cell">${esv(r.get("summary_a"))}</div><div class="vs-cell">${esv(r.get("summary_b"))}</div></div>
+    ${rows}
+    <div class="dd-section-title">When to pick which</div>
+    <div class="pdca-grid">${pick_card(a, r.get("pick_a_when"))}${pick_card(b, r.get("pick_b_when"))}</div>
+    ${if r.get("verdict").truthy() { "${section_title("Verdict")}<p class=\"dd-explain\">${esv(r.get("verdict"))}</p>" } else { "" }}
+  
+"""
+}
+
+priv fn pick_card(name: str, v: V) -> str {
+    "<div class=\"pdca-card\"><div class=\"step\">Pick $name</div>${if v.len() > 0 { "<ul class=\"dd-list\">${list_items(v)}</ul>" } else { "<div style=\"color:var(--text-muted);font-size:13px\">—</div>" }}</div>"
+}
+
+priv fn combinator_tab(cb: V, id: V, retag: V) -> str {
+    let status: V = cb.get("status")
+    if !status.truthy() {
+        return """
+<div class="dd-cta">
+      <h3>Combine — fuse repos into new ideas</h3>
+      <p>Pulls complementary repos from your library — different roles, same neighbourhood — and invents concrete projects, scored on novelty and feasibility.</p>
+      <div class="cb-modes">
+        <label class="cb-radio"><input type="radio" name="cb-mode" value="repo" checked> From <b>${esc(repo_name(id, id.text()))}</b></label>
+        <label class="cb-radio"><input type="radio" name="cb-mode" value="library"> Across the whole library</label>
+      </div>
+      <label class="cb-wild">wildness <input type="range" id="cb-wildness" min="0" max="100" value="0"><span class="cb-wild-hint">higher = more surprising, less obvious</span></label>
+      <button class="dd-run" id="cb-run">Find combinations</button>
+      ${retag_line(retag)}
+    </div>
+"""
+    }
+    if status.is("error") {
+        return failed("Combine failed", cb, "cb-run", "Back")
+    }
+    let cards: str = ""
+    let n: u64 = 0
+    for c in cb.get("results").list() {
+        cards.push(fused_card(c, n))
+        n += 1
+    }
+    let running: bool = !status.is("done")
+    let total: V = cb.get("total")
+    if n == 0 {
+        if running {
+            return working("Combining ${esv(id)} with your library…${if total.truthy() { " (0/${esv(total)})" } else { "" }}")
+        }
+        return """
+<div class="dd-cta"><h3>No combinations yet</h3><p>Analyse a few more repos (so there's a library to combine with), then try again.</p><button class="dd-run" id="cb-run">Back</button></div>
+"""
+    }
+    let wild: V = cb.get("wildness")
+    let used: str = "${if cb.get("mode").is("library") { "across the library" } else { "from this repo" }}${if wild.truthy() { " · wildness ${num_str(js_round(wild.num0() * 100.0))}%" } else { "" }}"
+    let tail: str = if running { working("generating… ($n/${esc(total.or("?"))})") } else { "" }
+    "<div class=\"cb-bar\"><span class=\"cb-used\">${esc(used)}</span><button class=\"cb-change\" id=\"cb-change\">↻ change</button></div>$cards$tail"
+}
+
+priv fn retag_line(rt: V) -> str {
+    if rt.get("status").is("running") {
+        return "<div class=\"cb-retag-prog\"><span class=\"dot\"></span>Re-tagging library… ${esc(rt.get("done").or("0"))}/${esc(rt.get("total").or("?"))}</div>"
+    }
+    if rt.get("status").is("done") {
+        return "<div class=\"cb-retag-prog done\">✓ Re-tagged ${esc(rt.get("total").or("0"))} repos with AI</div>"
+    }
+    "<div class=\"cb-retag-hint\">Tags are auto-derived. <button class=\"cb-retag\" id=\"cb-retag\">Re-tag library with AI →</button></div>"
+}
+
+/// A 0-5 score as dots.
+priv fn dots_of(v: V) -> str {
+    let n: f64 = std.num.clamp(v.num0(), 0.0, 5.0)
+    let out: str = ""
+    for _ in 0..n.to_u64() {
+        out.push("●")
+    }
+    for _ in 0..(5.0 - n).to_u64() {
+        out.push("○")
+    }
+    out
+}
+
+priv fn fused_card(c: V, i: u64) -> str {
+    let chips: str = ""
+    for r in c.get("repoIds").list() {
+        chips.push("<span class=\"cb-chip\">${esv(r)}</span>")
+    }
+    let roles: str = ""
+    for x in c.get("contributions").list() {
+        roles.push("<div class=\"cb-contrib\"><b>${esv(x.get("repoId"))}</b> — ${esv(x.get("role"))}</div>")
+    }
+    """
+<div class="cb-card">
+    <div class="cb-head"><span class="cb-title">${esc(c.get("title").or("Untitled combo"))}</span></div>
+    <div class="cb-pitch">${esc(c.get("pitch").or(""))}</div>
+    <div class="cb-chips">${chips}</div>
+    ${roles}
+    <div class="cb-meta"><span>novelty <span class="cb-dots">${dots_of(c.get("novelty"))}</span></span><span>feasibility <span class="cb-dots">${dots_of(c.get("feasibility"))}</span></span><button class="cb-pin" data-idx="${"$i"}" title="Pin to your idea graph">★ pin</button></div>
+    ${if c.get("first_step").truthy() { "<div class=\"cb-first\"><b>First step:</b> ${esv(c.get("first_step"))}</div>" } else { "" }}
+  </div>
+"""
+}
+
+/// The map around the last repo of `trail`. `graph` is undefined while loading, null when it failed.
+priv fn connections_tab(trail: V, graph: V) -> str {
+    let crumbs: str = ""
+    let n: u64 = trail.len()
+    let i: u64 = 0
+    let id: V = V { c: .None }
+    for t in trail.list() {
+        if i > 0 {
+            crumbs.push("<span class=\"cn-sep\">›</span>")
+        }
+        crumbs.push("<span class=\"cn-crumb${if i + 1 == n { " current" } else { "" }}\" data-crumb=\"$i\">${esc(repo_name(t, t.text()))}</span>")
+        i += 1
+        id = t
+    }
+    let head: str = "<div class=\"cn-crumbs\">$crumbs</div>"
+    if graph.is("loading") {
+        return "$head${working("Mapping connections…")}"
+    }
+    if graph.get("neighbors").len() == 0 {
+        let none: str = """
+<div class="dd-cta"><h3>Connections</h3>
+      <p>No connections yet for <b>${esv(id)}</b> — run <b>Synergies</b> or <b>Versus</b>, or analyse one of its alternatives, to start building the map.</p></div>
+"""
+        return "$head$none"
+    }
+    let legend: str = """
+<div class="cn-legend">
+  <span><i class="cn-l-alt"></i>alternative</span>
+  <span><i class="cn-l-syn"></i>synergy</span>
+  <span><i class="cn-l-vs"></i>versus</span>
+  <span><i class="cn-l-idea"></i>idea</span>
+</div>
+"""
+    "$head$legend<div class=\"cn-stage\">${ego_graph_svg(graph.get("center"), graph.get("neighbors"), graph.get("edges"))}</div>"
+}
+
+// ── Tech Stack, License, Since Last Scan, Ask ──
+
+priv fn dep_row(name: V, version: V, purpose: Option<V>) -> str {
+    if purpose is .Some(p) {
+        let v: str = if version.truthy() { " <span class=\"dep-ver\">${esv(version)}</span>" } else { "" }
+        return "<div class=\"dep-row\"><span class=\"dep-name\">${esv(name)}$v</span><span class=\"dep-purpose\">${esv(p)}</span></div>"
+    }
+    "<div class=\"dep-row\"><span class=\"dep-name\">${esv(name)}</span><span class=\"dep-ver\">${esv(version)}</span></div>"
+}
+
+/// `d` = { tech_stack, languages, dependencies }
+priv fn tech_stack_tab(d: V) -> str {
+    let bar: str = ""
+    let legend: str = ""
+    for l in d.get("languages").list() {
+        let pct: str = esc(l.get("pct").show())
+        let color: str = lang_color(l.get("name"))
+        bar.push("<div class=\"comp-seg\" style=\"width:${style_pct(l.get("pct"))}%;background:$color\" title=\"${esv(l.get("name"))} $pct%\"></div>")
+        legend.push("<span><i style=\"background:$color\"></i>${esv(l.get("name"))} $pct%</span>")
+    }
+    let html: str = if bar.is_empty() { "" } else {
+        """
+
+    <div class="dd-section-title first">Composition</div>
+    <div class="comp-bar">${bar}</div>
+    <div class="comp-legend">${legend}</div>
+"""
+    }
+    let built: str = ""
+    for b in d.get("tech_stack").get("built_with").list() {
+        built.push("<span class=\"ts-pill\">${esv(b)}</span>")
+    }
+    if !built.is_empty() {
+        html.push("\n    <div class=\"dd-section-title${if bar.is_empty() { " first" } else { "" }}\">Built With</div>\n    <div class=\"ts-pills\">$built</div>")
+    }
+    let versions: Map<str, V> = Map.new()
+    let all: str = ""
+    for x in d.get("dependencies").list() {
+        let _ = versions.put(x.get("name").show(), x.get("version"))
+        all.push(dep_row(x.get("name"), x.get("version"), .None))
+    }
+    let main: str = ""
+    for k in d.get("tech_stack").get("key_dependencies").list() {
+        main.push(dep_row(k.get("name"), versions.lookup(k.get("name").show()) ?? V { c: .None }, .Some(k.get("purpose"))))
+    }
+    if !main.is_empty() {
+        html.push("\n    <div class=\"dd-section-title\">Key Dependencies</div>\n    $main")
+    }
+    if !all.is_empty() {
+        html.push("\n    <div class=\"ts-more\" id=\"ts-more\">▸ Show all ${d.get("dependencies").len()} dependencies</div>\n    <div class=\"ts-full\" id=\"ts-full\">$all</div>")
+    }
+    if html.is_empty() { "<p class=\"atom-purpose\">No tech-stack data available for this source.</p>" } else { html }
+}
+
+priv fn license_tab(license: V, repos: V) -> str {
+    let mine: str = license.or("Unknown")
+    let mine_json: str = jstr(mine)
+    let j: str = check_library(V.of(mine_json), repos)
+    let r: V = V.of(j)
+    let rows: str = ""
+    for c in r.get("concerns").list() {
+        let bad: bool = c.get("status").is("conflict")
+        rows.push("""
+
+      <div class="lc-concern-row">
+        <div class="lc-concern-status" style="color:${if bad { "var(--bad-ink)" } else { "var(--warn-ink)" }}">${if bad { "✗" } else { "⚠" }}</div>
+        <div class="lc-concern-body">
+          <div class="lc-concern-repo">${esv(c.get("repoId"))}</div>
+          <div class="lc-concern-lic">${esv(c.get("license"))}</div>
+          <div class="lc-concern-note">${esv(c.get("note"))}</div>
+        </div>
+      </div>
+"""
+        )
+    }
+    let n: f64 = r.get("totalChecked").num0()
+    let bucket: str = r.get("currentBucket").text()
+    """
+
+      <div class="lc-compat-header">
+        <span class="lc-bucket-chip ${bucket}">${esc(mine)}</span>
+        <span style="font-size:13px;color:var(--text-sub)">${match bucket { "permissive" => "Permissive", "weak-copyleft" => "Weak Copyleft", "strong-copyleft" => "Strong Copyleft", _ => "Unknown" }}</span>
+      </div>
+      <p class="lc-compat-summary">${esv(r.get("summary"))}</p>
+      ${if rows.is_empty() && n > 0.0 { "<p class=\"lc-all-ok\">✓ ${esc(mine)} is compatible with all ${num_str(n)} library repo${if n == 1.0 { "" } else { "s" }} with known licenses.</p>" } else { "" }}
+      ${rows}
+      ${if n == 0.0 { "<p style=\"color:var(--text-muted);font-size:12px\">No repos with known licenses in your library yet — scan a few repos first.</p>" } else { "" }}
+    
+"""
+}
+
+priv fn diff_badge(dir: str, text: str) -> str {
+    "<span class=\"diff-badge ${esc(dir)}\">${if dir == "up" { "▲" } else if dir == "down" { "▼" } else { "=" }} ${esc(text)}</span>"
+}
+
+priv fn diff_flags(title: str, v: V, sign: str, color: str) -> str {
+    let rows: str = ""
+    for x in v.list() {
+        rows.push("<div class=\"diff-flag-row\"><span class=\"diff-flag-sign\">$sign</span><span style=\"color:$color;font-size:13px\">${esv(x)}</span></div>")
+    }
+    if rows.is_empty() { "" } else { "<div class=\"diff-flags\">\n        <div class=\"section-title\" style=\"margin-bottom:10px\">$title</div>\n        $rows\n      </div>" }
+}
+
+priv fn diff_row(label: str, change: str, badge: str) -> str {
+    "<div class=\"diff-row\">\n      <div class=\"diff-label\">$label</div>\n      <div class=\"diff-delta\">$change</div>\n      $badge\n    </div>"
+}
+
+priv fn diff_tab(d: V) -> str {
+    if !d.truthy() {
+        return """
+<div class="diff-first-scan">
+      <p class="diff-first-icon">📸</p>
+      <p class="diff-first-title">Snapshot saved</p>
+      <p class="diff-first-body">Next time you scan this repo, RepoLens will diff fit score, health, stars, and flags against this baseline — so you can see what changed at a glance.</p>
+      <button class="diff-rescan-btn" id="diff-rescan-now">Rescan now →</button>
+    </div>
+"""
+    }
+    let stars: V = d.get("star_delta")
+    let dir: str = stars.get("direction").text()
+    let rows: str = diff_row("Stars", "${locale_num(stars.get("before").num())} → ${locale_num(stars.get("after").num())}", diff_badge(dir, "${if dir == "up" { "+" } else { "" }}${locale_num(stars.get("delta").num())}"))
+    let h: V = d.get("health_delta")
+    if h.get("before").num0() != 0.0 || h.get("after").num0() != 0.0 {
+        dir = h.get("direction").text()
+        rows.push(diff_row("Health score", "${esc(h.get("before").show())} → ${esc(h.get("after").show())}", diff_badge(dir, "${if dir == "up" { "+" } else { "" }}${h.get("delta").show()}")))
+    }
+    let fit: V = d.get("fit_delta")
+    if fit.get("before").truthy() {
+        let up: bool = fit.get("direction").is("up")
+        let badge: str = if fit.get("changed").truthy() { diff_badge(fit.get("direction").text(), if up { "Improved" } else { "Declined" }) } else { diff_badge("same", "No change") }
+        rows.push(diff_row("Verdict", "${esc(fit_words(fit.get("before")))} → ${esc(fit_words(fit.get("after")))}", badge))
+    }
+    let v: V = d.get("version_delta")
+    if v.get("changed").truthy() {
+        rows.push(diff_row("Version", "${esc(v.get("before").or("—"))} → ${esc(v.get("after").or("—"))}", diff_badge("up", "Bumped")))
+    }
+    let days: V = d.get("days_since_prev")
+    let quiet: bool = d.get("new_flags").len() == 0 && d.get("removed_flags").len() == 0
+    let age: str = if days.nullish() { "" } else { "<span class=\"diff-age\">Compared to your scan ${day_word(days.num0(), "${esc(days.show())} days ago")}</span>" }
+    let flags: str = "${diff_flags("New flags since last scan", d.get("new_flags"), "⚠", "var(--bad-ink)")}${diff_flags("Flags resolved since last scan", d.get("removed_flags"), "✓", "var(--ok-ink)")}"
+    let none: str = if quiet { "<p style=\"font-size:12px;color:var(--text-muted);margin-top:16px\">No flag changes between scans.</p>" } else { "" }
+    "<div class=\"diff-header\">\n      <div class=\"section-title\" style=\"margin:0\">Since I Last Looked</div>\n      $age\n    </div>\n    $rows\n    $flags\n    $none"
+}
+
+priv fn fit_words(v: V) -> str {
+    match v.text() {
+        "strong" => "Strong fit",
+        "solid" => "Solid",
+        "care" => "Use with care",
+        "risky" => "Risky",
+        _ => v.show(),
+    }
+}
+
+/// Up to six questions that suit this repo.
+priv fn ask_ideas(d: V) -> Vec<str> {
+    let all: Vec<str> = []
+    if d.get("alternatives").len() > 0 {
+        let alt: V = d.get("alternatives").at(0)
+        let name: V = if alt.get("name").truthy() { alt.get("name") } else { alt }
+        let parts: Vec<str> = []
+        for p in name.show().split("/") {
+            parts.push(p.clone())
+        }
+        all.push("How does this compare to ${parts[parts.len() - 1]}?")
+    }
+    if d.get("red_flags").len() > 0 {
+        all.push("What are the main risks of using this?")
+    }
+    if d.get("health").get("score").num() is .Some(n) && !d.get("health").get("score").nullish() && n < 65.0 {
+        all.push("Is the project still actively maintained?")
+    }
+    if d.get("license").truthy() && !d.get("license").is("Unknown") {
+        all.push("What restrictions does the ${d.get("license").show()} license impose?")
+    }
+    if d.get("capabilities").len() > 0 {
+        all.push("Does it support ${d.get("capabilities").at(0).show()}?")
+    }
+    if d.get("language").truthy() && !d.get("language").is("Unknown") {
+        all.push("Is the code idiomatic ${d.get("language").show()}?")
+    }
+    for x in ["What are the main trade-offs?", "How hard is it to integrate into an existing project?", "Is it production-ready?", "What is the learning curve like?", "Does it have good documentation?"] {
+        all.push(x.clone())
+    }
+    let out: Vec<str> = []
+    for x in all {
+        if out.len() < 6 && !out.contains(x) {
+            out.push(x.clone())
+        }
+    }
+    out
+}
+
+/// `ask` = { history, pending }; `d` holds the fields the suggestions use.
+priv fn ask_tab(d: V, ask: V) -> str {
+    let past: str = ""
+    let asked: Vec<str> = []
+    for x in ask.get("history").list() {
+        asked.push(x.get("question").text())
+        past.push("""
+
+    <div class="ask-qa">
+      <div class="ask-q">Q: <span>${esv(x.get("question"))}</span></div>
+      <div class="ask-a">${esv(x.get("answer"))}</div>
+    </div>
+"""
+        )
+    }
+    let p: V = ask.get("pending")
+    let thinking: bool = p.get("status").is("thinking")
+    let bad: bool = p.get("status").is("error")
+    let now: str = if p.truthy() {
+        """
+
+    <div class="ask-qa">
+      <div class="ask-q">Q: <span>${esv(p.get("question"))}</span></div>
+      <div class="ask-a${if thinking { " thinking" } else if bad { " error" } else { "" }}">
+        ${if thinking { "Thinking…" } else if bad { esc(p.get("error").or("Something went wrong")) } else { esv(p.get("answer")) }}
+      </div>
+    </div>
+"""
+    } else {
+        ""
+    }
+    let ideas: str = ""
+    let n: u64 = 0
+    if !p.truthy() {
+        for x in ask_ideas(d) {
+            if !asked.contains(x) && n < (if asked.is_empty() { 6 } else { 3 }) {
+                ideas.push("<button class=\"ask-sug\">${esc(x)}</button>")
+                n += 1
+            }
+        }
+    }
+    let off: str = if thinking { " disabled" } else { "" }
+    """
+<div class="ask-wrap">
+    <p class="ask-intro">Ask a specific question about <b>${esc(d.get("repoId").or("this repo"))}</b>. Answers use the loaded analysis as context. ${if asked.is_empty() || p.truthy() { "" } else { "<button class=\"ask-clear\" id=\"ask-clear\" title=\"Clear ask history\">Clear history</button>" }}</p>
+    <div class="ask-row">
+      <textarea class="ask-input" id="ask-input" rows="1" placeholder="e.g. Does it support GraphQL?"${off}></textarea>
+      <button class="ask-send" id="ask-send"${off}>Ask</button>
+    </div>
+    ${if ideas.is_empty() { "" } else { "<div class=\"ask-suggestions\">$ideas</div>" }}
+    ${past}
+    ${now}
+  </div>
+"""
+}

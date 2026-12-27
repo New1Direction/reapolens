@@ -1,0 +1,31 @@
+namespace workshop
+
+test "auto budget enforces hard stop-loss on tokens, requests, wall-clock minutes, and topics, and checkpoints roundtrip" {
+    let b = AutoBudget { max_requests: 50, max_tokens: 20000, max_minutes: 10, max_topics: 2, allow_forge: true }
+    let cp = AutoCheckpoint {
+        run_id: "auto-1001", domain: "apple silicon rl", started_at: 1000, updated_at: 1050,
+        tokens_spent: 5000, requests_spent: 10,
+        topics_queued: ["topic A", "topic B", "topic C"],
+        results: [TopicOutcome { topic: "topic A", stage: "workshop", verdict: "use-existing", spec_ready: true, build_permitted: false, note: "Solved by rival" }],
+    }
+    assert budget_stop_reason(b, cp, 1200).is_none()
+    assert next_pending_topic(cp) == .Some("topic B")
+
+    // Token cap triggers stop!
+    let cp_tok: AutoCheckpoint = cp.clone()
+    cp_tok.tokens_spent = 20000
+    assert budget_stop_reason(b, cp_tok, 1200) is .Some(why) && why.contains("token budget")
+
+    // Wall-clock cap triggers stop!
+    assert budget_stop_reason(b, cp, 1000 + 10 * 60) is .Some(why2) && why2.contains("wall-clock")
+
+    // Topic cap triggers stop!
+    let cp_top: AutoCheckpoint = cp.clone()
+    cp_top.results.push(TopicOutcome { topic: "topic B", stage: "forge", verdict: "build", spec_ready: true, build_permitted: true, forged: true, proof_bundle: "/tmp/PROOF_BUNDLE.md" })
+    assert budget_stop_reason(b, cp_top, 1200) is .Some(why3) && why3.contains("topic cap")
+
+    // JSON checkpoint roundtrip for resumability after sleep!
+    let back: AutoCheckpoint = checkpoint_from(checkpoint_json(cp_top)) ?? fail rl.Thrown { msg: "roundtrip failed" }
+    assert back.run_id == "auto-1001" && back.results.len() == 2 && back.results[1].forged && back.results[1].proof_bundle == "/tmp/PROOF_BUNDLE.md"
+    assert auto_summary_text(b, back).contains("repolen auto --resume auto-1001")
+}

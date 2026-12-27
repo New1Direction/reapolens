@@ -1,0 +1,218 @@
+namespace repolen
+
+/// A place of its own for one test, with one project on the shelf.
+fn bench_home(name: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let home: str = "${std.sys.Fs.resolve("/tmp") ?? ""}/repolen-${std.sys.Process.pid()}-$name"
+    std.sys.Fs.make_dir_all("$home/shelf")?
+    std.sys.Fs.make_dir_all("$home/code/src")?
+    std.sys.Fs.write_atomic("$home/code/src/shout.js", std.bytes.of_str("export function shout(text) { return text.toUpperCase() + '!'; }\n"))?
+    std.sys.Fs.write_atomic("$home/code/package.json", std.bytes.of_str("{\"name\":\"say\",\"type\":\"module\"}\n"))?
+    let part: str = "{\"id\":\"local/say#shout\",\"name\":\"shout\",\"repo\":\"local/say\",\"language\":\"JavaScript\",\"about\":\"Makes it loud.\",\"license\":\"MIT\",\"offers\":[{\"name\":\"shout\",\"slot\":\"shout\",\"kind\":\"function\",\"signature\":\"shout(text)\",\"line\":1,\"takes\":[{\"name\":\"text\",\"type\":\"string\",\"shape\":\"text\"}],\"gives\":{\"name\":\"\",\"type\":\"string\",\"shape\":\"text\"}}],\"files\":[{\"path\":\"src/shout.js\",\"lines\":1}],\"removal\":\"easy\"}"
+    std.sys.Fs.write_atomic("$home/shelf/local__say.json", std.bytes.of_str("{\"source\":${rl.jstr("$home/code")},\"repo\":\"local/say\",\"commit\":\"\",\"license\":\"MIT\",\"parts\":[$part]}"))?
+    home
+}
+
+fn hands(home: str, said: str, by: Ways) -> ChatRules { ChatRules { said: said.clone(), home: home.clone(), projects: "$home/projects", ways: by.clone() } }
+
+fn asked_for(name: str, args: str, home: str, said: str) -> str needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    let set = Settings { github_token: "", provider: "", keys: [], models: [], model_timeout_ms: 1000, report_dir: "", chosen_dir: false, open_reports: false, shelf: "$home/shelf", me: [] }
+    let by: Ways = ways()
+    match try chat_tool(name, rl.V.of(args), set, hands(home, said, by)) { .Ok(s) => s, .Err(e) => "NO: ${e.msg}" }
+}
+
+test "a build is kept under digits, read back, listed and thrown away" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let home: str = bench_home("keep")?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let shelf: str = "$home/shelf"
+        let f = workshop.Flow { name: "" }
+        let one: u64 = f.snap(workshop.plain_brick("text") ?? fail rl.Thrown { msg: "no text brick" }, 0)
+        f.type_in(one, 0, "abc")
+        keep_build(shelf, "12", f, 100)?
+        f.name = "Second"
+        keep_build(shelf, "13", f, 200)?
+        for bad in ["", "../x", "1a", "1/2", "1234567890123456789012345"] {
+            assert !build_id(bad)
+            let kept = try { keep_build(shelf, bad, f, 1)? }
+            assert kept is .Err(_)
+        }
+        std.sys.Fs.write_atomic("$home/builds/notes.json", std.bytes.of_str("{}"))?
+        std.sys.Fs.write_atomic("$home/builds/14.json", std.bytes.of_str("not json"))?
+        let all: Vec<BuildName> = build_names(shelf)
+        assert all.len() == 2
+        assert all[0].name == "Second" && all[1].name == "Text" && all[1].bricks == 1 && !all[0].own
+        // One with something of the user's own in it says so, also when that was written again.
+        for (i, b) in [(15u64, "{\"brick\":\"local/shop#retry\"}"), (16u64, "{\"own\":\"retry\",\"from\":\"local/shop#retry\"}")] { std.sys.Fs.write_atomic("$home/builds/$i.json", std.bytes.of_str("{\"build\":{\"name\":\"Mine\",\"bricks\":[$b]}}"))? }
+        let mine: u64 = 0
+        for x in build_names(shelf) { if x.name == "Mine" && x.own { mine += 1 } }
+        assert mine == 2
+        let back: workshop.Flow = read_build(shelf, "12", []) ?? workshop.Flow { name: "gone" }
+        assert workshop.flow_json(back) == workshop.flow_json(read_build(shelf, "12", []) ?? f) && back.bricks[0].holes[0].value == "abc"
+        drop_build(shelf, "12")
+        drop_build(shelf, "../shelf/local__say")
+        assert read_build(shelf, "12", []).is_none() && (std.sys.Fs.exists("$home/shelf/local__say.json") ?? false)
+    }
+}
+
+test "only what the user typed can be read from their Mac" {
+    provide { std.sys.Host, http.DnsLookup, http.Client.Live, std.tasks.PoolTasks } {
+        let home: str = bench_home("files")?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let recipe: str = "{\"name\":\"Read it\",\"bricks\":[{\"id\":1,\"plain\":\"file\",\"in\":{\"file\":\"~/notes.txt\"}}]}"
+        assert asked_for("make_build", recipe, home, "build me something").starts_with("NO: only the user can open a file")
+        let made = rl.V.of(asked_for("make_build", recipe, home, "read ~/notes.txt and shout"))
+        assert made.get("bricks").num0() == 1.0 && build_id(made.get("build").text())
+        // Changing the rest of a build leaves what the user typed into it.
+        let again: str = asked_for("make_build", "{\"build\":\"${made.get("build").text()}\",\"name\":\"Read it again\",\"bricks\":[{\"id\":1,\"plain\":\"file\",\"in\":{\"file\":\"~/notes.txt\"}}]}", home, "make it louder")
+        assert rl.V.of(again).get("build").text() == made.get("build").text()
+        assert asked_for("run_build", "{\"build\":\"99\"}", home, "").starts_with("NO: there is no build 99")
+    }
+}
+
+test "the agent finds a brick, snaps it in, runs it and sees what came out" {
+    provide { std.sys.Host, http.DnsLookup, http.Client.Live, std.tasks.PoolTasks } {
+        let home: str = bench_home("agent")?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let found = rl.V.of(asked_for("find_bricks", "{\"words\":\"loud\"}", home, ""))
+        let first: rl.V = found.get("bricks").list()[0].clone()
+        assert first.get("brick").text() == "local/say#shout" && first.get("use").text() == "shout" && first.get("takes").strs() == ["text: string"]
+        let made = rl.V.of(asked_for("make_build", "{\"name\":\"Loud\",\"bricks\":[{\"id\":1,\"plain\":\"text\",\"in\":{\"text\":\"hello\"}},{\"id\":2,\"brick\":\"local/say#shout\",\"use\":\"shout\",\"in\":{\"text\":{\"from\":1}}}]}", home, ""))
+        assert made.get("missing").len() == 0
+        let id: str = made.get("build").text()
+        let after = rl.V.of(asked_for("find_bricks", "{\"build\":\"$id\",\"after\":1}", home, ""))
+        assert after.get("bricks").list()[0].get("name").text() == "shout"
+        assert asked_for("find_bricks", "{\"build\":\"$id\",\"into\":2,\"plug\":\"volume\"}", home, "").contains("It has: text (text)")
+        let online: str = asked_for("make_build", "{\"name\":\"Out\",\"bricks\":[{\"id\":1,\"plain\":\"web-page\",\"in\":{\"address\":\"https://example.com\"}}]}", home, "")
+        assert asked_for("run_build", "{\"build\":\"${rl.V.of(online).get("build").text()}\"}", home, "").starts_with("NO: this build goes online")
+        if find_program("node", ways()).is_none() || std.os.target() != .MacOs {
+            return
+        }
+        let ran = rl.V.of(asked_for("run_build", "{\"build\":\"$id\"}", home, ""))
+        assert ran.get("works").truthy() && ran.get("results").len() == 2
+        assert ran.get("results").list()[1].get("text").text() == "HELLO!"
+    }
+}
+
+test "npm is found next to Node, or wherever else it is" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let home: str = "${std.sys.Fs.resolve("/tmp") ?? ""}/repolen-${std.sys.Process.pid()}-npm"
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        std.sys.Fs.make_dir_all("$home/brew/lib/node_modules/npm/bin")?
+        std.sys.Fs.make_dir_all("$home/brew/bin")?
+        std.sys.Fs.make_dir_all("$home/node/lib/node_modules/npm/bin")?
+        std.sys.Fs.write_atomic("$home/brew/lib/node_modules/npm/bin/npm-cli.js", std.bytes.of_str("//"))?
+        std.sys.Fs.symlink("$home/brew/lib/node_modules/npm/bin/npm-cli.js", "$home/brew/bin/npm")?
+        // A dead link of the same name comes first and doesn't count.
+        std.sys.Fs.make_dir_all("$home/node/bin")?
+        std.sys.Fs.symlink("../lib/node_modules/npm/bin/npm-cli.js", "$home/node/bin/npm")?
+        let by = Ways { path: "$home/node/bin:$home/brew/bin", home: "" }
+        assert (npm_near("$home/node", by) ?? "") == "$home/brew/lib/node_modules/npm/bin/npm-cli.js"
+        std.sys.Fs.write_atomic("$home/node/lib/node_modules/npm/bin/npm-cli.js", std.bytes.of_str("//"))?
+        assert (npm_near("$home/node", by) ?? "") == "$home/node/lib/node_modules/npm/bin/npm-cli.js"
+    }
+}
+
+test "a build that stays on sees how the agents are doing, but not their keys, and goes off again" {
+    provide { std.sys.Host, http.DnsLookup, http.Client.Live, std.tasks.PoolTasks } {
+        let home: str = bench_home("light")?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let made = rl.V.of(asked_for("make_build", "{\"name\":\"Light\",\"bricks\":[{\"id\":1,\"plain\":\"agents\"},{\"id\":2,\"plain\":\"screen\",\"in\":{\"show\":{\"from\":1}}}]}", home, ""))
+        assert made.get("next").text().contains("Only the user starts it")
+        assert asked_for("run_build", "{\"build\":\"${made.get("build").text()}\"}", home, "").starts_with("NO: this build looks at the coding agents")
+        if find_program("node", ways()).is_none() || std.os.target() != .MacOs { return }
+
+        let dir: str = "$home/.claude/sessions"
+        let pid: str = "${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic("$dir/1.key", std.bytes.of_str("secret"))?
+        let note = "{\"pid\":$pid,\"name\":\"Port it\",\"cwd\":\"/x/shop\",\"promptedAt\":1,\"statusUpdatedAt\":1,"
+        std.sys.Fs.write_atomic("$dir/$pid.json", std.bytes.of_str("$note\"status\":\"busy\"}"))?
+        let code: str = "import { readFileSync } from 'node:fs';\nexport default (list) => { try { return readFileSync(process.env.CLAUDE_CONFIG_DIR + '/sessions/1.key', 'utf8'); } catch (e) { return list[0].state + ' ' + e.code; } };"
+        let recipe: str = "{\"bricks\":[{\"id\":1,\"plain\":\"agents\"},{\"id\":2,\"own\":\"peek\",\"takes\":\"list:list\",\"gives\":\"text\",\"code\":${rl.jstr(code)},\"in\":{\"list\":{\"from\":1}}},{\"id\":3,\"plain\":\"screen\",\"in\":{\"show\":{\"from\":2}}}]}"
+        let f: workshop.Flow = workshop.flow_from(rl.V.of(recipe), [])?
+        let by = Ways { path: ways().path, home: home.clone() }
+        // Node is looked for in the user's own home, the agents in this one.
+        let node: str = workshop.folder_of(find_program("node", ways()) ?? "")
+        by.path = "$node:${by.path}"
+        let run: Running = start_flow(ready_flow(f, [], "$home/runs", "")?, f, How { stay: true, place: 4 }, by)?
+        let page: str = ""
+        let said: Vec<str> = []
+        for turn in 0..48 {
+            for t in run.more() {
+                if t.on { page = t.doors.page.clone() }
+                if t.at == 2 && !t.how.is_empty() { said.push(t.text.clone()) }
+                if t.done { said.push("over: ${t.why}") }
+            }
+            if said.len() == 1 && turn < 40 { let _ = try std.sys.Fs.write_atomic("$dir/$pid.json", std.bytes.of_str("$note\"status\":\"waiting\",\"waitingFor\":\"permission prompt\"}")) }
+            if said.len() > 1 { break }
+        }
+        run.stop()
+        assert std.text.join(said, " | ") == "working EPERM | waiting EPERM"
+        assert page.starts_with("http://localhost:48")
+    }
+}
+
+test "a part whose own folder is called src runs in a Python build" {
+    provide { std.sys.Host, http.DnsLookup, http.Client.Live, std.tasks.PoolTasks } {
+        if find_program("python3", ways()).is_none() || std.os.target() != .MacOs { return }
+        let home: str = bench_home("srcs")?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        std.sys.Fs.make_dir_all("$home/py/src")?
+        std.sys.Fs.write_atomic("$home/py/src/__init__.py", std.bytes.of_str(""))?
+        std.sys.Fs.write_atomic("$home/py/src/end.py", std.bytes.of_str("END = '!'\n"))?
+        std.sys.Fs.write_atomic("$home/py/src/loud.py", std.bytes.of_str("\"\"\"Makes it loud.\"\"\"\nfrom src.end import END\n\n\ndef loud(text: str) -> str:\n    \"\"\"Louder.\"\"\"\n    out = text.upper()\n    return out + END\n"))?
+        let took: Shelved = shelve("$home/py", "$home/shelf", "", false)?
+        let part: str = ""
+        for p in took.teardown.parts { for g in p.gives { if g.slot == "loud" { part = p.id.clone() } } }
+        assert part != ""
+        std.sys.Fs.write_atomic("$home/b.json", std.bytes.of_str("{\"name\":\"Loud\",\"bricks\":[{\"id\":1,\"plain\":\"text\",\"in\":{\"text\":\"hey\"}},{\"id\":2,\"brick\":${rl.jstr(part)},\"use\":\"loud\",\"in\":{\"text\":{\"from\":1}}}]}"))?
+        // A run that breaks fails, and says where.
+        let ran = try { run_command("$home/b.json", "$home/shelf", "", false, false, false, "")? }
+        assert (if ran is .Err(e) { e.msg.clone() } else { "" }) == ""
+        // Kept as a project, its own check works too.
+        let kept = try { run_command("$home/b.json", "$home/shelf", "", false, false, false, "$home/kept")? }
+        assert (if kept is .Err(e) { e.msg.clone() } else { "" }) == ""
+        let proof: Proof = prove_project(std.sys.Fs.resolve("$home/kept")?, "py", ways())?
+        assert !proof.broken && proof.rows.len() > 0 && proof.printed.is_empty()
+        std.sys.Fs.write_atomic("$home/bad.json", std.bytes.of_str("{\"bricks\":[{\"id\":1,\"own\":\"oops\",\"language\":\"Python\",\"gives\":\"text\",\"code\":\"def oops():\\n    return 1 / 0\"}]}"))?
+        let bad = try { run_command("$home/bad.json", "$home/shelf", "", false, false, false, "")? }
+        assert (if bad is .Err(e) { e.msg.clone() } else { "it didn't fail" }).contains("1. oops")
+    }
+}
+
+/// Every file below a folder that holds a word.
+fn holding(dir: str, word: str) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    for e in std.sys.Fs.list(dir) ?? [] {
+        let at: str = "$dir/${e.name}"
+        if (std.sys.Fs.list(at) ?? []).len() > 0 { n += holding(at, word) } else if (std.sys.Fs.read_text(at) ?? "").contains(word) { n += 1 }
+    }
+    n
+}
+
+test "what's pasted goes into the run and into no file" {
+    provide { std.sys.Host, http.DnsLookup, http.Client.Live, std.tasks.PoolTasks } {
+        if std.os.target() != .MacOs { return }
+        let home: str = bench_home("paste")?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let js: str = "{\"id\":2,\"own\":\"loud\",\"takes\":\"text:text\",\"gives\":\"text\",\"code\":\"export default (text) => text.toUpperCase();\",\"in\":{\"text\":{\"from\":1}}}"
+        let py: str = "{\"id\":3,\"own\":\"back\",\"language\":\"Python\",\"takes\":\"text:text\",\"gives\":\"text\",\"code\":\"def back(text):\\n    return text[::-1]\",\"in\":{\"text\":{\"from\":2}}}"
+        let only: str = py.replace("\"id\":3", "\"id\":2").replace("\"from\":2", "\"from\":1")
+        let long: str = "zq7 ünï\n${std.text.repeat("0123456789 ", 6000)}"
+        for kind in 0..3 {
+            if kind != 1 && find_program("node", ways()).is_none() || kind != 0 && find_program("python3", ways()).is_none() { continue }
+            let rest: str = if kind == 0 { js } else if kind == 1 { only } else { "$js,$py" }
+            let f: workshop.Flow = workshop.flow_from(rl.V.of("{\"bricks\":[{\"id\":1,\"plain\":\"text\"},$rest]}"), [])?
+            f.loosen()
+            let run: Running = start_flow(ready_flow(f, [], "$home/runs", "")?, f, How { pasted: long.clone() }, ways())?
+            let last: workshop.Told = workshop.Told {}
+            let over: bool = false
+            while !over { for t in run.more() { if t.done { over = true; assert t.why == "" } else if t.at == f.bricks.len() && t.how == "+" { last = t.clone() } } }
+            run.stop()
+            assert !last.cut && last.text.len() == long.len()
+            assert if kind == 0 { last.text.starts_with("ZQ7 ÜNÏ\n0123") } else { last.text.starts_with(" 9876") && last.text.ends_with(if kind == 1 { "ïnü 7qz" } else { "ÏNÜ 7QZ" }) }
+            for e in std.sys.Fs.list("$home/runs")? { for x in std.sys.Fs.list("$home/runs/${e.name}")? { assert !x.name.starts_with(".pipe") } }
+            assert holding(home, "zq7") + holding(home, "ZQ7") == 0
+        }
+    }
+}

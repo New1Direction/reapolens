@@ -1,0 +1,329 @@
+namespace research
+
+// The decision before anything is built. It's worked out here, from what was found, by rules anybody can read. A model can
+// add what it read, with the words it rests on, but its verdict decides nothing: "build" needs a gap that was shown twice,
+// research that's whole and fresh, and a case with nothing left open. Telling somebody to use what exists is a good end.
+
+@derive(Copy, std.Eq)
+pub enum Verdict { UseExisting, Configure, Combine, Extend, Build, Experiment, Watch, Reject, Unknown }
+
+const VERDICTS: [(Verdict, str, str); 9] = [
+    (.UseExisting, "use-existing", "Use what exists"), (.Configure, "configure", "Set up what exists"), (.Combine, "combine", "Put two together"), (.Extend, "extend", "Add to what exists"), (.Build, "build", "Build it"),
+    (.Experiment, "experiment", "Try it small first"), (.Watch, "watch", "Wait for it"), (.Reject, "reject", "Don't build it"), (.Unknown, "unknown", "Can't tell yet"),
+]
+
+pub fn Verdict.label(v: Verdict) -> str { for x in VERDICTS { if x.0 == v { return x.1.clone() } }; "unknown" }
+pub fn Verdict.words(v: Verdict) -> str { for x in VERDICTS { if x.0 == v { return x.2.clone() } }; "Can't tell yet" }
+priv fn verdict_named(s: str) -> Verdict { for x in VERDICTS { if x.1 == s { return x.0 } }; .Unknown }
+
+/// What was decided once, and why.
+pub struct Ruling {
+    pub verdict: Verdict,
+    pub at: u64,
+    pub why: str,
+    /// Which solutions it's about, the best first.
+    pub uses: Vec<str> = [],
+    /// The needs that nothing meets.
+    pub gaps: Vec<str> = [],
+    /// What "build" would still take.
+    pub lacks: Vec<str> = [],
+}
+
+fn ruling_json(r: Ruling) -> str {
+    let o = rl.Obj.new()
+    o.text("verdict", r.verdict.label())
+    o.int("at", r.at)
+    o.text("why", r.why)
+    o.raw("uses", rl.json_list(r.uses))
+    o.raw("gaps", rl.json_list(r.gaps))
+    o.raw("lacks", rl.json_list(r.lacks))
+    o.done()
+}
+
+fn ruling_from(v: rl.V) -> Option<Ruling> {
+    if v.get("verdict").text().is_empty() { return .None }
+    .Some(Ruling { verdict: verdict_named(v.get("verdict").text()), at: workshop.whole(v.get("at")), why: v.get("why").text(), uses: v.get("uses").strs(), gaps: v.get("gaps").strs(), lacks: v.get("lacks").strs() })
+}
+
+/// What has to be said before something new is built.
+pub struct Case {
+    pub who: str = "",
+    /// What they can do afterwards.
+    pub outcome: str = "",
+    /// What it does better than the strongest thing there is.
+    pub advantage: str = "",
+    /// How it would be built.
+    pub how: str = "",
+    pub assumptions: Vec<str> = [],
+    /// How anybody could tell that it works, with a number in it.
+    pub success: str = "",
+    /// What would show that it's wrong.
+    pub falsify: str = "",
+    /// How they manage today.
+    pub today: str = "",
+}
+
+fn case_json(c: Case) -> str {
+    let o = rl.Obj.new()
+    for x in [("who", c.who.clone()), ("outcome", c.outcome.clone()), ("advantage", c.advantage.clone()), ("how", c.how.clone()), ("success", c.success.clone()), ("falsify", c.falsify.clone()), ("today", c.today.clone())] { o.text(x.0, x.1) }
+    o.raw("assumptions", rl.json_list(c.assumptions))
+    o.done()
+}
+
+fn case_from(v: rl.V) -> Case {
+    Case { who: v.get("who").text(), outcome: v.get("outcome").text(), advantage: v.get("advantage").text(), how: v.get("how").text(), success: v.get("success").text(), falsify: v.get("falsify").text(), today: v.get("today").text(), assumptions: v.get("assumptions").strs() }
+}
+
+/// Research is good for this long, in seconds: things get built every day.
+pub const GOOD_FOR: u64 = 14 * 86400
+
+pub fn Study.fresh(s: Study, now: u64) -> bool { s.at > 0 && s.at <= now + 3600 && now < s.at + GOOD_FOR }
+
+/// The solutions that are about the thing itself.
+pub fn Study.real_rivals(s: Study) -> Vec<Rival> {
+    let out: Vec<Rival> = []
+    for r in s.rivals { if !r.near { out.push(r.clone()) } }
+    out
+}
+
+/// How many needs a solution meets, and how many partly.
+pub fn Study.met(s: Study, id: str) -> (u64, u64) {
+    let (yes, some): (u64, u64) = (0, 0)
+    for c in s.cells { if c.rival == id { if sure_yes(c) { yes += 1 } else if c.fit == .Partial || c.fit.meets() { some += 1 } } }
+    (yes, some)
+}
+
+priv fn sure_yes(c: Cell) -> bool { c.fit.meets() && (c.standing == .Verified || c.standing == .Supported) }
+
+/// Whether it says of itself that it's about what's asked for.
+pub fn Rival.is_it(r: Rival) -> bool { r.about >= 50 }
+
+/// How many people like it, roughly: 0 for nobody, 1 for a few, and one more for each ten times as many.
+pub fn Rival.used(r: Rival) -> u64 { let (n, k): (u64, u64) = (r.stars, 0); while n > 0 { n /= 10; k += 1 }; std.num.min(k, 6) }
+
+/// Whether somebody answered with it.
+pub fn Rival.advised(r: Rival) -> bool { r.found.contains("answer") }
+
+/// How many needs it meets by what a second reader found on its pages.
+fn Study.met_twice(s: Study, id: str) -> u64 { let n: u64 = 0; for c in s.cells { if c.rival == id && c.fit.meets() && c.second == c.fit.label() { n += 1 } }; n }
+
+/// The solution that meets the most, and among equals one that's still looked after.
+pub fn Study.best(s: Study) -> Option<Rival> {
+    let best: Option<Rival> = .None
+    let top: u64 = 0
+    for r in s.real_rivals() {
+        let (yes, some) = s.met(r.id)
+        let n: u64 = yes * 100 + some * 40 + (if r.is_it() || s.met_twice(r.id) > 0 { 150 } else { 0 }) + (if r.gone { 0 } else { 5 }) + (if r.version.is_empty() { 0 } else { 3 })
+        if yes + some > 0 && n > top { top = n; best = .Some(r.clone()) }
+    }
+    best
+}
+
+/// The needs that every solution was found not to meet: by ReapoLens's own reading, and by a second reader.
+fn Study.shown_gaps(s: Study) -> Vec<str> {
+    let out: Vec<str> = []
+    let rivals: Vec<Rival> = s.real_rivals()
+    for n in s.of(.Need) {
+        let shown: bool = true
+        for r in rivals {
+            let .Some(c) = s.cell(n.id, r.id) else { shown = false; continue }
+            shown = shown && c.fit == .Unsupported && c.gap == .Missing && c.standing != .Speculative && c.second == Fit.Unsupported.label()
+        }
+        if shown && (!rivals.is_empty() || !s.reader.is_empty()) { out.push(n.id.clone()) }
+    }
+    out
+}
+
+/// Whether ReapoLens and the second reader saw different things in what was found.
+priv fn Study.torn(s: Study) -> bool {
+    for r in s.real_rivals() { for c in s.cells { if c.rival == r.id && c.standing == .Contradicted { return true } } }
+    false
+}
+
+/// The needs that no solution surely meets.
+fn Study.open_needs(s: Study) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in s.of(.Need) {
+        let met: bool = false
+        for c in s.cells { if c.need == n.id { met = met || sure_yes(c) } }
+        if !met { out.push(n.id.clone()) }
+    }
+    out
+}
+
+/// Everything that's missing before "build" may be said. Empty only when nothing is.
+pub fn build_lacks(s: Study, now: u64) -> Vec<str> {
+    let c: view Case = s.case_
+    let out: Vec<str> = []
+    if s.of(.Need).is_empty() { out.push("what exactly is needed") }
+    if telling(c.who).is_empty() || telling(c.outcome).len() < 2 { out.push("who it's for and what they get out of it") }
+    if s.shown_gaps().is_empty() { out.push("a gap that was shown twice: by ReapoLens's own reading, and by a second reader") }
+    if s.best().is_none() && s.rivals.is_empty() && telling(c.today).is_empty() { out.push("the strongest thing they could use today") }
+    if telling(c.advantage).len() < 2 { out.push("what it does better than that") }
+    if telling(c.how).len() < 2 { out.push("how it would be built") }
+    if c.assumptions.is_empty() { out.push("what has to be true for it to work") }
+    if !has_number(c.success) { out.push("how to measure that it works") }
+    if telling(c.falsify).len() < 2 { out.push("what would show that it's wrong") }
+    if s.torn() { out.push("one answer where the two readings don't agree") }
+    if !s.fresh(now) { out.push("research from the last two weeks") }
+    for h in s.holes { out.push("whole research: $h") }
+    out
+}
+
+priv fn has_number(s: str) -> bool { for i in 0..s.len() { if std.text.is_ascii_digit(s.byte(i)) { return true } }; false }
+
+/// The needs in words, for a sentence.
+priv fn Study.said(s: Study, ids: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for n in s.of(.Need) { if ids.contains(n.id) { out.push(rl.clip(n.says, 80)) } }
+    std.text.join(out, "; ")
+}
+
+pub fn Study.verdict(s: Study, now: u64) -> Verdict { decide(s, now).verdict }
+
+/// What to do about it. The same study always gives the same answer.
+pub fn decide(s: Study, now: u64) -> Ruling {
+    let wants: Vec<Claim> = s.of(.Need)
+    let all: u64 = wants.len()
+    let lacks: Vec<str> = build_lacks(s, now)
+    let r = Ruling { verdict: .Unknown, at: now, why: "", gaps: s.open_needs(), lacks: lacks.clone() }
+    if all == 0 { r.why = "Nobody said what exactly is needed, so nothing can be compared."; return r }
+    if !s.fresh(now) { r.why = "The research is ${if s.at == 0 { "missing" } else { "older than two weeks" }}. Look again first."; return r }
+    // What's needed, but isn't where the trouble is.
+    let elsewhere: u64 = 0
+    for n in wants { for c in s.cells { if c.need == n.id && c.gap == .WrongPlace { elsewhere += 1; break } } }
+    if elsewhere == all { r.verdict = .Reject; r.why = "What's asked for wouldn't help: the trouble is somewhere else."; return r }
+    if s.best() is .Some(b) {
+        let (yes, some) = s.met(b.id)
+        let (setup, none): (u64, u64) = (0, 0)
+        for c in s.cells {
+            if c.rival != b.id { continue }
+            if c.fit == .Configuration { setup += 1 }
+            if c.fit == .Unsupported { none += 1 }
+        }
+        r.uses = [b.id.clone()]
+        let mine: Vec<str> = []
+        for n in wants { if s.cell(n.id, b.id) is .Some(c) { if !sure_yes(c) { mine.push(n.id.clone()) } } }
+        // One line that fits can be chance. It has to be about the thing, and do at least two of the things that are needed,
+        // or somebody else has read it too and says the same.
+        // It can say what it's for in other words, too, when somebody read that it does most of this.
+        let twice: u64 = s.met_twice(b.id)
+        let firm: bool = if b.is_it() { yes >= 2 || twice > 0 } else { twice > 0 && twice * 2 >= all }
+        if firm && (yes == all || (none == 0 && yes * 3 >= all * 2)) {
+            r.verdict = if setup * 2 > all { .Configure } else { .UseExisting }
+            r.why = "${b.name} ${if yes == all { "does all ${all} things that are needed" } else { "does $yes of the $all things that are needed" }}${if mine.is_empty() { "" } else { ". Check for yourself: ${s.said(mine)}" }}."
+            if b.gone { if !b.license.is_empty() { r.verdict = .Extend }; r.why = "${r.why} But nobody looks after it any more." }
+            return r
+        }
+        // What one lacks, another may have.
+        for o in s.real_rivals() {
+            if o.id == b.id || o.gone || !firm { continue }
+            let fills: bool = true
+            for id in mine { let c: Option<Cell> = s.cell(id, o.id); fills = fills && (if c is .Some(x) { sure_yes(x) } else { false }) }
+            if fills && yes > 0 && !mine.is_empty() {
+                r.verdict = .Combine
+                r.uses.push(o.id.clone())
+                r.why = "${b.name} does $yes of $all, and ${o.name} does the rest: ${s.said(mine)}."
+                return r
+            }
+        }
+        if firm && (yes * 2 >= all || yes * 10 + some * 4 >= all * 5) {
+            if !b.license.is_empty() {
+                r.verdict = .Extend
+                r.why = "${b.name} does $yes of the $all things that are needed, and its license lets others add to it. Open: ${s.said(mine)}."
+                return r
+            }
+            r.why = "${b.name} does $yes of $all, but it has no license, so its code can't be built on. "
+        }
+    }
+    // Somebody says that they will.
+    for c in s.cells {
+        if c.standing != .Speculative || !r.gaps.contains(c.need) { continue }
+        if s.rival(c.rival) is .Some(x) { if !x.gone { r.verdict = .Watch; r.uses = [x.id.clone()]; r.why = "${x.name} says it will do this, but no release has it yet."; return r } }
+    }
+    if lacks.is_empty() {
+        r.verdict = .Build
+        r.gaps = s.shown_gaps()
+        r.why = "${r.why}Nothing that was read does this: ${s.said(r.gaps)}.${if s.notes.is_empty() { "" } else { " Look first: ${std.text.join(s.notes, "; ")}." }}"
+        return r
+    }
+    // Something comes close, and nobody read it well enough to tell.
+    // One that calls itself something else counts too, when a second reader found that it does some of this.
+    let close: Vec<str> = []
+    let near: Vec<(u64, Rival)> = []
+    for x in s.real_rivals() { let (yes, some) = s.met(x.id); let twice: u64 = s.met_twice(x.id); if x.about >= 34 || x.advised() || twice > 0 { near.push((x.about * 2 + yes * 100 + some * 40 + twice * 100 + x.used() * 15 + (if x.advised() { 200 } else { 0 }), x.clone())) } }
+    near.sort_by { a, b => if a.0 == b.0 { a.1.id.cmp(b.1.id) } else { b.0.cmp(a.0) } }
+    r.uses = []
+    for x in near { if close.len() < 3 { close.push(x.1.name.clone()); r.uses.push(x.1.id.clone()) } }
+    if !close.is_empty() && s.reader.is_empty() {
+        r.why = "${r.why}${std.text.join(close, " and ")} may do ${if r.gaps.len() == all { "this" } else { "some of this" }}. Look at ${if close.len() == 1 { "it" } else { "them" }} first."
+        return r
+    }
+    if s.holes.is_empty() && !s.case_.falsify.is_empty() {
+        r.verdict = .Experiment
+        r.why = "${r.why}Nothing that was found clearly does it, but that isn't shown well enough to build it in full. Still open: ${std.text.join(lacks, "; ")}."
+        return r
+    }
+    r.why = "${r.why}${if s.holes.is_empty() { "Nothing that was found clearly does it, and nobody said how to try it" } else { "The research has holes: ${std.text.join(s.holes, "; ")}" }}."
+    r
+}
+
+// ---- The gate ----
+
+/// The user's own word for one idea: build it, whatever the research says.
+pub struct Leave { pub idea: str, pub at: u64 }
+
+/// How long that word counts, in seconds: for the build that it started, and its tries.
+pub const LEAVE_LASTS: u64 = 3 * 3600
+
+pub fn leave_json(l: Leave) -> str { let o = rl.Obj.new(); o.text("idea", l.idea); o.int("at", l.at); o.text("by", "user"); o.text("label", TRIAL); o.done() }
+
+pub fn leave_from(text: str) -> Option<Leave> {
+    let v = rl.V.of(rl.json_parse(text) ?? return .None)
+    if v.get("idea").text().is_empty() || !v.get("by").is("user") || workshop.whole(v.get("at")) == 0 { return .None }
+    .Some(Leave { idea: v.get("idea").text(), at: workshop.whole(v.get("at")) })
+}
+
+/// What stands on everything that was built that way.
+pub const TRIAL: str = "Experiment, not validated"
+
+pub enum Permit {
+    /// The research says that it's worth building.
+    Yes,
+    /// The user wants it anyway. It's shown as an experiment.
+    Trial,
+    No { why: str },
+}
+
+/// Whether this idea may be built now. It's worked out again each time, from the evidence that's kept and not from the
+/// verdict that's written next to it, so an old file or a changed one opens nothing.
+pub fn may_build(idea: str, s: Option<Study>, leave: Option<Leave>, now: u64) -> Permit {
+    let why: str = match s {
+        .None => "Nobody has looked yet whether it exists already.",
+        .Some(x) => {
+            let r: Ruling = decide(x, now)
+            if x.id == idea && r.verdict == .Build && build_lacks(x, now).is_empty() { return .Yes }
+            if x.id == idea { "${r.verdict.words()}. ${r.why}" } else { "That research is about something else." }
+        },
+    }
+    if leave is .Some(l) { if l.idea == idea && l.at <= now + 60 && now < l.at + LEAVE_LASTS { return .Trial } }
+    .No { why }
+}
+
+/// Phase 6 specification-aware build gate:
+/// Requires BOTH that the existing research decision permits building AND that any applicable
+/// specification audit is ready (`doc_compliant && overall == Pass`). When `require_spec` is true,
+/// a missing specification also blocks automatic building.
+/// Always preserves the user's explicit `Leave` experimental override (`"Experiment, not validated"`).
+pub fn may_build_with_spec(idea: str, s: Option<Study>, audit: Option<spec.SpecAudit>, require_spec: bool, leave: Option<Leave>, now: u64) -> Permit {
+    let why: str = match may_build(idea, s, .None, now) {
+        .Yes => match audit {
+            .Some(a) => if a.is_ready_for_build() { return .Yes } else { "Specification is not ready (${a.overall.label()}, ${a.findings.len()} finding(s)). Fix spec defects before building." },
+            .None => if !require_spec { return .Yes } else { "No engineering specification exists for this idea yet. Run `repolen spec` first." },
+        },
+        .Trial => return .Trial,
+        .No { why: w } => w,
+    }
+    if leave is .Some(l) { if l.idea == idea && l.at <= now + 60 && now < l.at + LEAVE_LASTS { return .Trial } }
+    .No { why }
+}

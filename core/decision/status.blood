@@ -1,0 +1,1306 @@
+namespace decision
+
+// What a README says about the state of the whole project: over, only kept alive, or not ready yet.
+//
+// The words alone say little: "the old flag is deprecated", "v1 is end of life" and "not deprecated"
+// are about something else. So each sentence near the top is split into words, and a status only
+// counts when the project itself is what it is said of. No model, no guessing: when it isn't clear
+// what a sentence is about, that is reported as something to check.
+
+/// README bytes read for status notices, after badges, code, tags and comments are gone.
+pub const MATURITY_WINDOW: u64 = 1500
+
+/// Raw README bytes looked at to fill that window. Some start with pages of badges.
+priv const RAW_WINDOW: u64 = 24000
+
+@derive(Copy, std.Eq, std.Show)
+pub enum BannerKind {
+    None,
+    /// Over: deprecated, archived, abandoned, no longer maintained.
+    Deprecated,
+    /// Kept alive, but the author points you elsewhere or adds nothing new.
+    Maintenance,
+    /// The author says it isn't ready.
+    Experimental,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Banner {
+    pub kind: BannerKind,
+    /// The words that say so, such as "no longer maintained".
+    pub phrase: str,
+    /// The sentence they are in.
+    pub sentence: str = "",
+    /// A sentence that may or may not be about the whole project.
+    pub unclear: str = "",
+}
+
+/// The project's own status in the top of its README. `names` are what the project is called: its
+/// repository, its package.
+pub fn status_banner(readme: str, names: Vec<str> = []) -> Banner {
+    let blocks: Vec<Block> = read_blocks(readme)
+    let known: Vec<str> = []
+    for n in names {
+        add_name(mut known, n)
+    }
+    for b in blocks {
+        if b.kind == .Heading {
+            // The title is the project's name, unless it is the notice itself.
+            let title: str = first_clause(b.text)
+            if find_hits(read_words(title)).is_empty() {
+                add_name(mut known, title)
+            }
+            break
+        }
+    }
+    let best = Banner { kind: .None, phrase: "" }
+    let top: u64 = 0
+    for i in 0..blocks.len() {
+        let place = Place { heading: blocks[i].kind == .Heading, item: blocks[i].kind == .Item, level: blocks[i].level, at: i, list_next: i + 1 < blocks.len() && blocks[i + 1].kind == .Item }
+        // What the paragraph has been about so far, for "it" and for sentences without a subject.
+        let topic: Scope = .Project
+        for s in sentences(blocks[i].text) {
+            let ws: Vec<Word> = read_words(s)
+            if s.trim().ends_with("?") {
+                continue
+            }
+            for h in find_hits(ws) {
+                let scope: Scope = scope_of(ws, h, known, place, topic)
+                if scope == .Project && h.rank > top {
+                    top = h.rank
+                    best.kind = h.kind
+                    best.phrase = phrase_of(ws, h)
+                    best.sentence = s.trim().clone()
+                } else if scope == .Unsure && best.unclear.is_empty() {
+                    best.unclear = s.trim().clone()
+                }
+            }
+            topic = topic_after(ws, known, place, topic)
+        }
+    }
+    if best.kind == .Deprecated {
+        best.unclear = ""
+    }
+    best
+}
+
+/// The status phrase in the top of the README, or "" (kept for callers that want text only).
+pub fn maturity_warning(readme: str) -> str {
+    status_banner(readme).phrase
+}
+
+/// The sentences in a README's top that mention a status at all, whatever they turn out to mean, each
+/// with the one before it, and a dot for every other block. It reads the same as the whole README, so
+/// a saved case needs nothing else of somebody else's text.
+pub fn status_lines(readme: str) -> str {
+    let blocks: Vec<Block> = read_blocks(readme)
+    let out: Vec<str> = []
+    let needed: u64 = 0
+    let titled: bool = false
+    for i in 0..blocks.len() {
+        let b: Block = blocks[i].clone()
+        let title: bool = b.kind == .Heading && !titled
+        titled = titled || title
+        let said: Vec<str> = []
+        let before: str = ""
+        for s in sentences(b.text) {
+            let now: str = rl.one_line(s, 400)
+            if !find_hits(read_words(s)).is_empty() {
+                if !before.is_empty() {
+                    said.push(before)
+                }
+                said.push(now)
+                before = ""
+                // The next block matters too: a list after a heading.
+                needed = i + 2
+            } else {
+                before = now
+            }
+        }
+        if title && said.is_empty() {
+            said.push(rl.one_line(b.text, 100))
+            needed = std.num.max(needed, i + 1)
+        }
+        let mark: str = match b.kind {
+            .Heading => "${"#".repeat(b.level)} ",
+            .Item => "- ",
+            .Para => "",
+        }
+        out.push("$mark${if said.is_empty() { "." } else { std.text.join(said, " ") }}")
+    }
+    if out.len() > needed {
+        out.truncate(needed)
+    }
+    std.text.join(out, "\n\n")
+}
+
+// ── The page: headings, paragraphs and list items, without badges, code, tags and comments ──
+
+@derive(Copy, std.Eq, std.Show)
+priv enum BlockKind {
+    Heading,
+    Para,
+    Item,
+}
+
+@derive(std.Eq, std.Show)
+priv struct Block {
+    kind: BlockKind,
+    level: u64,
+    text: str,
+}
+
+priv fn read_blocks(readme: str) -> Vec<Block> {
+    let raw: str = readme[0..readme.floor_char_boundary(RAW_WINDOW)].clone()
+    let out: Vec<Block> = []
+    let left: u64 = MATURITY_WINDOW
+    let open: bool = false
+    for line in plain_text(without_code(raw)).lines() {
+        if left == 0 {
+            break
+        }
+        let t: str = line.trim()
+        while t.starts_with(">") {
+            t = t[1..t.len()].trim()
+        }
+        if t.is_empty() || (t.starts_with("[!") && t.ends_with("]")) {
+            open = false
+            continue
+        }
+        if is_rule(t) {
+            // A line of = or - under a line of text makes that line a heading.
+            if open && out.len() > 0 && out[out.len() - 1].kind == .Para {
+                let k: u64 = out.len() - 1
+                out[k] = Block { kind: .Heading, level: if t.starts_with("=") { 1 } else { 2 }, text: out[k].text.clone() }
+            }
+            open = false
+            continue
+        }
+        if t.starts_with("|") || t.contains(" | ") {
+            // Rows with several cells describe parts. A notice is one cell.
+            let cells: Vec<str> = []
+            for c in t.split("|") {
+                if !c.trim().is_empty() && !is_rule(c.trim()) {
+                    cells.push(c.trim())
+                }
+            }
+            open = false
+            if cells.len() != 1 {
+                continue
+            }
+            t = cells[0].clone()
+        }
+        let level: u64 = 0
+        while level < t.len() && level < 6 && t.byte(level) == 35 {
+            level += 1
+        }
+        let kind: BlockKind = .Para
+        if level > 0 {
+            t = t[level..t.len()].trim()
+            while t.ends_with("#") {
+                t = t[0..t.len() - 1].trim()
+            }
+            kind = .Heading
+        } else if bullet(t) > 0 {
+            t = t[bullet(t)..t.len()].trim()
+            kind = .Item
+        }
+        if t.is_empty() {
+            open = false
+            continue
+        }
+        let fit: str = t[0..t.floor_char_boundary(std.num.min(left, t.len()))].clone()
+        left -= std.num.min(left, t.len())
+        if open && kind == .Para && out.len() > 0 {
+            let k: u64 = out.len() - 1
+            out[k] = Block { kind: out[k].kind, level: 0, text: "${out[k].text} $fit" }
+        } else {
+            out.push(Block { kind, level, text: fit })
+        }
+        open = kind != .Heading
+    }
+    out
+}
+
+/// `===`, `---`, `:--:`, `***`
+priv fn is_rule(t: str) -> bool {
+    if t.len() < 3 {
+        return false
+    }
+    for i in 0..t.len() {
+        let b: u8 = t.byte(i)
+        if b != 45 && b != 61 && b != 58 && b != 42 && b != 95 && b != 126 && b != 32 {
+            return false
+        }
+    }
+    true
+}
+
+/// How long the bullet or number at the start of a list item is, 0 without one.
+priv fn bullet(t: str) -> u64 {
+    if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") {
+        return 2
+    }
+    let n: u64 = 0
+    while n < t.len() && t.byte(n) >= 48 && t.byte(n) <= 57 {
+        n += 1
+    }
+    if n > 0 && n < 4 && (t[n..t.len()].starts_with(". ") || t[n..t.len()].starts_with(") ")) { n + 2 } else { 0 }
+}
+
+/// Without fenced and indented code, and without reStructuredText's directives.
+priv fn without_code(raw: str) -> str {
+    let out: str = ""
+    let fence: bool = false
+    let blank: bool = true
+    let listed: bool = false
+    let note: bool = false
+    for line in raw.lines() {
+        let t: str = line.trim()
+        let bare: str = t.replace(">", "").trim()
+        if bare.starts_with("```") || bare.starts_with("~~~") {
+            // A fence that opens and closes on one line changes nothing.
+            if !(bare.len() > 6 && bare.ends_with("```")) {
+                fence = !fence
+            }
+            out.push("\n\n")
+            blank = true
+            continue
+        }
+        if fence {
+            continue
+        }
+        let indented: bool = line.starts_with("    ") || line.starts_with("\t")
+        if t.is_empty() {
+            blank = true
+            out.push("\n")
+            continue
+        }
+        if t.starts_with(".. ") || t.starts_with(":target:") || t.starts_with(":alt:") || t.starts_with(":height:") || t.starts_with(":width:") {
+            note = false
+            for word in ["warning::", "note::", "attention::", "caution::", "danger::", "important::", "deprecated::"] {
+                if t.starts_with(".. $word") {
+                    note = true
+                    let rest: str = t[3 + word.len()..t.len()].trim()
+                    out.push("\n${if word.starts_with("deprecated") { "Deprecated. $rest" } else { rest }}\n")
+                }
+            }
+            blank = true
+            continue
+        }
+        if !indented && !line.starts_with("  ") {
+            note = false
+            listed = bullet(t) > 0
+        }
+        if indented && blank && !listed && !note {
+            continue
+        }
+        blank = false
+        out.push(line)
+        out.push("\n")
+    }
+    out
+}
+
+/// Markdown and HTML turned into plain lines. Link texts stay, addresses go, and a badge that states
+/// a status becomes a line of its own.
+priv fn plain_text(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let n: u64 = s.len()
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == 60 {
+            if std.text.matches_at(s, i, "<!--") {
+                i = (s.find_from("-->", i) ?? n - 3) + 3
+                continue
+            }
+            let next: u8 = if i + 1 < n { s.byte(i + 1) } else { 32 }
+            if letter(next) || next == 47 {
+                let end: u64 = s.find_from(">", i) ?? i
+                if end > i && end - i < 2000 {
+                    out.push(tag_text(s[i + 1..end]))
+                    i = end + 1
+                    continue
+                }
+            }
+        }
+        if b == 33 && i + 1 < n && s.byte(i + 1) == 91 {
+            let close: u64 = closing(s, i + 1)
+            if close > 0 {
+                let after: u64 = target_end(s, close + 1)
+                if after > close + 1 {
+                    out.push(badge_text(s[close + 1..after]))
+                    i = after
+                    continue
+                }
+            }
+        }
+        if b == 93 {
+            // The end of a link's text: what follows is where it goes.
+            let after: u64 = target_end(s, i + 1)
+            out.push(if after > i + 1 { "" } else { "]" })
+            i = after
+            continue
+        }
+        if b == 91 {
+            let close: u64 = closing(s, i)
+            // Only a bracket that isn't a link stays: "[DEPRECATED] foo".
+            if close > 0 && target_end(s, close + 1) > close + 1 {
+                i += 1
+                continue
+            }
+        }
+        if b == 126 && std.text.matches_at(s, i, "~~") {
+            // Struck out: no longer true.
+            let end: u64 = s.find_from("~~", i + 2) ?? i
+            if end > i && end - i < 400 {
+                i = end + 2
+                continue
+            }
+        }
+        if b == 38 {
+            let end: u64 = s.find_from(";", i) ?? n
+            if end - i < 9 {
+                out.push(if std.text.matches_at(s, i, "&mdash") || std.text.matches_at(s, i, "&ndash") { " - " } else if std.text.matches_at(s, i, "&quot") { "\"" } else if std.text.matches_at(s, i, "&#39") { "'" } else { " " })
+                i = end + 1
+                continue
+            }
+        }
+        if b == 42 && !(i + 1 < n && s.byte(i + 1) == 32 && (i == 0 || s.byte(i - 1) == 10 || s.byte(i - 1) == 32)) {
+            // Emphasis. A star between a line's start and a space makes a list item.
+            i += 1
+            continue
+        }
+        if b == 95 && std.text.matches_at(s, i, "__") {
+            i += 2
+            continue
+        }
+        let c = std.text.decode_char(s, i)
+        out.push(simple_char(s[i..i + c.len].clone()))
+        i += c.len
+    }
+    out
+}
+
+priv fn simple_char(c: str) -> str {
+    if c == "\u{2019}" || c == "\u{2018}" {
+        "'"
+    } else if c == "\u{201c}" || c == "\u{201d}" {
+        "\""
+    } else if c == "\u{2013}" || c == "\u{2014}" {
+        " - "
+    } else if c == "\u{a0}" {
+        " "
+    } else {
+        c.clone()
+    }
+}
+
+/// The `]` that closes the `[` at `at`, 0 without one.
+priv fn closing(s: str, at: u64) -> u64 {
+    let depth: u64 = 0
+    for i in at..std.num.min(s.len(), at + 1200) {
+        let b: u8 = s.byte(i)
+        if b == 91 {
+            depth += 1
+        } else if b == 93 {
+            depth -= 1
+            if depth == 0 {
+                return i
+            }
+        }
+    }
+    0
+}
+
+/// Where a link's `(address)` or `[label]` ends. `at` itself when there is none.
+priv fn target_end(s: str, at: u64) -> u64 {
+    if at >= s.len() {
+        return at
+    }
+    let b: u8 = s.byte(at)
+    if b == 91 {
+        let end: u64 = closing(s, at)
+        return if end > 0 { end + 1 } else { at }
+    }
+    if b != 40 {
+        return at
+    }
+    let depth: u64 = 0
+    for i in at..std.num.min(s.len(), at + 1200) {
+        let c: u8 = s.byte(i)
+        if c == 40 {
+            depth += 1
+        } else if c == 41 {
+            depth -= 1
+            if depth == 0 {
+                return i + 1
+            }
+        }
+    }
+    at
+}
+
+/// What a tag means for the lines around it.
+priv fn tag_text(tag: str) -> str {
+    let low: str = std.text.ascii_lower_str(tag)
+    let end: u64 = 0
+    while end < low.len() && (letter(low.byte(end)) || (low.byte(end) >= 48 && low.byte(end) <= 57) || (end == 0 && low.byte(end) == 47)) {
+        end += 1
+    }
+    let name: str = low[0..end].clone()
+    if name == "img" {
+        let at: u64 = low.find("src=") ?? return ""
+        return badge_text(tag[at..tag.len()])
+    }
+    if name.len() == 2 && name.starts_with("h") && name != "hr" {
+        return "\n\n${"#".repeat((name.byte(1) - 48).to_u64())} "
+    }
+    if one_of_words("br", name) {
+        return "\n"
+    }
+    if one_of_words("p /p div /div /h1 /h2 /h3 /h4 /h5 /h6 hr table /table tr /tr ul /ul ol /ol /li blockquote /blockquote details summary /summary center /center", name) {
+        return "\n\n"
+    }
+    if name == "li" { "\n\n- " } else if name == "/td" || name == "/th" { " " } else { "" }
+}
+
+/// What a badge says about the project, as a line, or "". Known makers of status badges only.
+priv fn badge_text(address: str) -> str {
+    let a: str = std.text.ascii_lower_str(address)
+    let said: str = ""
+    if a.contains("repostatus.org/badges/") {
+        for w in ["abandoned", "unsupported", "moved", "inactive", "suspended", "concept", "wip"] {
+            if a.contains("/$w.svg") {
+                said = match w {
+                    "abandoned" | "unsupported" => w.clone(),
+                    "moved" => "moved to another place",
+                    "inactive" => "in maintenance mode",
+                    "suspended" => "no longer in active development",
+                    "concept" => "proof of concept",
+                    _ => "work in progress",
+                }
+            }
+        }
+    } else if a.contains("img.shields.io/maintenance/no") {
+        said = "no longer maintained"
+    } else if a.contains("img.shields.io/badge/") {
+        let from: u64 = (a.find("/badge/") ?? 0) + 7
+        let text: str = a[from..a.len()].clone()
+        let shown: str = text[0..text.find(".svg") ?? text.find("?") ?? text.find(")") ?? text.len()].clone()
+        let label: str = shown.replace("%20", " ").replace("_", " ").replace("%3f", "").replace("%21", "").replace("--", " ")
+        let bits: Vec<str> = label.split("-")
+        if bits.len() >= 2 && one_of_words("status maintenance maintained lifecycle stability project state", bits[0].replace("project status", "status").trim()) {
+            let v: str = bits[1].trim()
+            if one_of_words("deprecated abandoned unmaintained archived unsupported discontinued obsolete eol retired superseded", v) {
+                said = v
+            } else if v == "no" || v == "none" || v == "no longer maintained" || v == "not maintained" {
+                said = "no longer maintained"
+            } else if v == "experimental" || v == "alpha" || v == "wip" || v == "work in progress" {
+                said = if v == "alpha" { "alpha software" } else { v }
+            } else if v == "maintenance mode" || v == "maintenance only" || v == "maintenance" {
+                said = "in maintenance mode"
+            }
+        }
+    }
+    if said.is_empty() { "" } else { "\n\nProject status: $said.\n\n" }
+}
+
+// ── Sentences and words ──
+
+priv fn sentences(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b != 46 && b != 33 && b != 63 {
+            continue
+        }
+        let ends: bool = i + 1 >= text.len() || text.byte(i + 1) == 32
+        // `e.g.`, `vs.`, `v.` and single letters don't end a sentence.
+        let start: u64 = i
+        while start > from && text.byte(start - 1) != 32 && text.byte(start - 1) != 40 {
+            start -= 1
+        }
+        let last: str = std.text.ascii_lower_str(text[start..i].clone())
+        if ends && !(b == 46 && (last.len() == 1 || one_of_words("e.g i.e vs etc eg ie cf approx no inc", last)) && i + 1 < text.len()) {
+            out.push(text[from..i + 1].trim())
+            from = i + 1
+        }
+    }
+    if !text[from..text.len()].trim().is_empty() {
+        out.push(text[from..text.len()].trim())
+    }
+    out
+}
+
+/// A lower-case word. `code` when it stood in backticks. `stop` for a comma, bracket, colon or dash,
+/// whose sign is then in `w`.
+@derive(std.Eq, std.Show)
+priv struct Word {
+    w: str,
+    code: bool,
+    stop: bool,
+}
+
+priv fn read_words(sentence: str) -> Vec<Word> {
+    let out: Vec<Word> = []
+    let s: str = std.text.ascii_lower_str(sentence)
+    let i: u64 = 0
+    let n: u64 = s.len()
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == 96 {
+            let end: u64 = s.find_from("`", i + 1) ?? i
+            if end > i {
+                let inside: str = s[i + 1..end].clone().replace("`", "").trim()
+                if !inside.is_empty() {
+                    out.push(Word { w: inside, code: true, stop: false })
+                }
+                i = end + 1
+                continue
+            }
+        }
+        if b == 34 {
+            // A few quoted words are a term. A quoted sentence is somebody else speaking.
+            let end: u64 = s.find_from("\"", i + 1) ?? i
+            if end > i && s[i + 1..end].clone().split(" ").len() > 3 {
+                out.push(Word { w: "\"", code: false, stop: true })
+                i = end + 1
+                continue
+            }
+        }
+        let sign: u64 = sign_len(s, i)
+        if sign > 0 {
+            i += sign
+            continue
+        }
+        if word_byte(b) {
+            let from: u64 = i
+            while i < n && word_byte(s.byte(i)) && sign_len(s, i) == 0 {
+                i += 1
+            }
+            let w: str = s[from..i].clone()
+            // `:warning:`
+            if from > 0 && s.byte(from - 1) == 58 && i < n && s.byte(i) == 58 {
+                if out.len() > 0 && out[out.len() - 1].stop {
+                    let _: Word = out.pop() ?? Word { w: "", code: false, stop: true }
+                }
+                i += 1
+                continue
+            }
+            while w.ends_with(".") || w.ends_with("-") || w.ends_with("'") || w.ends_with("/") || w.ends_with("_") {
+                w = w[0..w.len() - 1].clone()
+            }
+            while w.starts_with("_") || w.starts_with("'") || w.starts_with("/") || w.starts_with(".") {
+                w = w[1..w.len()].clone()
+            }
+            if w.is_empty() {
+                out.push(Word { w: "-", code: false, stop: true })
+            } else if spoken(w) {
+                out.push(Word { w, code: false, stop: false })
+            }
+            continue
+        }
+        if b == 44 || b == 59 || b == 58 || b == 40 || b == 41 || b == 91 || b == 93 || b == 124 {
+            out.push(Word { w: s[i..i + 1].clone(), code: false, stop: true })
+        }
+        i += 1
+    }
+    out
+}
+
+/// How many bytes an emoji or another sign takes, 0 for a letter: arrows, ticks, warning signs.
+priv fn sign_len(s: str, i: u64) -> u64 {
+    let b: u8 = s.byte(i)
+    if b < 226 || i + 2 >= s.len() {
+        return 0
+    }
+    let next: u8 = s.byte(i + 1)
+    if b == 226 || (b == 239 && next == 184) || (b == 227 && next == 128) { 3 } else if b == 240 && next == 159 && i + 3 < s.len() { 4 } else { 0 }
+}
+
+/// Whether there is a letter or digit in it: emoji and other signs are no words.
+priv fn spoken(w: str) -> bool {
+    for i in 0..w.len() {
+        let b: u8 = w.byte(i)
+        if letter(b) || (b >= 48 && b <= 57) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn letter(b: u8) -> bool { (b >= 97 && b <= 122) || (b >= 65 && b <= 90) }
+
+priv fn word_byte(b: u8) -> bool { letter(b) || (b >= 48 && b <= 57) || b >= 128 || b == 45 || b == 46 || b == 39 || b == 47 || b == 95 || b == 64 || b == 43 || b == 35 || b == 36 }
+
+/// Whether `w` is one of the words in `list`, which are separated by spaces.
+priv fn one_of_words(list: str, w: str) -> bool { !w.is_empty() && !w.contains(" ") && " $list ".contains(" $w ") }
+
+priv fn first_clause(text: str) -> str {
+    let out: Vec<str> = []
+    for w in read_words(text) {
+        if w.stop {
+            if out.is_empty() {
+                continue
+            }
+            break
+        }
+        out.push(w.w.clone())
+    }
+    std.text.join(out, " ")
+}
+
+// ── Statements of status ──
+
+/// Words that state a status, from `from` up to `to`. `rank` orders them: over beats everything.
+@derive(std.Eq, std.Show)
+priv struct Hit {
+    kind: BannerKind,
+    from: u64,
+    to: u64,
+    rank: u64,
+    /// How it is said: "x is deprecated", or "we no longer maintain x".
+    of_what: Said,
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum Said {
+    /// Of the subject: "x is deprecated".
+    Subject,
+    /// The same, but only a real "is" counts: "sunset" and "dead" are ordinary words too.
+    Strictly,
+    /// Of the object: "we no longer maintain x".
+    Object,
+    /// "please use y instead": it never says of what.
+    Nothing,
+}
+
+const AUX: str = "is are was were be been being has have had may might could can would should must will won't isn't aren't wasn't weren't hasn't haven't it's that's gets got becomes became remains stays exists am i'm we're"
+const ADVERBS: str = "reached reaching hit moved now currently officially fully also completely already still effectively essentially actively really regularly longer no not never very highly early mostly largely entirely permanently soon as of considered marked declared deemed formally sadly unfortunately however therefore thus just simply only temporarily indefinitely hereby finally yet being be been in at under a an the going to"
+const NEGATIONS: str = "not never isn't aren't wasn't weren't hasn't haven't won't don't doesn't didn't can't cannot nor neither without non hardly"
+const PREPOSITIONS: str = "of for in on from with to under by at within inside via using into since after before during"
+const PROJECT_NOUNS: str = "project repo repository library lib package module crate gem plugin plug-in extension app application tool toolkit framework software program service sdk client codebase fork action component tap bundle addon add-on theme template boilerplate wrapper binding bindings driver connector server compiler language engine website site game bot image distribution product utility port implementation prototype experiment starter generator polyfill middleware parser linter code loader uploader exporter importer converter bundler formatter scraper crawler"
+const PROJECT_PLURALS: str = "projects repos repositories libraries packages modules crates gems plugins extensions apps tools"
+const PART_NOUNS: str = "flag flags option options api apis method methods function functions parameter parameters param params argument arguments arg args command commands subcommand subcommands feature features endpoint endpoints property properties prop props setting settings syntax hook hooks class classes interface interfaces mode modes field fields support style format formats behavior behaviour default defaults config configuration variable variables example examples docs documentation guide section constructor callback event events attribute attributes platform platforms windows linux macos android ios browser browsers adapter backend backends provider providers overload signature helper helpers alias import imports export exports path version versions release releases branch branches series builds build test tests type types macro macros trait traits operator selector decorator directive node python ruby php java go rust npm wiki issues tracker chat channel forum list algorithm file files script scripts installer integration protocol target targets sample samples tutorial demo"
+const PRONOUNS: str = "it this it's"
+
+priv fn say(ws: Vec<Word>, at: u64, phrase: str) -> u64 {
+    let i: u64 = at
+    for p in phrase.split(" ") {
+        if i >= ws.len() || ws[i].stop || ws[i].code || ws[i].w != p {
+            return 0
+        }
+        i += 1
+    }
+    i - at
+}
+
+priv fn word_at(ws: Vec<Word>, i: u64) -> str { if i < ws.len() && !ws[i].stop { ws[i].w.clone() } else { "" } }
+
+/// Where "no longer", "not", "stopped" and the like start, looking back from a verb over the words
+/// that may stand between. The verb's own place when there is none.
+priv fn denied_from(ws: Vec<Word>, verb: u64, between: str, deniers: str) -> u64 {
+    let i: u64 = verb
+    let seen: u64 = 0
+    while i > 0 && seen < 7 {
+        i -= 1
+        seen += 1
+        if ws[i].stop || ws[i].code {
+            return verb
+        }
+        if ws[i].w == "longer" && i > 0 && ws[i - 1].w == "no" {
+            return i - 1
+        }
+        if one_of_words(deniers, ws[i].w) {
+            return i
+        }
+        if !one_of_words(between, ws[i].w) {
+            return verb
+        }
+    }
+    verb
+}
+
+priv fn find_hits(ws: Vec<Word>) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    for i in 0..ws.len() {
+        if ws[i].stop || ws[i].code {
+            continue
+        }
+        let w: str = ws[i].w.clone()
+        // Over
+        if one_of_words("deprecated abandoned unmaintained discontinued obsolete archived superseded unsupported defunct eol end-of-life", w) {
+            // "we have deprecated x" says it of x.
+            let of_what: Said = if one_of_words("deprecated abandoned discontinued archived", w) && acted(ws, i) { .Object } else { .Subject }
+            out.push(Hit { kind: .Deprecated, from: i, to: i + 1, rank: 40, of_what })
+        }
+        if say(ws, i, "end of life") > 0 {
+            out.push(Hit { kind: .Deprecated, from: i, to: i + 3, rank: 40, of_what: .Subject })
+        }
+        if one_of_words("sunset sunsetted retired dead read-only", w) && (i + 1 == ws.len() || ws[i + 1].stop || one_of_words("and in on as since by from", ws[i + 1].w)) {
+            out.push(Hit { kind: .Deprecated, from: i, to: i + 1, rank: 40, of_what: .Strictly })
+        }
+        if w == "archive" && i > 0 && one_of_words("an a read-only historical historic", ws[i - 1].w) && one_of_words("of for", word_at(ws, i + 1)) {
+            out.push(Hit { kind: .Deprecated, from: i, to: i + 1, rank: 40, of_what: .Strictly })
+        }
+        if (w == "replaced" || w == "succeeded") && one_of_words("by with", word_at(ws, i + 1)) || w == "merged" && word_at(ws, i + 1) == "into" {
+            out.push(Hit { kind: .Deprecated, from: i, to: i + 2, rank: 38, of_what: .Strictly })
+        }
+        if one_of_words("maintained supported developed updated", w) || (w == "development" && one_of_words("under in active", word_before(ws, i))) {
+            let from: u64 = denied_from(ws, i, "actively currently really officially fully being be been regularly under in active any further going to a", if w == "updated" { "" } else { "not never isn't aren't won't" })
+            // "not supported on Windows" is about Windows, and a bare "not supported" about the thing
+            // it stands beside. "No longer supported" is another matter.
+            let never: bool = w == "supported" && from < i && ws[from].w != "no"
+            if from < i && !(never && one_of_words("on in with for under when at if inside within", word_at(ws, i + 1))) {
+                out.push(Hit { kind: .Deprecated, from, to: i + 1, rank: 40, of_what: if never { .Strictly } else { .Subject } })
+            }
+        }
+        if one_of_words("maintain maintaining develop developing support supporting", w) || (one_of_words("working work", w) && word_at(ws, i + 1) == "on") {
+            let from: u64 = denied_from(ws, i, "actively currently really officially have has had the time to able plan planning going be being continue further", "not never stopped stop ceased don't won't can't cannot unable quit")
+            if from < i {
+                let on: u64 = if word_at(ws, i + 1) == "on" { 2 } else { 1 }
+                out.push(Hit { kind: .Deprecated, from, to: i + on, rank: 40, of_what: .Object })
+            }
+        }
+        if one_of_words("end ends ended ending dropped dropping", w) && word_at(ws, i + 1) == "support" && word_at(ws, i + 2) == "for" {
+            out.push(Hit { kind: .Deprecated, from: i, to: i + 3, rank: 40, of_what: .Object })
+        }
+        if one_of_words("sunsetting archiving deprecating retiring discontinuing abandoning", w) {
+            out.push(Hit { kind: .Deprecated, from: i, to: i + 1, rank: 40, of_what: .Object })
+        }
+        if one_of_words("ended ceased stopped halted", w) && says_word(ws, i, "support development maintenance") {
+            out.push(Hit { kind: .Deprecated, from: i, to: i + 1, rank: 40, of_what: .Subject })
+        }
+        // Kept alive
+        for p in ["maintenance mode", "maintenance-mode", "maintenance only", "maintenance-only", "feature complete", "feature-complete", "feature frozen", "feature-frozen", "legacy project", "legacy library", "legacy package", "legacy software"] {
+            let n: u64 = say(ws, i, p)
+            if n > 0 {
+                out.push(Hit { kind: .Maintenance, from: i, to: i + n, rank: 30, of_what: .Subject })
+            }
+        }
+        if w == "maintenance" && word_before(ws, i) == "in" && (i + 1 == ws.len() || ws[i + 1].stop) {
+            out.push(Hit { kind: .Maintenance, from: i - 1, to: i + 1, rank: 30, of_what: .Subject })
+        }
+        if w == "moved" && word_at(ws, i + 1) == "to" {
+            out.push(Hit { kind: .Maintenance, from: i, to: i + 2, rank: 28, of_what: .Subject })
+        }
+        if w == "instead" {
+            out.push(Hit { kind: .Maintenance, from: i, to: i + 1, rank: 26, of_what: if word_at(ws, i + 1) == "of" { .Object } else { .Nothing } })
+        }
+        // Not ready
+        if w == "production" || w == "production-ready" {
+            let from: u64 = i
+            let k: u64 = i
+            while k > 0 && i - k < 9 && !ws[k - 1].stop {
+                k -= 1
+                if one_of_words("not don't isn't never aren't shouldn't", ws[k].w) {
+                    from = if ws[k].w == "not" && one_of_words("do should", word_before(ws, k)) { k - 1 } else { k }
+                    break
+                }
+            }
+            if from < i && warns(ws, from, i) {
+                out.push(Hit { kind: .Experimental, from, to: i + 1, rank: 20, of_what: .Subject })
+            }
+        }
+        for p in ["experimental", "pre-alpha", "prealpha", "research preview", "proof of concept", "proof-of-concept", "work in progress", "work-in-progress", "wip", "alpha software", "alpha quality", "alpha stage", "alpha state"] {
+            let n: u64 = say(ws, i, p)
+            if n > 0 {
+                out.push(Hit { kind: .Experimental, from: i, to: i + n, rank: 10, of_what: .Subject })
+            }
+        }
+    }
+    out
+}
+
+/// "we have deprecated", "I deprecated": somebody did it to something.
+priv fn acted(ws: Vec<Word>, at: u64) -> bool {
+    let i: u64 = at
+    while i > 0 && !ws[i - 1].stop && one_of_words("officially now also already recently", ws[i - 1].w) {
+        i -= 1
+    }
+    let before: str = word_before(ws, i)
+    one_of_words("we i they we've i've they've", before) || (one_of_words("have has had", before) && one_of_words("we i they", word_before(ws, i - 1)))
+}
+
+priv fn word_before(ws: Vec<Word>, i: u64) -> str { if i > 0 && i <= ws.len() && !ws[i - 1].stop { ws[i - 1].w.clone() } else { "" } }
+
+/// Whether one of the words stands before `at` in the same part of the sentence.
+priv fn says_word(ws: Vec<Word>, at: u64, list: str) -> bool {
+    let i: u64 = at
+    while i > 0 && !ws[i - 1].stop {
+        i -= 1
+        if one_of_words(list, ws[i].w) {
+            return true
+        }
+    }
+    false
+}
+
+/// "not ready for production" and "do not use it in production", but not "do not use --debug in
+/// production" or "don't forget your production key".
+priv fn warns(ws: Vec<Word>, from: u64, to: u64) -> bool {
+    let ready: bool = ws[to].w == "production-ready" || one_of_words("ready grade", word_at(ws, to + 1))
+    for i in from..to {
+        if ws[i].code {
+            return false
+        }
+        ready = ready || one_of_words("use used ready intended meant suitable recommended for fit", ws[i].w)
+        if (ws[i].w == "use" || ws[i].w == "used") && !one_of_words("in for", word_at(ws, i + 1)) && i + 1 < to {
+            // What not to use: only the project itself counts.
+            let next: str = ws[i + 1].w.clone()
+            if !one_of_words("it this them these", next) {
+                return false
+            }
+            let then: str = word_at(ws, i + 2)
+            if next == "this" && i + 2 < to && !one_of_words("in for", then) && !one_of_words(PROJECT_NOUNS, then) {
+                return false
+            }
+        }
+    }
+    ready
+}
+
+// ── What a status is said of ──
+
+@derive(Copy, std.Eq, std.Show)
+priv enum Scope {
+    Project,
+    /// A feature, an option, a version, another project: nothing about this one.
+    Elsewhere,
+    Unsure,
+}
+
+/// Where a sentence stands on the page.
+@derive(Copy, std.Eq, std.Show)
+priv struct Place {
+    heading: bool,
+    item: bool,
+    level: u64,
+    at: u64,
+    list_next: bool,
+}
+
+priv fn scope_of(ws: Vec<Word>, h: Hit, names: Vec<str>, place: Place, topic: Scope) -> Scope {
+    // "if it's deprecated", "whether it is maintained", "previously abandoned", "now maintained again"
+    if says_word(ws, h.from, "if unless whether when whenever previously formerly originally once until used avoid avoiding prevent preventing") || (h.kind == .Maintenance && says_before(ws, h.from, "if unless whether when whenever")) {
+        return .Elsewhere
+    }
+    for i in 0..ws.len() {
+        // "Few commits do not mean it is abandoned."
+        if i + 1 < h.from && ws[i].w == "not" && one_of_words("mean indicate imply", ws[i + 1].w) {
+            return .Elsewhere
+        }
+        if say(ws, i, "maintained again") > 0 || say(ws, i, "now maintained") > 0 || say(ws, i, "now actively maintained") > 0 || say(ws, i, "new maintainers") > 0 || ws[i].w == "unarchived" || ws[i].w == "revived" {
+            return .Elsewhere
+        }
+    }
+    match h.of_what {
+        .Nothing => {
+            // "Use y instead." Near the top it may well be about the whole project.
+            if place.item || place.at > 2 || says_before(ws, h.from, "for on with want need to") || !says_before(ws, h.from, "use using consider try switch") {
+                return .Elsewhere
+            }
+            return .Unsure
+        },
+        .Object => {
+            let end: u64 = clause_end(ws, h.to)
+            let from: u64 = if word_at(ws, h.to) == "of" || word_at(ws, h.to) == "for" { h.to + 1 } else { h.to }
+            if word_at(ws, from) == "using" {
+                from += 1
+            }
+            // "We don't support ..." is about whatever it isn't. "We no longer support" could be the end.
+            let never: bool = says_support(ws, h) && one_of_words("not never don't won't can't cannot", ws[h.from].w)
+            if from >= end {
+                return if ws[h.from].w == "instead" || never { .Elsewhere } else { .Project }
+            }
+            if h.kind == .Maintenance && !says_before(ws, h.from, "use using consider try switch recommend prefer") {
+                return .Elsewhere
+            }
+            let s: Scope = subject_scope(ws, from, end, names, place, topic)
+            // "no longer supports IE 11" is about IE 11.
+            let weak: bool = s == .Unsure && (h.kind == .Maintenance || says_support(ws, h))
+            return if weak { .Elsewhere } else { s }
+        },
+        _ => (),
+    }
+
+    let start: u64 = clause_start(ws, h.from)
+    let aux: u64 = start
+    while aux < h.from && !one_of_words(AUX, ws[aux].w) {
+        aux += 1
+    }
+    let strictly: bool = h.of_what == .Strictly
+    let warning: bool = h.kind == .Experimental && h.rank == 20
+    if aux < h.from {
+        let link: str = ws[aux].w.clone()
+        for i in aux..h.from {
+            // "isn't deprecated", "may be deprecated"
+            if h.from > aux && one_of_words(NEGATIONS, ws[i].w) || ws[i].w == "longer" {
+                return .Elsewhere
+            }
+            if one_of_words("may might could can would should must", ws[i].w) && !warning {
+                return .Elsewhere
+            }
+            // "is a wrapper around the deprecated x"
+            if !one_of_words(AUX, ws[i].w) && !one_of_words(ADVERBS, ws[i].w) && !one_of_words(PROJECT_NOUNS, ws[i].w) {
+                return .Elsewhere
+            }
+        }
+        // It was, but is it still?
+        if start > 0 && one_of_words("which who that", ws[start - 1].w) {
+            return antecedent(ws, start - 1, names, place, topic)
+        }
+        if (link == "was" || link == "were") && !one_of_words("deprecated archived discontinued sunset retired superseded replaced merged eol end-of-life end", ws[h.from].w) {
+            return .Elsewhere
+        }
+        if one_of_words("it's that's i'm we're", link) {
+            return if link == "it's" { topic } else { .Elsewhere }
+        }
+        if aux == start && start == 0 && strictly {
+            // "is replaced by", with what is replaced in a block of code above it.
+            return .Unsure
+        }
+        let s: Scope = if aux == start { carried(ws, start, names, place, topic) } else { subject_scope(ws, start, aux, names, place, topic) }
+        // "this is a deprecated method"
+        if s == .Project && one_of_words(PART_NOUNS, head_after(ws, h.to)) {
+            return .Elsewhere
+        }
+        // "replaced", "dead" and "not supported" are said of all sorts of things.
+        return if strictly && s == .Unsure { .Elsewhere } else { unless_minor(s, h) }
+    }
+    if strictly {
+        return .Elsewhere
+    }
+
+    // No verb: a title, a label or a fragment.
+    let first: u64 = start
+    while first < h.from && (one_of_words(ADVERBS, ws[first].w) || one_of_words("warning note notice important attention caution status update please info alert project repo repository package library consider it this", ws[first].w)) {
+        if one_of_words(NEGATIONS, ws[first].w) && !warning {
+            return .Elsewhere
+        }
+        first += 1
+    }
+    if first < h.from {
+        // Something else stands before it. In a title that is the name: "foo deprecated".
+        if place.heading && place.level == 1 && h.kind != .Experimental {
+            return .Project
+        }
+        if warning {
+            // "you should not use this in production", "the dev server should not be used in production"
+            let person: bool = one_of_words("you we i people please one", ws[start].w)
+            return if person { topic } else { unless_minor(subject_scope(ws, start, h.from, names, place, topic), h) }
+        }
+        return .Elsewhere
+    }
+    let next: str = head_after(ws, h.to)
+    if one_of_words(PART_NOUNS, next) || one_of_words(PROJECT_PLURALS, next) {
+        return .Elsewhere
+    }
+    // "Deprecated in Go 1.26", "Deprecated since 3.0"
+    if one_of_words("in since from", word_at(ws, h.to)) && (is_version(word_at(ws, h.to + 1)) || is_version(word_at(ws, h.to + 2))) {
+        return unless_minor(.Unsure, h)
+    }
+    if start > 0 {
+        return unless_minor(carried(ws, start, names, place, topic), h)
+    }
+    if place.item {
+        return unless_minor(.Unsure, h)
+    }
+    if place.heading && place.level > 1 && (place.list_next || place.at > 3) {
+        return if place.list_next || place.level > 3 { .Elsewhere } else { unless_minor(.Unsure, h) }
+    }
+    if !next.is_empty() && !one_of_words(PROJECT_NOUNS, next) && !is_name(next, names) && place.at > 2 {
+        return unless_minor(.Unsure, h)
+    }
+    topic
+}
+
+/// What "which" refers to: the words before it, when they are the subject. Otherwise it is something
+/// the sentence brought up: "a fork of booster, which is unmaintained".
+priv fn antecedent(ws: Vec<Word>, which: u64, names: Vec<str>, place: Place, topic: Scope) -> Scope {
+    let end: u64 = if which > 0 && ws[which - 1].stop { which - 1 } else { which }
+    let from: u64 = clause_start(ws, end)
+    for i in from..end {
+        if one_of_words(AUX, ws[i].w) || one_of_words(PREPOSITIONS, ws[i].w) {
+            return .Elsewhere
+        }
+    }
+    if from == end { .Elsewhere } else { subject_scope(ws, from, end, names, place, topic) }
+}
+
+/// Only the end of a project is worth asking about when it's unclear what a sentence means.
+priv fn unless_minor(s: Scope, h: Hit) -> Scope { if s == .Unsure && h.kind != .Deprecated { .Elsewhere } else { s } }
+
+/// The subject of a clause that has none of its own: the clause before it, or what a label names.
+priv fn carried(ws: Vec<Word>, start: u64, names: Vec<str>, place: Place, topic: Scope) -> Scope {
+    let end: u64 = start
+    while end > 0 {
+        // Over the stop or the "and" between them.
+        end -= 1
+        if ws[end].stop && ws[end].w == ")" {
+            // "Validator (V) is archived"
+            while end > 0 && !(ws[end].stop && ws[end].w == "(") {
+                end -= 1
+            }
+        }
+        let from: u64 = clause_start(ws, end)
+        // "All of our repositories, except this one, are archived"
+        if from < end && one_of_words("except excluding", ws[from].w) {
+            for i in from..end {
+                if is_name(ws[i].w, names) || one_of_words("this", ws[i].w) {
+                    return .Elsewhere
+                }
+            }
+            end = from
+            continue
+        }
+        // "This project, which I wrote in 2015, is deprecated": the aside says nothing.
+        if from > 0 && one_of_words("which who", ws[from - 1].w) || end == from {
+            end = from
+            continue
+        }
+        let stop: u64 = from
+        while stop < end && !one_of_words(AUX, ws[stop].w) {
+            stop += 1
+        }
+        if stop == from {
+            end = from
+            continue
+        }
+        let only_labels: bool = true
+        for i in from..stop {
+            only_labels = only_labels && !ws[i].code && one_of_words("warning note notice important attention caution status project maintenance state stability stage update info alert repo repository package library the this please as of now currently", ws[i].w)
+        }
+        if only_labels {
+            return .Project
+        }
+        // A title and what is said of it: "foo - deprecated", "foo (unmaintained)".
+        if place.heading && place.level == 1 {
+            return .Project
+        }
+        return if place.item { subject_scope(ws, from, stop, names, place, .Elsewhere) } else { subject_scope(ws, from, stop, names, place, topic) }
+    }
+    if place.item { .Unsure } else { topic }
+}
+
+/// What the words from `from` up to `end` name.
+priv fn subject_scope(ws: Vec<Word>, from: u64, end: u64, names: Vec<str>, place: Place, topic: Scope) -> Scope {
+    let a: u64 = from
+    // "As of Rust 1.45 this crate": the subject starts at "this".
+    if one_of_words("as since from in with starting", word_at(ws, a)) {
+        for i in a + 1..end {
+            if one_of_words("this our the", ws[i].w) && !one_of_words("of the", ws[i - 1].w) && i + 1 < end {
+                a = i
+                break
+            }
+        }
+    }
+    while a < end && one_of_words("please note also sadly unfortunately however now currently as of actively", ws[a].w) {
+        a += 1
+    }
+    // "support for this project", "development of x"
+    let b: u64 = a
+    while b < end && !one_of_words(PREPOSITIONS, ws[b].w) {
+        b += 1
+    }
+    // "this repo still", "the code here"
+    while b > a + 1 && one_of_words("still now also here itself currently already officially fully actively", ws[b - 1].w) {
+        b -= 1
+    }
+    if a >= end || b == a {
+        return topic
+    }
+    let head: str = ws[b - 1].w.clone()
+    if (try head.rfind("/")) is .Ok(cut) && !head.starts_with("@") {
+        // "this repository/crate"
+        head = head[cut + 1..head.len()].clone()
+    }
+    if one_of_words("support development maintenance work", head) && !ws[b - 1].code {
+        if b < end {
+            return subject_scope(ws, b + 1, end, names, place, topic)
+        }
+        if b - a == 1 {
+            return if head == "development" || head == "maintenance" { .Project } else { .Unsure }
+        }
+        return if one_of_words("the all active further official", ws[a].w) && b - a == 2 { .Project } else { subject_scope(ws, a, b - 1, names, place, topic) }
+    }
+    let joined: str = ""
+    let mine: bool = false
+    let quoted: bool = false
+    let version: bool = false
+    let others: bool = false
+    let every: bool = false
+    let extra: u64 = 0
+    for i in a..b {
+        let w: str = ws[i].w.clone()
+        if is_name(w, names) {
+            mine = true
+        } else if ws[i].code {
+            quoted = true
+        } else if is_version(w) {
+            version = true
+        } else if one_of_words("some several many these those other others certain any each most old older previous original former another upstream underlying that which they there latter former", w) {
+            others = true
+        } else if one_of_words("all both whole entire everything", w) {
+            every = true
+        } else if !one_of_words("the this our my github", w) && i + 1 < b {
+            extra += 1
+        }
+        if !one_of_words("the this our my a an", w) {
+            joined.push(w)
+        }
+    }
+    let whole: bool = is_name(joined, names)
+    if version || others {
+        return .Elsewhere
+    }
+    if whole {
+        return .Project
+    }
+    if b - a == 1 && one_of_words(PRONOUNS, head) {
+        return if place.item { .Unsure } else { topic }
+    }
+    if quoted {
+        return .Elsewhere
+    }
+    if one_of_words("version release branch", head) && ws[a].w == "this" {
+        return .Unsure
+    }
+    if one_of_words(PROJECT_NOUNS, head) {
+        if mine || extra == 0 || ws[a].w == "this" {
+            return .Project
+        }
+        return .Unsure
+    }
+    if one_of_words(PROJECT_PLURALS, head) {
+        return if every { .Project } else { .Elsewhere }
+    }
+    if one_of_words(PART_NOUNS, head) {
+        return .Elsewhere
+    }
+    // "this loader", in expose-loader
+    if mine && b - a <= 2 || (ws[a].w == "this" && b - a == 2 && head.len() > 3 && names.any { n => n.contains(head) }) {
+        return .Project
+    }
+    if b - a <= 4 { .Unsure } else { .Elsewhere }
+}
+
+/// What the next sentence's "it" would be.
+priv fn topic_after(ws: Vec<Word>, names: Vec<str>, place: Place, topic: Scope) -> Scope {
+    let end: u64 = 0
+    while end < ws.len() && !ws[end].stop && !one_of_words(AUX, ws[end].w) {
+        end += 1
+    }
+    if end == 0 || end == ws.len() || ws[end].stop {
+        return topic
+    }
+    let s: Scope = subject_scope(ws, 0, end, names, place, topic)
+    if s == .Unsure { topic } else { s }
+}
+
+priv fn says_support(ws: Vec<Word>, h: Hit) -> bool {
+    for i in h.from..h.to {
+        if ws[i].w.starts_with("support") {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether one of the words stands anywhere before `at` in the sentence.
+priv fn says_before(ws: Vec<Word>, at: u64, list: str) -> bool {
+    for i in 0..at {
+        if !ws[i].stop && !ws[i].code && one_of_words(list, ws[i].w) {
+            return true
+        }
+    }
+    false
+}
+
+const JOINERS: str = "and but because since so that which who while although though where or"
+
+priv fn clause_start(ws: Vec<Word>, at: u64) -> u64 {
+    let i: u64 = at
+    while i > 0 && !ws[i - 1].stop && !(one_of_words(JOINERS, ws[i - 1].w) && !ws[i - 1].code) {
+        i -= 1
+    }
+    i
+}
+
+priv fn clause_end(ws: Vec<Word>, at: u64) -> u64 {
+    let i: u64 = at
+    while i < ws.len() && !ws[i].stop && !one_of_words(JOINERS, ws[i].w) && !one_of_words("as due anymore any", ws[i].w) {
+        i += 1
+    }
+    i
+}
+
+/// The noun a status stands in front of: "deprecated *options*". "" when it stands alone.
+priv fn head_after(ws: Vec<Word>, at: u64) -> str {
+    let i: u64 = at
+    let last: str = ""
+    while i < ws.len() && !ws[i].stop && !one_of_words(JOINERS, ws[i].w) && !one_of_words(PREPOSITIONS, ws[i].w) && !one_of_words(AUX, ws[i].w) && !one_of_words("as please see use due anymore any", ws[i].w) {
+        last = ws[i].w.clone()
+        i += 1
+    }
+    last
+}
+
+/// `v1`, `2.x`, `0.10`, but not a year.
+priv fn is_version(w: str) -> bool {
+    let from: u64 = if w.starts_with("v") && w.len() > 1 { 1 } else { 0 }
+    if from == w.len() || w.byte(from) < 48 || w.byte(from) > 57 {
+        return false
+    }
+    for i in from..w.len() {
+        let b: u8 = w.byte(i)
+        if !((b >= 48 && b <= 57) || b == 46 || b == 120 || b == 43 || b == 47) {
+            return false
+        }
+    }
+    !(from == 0 && w.len() == 4 && (w.starts_with("19") || w.starts_with("20")) && !w.contains("."))
+}
+
+/// Letters and digits only, so `Moment.js`, `moment` and `@x/moment` can meet.
+priv fn bare(name: str) -> str {
+    let out: str = ""
+    for c in std.text.ascii_lower_str(name).chars() {
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c >= 128 {
+            out.push_char(c)
+        }
+    }
+    out
+}
+
+priv fn add_name(mut names: Vec<str>, name: str) {
+    for part in [name.clone(), name[(name.rfind("/") ?? 0)..name.len()].clone()] {
+        let n: str = bare(part)
+        for ending in ["", "js", "py", "rs"] {
+            if n.len() > ending.len() + 1 && n.ends_with(ending) {
+                let short: str = n[0..n.len() - ending.len()].clone()
+                if !names.contains(short) {
+                    names.push(short)
+                }
+            }
+        }
+    }
+}
+
+priv fn is_name(w: str, names: Vec<str>) -> bool {
+    let n: str = bare(w)
+    if n.len() < 2 {
+        return false
+    }
+    names.contains(n) || (n.ends_with("js") && names.contains(n[0..n.len() - 2].clone()))
+}
+
+priv fn phrase_of(ws: Vec<Word>, h: Hit) -> str {
+    let out: Vec<str> = []
+    for i in h.from..h.to {
+        out.push(ws[i].w.clone())
+    }
+    std.text.join(out, " ")
+}

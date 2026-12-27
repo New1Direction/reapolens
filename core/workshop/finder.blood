@@ -1,0 +1,536 @@
+namespace workshop
+
+// Where an import leads: a file of this repo, or a package from outside. Each language has its rules.
+
+/// Lookups made once per repo.
+pub struct Finder {
+    /// Python: dotted module name -> file.
+    modules: Map<str, u64>,
+    /// Python: dotted name of a folder without an `__init__.py` -> that folder.
+    folders: Map<str, str>,
+    /// Python: every folder with code in it.
+    dirs: Set<str>,
+    /// Rust: folder of a crate's root file -> that file.
+    roots: Map<str, u64>,
+    /// Rattle: a crate's name -> the folders it can be.
+    crates: Map<str, Vec<str>>,
+    /// C and C++: the headers of the repo by their names, read or not, and the names of all its folders with some.
+    heads: Map<str, Vec<str>>,
+    places: Set<str>,
+    /// The languages of tongues.blood: who makes which name.
+    names: Names,
+}
+
+const NODE_OWN: str = """
+node: assert async_hooks buffer child_process cluster console constants crypto dgram diagnostics_channel dns domain events fs http http2 https inspector module net os path perf_hooks process punycode querystring readline repl stream string_decoder sys timers tls trace_events tty url util v8 vm wasi worker_threads zlib test sqlite sea
+"""
+
+const PYTHON_OWN: str = """
+python: __future__ __builtin__ abc argparse array ast asyncio atexit base64 binascii bisect builtins bz2 calendar cmath cmd code codecs collections colorsys compileall concurrent configparser contextlib contextvars copy copyreg csv ctypes curses dataclasses datetime dbm decimal difflib dis doctest email encodings enum errno faulthandler fcntl filecmp fileinput fnmatch fractions ftplib functools gc getopt getpass gettext glob graphlib grp gzip hashlib heapq hmac html http imaplib importlib inspect io ipaddress itertools json keyword linecache locale logging lzma mailbox marshal math mimetypes mmap multiprocessing netrc numbers operator optparse os pathlib pickle pickletools pkgutil platform plistlib poplib posixpath pprint profile pstats pty pwd py_compile pyclbr pydoc queue quopri random re readline reprlib resource runpy sched secrets select selectors shelve shlex shutil signal site smtplib socket socketserver sqlite3 ssl stat statistics string stringprep struct subprocess symtable sys sysconfig syslog tarfile tempfile termios textwrap threading time timeit tkinter token tokenize tomllib trace traceback tracemalloc tty turtle types typing unicodedata unittest urllib uuid venv warnings wave weakref webbrowser winreg wsgiref xml xmlrpc zipapp zipfile zipimport zlib zoneinfo msvcrt pdb _thread _winapi winsound nt cProfile imp distutils cgi crypt telnetlib xdrlib ensurepip _io _collections_abc
+"""
+
+/// Python packages whose import name isn't what you install.
+pub const PIP_NAMES: [(str, str); 18] = [
+    ("cv2", "opencv-python"), ("PIL", "pillow"), ("yaml", "pyyaml"), ("sklearn", "scikit-learn"), ("bs4", "beautifulsoup4"),
+    ("dateutil", "python-dateutil"), ("attr", "attrs"), ("jwt", "pyjwt"), ("dotenv", "python-dotenv"), ("skimage", "scikit-image"),
+    ("serial", "pyserial"), ("OpenSSL", "pyopenssl"), ("Crypto", "pycryptodome"), ("git", "gitpython"), ("magic", "python-magic"),
+    ("fitz", "pymupdf"), ("docx", "python-docx"), ("usb", "pyusb"),
+]
+
+const JS_ENDS: [str; 8] = ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"]
+
+priv fn listed(table: str, name: str) -> bool {
+    table.contains(" $name ") || table.contains(" $name\n")
+}
+
+/// `all` holds every path in the repo.
+pub fn Finder.new(y: Yard, all: Vec<str>) -> Finder {
+    let modules: Map<str, u64> = Map.new()
+    let folders: Map<str, str> = Map.new()
+    let dirs: Set<str> = Set.new()
+    let roots: Map<str, u64> = Map.new()
+    let crates: Map<str, Vec<str>> = Map.new()
+    let heads: Map<str, Vec<str>> = Map.new()
+    let places: Set<str> = Set.new()
+    let see: bool = false
+    for f in y.files { see = see || f.lang.is_c() }
+    if see {
+        for p in all {
+            if !is_header(p) && !p.ends_with(".in") && !p.ends_with(".c") && !p.ends_with(".cpp") { continue }
+            let same: Vec<str> = heads.lookup(file_name(p)) ?? []
+            same.push(p.clone())
+            heads.insert(file_name(p), move same)
+            for d in folder_of(p).split("/") { if !d.is_empty() && !places.contains(d) { let _ = places.insert(d.clone()) } }
+        }
+    }
+    for i in 0..y.files.len() {
+        let path: str = y.files[i].path.clone()
+        if y.files[i].lang.is_rust() && one_of(file_name(stem_of(path)), ["lib", "main"]) {
+            let home: str = folder_of(path)
+            if !roots.contains(home) || file_name(stem_of(path)) == "lib" {
+                roots.insert(home, i)
+            }
+            if file_name(path) == "lib.rt" && path.ends_with("/src/lib.rt") {
+                let crate: str = folder_of(folder_of(path))
+                let name: str = file_name(crate).replace("-", "_")
+                let same: Vec<str> = crates.lookup(name) ?? []
+                same.push(crate)
+                crates.insert(name, move same)
+            }
+        }
+        if y.files[i].lang != .Python {
+            continue
+        }
+        let up: str = folder_of(path)
+        while !up.is_empty() && dirs.insert(up.clone()) { up = folder_of(up) }
+        let bits: Vec<str> = stem_of(path).split("/")
+        if bits[bits.len() - 1] == "__init__" {
+            bits.truncate(bits.len() - 1)
+        }
+        let above: str = ""
+        for k in 0..bits.len() {
+            // A folder with an __init__.py is a package, so its name can't be left out.
+            if k > 0 {
+                above = if k == 1 { bits[0].clone() } else { "$above/${bits[k - 1]}" }
+                if y.all.contains("$above/__init__.py") {
+                    break
+                }
+            }
+            let name: str = std.text.join(bits.slice(k, bits.len()), ".")
+            if !modules.contains(name) {
+                modules.insert(name, i)
+            }
+            for z in k + 1..bits.len() {
+                let at: str = std.text.join(bits.slice(0, z), "/")
+                let dotted: str = std.text.join(bits.slice(k, z), ".")
+                if !folders.contains(dotted) && !y.all.contains("$at/__init__.py") { folders.insert(dotted, at) }
+            }
+        }
+    }
+    Finder { modules, folders, dirs, roots, crates, heads, places, names: Names.new(y) }
+}
+
+pub fn Finder.find(w: Finder, y: Yard, f: FileFacts, m: Import, mut assets: Vec<str>, mut kept: Vec<str>) -> Vec<(str, u64)> {
+    let packs: Vec<str> = []
+    let hits: Vec<(str, u64)> = w.follow(y, f, m, mut assets, mut packs)
+    if !m.never {
+        for p in packs {
+            need(mut kept, p)
+        }
+    }
+    hits
+}
+
+priv fn Finder.follow(w: Finder, y: Yard, f: FileFacts, m: Import, mut assets: Vec<str>, mut packs: Vec<str>) -> Vec<(str, u64)> {
+    match f.lang {
+        .Js => find_js(y, f, m, mut assets, mut packs),
+        .Python => w.find_py(y, f, m, mut packs),
+        .Rust | .Rattle => w.find_rust(y, f, m, mut packs),
+        .Go => find_go(y, m, mut packs),
+        .Blood => [],
+        .C | .Cpp => w.find_cpp(y, f, m, mut assets, mut packs),
+        // The scripts of a page and the cells of a notebook bring things in like the languages they're in. The rest is
+        // found by name, see links_more.blood.
+        .Tongue(n) => match row_of(n).how {
+            .Pages => find_js(y, f, m, mut assets, mut packs),
+            .Notes => w.find_py(y, f, m, mut packs),
+            _ => w.names.follow(y, f, m, mut packs),
+        },
+    }
+}
+
+priv fn need(mut packs: Vec<str>, name: str) {
+    if !name.is_empty() && !packs.contains(name) {
+        packs.push(name.clone())
+    }
+}
+
+/// One entry per name asked for, or one for the whole file.
+priv fn named_hits(m: Import, file: u64) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    if !m.star {
+        for n in m.names {
+            out.push((n.clone(), file))
+        }
+    }
+    if out.is_empty() {
+        out.push(("", file))
+    }
+    out
+}
+
+// ---- JavaScript ----
+
+priv fn js_file(y: Yard, path: str) -> Option<u64> {
+    if y.by_path.lookup(path) is .Some(i) {
+        return .Some(i)
+    }
+    for e in JS_ENDS {
+        if y.by_path.lookup("$path.$e") is .Some(i) {
+            return .Some(i)
+        }
+    }
+    // `./x.js` is how TypeScript writes `./x.ts`.
+    let e: str = extension(path)
+    if one_of(e, ["js", "jsx", "mjs", "cjs"]) {
+        for t in ["ts", "tsx", "mts", "cts"] {
+            if y.by_path.lookup("${stem_of(path)}.$t") is .Some(i) {
+                return .Some(i)
+            }
+        }
+    }
+    for x in JS_ENDS {
+        if y.by_path.lookup(if path.is_empty() { "index.$x" } else { "$path/index.$x" }) is .Some(i) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_js(y: Yard, f: FileFacts, m: Import, mut assets: Vec<str>, mut packs: Vec<str>) -> Vec<(str, u64)> {
+    let spec: str = m.spec.clone()
+    let cut: u64 = spec.find("?") ?? spec.len()
+    spec = spec[0..cut].clone()
+    if spec.starts_with(".") || spec.starts_with("/") {
+        let path: str = join_path(if spec.starts_with("/") { "" } else { folder_of(f.path) }, spec) ?? return []
+        if js_file(y, path) is .Some(i) {
+            return named_hits(m, i)
+        }
+        if y.all.contains(path) && !assets.contains(path) {
+            assets.push(path)
+        } else {
+            // Code a tool wrote isn't taken apart, but whoever loads it still needs it.
+            for e in ["json", "ts", "mts", "js", "mjs", "cjs"] {
+                let full: str = if e != "json" && (path.ends_with(".js") || path.ends_with(".mjs")) { "${stem_of(path)}.$e" } else { "$path.$e" }
+                if !y.all.contains(full) { continue }
+                if !assets.contains(full) { assets.push(full) }
+                break
+            }
+        }
+        return []
+    }
+    // `@/x`, `~/x` and `src/x`: short for the source folder nearest to the file.
+    for p in ["@/", "~/", "#/", "$$lib/", "src/"] {
+        if !spec.starts_with(p) {
+            continue
+        }
+        let rest: str = spec[p.len()..spec.len()].clone()
+        let home: str = folder_of(f.path)
+        loop {
+            for s in ["src", "", "app", "lib", "src/lib"] {
+                let base: str = if home.is_empty() { s.clone() } else if s.is_empty() { home.clone() } else { "$home/$s" }
+                if js_file(y, if base.is_empty() { rest.clone() } else { "$base/$rest" }) is .Some(i) {
+                    return named_hits(m, i)
+                }
+            }
+            if home.is_empty() {
+                break
+            }
+            home = folder_of(home)
+        }
+        if p != "src/" {
+            return []
+        }
+    }
+    // The repo's own packages say themselves which file is behind which name. Built files stand for their source.
+    for door in y.parts_list.behind(spec, f.path) {
+        for path in [door.clone(), door.replace("/dist/", "/src/").replace("/build/", "/src/").replace("/lib/", "/src/")] {
+            if js_file(y, if path.starts_with("dist/") { "src/${path[5..path.len()]}" } else { path.clone() }) is .Some(i) { return named_hits(m, i) }
+        }
+    }
+    let name: str = package_name(spec)
+    if spec.starts_with("node:") || listed(NODE_OWN, name) {
+        return []
+    }
+    if y.parts_list.home_of(name) is .Some(home) {
+        let rest: str = if spec.len() > name.len() { spec[name.len() + 1..spec.len()].clone() } else { "" }
+        for s in ["src", "", "lib", "source", "src/lib"] {
+            let base: str = if home.is_empty() { s.clone() } else if s.is_empty() { home.clone() } else { "$home/$s" }
+            let path: str = if rest.is_empty() { base } else if base.is_empty() { rest.clone() } else { "$base/$rest" }
+            if js_file(y, path) is .Some(i) {
+                return named_hits(m, i)
+            }
+        }
+    }
+    if !spec.starts_with("#") && !spec.contains(":") {
+        need(mut packs, name)
+    }
+    []
+}
+
+/// `@a/b` of `@a/b/c`, `x` of `x/y`.
+pub fn package_name(spec: str) -> str {
+    let slashes: u64 = 0
+    let want: u64 = if spec.starts_with("@") { 2 } else { 1 }
+    for i in 0..spec.len() {
+        if spec.byte(i) == 47 {
+            slashes += 1
+            if slashes == want {
+                return spec[0..i].clone()
+            }
+        }
+    }
+    spec.clone()
+}
+
+// ---- Python ----
+
+priv fn Finder.find_py(w: Finder, y: Yard, f: FileFacts, m: Import, mut packs: Vec<str>) -> Vec<(str, u64)> {
+    let spec: str = m.spec.clone()
+    if spec.starts_with(".") {
+        let dots: u64 = 0
+        while at(spec, dots) == 46 {
+            dots += 1
+        }
+        let home: str = folder_of(f.path)
+        for _ in 1..dots {
+            home = folder_of(home)
+        }
+        let after: str = spec[dots..spec.len()].clone()
+        let rest: str = after.replace(".", "/")
+        return py_under(y, m, if rest.is_empty() { home } else if home.is_empty() { rest } else { "$home/$rest" })
+    }
+    if w.modules.lookup(spec) is .Some(i) {
+        // Not a file importing the package it is named after.
+        if y.files[i].path != f.path {
+            let base: str = stem_of(y.files[i].path)
+            return py_under(y, m, if file_name(base) == "__init__" { folder_of(base) } else { base })
+        }
+    }
+    if w.folders.lookup(spec) is .Some(at) {
+        let inside: Vec<(str, u64)> = py_under(y, m, at)
+        if !inside.is_empty() { return inside }
+    }
+    let top: str = spec[0..spec.find(".") ?? spec.len()].clone()
+    if w.modules.contains(top) || w.folders.contains(top) {
+        // `import a.b.c` where c is a name inside a.b.
+        let up: str = spec.clone()
+        while up.contains(".") {
+            let cut: u64 = up.len()
+            while cut > 0 && up.byte(cut - 1) != 46 {
+                cut -= 1
+            }
+            up = up[0..cut - 1].clone()
+            if w.modules.lookup(up) is .Some(i) {
+                return [("", i)]
+            }
+        }
+        return []
+    }
+    if listed(PYTHON_OWN, top) { return [] }
+    // A script finds what lies next to it, also when its folder is a package.
+    let home: str = folder_of(f.path)
+    while !home.is_empty() {
+        let near: Vec<(str, u64)> = near_by(y, m, "$home/${spec.replace(".", "/")}")
+        if !near.is_empty() { return near }
+        home = folder_of(home)
+    }
+    need(mut packs, top)
+    []
+}
+
+priv fn near_by(y: Yard, m: Import, path: str) -> Vec<(str, u64)> {
+    let got: Vec<(str, u64)> = py_under(y, m, path)
+    if got.is_empty() && m.names.is_empty() && py_file(y, path) is .Some(i) { return [("", i)] }
+    got
+}
+
+/// Whether something of this repo is asked for that isn't in it: files that only come to be when the project is built.
+pub fn Finder.unbuilt(w: Finder, y: Yard, f: FileFacts, spec: str, name: str) -> bool {
+    if f.lang != .Python || spec.is_empty() { return false }
+    if spec.starts_with(".") {
+        let dots: u64 = 0
+        while at(spec, dots) == 46 { dots += 1 }
+        let home: str = folder_of(f.path)
+        for _ in 1..dots { home = folder_of(home) }
+        let after: str = spec[dots..spec.len()].clone()
+        let rest: str = after.replace(".", "/")
+        let path: str = if rest.is_empty() { home } else if home.is_empty() { rest } else { "$home/$rest" }
+        return !w.has_under(y, path, name)
+    }
+    if w.modules.lookup(spec) is .Some(i) {
+        let base: str = stem_of(y.files[i].path)
+        return file_name(base) == "__init__" && !w.has_under(y, folder_of(base), name)
+    }
+    if w.folders.lookup(spec) is .Some(at) { return !w.has_under(y, at, name) }
+    // Only when what's around it is a package of this repo for sure.
+    let top: str = spec[0..spec.find(".") ?? spec.len()].clone()
+    top != spec && w.modules.lookup(top) is .Some(i) && file_name(y.files[i].path) == "__init__.py"
+}
+
+priv fn Finder.has_under(w: Finder, y: Yard, path: str, name: str) -> bool {
+    let me: Option<u64> = py_file(y, path)
+    if name.is_empty() { return me.is_some() || w.dirs.contains(path) }
+    let inner: str = if path.is_empty() { name.clone() } else { "$path/$name" }
+    if py_file(y, inner).is_some() || w.dirs.contains(inner) { return true }
+    let .Some(i) = me else { return false }
+    // Names that nobody can know from here: `from x import *`, or ones made up when they're asked for.
+    if gives_slot(y.files[i], name) || (!y.splits(i) && y.files[i].lines > 0) { return true }
+    for b in y.files[i].bits {
+        if b.names.contains(name) || b.names.contains("__getattr__") { return true }
+        for e in b.entries { if e.local == name || e.local == "*" { return true } }
+    }
+    false
+}
+
+/// The module at `path`, or modules inside it that are asked for by name.
+priv fn py_under(y: Yard, m: Import, path: str) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    let self_at: Option<u64> = py_file(y, path)
+    for n in m.names {
+        let inside: Option<u64> = py_file(y, if path.is_empty() { n.clone() } else { "$path/$n" })
+        // A name the module itself defines wins over a file with that name.
+        let own: bool = if self_at is .Some(i) { gives_slot(y.files[i], n) } else { false }
+        if inside is .Some(i) && !own {
+            out.push(("", i))
+        } else if self_at is .Some(i) {
+            out.push((n.clone(), i))
+        }
+    }
+    if m.star && self_at is .Some(i) {
+        out.push(("", i))
+    }
+    out
+}
+
+priv fn gives_slot(f: FileFacts, name: str) -> bool {
+    for g in f.gives {
+        if g.slot == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn py_file(y: Yard, path: str) -> Option<u64> {
+    if y.by_path.lookup("$path.py") is .Some(i) {
+        return .Some(i)
+    }
+    y.by_path.lookup(if path.is_empty() { "__init__.py" } else { "$path/__init__.py" })
+}
+
+// ---- Rust ----
+
+/// The folder where a file's child modules live.
+priv fn rust_home(path: str) -> str {
+    if one_of(file_name(stem_of(path)), ["lib", "main", "mod"]) { folder_of(path) } else { stem_of(path) }
+}
+
+/// The deepest file that `bits` leads to under `home`, and how many of them it used.
+priv fn rust_walk(y: Yard, home: str, bits: Vec<str>) -> Option<(u64, u64)> {
+    let best: Option<(u64, u64)> = .None
+    let path: str = home.clone()
+    for k in 0..bits.len() {
+        path = if path.is_empty() { bits[k].clone() } else { "$path/${bits[k]}" }
+        let here: Option<u64> = .None
+        for end in [".rs", "/mod.rs", ".rt", "/mod.rt"] { if here.is_none() { here = y.by_path.lookup("$path$end") } }
+        if here is .Some(i) {
+            best = .Some((i, k + 1))
+        }
+    }
+    best
+}
+
+/// Rattle's crates have no Cargo.toml: `bytes` is the folder of that name with a `src/lib.rt` in it. When there are more of
+/// them, it's the one that shares the most folders with who asks.
+priv fn Finder.near_crate(w: Finder, f: FileFacts, name: str) -> Option<str> {
+    if f.lang != .Rattle { return .None }
+    let here: Vec<str> = f.path.split("/")
+    let best: Option<str> = .None
+    let most: u64 = 0
+    for home in w.crates.lookup(name) ?? [] {
+        let bits: Vec<str> = home.split("/")
+        // What's made for tests is only for tests.
+        if bits.contains("tests") && !here.contains("tests") { continue }
+        let same: u64 = 0
+        while same < bits.len() && same < here.len() && bits[same] == here[same] { same += 1 }
+        if best.is_none() || same > most {
+            best = .Some(home.clone())
+            most = same
+        }
+    }
+    best
+}
+
+priv fn Finder.find_rust(w: Finder, y: Yard, f: FileFacts, m: Import, mut packs: Vec<str>) -> Vec<(str, u64)> {
+    let bits: Vec<str> = m.spec.split("::")
+    let first: str = bits[0].clone()
+    let home: str = rust_home(f.path)
+    let rest: Vec<str> = bits.slice(1, bits.len())
+    if one_of(first, ["std", "core", "alloc", "Self", "proc_macro"]) {
+        return []
+    }
+    if first == "mod" {
+        if rust_walk(y, home, rest) is .Some(x) {
+            return [("", x.0)]
+        }
+        return []
+    }
+    let from: str = ""
+    let base: Option<u64> = .None
+    if first == "crate" {
+        let up: str = folder_of(f.path)
+        loop {
+            if w.roots.lookup(up) is .Some(i) {
+                from = up.clone()
+                base = .Some(i)
+                break
+            }
+            if up.is_empty() {
+                return []
+            }
+            up = folder_of(up)
+        }
+    } else if first == "self" {
+        from = home
+        base = y.by_path.lookup(f.path)
+    } else if first == "super" {
+        from = folder_of(home)
+        while !rest.is_empty() && rest[0] == "super" {
+            from = folder_of(from)
+            rest = rest.slice(1, rest.len())
+        }
+        base = y.by_path.lookup("$from.rs")
+        if base.is_none() { base = y.by_path.lookup("$from.rt") }
+        for n in ["mod.rs", "lib.rs", "main.rs", "mod.rt", "lib.rt", "main.rt"] {
+            if base.is_none() {
+                base = y.by_path.lookup(if from.is_empty() { n.clone() } else { "$from/$n" })
+            }
+        }
+    } else {
+        // A module declared in this file, or another crate of the same repo.
+        if rust_walk(y, home, bits) is .Some(x) {
+            return rust_hit(bits, x)
+        }
+        let crate: str = y.parts_list.crate_home(first) ?? w.near_crate(f, first) ?? {
+            need(mut packs, first)
+            return []
+        }
+        from = if crate.is_empty() { "src" } else { "$crate/src" }
+        base = w.roots.lookup(from)
+    }
+    if rust_walk(y, from, rest) is .Some(x) {
+        return rust_hit(rest, x)
+    }
+    if base is .Some(i) {
+        if y.files[i].path != f.path {
+            return [(if rest.is_empty() { "" } else { rest[0].clone() }, i)]
+        }
+    }
+    []
+}
+
+priv fn rust_hit(bits: Vec<str>, x: (u64, u64)) -> Vec<(str, u64)> { [(if x.1 < bits.len() { bits[x.1].clone() } else { "" }, x.0)] }
+
+// ---- Go ----
+
+priv fn find_go(y: Yard, m: Import, mut packs: Vec<str>) -> Vec<(str, u64)> {
+    // Files inside the repo are linked by the names they use, see `neighbours_of`.
+    if y.parts_list.go_folder(m.spec).is_none() {
+        let host: str = m.spec[0..m.spec.find("/") ?? m.spec.len()].clone()
+        if host.contains(".") {
+            need(mut packs, y.parts_list.go_module(m.spec))
+        }
+    }
+    []
+}

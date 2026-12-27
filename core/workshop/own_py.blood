@@ -1,0 +1,672 @@
+namespace workshop
+
+// The same for Python: pytest and unittest tests, and the examples in a function's own description.
+
+const PY_AUTHOR: str = r#"
+import ast
+import asyncio
+import builtins
+import contextlib
+import datetime
+import doctest
+import importlib
+import inspect
+import io
+import json
+import math
+import os
+import pathlib
+import re
+import signal
+import sys
+import threading
+import time
+import traceback
+import types
+import unittest
+
+FROM = next((int(a[7:]) for a in sys.argv if a.startswith("--from=")), 0)
+@LOADER@
+
+roots = @ROOTS@
+ours = set()
+waiting = set()
+@TROUBLE@
+
+for folder in ["packs", *roots]:
+    sys.path.insert(0, str(HERE / folder))
+
+
+@KIND@
+
+DATA = json.loads((HERE / "own.json").read_text())
+GIVES, TESTS = DATA["gives"], DATA["tests"]
+ours |= {g["module"].split(".")[0] for g in GIVES}
+
+
+class Skip(BaseException):
+    pass
+
+
+class Late(BaseException):
+    pass
+
+
+class Wrong(AssertionError):
+    pass
+
+
+def late(*_):
+    raise Late()
+
+
+signal.signal(signal.SIGALRM, late)
+
+
+class Now:
+    def __init__(self):
+        self.ghosts, self.used, self.checks, self.open = [], {}, 0, {}
+
+
+now = Now()
+
+
+# What the part doesn't have. A test that touches one says nothing about the part.
+class Ghost:
+    def __init__(self, name):
+        object.__setattr__(self, "_name", name)
+
+    def _touch(self):
+        now.ghosts.append(object.__getattribute__(self, "_name"))
+
+    def __getattr__(self, k):
+        if k.startswith("__") and k.endswith("__"):
+            raise AttributeError(k)
+        self._touch()
+        return Ghost(object.__getattribute__(self, "_name"))
+
+    def __setattr__(self, k, v):
+        self._touch()
+
+    def __call__(self, *a, **k):
+        self._touch()
+        return Ghost(object.__getattribute__(self, "_name"))
+
+    def __mro_entries__(self, bases):
+        return ()
+
+    def _some(self, *_):
+        self._touch()
+        return Ghost(object.__getattribute__(self, "_name"))
+
+    __getitem__ = __add__ = __radd__ = __sub__ = __mul__ = __truediv__ = __or__ = __ror__ = __and__ = __enter__ = _some
+
+    def __iter__(self):
+        self._touch()
+        return iter(())
+
+    def __bool__(self):
+        self._touch()
+        return True
+
+    def __eq__(self, o):
+        self._touch()
+        return False
+
+    def __hash__(self):
+        return 1
+
+    def __len__(self):
+        self._touch()
+        return 0
+
+    def __str__(self):
+        self._touch()
+        return ""
+
+    def __exit__(self, *_):
+        return False
+
+
+def short(v):
+    try:
+        return " ".join(json.dumps(v, default=str, ensure_ascii=False).replace(f"{HERE}/", "").split())[:160]
+    except Exception:
+        return ""
+
+
+# ---- pytest, as far as tests of a single part need it ----
+
+
+class Raises:
+    def __init__(self, kinds, match=None, **_):
+        self.kinds, self.match, self.value, self.type = kinds, match, None, None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind_, value, tb):
+        now.checks += 1
+        if kind_ is None:
+            raise Wrong("it should stop with an error, and didn't")
+        if issubclass(kind_, (Skip, Late)):
+            return False
+        if isinstance(self.kinds, Ghost) or (isinstance(self.kinds, tuple) and any(isinstance(k, Ghost) for k in self.kinds)):
+            raise Skip("waits for an error of the project's own")
+        if not issubclass(kind_, self.kinds):
+            return False
+        if self.match and not re.search(self.match, str(value)):
+            raise Wrong(f"it stops with another error: {value}")
+        self.value, self.type = value, kind_
+        return True
+
+
+def raises(kinds, *a, match=None, **k):
+    if a:
+        with Raises(kinds) as r:
+            a[0](*a[1:], **k)
+        return r
+    return Raises(kinds, match)
+
+
+class Approx:
+    def __init__(self, want, rel=None, abs=None, nan_ok=False):
+        self.want, self.rel, self.abs = want, 1e-6 if rel is None else rel, 1e-12 if abs is None else abs
+        self.only = abs is not None and rel is None
+
+    def _near(self, a, b):
+        if isinstance(b, dict):
+            return isinstance(a, dict) and a.keys() == b.keys() and all(self._near(a[k], b[k]) for k in b)
+        if isinstance(b, (list, tuple)):
+            return len(a) == len(b) and all(self._near(x, y) for x, y in zip(a, b))
+        if b is None or isinstance(b, (str, bool)):
+            return a == b
+        return a == b or abs(a - b) <= max(self.abs, 0 if self.only else self.rel * abs(b))
+
+    def __eq__(self, got):
+        return self._near(got, self.want)
+
+    def __ne__(self, got):
+        return not self == got
+
+    __hash__ = None
+
+    def __repr__(self):
+        return str(self.want)
+
+
+class Mark:
+    def __getattr__(self, name):
+        def use(*a, **k):
+            if name == "parametrize":
+                def put(f):
+                    f._sets = [(a[0], a[1] if len(a) > 1 else k.get("argvalues", ())), *getattr(f, "_sets", [])]
+                    return f
+                return put
+            if name in ("skip", "xfail") or (name == "skipif" and (a and a[0] or k.get("condition"))):
+                if a and callable(a[0]) and not k and name != "skipif":
+                    a[0]._left = True
+                    return a[0]
+
+                def leave(f):
+                    f._left = True
+                    return f
+                return leave
+            return a[0] if len(a) == 1 and callable(a[0]) and not k else (lambda f: f)
+        return use
+
+
+def fixture(f=None, **k):
+    def put(g):
+        g._fixture, g._name_, g._auto, g._rows = True, k.get("name") or g.__name__, k.get("autouse", False), k.get("params")
+        return g
+    return put(f) if callable(f) else put
+
+
+class Patch:
+    GONE = object()
+
+    def __init__(self):
+        self.back = []
+
+    def _look(self, target):
+        path, _, name = target.rpartition(".")
+        for i in range(path.count(".") + 1):
+            head = path.rsplit(".", i)[0] if i else path
+            try:
+                at = importlib.import_module(head)
+            except ImportError:
+                continue
+            for k in path[len(head) + 1:].split(".") if i else []:
+                at = getattr(at, k)
+            return at, name
+        raise Skip(f"changes {target}, which isn't in this part")
+
+    def setattr(self, target, name, value=GONE, raising=True):
+        if value is Patch.GONE:
+            (target, name), value = self._look(target), name
+        if isinstance(target, Ghost):
+            target._touch()
+            return
+        had = inspect.getattr_static(target, name, Patch.GONE)
+        if had is Patch.GONE and raising:
+            raise Skip(f"changes {name}, which isn't in this part")
+        self.back.append(lambda: delattr(target, name) if had is Patch.GONE else setattr(target, name, had))
+        setattr(target, name, value)
+
+    def delattr(self, target, name, raising=True):
+        had = getattr(target, name, Patch.GONE)
+        if had is not Patch.GONE:
+            self.back.append(lambda: setattr(target, name, had))
+            delattr(target, name)
+
+    def setitem(self, d, k, v):
+        had = d.get(k, Patch.GONE)
+        self.back.append(lambda: d.pop(k, None) if had is Patch.GONE else d.__setitem__(k, had))
+        d[k] = v
+
+    def delitem(self, d, k, raising=True):
+        if k in d:
+            had = d[k]
+            self.back.append(lambda: d.__setitem__(k, had))
+            del d[k]
+
+    def setenv(self, k, v, prepend=None):
+        self.setitem(os.environ, k, str(v))
+
+    def delenv(self, k, raising=True):
+        self.delitem(os.environ, k)
+
+    def chdir(self, _):
+        raise Skip("works in a folder of its own")
+
+    def syspath_prepend(self, _):
+        pass
+
+    def undo(self):
+        while self.back:
+            self.back.pop()()
+
+    @contextlib.contextmanager
+    def context(self):
+        m = Patch()
+        try:
+            yield m
+        finally:
+            m.undo()
+
+
+def leave(why="is left out", **_):
+    raise Skip(str(why))
+
+
+def need(name, *_, **__):
+    try:
+        return importlib.import_module(name)
+    except ImportError:
+        raise Skip(f"needs the package {name}")
+
+
+pytest = types.ModuleType("pytest")
+for k, v in {"raises": raises, "approx": Approx, "mark": Mark(), "fixture": fixture, "skip": leave, "xfail": leave, "importorskip": need, "param": lambda *a, **k: Skip if k.get("marks") else (a[0] if len(a) == 1 else a), "fail": lambda why="", **_: (_ for _ in ()).throw(Wrong(str(why))), "MonkeyPatch": Patch, "FixtureRequest": object, "CaptureFixture": Ghost("capsys"), "LogCaptureFixture": Ghost("caplog"), "warns": lambda *a, **_: contextlib.nullcontext()}.items():
+    setattr(pytest, k, v)
+
+
+def other(name):
+    if name.startswith("_"):
+        raise AttributeError(name)
+    return Ghost(f"pytest.{name}")
+
+
+pytest.__getattr__ = other
+sys.modules["pytest"] = pytest
+
+
+# ---- Leading each import of a test to the part or to a ghost ----
+
+
+def bring(name, level, home):
+    if level:
+        base = home.split(".")
+        name = ".".join([*base[: len(base) - level], *([name] if name else [])])
+    if name in HELPERS:
+        return helper(name)
+    try:
+        return importlib.import_module(name)
+    except BaseException as e:
+        if isinstance(e, (Late, KeyboardInterrupt)):
+            raise
+        return None
+
+
+def own_from(name, level, home, what):
+    at = bring(name, level, home)
+    out = []
+    for n in what:
+        if at is not None and hasattr(at, n):
+            out.append(getattr(at, n))
+            continue
+        sub = bring(f"{name}.{n}" if name else n, level, home)
+        out.append(Ghost(n) if sub is None else sub)
+    return out
+
+
+def own_whole(name, bind):
+    at = bring(name, 0, "")
+    if at is None:
+        return Ghost(name.split(".")[-1])
+    return at if bind else sys.modules.get(name.split(".")[0], at)
+
+
+def own_same(a, b):
+    now.checks += 1
+    if isinstance(a, Ghost) or isinstance(b, Ghost):
+        (a if isinstance(a, Ghost) else b)._touch()
+    if not (a == b):
+        raise Wrong(f"it should give {b!r}, and gave {short(a) or repr(a)}"[:400] if isinstance(b, Approx) else f"it should give {short(b) or repr(b)}, and gave {short(a) or repr(a)}"[:400])
+
+
+def own_true(v, text):
+    now.checks += 1
+    if not v:
+        raise Wrong(f"this should be so, and isn't: {text}"[:400])
+
+
+class Lead(ast.NodeTransformer):
+    def __init__(self, home):
+        self.home = home
+
+    def _call(self, name, *args):
+        return ast.Call(func=ast.Name(id=name, ctx=ast.Load()), args=[ast.Constant(a) if not isinstance(a, ast.AST) else a for a in args], keywords=[])
+
+    def visit_ImportFrom(self, n):
+        if n.module == "__future__" or any(a.name == "*" for a in n.names):
+            return n
+        names = [ast.Name(id=a.asname or a.name, ctx=ast.Store()) for a in n.names]
+        what = ast.List(elts=[ast.Constant(a.name) for a in n.names], ctx=ast.Load())
+        return ast.copy_location(ast.Assign(targets=[ast.List(elts=names, ctx=ast.Store())], value=self._call("own_from_", n.module or "", n.level, self.home, what)), n)
+
+    def visit_Import(self, n):
+        return [ast.copy_location(ast.Assign(targets=[ast.Name(id=a.asname or a.name.split(".")[0], ctx=ast.Store())], value=self._call("own_whole_", a.name, bool(a.asname))), n) for a in n.names]
+
+    def visit_Assert(self, n):
+        self.generic_visit(n)
+        t = n.test
+        if isinstance(t, ast.Compare) and len(t.ops) == 1 and isinstance(t.ops[0], ast.Eq):
+            made = self._call("own_same_", t.left, t.comparators[0])
+        else:
+            made = self._call("own_true_", t, ast.unparse(t))
+        return ast.copy_location(ast.Expr(made), n)
+
+
+HELPERS = {t["module"]: t for t in TESTS}
+HELPED = {}
+
+
+def loaded(t):
+    source = (HERE / t["path"]).read_text(errors="replace")
+    tree = Lead(t["module"]).visit(ast.parse(source))
+    ast.fix_missing_locations(tree)
+    mod = types.ModuleType(t["module"])
+    mod.__file__ = str(HERE / t["path"])
+    mod.__dict__.update(own_from_=own_from, own_whole_=own_whole, own_same_=own_same, own_true_=own_true)
+    HELPED[t["module"]] = mod
+    sys.modules.setdefault(t["module"], mod)
+    exec(compile(tree, mod.__file__, "exec"), mod.__dict__)
+    return mod
+
+
+def helper(name):
+    if name in HELPED:
+        return HELPED[name]
+    try:
+        return loaded(HELPERS[name])
+    except Exception:
+        return None
+
+
+# ---- Watching what of the part is called ----
+
+FILES = {str(HERE / g["path"]) for g in GIVES}
+TESTED = {str(HERE / t["path"]) for t in TESTS}
+OFFERS = {(str(HERE / g["path"]), g["name"]): g for g in GIVES}
+
+
+def offered(code):
+    if code.co_filename not in FILES:
+        return None
+    path = getattr(code, "co_qualname", code.co_name).split(".")
+    g = OFFERS.get((code.co_filename, path[0]))
+    if not g or len(path) > 2:
+        return None
+    if len(path) == 1:
+        return (g["slot"], "") if g["kind"] != "class" else None
+    if path[1] == "__init__":
+        return g["slot"], ""
+    return (g["slot"], path[1]) if any(w["name"] == path[1] for w in g["ways"]) else None
+
+
+def watcher(frame, event, arg):
+    if event not in ("call", "return"):
+        return
+    key = offered(frame.f_code)
+    if key is None:
+        return
+    if event == "call":
+        if key not in now.used:
+            code = frame.f_code
+            names = [n for n in code.co_varnames[: code.co_argcount + code.co_kwonlyargcount] if n not in ("self", "cls")]
+            now.used[key] = {"slot": key[0], "way": key[1], "given": ", ".join(short(frame.f_locals.get(n)) for n in names), "got": "", "gave": "nothing"}
+            now.open[id(frame)] = key
+    elif now.open.pop(id(frame), None) == key and arg is not None and not inspect.iscoroutine(arg):
+        now.used[key].update(got=short(arg), gave=kind(arg), made=type(arg).__name__ if kind(arg) == "own type" else "")
+
+
+# ---- Finding and running them ----
+
+
+def sets_of(f):
+    rows = [{}]
+    for names, values in getattr(f, "_sets", []):
+        names = [n.strip() for n in names.split(",")] if isinstance(names, str) else list(names)
+        more = []
+        for v in values:
+            if v is Skip:
+                continue
+            more.append(dict(zip(names, v if len(names) > 1 else (v,))))
+        rows = [{**r, **m} for r in rows for m in more]
+    return rows
+
+
+def given_for(f, had, tools, ends, me=None):
+    out = {}
+    for name, p in inspect.signature(f).parameters.items():
+        if name in had:
+            out[name] = had[name]
+        elif name == "self" or p.default is not inspect.Parameter.empty or p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD):
+            continue
+        else:
+            out[name] = tool(name, had, tools, ends, me)
+    return out
+
+
+def tool(name, had, tools, ends, me):
+    if name in had:
+        return had[name]
+    if name == "monkeypatch":
+        had[name] = Patch()
+        ends.append(had[name].undo)
+        return had[name]
+    if name not in tools:
+        raise Skip(f"wants pytest's {name}")
+    f = tools[name]
+    if f._rows:
+        raise Skip("runs once for each of several tools")
+    args = given_for(f, had, tools, ends, me)
+    v = f(me, **args) if me is not None and "self" in inspect.signature(f).parameters else f(**args)
+    if inspect.isgenerator(v):
+        g, v = v, next(v)
+        ends.append(lambda: next(g, None))
+    elif inspect.iscoroutine(v):
+        v = asyncio.run(v)
+    elif inspect.isasyncgen(v):
+        raise Skip("wants a tool that runs along")
+    had[name] = v
+    return v
+
+
+def tools_in(at):
+    return {f._name_: f for f in vars(at).values() if inspect.isfunction(f) and getattr(f, "_fixture", False)}
+
+
+def cases(mod):
+    base = {}
+    for name in sorted(HELPERS):
+        if name.split(".")[-1] == "conftest" and (h := helper(name)):
+            base.update(tools_in(h))
+    base.update(tools_in(mod))
+    for name, x in list(vars(mod).items()):
+        if inspect.isclass(x) and issubclass(x, unittest.TestCase) and x is not unittest.TestCase:
+            for m in unittest.defaultTestLoader.getTestCaseNames(x):
+                yield f"{name}: {m}", x, m, {}, base
+        elif inspect.isclass(x) and name.startswith("Test"):
+            for m, f in list(vars(x).items()):
+                if m.startswith("test") and callable(f) and not getattr(f, "_left", False) and not getattr(x, "_left", False):
+                    for row in sets_of(f):
+                        yield f"{name}: {m}", x, f, row, {**base, **tools_in(x)}
+        elif name.startswith("test") and inspect.isfunction(x) and not getattr(x, "_left", False):
+            for row in sets_of(x):
+                yield name, None, x, row, base
+
+
+class Result(unittest.TestResult):
+    bad = None
+
+    def addFailure(self, test, err):
+        self.bad = self.bad or err[1]
+
+    addError = addFailure
+
+    def addSubTest(self, test, part, err):
+        if err:
+            self.bad = self.bad or err[1]
+
+
+def go(home, f, row, tools):
+    ends = []
+    try:
+        if home is not None and issubclass(home, unittest.TestCase):
+            one = home(f)
+            result = Result()
+            one.run(result)
+            if result.skipped:
+                raise Skip("is left out")
+            if result.bad is not None:
+                raise Wrong(str(result.bad).split("\n")[0]) if isinstance(result.bad, AssertionError) else result.bad
+            return
+        had, me = dict(row), home() if home is not None else None
+        for n, x in tools.items():
+            if x._auto:
+                tool(n, had, tools, ends, me)
+        if me is not None and hasattr(me, "setup_method"):
+            me.setup_method(*([f] if inspect.signature(me.setup_method).parameters else []))
+        args = given_for(f, had, tools, ends, me)
+        out = f(me, **args) if me is not None and not isinstance(inspect.getattr_static(home, f.__name__, None), staticmethod) else f(**args)
+        if inspect.iscoroutine(out):
+            asyncio.run(out)
+    finally:
+        for e in reversed(ends):
+            with contextlib.suppress(Exception):
+                e()
+
+
+for name in dir(unittest.TestCase):
+    if name.startswith("assert") and callable(getattr(unittest.TestCase, name)):
+        def counted(was):
+            def f(self, *a, **k):
+                now.checks += 1
+                return was(self, *a, **k)
+            return f
+        setattr(unittest.TestCase, name, counted(getattr(unittest.TestCase, name)))
+
+sys.stdout = sys.stderr = open(os.devnull, "w")
+
+
+def tried(run_it):
+    global now
+    now = Now()
+    how, why = "+", ""
+    signal.alarm(4)
+    sys.setprofile(watcher)
+    try:
+        run_it()
+    except Skip as e:
+        how, why = "?", str(e)
+    except Late:
+        how, why = "?", "it waits for something that never comes"
+    except Wrong as e:
+        how, why = "x", str(e)
+    except (Exception, SystemExit) as e:
+        how, why = trouble(e, False)
+        # Only an error inside the part speaks against it: here a test often stops for want of the rest of the project.
+        last = [f.filename for f in traceback.extract_tb(e.__traceback__) if f.filename.startswith(f"{HERE}/") and f.filename != __file__]
+        if how == "x" and (not last or last[-1] in TESTED):
+            how, why = "?", f"the test itself stops here ({why})"
+        elif how == "x" and any(d in traceback.extract_tb(e.__traceback__)[-1].filename for d in ("/packs/", "/site-packages/")):
+            how, why = "?", f"a package stops here ({why})"
+    finally:
+        sys.setprofile(None)
+        signal.alarm(0)
+    if now.ghosts:
+        how, why = "?", "needs " + now.ghosts[0] + ", which isn't in this part"
+    return {"how": how, "why": why[:400], "checks": now.checks, "used": list(now.used.values())[:12]}
+
+
+left = 400
+for n, t in enumerate(TESTS):
+    if n < FROM or t.get("helper"):
+        continue
+    tell({"now": n})
+    signal.alarm(15)
+    try:
+        mod = loaded(t)
+        rows = list(cases(mod))
+    except (Skip, Late, Exception, SystemExit) as e:
+        tell({"n": n, "load": str(e) if isinstance(e, Skip) else trouble(e, False)[1]})
+        continue
+    finally:
+        signal.alarm(0)
+    for name, home, f, row, tools in rows:
+        if left <= 0:
+            break
+        got = tried(lambda: go(home, f, row, tools))
+        if not got["used"]:
+            continue
+        left -= 1
+        tell({"n": n, "name": (name + (f" [{', '.join(short(v) for v in row.values())}]" if row else ""))[:200], **got})
+
+# What its own description promises: `>>> f(1)` and what comes out.
+for g in GIVES if FROM <= len(TESTS) else []:
+    try:
+        mod = importlib.import_module(g["module"])
+        thing = getattr(mod, g["slot"], None)
+        found = doctest.DocTestFinder(recurse=False, exclude_empty=True).find(thing, g["name"], module=mod, globs=dict(vars(mod))) if thing is not None else []
+    except (Exception, SystemExit):
+        continue
+    for d in found:
+        def check():
+            for x in d.examples:
+                now.checks += bool(x.want)
+            runner = doctest.DocTestRunner(verbose=False, optionflags=doctest.ELLIPSIS | doctest.NORMALIZE_WHITESPACE)
+            said = io.StringIO()
+            done = runner.run(d, out=said.write)
+            if done.failed:
+                text = said.getvalue()
+                want, _, got = text.partition("Expected:")[2].partition("Got:")
+                raise Wrong(f"it should give {' '.join(want.split())[:120]}, and gave {' '.join(got.split())[:120]}" if got else "it stops with an error")
+        got = tried(check)
+        if got["used"] and got["checks"]:
+            tell({"doc": g["path"], "name": f"the example in its description of {g['name']}", **got})
+tell({"done": True})
+os._exit(0)
+"#

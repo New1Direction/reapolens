@@ -1,0 +1,663 @@
+namespace rl
+
+// The markup and decisions of the smaller pages: options.js, options-providers.js, palette.js,
+// batch.js, stack-tab.js and mascot.js. The DOM and its events stay on the JS side.
+
+pub fn options_call(f: str, a: V) -> Option<str> {
+    if f == "gapLabel" {
+        let ms: f64 = a.at(0).num0()
+        return .Some(as_text(if ms <= 0.0 { "Off" } else { "${to_fixed(ms / 1000.0, 1)}s" }))
+    }
+    if f == "historyRows" {
+        // Each match as { index, html }, or the text to show when there are none.
+        let q: str = std.text.lower(a.at(1).or(""))
+        let out: Vec<str> = []
+        let i: u64 = 0
+        for it in a.at(0).list() {
+            let at: u64 = i
+            i += 1
+            if !q.is_empty() && !std.text.lower(it.get("repoId").or("")).contains(q) {
+                continue
+            }
+            let html: str = """
+<button class="hist-open">${esc(it.get("repoId").show())}</button><span class="hist-meta">${esc(it.get("platform").or(""))} · ${esc(it.get("date").or(""))}</span><button class="hist-del" title="Remove from history">×</button>
+"""
+            out.push("{\"index\":$at,\"html\":${jstr(html)}}")
+        }
+        if !out.is_empty() {
+            return .Some(json_arr(out))
+        }
+        let msg: str = if i > 0 { "No matches." } else { "Nothing analyzed yet — scan a repo and it'll show up here." }
+        return .Some(as_text("<div class=\"hist-empty\">$msg</div>"))
+    }
+    if f == "importMessage" {
+        let n: V = a.at(0)
+        if n.get("total").num0() == 0.0 {
+            return .Some("\"No repos found at that VelesDB.\"")
+        }
+        let failed: str = if n.get("failed").truthy() { " (${n.get("failed").show()} failed)" } else { "" }
+        let done: V = n.get("imported")
+        return .Some(as_text("✓ Imported ${done.show()} repo${if done.num0() == 1.0 { "" } else { "s" }}$failed."))
+    }
+    if f == "modelMenu" {
+        return .Some(as_text(model_menu(a.at(0))))
+    }
+    if f == "connections" {
+        return .Some(connections(a.at(0)))
+    }
+    if f == "authLabel" {
+        return .Some(if a.at(0).is("oauth") { "\"Connected (OAuth)\"" } else if a.at(0).is("apikey") { "\"Connected (API key)\"" } else { "\"Connected\"" })
+    }
+    if f == "liveModels" {
+        return .Some(live_models(a.at(0).show(), a.at(1)))
+    }
+    if f == "liveChoice" {
+        return .Some(live_choice(a.at(0).show(), a.at(1).list(), a.at(2), a.at(3).or("")))
+    }
+    if f == "partRoute" {
+        // The saved model of a scan part, by the id its provider uses now.
+        let v: str = a.at(0).or("default")
+        let i: u64 = v.find(":") ?? 0
+        return .Some(as_text(if i == 0 { v } else { "${v[0..i]}:${canonical_model(v[0..i].clone(), v[i + 1..v.len()].clone())}" }))
+    }
+    if f == "xaiPanel" {
+        let dc: V = a.at(0)
+        let minutes: str = match dc.get("expires_in").num() { .Some(s) => num_str(std.f64.floor(s / 60.0)), .None => "NaN" }
+        let html: str = """
+
+      <p class="token-instruction" style="margin-bottom:12px">
+        Go to <a id="xai-verify-link" style="color:#818cf8;cursor:pointer;text-decoration:underline">${esc(dc.get("verification_uri").show())}</a>
+        and enter this code:
+      </p>
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:12px">
+        <code style="background:#1a1a2e;padding:10px 16px;border-radius:6px;font-size:18px;font-weight:700;color:#818cf8;letter-spacing:2px;user-select:all">${esc(dc.get("user_code").show())}</code>
+        <button id="xai-copy-code" class="svc-btn" style="font-size:11px">Copy</button>
+      </div>
+      <p style="font-size:11px;color:#475569">Waiting for you to authorize… expires in ${minutes} min</p>
+      <div id="xai-poll-status" style="font-size:11px;color:#818cf8;margin-top:8px">● Polling…</div>
+    
+"""
+        return .Some(as_text(html))
+    }
+    if f == "openrouterAuthUrl" {
+        return .Some(as_text("https://openrouter.ai/auth?callback_url=${encode_uri(a.at(0).show())}&code_challenge=${a.at(1).show()}&code_challenge_method=S256"))
+    }
+    if f == "openrouterError" {
+        return .Some(as_text(token_error(a.at(0).json(), "", "Token exchange failed (${a.at(1).show()})")))
+    }
+    if f == "param" {
+        return .Some(jstr_or_null(query_param(a.at(0).show(), a.at(1).show())))
+    }
+    .None
+}
+
+priv fn model_group(id: V, label: V, models: V) -> str {
+    let opts: str = ""
+    for m in models.list() {
+        opts.push("<option value=\"${esc("${id.show()}:${m.get("value").show()}")}\">${model_name(m)}</option>")
+    }
+    "<optgroup label=\"${esc(label.show())}\">$opts</optgroup>"
+}
+
+priv fn model_name(m: V) -> str { esc("${if m.get("recommended").truthy() { "★ " } else { "" }}${m.get("label").show()}") }
+
+/// The choices of a "model for this scan part" menu. `live` holds the lists fetched from the
+/// providers, which replace the built-in ones.
+priv fn model_menu(live: V) -> str {
+    let html: str = "<option value=\"default\">Default (smart fallback)</option>"
+    let catalog: V = V.of(CATALOG)
+    for id in catalog.keys() {
+        let label: V = catalog.get(id).get("label")
+        if live.get(id).is_list() {
+            html.push("<optgroup label=\"${esc(label.show())}\">${live_options(live.get(id).list(), "$id:")}</optgroup>")
+        } else {
+            html.push(model_group(V.of(jstr(id)), label, catalog.get(id).get("models")))
+        }
+    }
+    for p in V.of(PROVIDERS).list() {
+        if p.get("models").len() > 0 {
+            html.push(model_group(p.get("id"), p.get("label"), p.get("models")))
+        }
+    }
+    html
+}
+
+priv fn bare_model(name: str) -> str { if name.starts_with("models/") { name[7..name.len()].clone() } else { name.clone() } }
+
+/// One entry of a provider's model list, or "" when RepoLens can't use it: scans send text
+/// and need text back, and on OpenRouter only free models with JSON output are offered.
+priv fn live_model(provider: str, m: V, recommended: str) -> str {
+    let id: str = js_trim(m.get("id").or(m.get("name").or("")))
+    if provider == "google" {
+        if !m.get("supportedGenerationMethods").is_list() || !m.get("supportedGenerationMethods").has("generateContent") {
+            return ""
+        }
+        id = bare_model(id)
+    }
+    for side in ["input_modalities", "output_modalities"] {
+        let kinds: V = m.get("architecture").get(side)
+        if kinds.is_list() && kinds.len() > 0 && !kinds.has("text") {
+            return ""
+        }
+    }
+    let free: bool = provider == "openrouter" && is_free_structured(m)
+    if id.is_empty() || (provider == "openrouter" && !free) {
+        return ""
+    }
+    let known: str = canonical_model(provider, recommended)
+    let same: bool = id == known
+    let aliases: Vec<str> = []
+    let names: Vec<V> = [m.get("canonical_slug"), m.get("name")]
+    if m.get("aliases").is_list() {
+        for x in m.get("aliases").list() {
+            names.push(x.clone())
+        }
+    }
+    for x in names {
+        if x.truthy() {
+            let name: str = bare_model(x.show())
+            same = same || name == recommended || name == known
+            aliases.push(name)
+        }
+    }
+    let o = Obj.new()
+    o.text("value", id)
+    o.text("label", js_trim(bare_model(m.get("displayName").or(m.get("name").or(id)))))
+    o.raw("aliases", json_list(aliases))
+    o.bool("recommended", same)
+    o.bool("free", free)
+    o.done()
+}
+
+/// The usable models in a provider's reply, each id once.
+priv fn live_models(provider: str, reply: V) -> str {
+    let rows: V = if reply.get("data").is_list() { reply.get("data") } else { reply.get("models") }
+    let recommended: str = ""
+    for m in V.of(CATALOG).get(provider).get("models").list() {
+        if recommended.is_empty() && m.get("recommended").truthy() {
+            recommended = m.get("value").show()
+        }
+    }
+    let seen: Map<str, bool> = Map.new()
+    let out: Vec<str> = []
+    for row in rows.list() {
+        let m: str = live_model(provider, row, recommended)
+        if m.is_empty() {
+            continue
+        }
+        let id: str = V.of(m).get("value").show()
+        if !seen.contains(id) {
+            let _ = seen.put(id, true)
+            out.push(m)
+        }
+    }
+    json_arr(out)
+}
+
+priv fn live_options(models: Vec<V>, prefix: str) -> str {
+    let html: str = ""
+    for m in models {
+        let value: str = m.get("value").show()
+        let label: str = m.get("label").show()
+        let id: str = if label == value { "" } else { " — $value" }
+        let badge: str = if m.get("free").truthy() { " — ★ Free" } else if m.get("recommended").truthy() { " — ★ Recommended" } else { "" }
+        html.push("<option value=\"${esc("$prefix$value")}\">${esc("$label$id$badge")}</option>")
+    }
+    html
+}
+
+/// Refills a provider's model menu with its live list: the options, what to select, the text of
+/// the custom field, and the id to save when the saved one changed.
+priv fn live_choice(provider: str, models: Vec<V>, saved: V, shown: str) -> str {
+    let before: str = saved.or(shown)
+    let known: str = canonical_model(provider, before)
+    let hit: str = ""
+    let best: str = ""
+    for m in models {
+        let id: str = m.get("value").show()
+        if hit.is_empty() && (id == known || m.get("aliases").has(before) || m.get("aliases").has(known)) {
+            hit = id.clone()
+        }
+        if best.is_empty() && m.get("recommended").truthy() {
+            best = id
+        }
+    }
+    if best.is_empty() {
+        best = if models.is_empty() { "__custom__" } else { models[0].get("value").show() }
+    }
+    let value: str = if !hit.is_empty() { hit } else { best }
+    let custom: str = ""
+    if hit.is_empty() && provider != "openrouter" && saved.truthy() && before != "__custom__" {
+        value = "__custom__"
+        custom = before
+    }
+    let moved: bool = value != "__custom__" && value != before && (if hit.is_empty() { provider == "openrouter" } else { !before.is_empty() })
+    let options: str = live_options(models, "")
+    if provider == "openrouter" {
+        options = "<optgroup label=\"Free structured text models — $$0\">$options</optgroup>"
+    }
+    let o = Obj.new()
+    o.text("html", "$options<option value=\"__custom__\">Custom…</option>")
+    o.text("value", value)
+    o.text("custom", custom)
+    o.text("save", if moved { value } else { "" })
+    o.done()
+}
+
+/// The five first-class providers: whether each is connected, and how.
+priv fn connections(s: V) -> str {
+    let grok: bool = s.get("xaiRefresh").truthy() || s.get("xaiCredentials").get("refresh_token").truthy()
+    let out: Vec<str> = []
+    let any: bool = false
+    for p in [("anthropic", "apikey"), ("google", "apikey"), ("openrouter", "oauth"), ("xai", if grok { "oauth" } else { "apikey" }), ("nous", "apikey")] {
+        let on: bool = s.get("${p.0}Key").truthy() || (p.0 == "xai" && s.get("xaiRefresh").truthy())
+        any = any || on
+        out.push("{\"service\":${jstr(p.0)},\"on\":${jbool(on)},\"method\":${jstr(p.1)}}")
+    }
+    "{\"any\":${jbool(any)},\"services\":${json_arr(out)}}"
+}
+
+pub fn options_providers_call(f: str, a: V) -> Option<str> {
+    let reg: V = V.of(PROVIDERS)
+    if f == "compatPartGroups" {
+        let out: Vec<str> = []
+        for p in reg.list() {
+            if p.get("models").len() > 0 {
+                let o = Obj.new()
+                o.val("provider", p.get("id"))
+                o.val("label", p.get("label"))
+                o.val("models", p.get("models"))
+                out.push(o.done())
+            }
+        }
+        return .Some(json_arr(out))
+    }
+    if f == "card" {
+        return .Some(as_text(provider_card(provider(reg, a.at(0).show()))))
+    }
+    if f == "state" {
+        // What a card shows for a connection: `via` is "chatgpt" after a ChatGPT sign-in.
+        let p: V = provider(reg, a.at(0).show())
+        let on: bool = a.at(1).truthy()
+        let local: bool = p.get("keyless").truthy()
+        let o = Obj.new()
+        o.text("status", if !on { "Not connected" } else if a.at(2).is("chatgpt") { "Connected (ChatGPT)" } else if local { "Enabled (local)" } else { "Connected (API key)" })
+        o.text("button", if on { if local { "Disable" } else { "Disconnect" } } else if local { "Enable" } else { "Connect" })
+        return .Some(o.done())
+    }
+    if f == "slotsToClear" {
+        // What Disconnect removes. An endpoint marks custom and Azure connected; OpenAI may hold
+        // a ChatGPT session next to the key minted from it.
+        let id: str = a.at(0).show()
+        let p: V = provider(reg, id)
+        if p.get("keyless").truthy() {
+            return .Some(json_list(["${id}Enabled"]))
+        }
+        if p.get("custom").truthy() || p.get("protocol").is("azure") {
+            return .Some(json_list(["${id}BaseUrl", "${id}Key"]))
+        }
+        return .Some(json_list(if id == "openai" { ["openaiKey", "openaiOauthCredentials"] } else { ["${id}Key"] }))
+    }
+    if f == "testMessage" {
+        let r: V = a.at(1)
+        let probe: bool = a.at(0).is("connection")
+        let pass: bool = r.get(if probe { "connection" } else { "function" }).truthy()
+        let text: str = if pass {
+            if probe { "✓ Endpoint reachable" } else { "✓ Model followed the instruction" }
+        } else {
+            "✗ ${r.get("detail").or(if probe { "unreachable" } else { "no response" })}"
+        }
+        return .Some("{\"pass\":${jbool(pass)},\"text\":${jstr(text)}}")
+    }
+    .None
+}
+
+priv fn input(kind: str, hint: str, role: str) -> str { "<input type=\"$kind\" placeholder=\"${esc(hint)}\" data-in=\"$role\">" }
+
+priv fn note(text: str) -> str { "<p class=\"token-instruction\">${esc(text)}</p>" }
+
+priv fn row(cls: str, inner: str) -> str { "<div class=\"$cls\">$inner</div>" }
+
+/// The inside of one provider card. `data-in` and `data-act` mark what the JS side wires up.
+priv fn provider_card(p: V) -> str {
+    let id: str = p.get("id").show()
+    let label: str = p.get("label").show()
+    let api: str = if p.get("protocol").is("anthropic") { "Anthropic API" } else { "OpenAI API" }
+    let azure: bool = p.get("protocol").is("azure")
+    let custom: bool = p.get("custom").truthy()
+    let save: str = "<button data-act=\"save\">Save</button>"
+    let panel: str = ""
+    if azure {
+        panel = note("Resource endpoint, API version, and key. Set your deployment name as the Model below.")
+        panel.push(row("cc-row", input("text", "https://<resource>.openai.azure.com", "base")))
+        panel.push(row("cc-row", input("text", "api-version (e.g. ${p.get("defaultApiVersion").show()})", "version")))
+        panel.push(row("token-row", "${input("password", "Azure API key", "key")}$save"))
+    } else if custom {
+        panel = note("Point at any OpenAI- or Anthropic-compatible server.")
+        panel.push(row("cc-row", "<select class=\"model-select\" data-in=\"proto\"><option value=\"openai\">OpenAI-compatible</option><option value=\"anthropic\">Anthropic-compatible</option></select>"))
+        panel.push(row("cc-row", input("text", "https://host/v1  (base URL or full endpoint)", "base")))
+        panel.push(row("token-row", "${input("password", "API key (optional for local)", "key")}$save"))
+    } else if !p.get("keyless").truthy() {
+        if id == "openai" {
+            panel = row("cc-row", "<button class=\"svc-btn\" id=\"cc-openai-oauth\">Sign in with ChatGPT</button>")
+            panel.push(note("Use your ChatGPT account. This needs OpenAI API access on the account, which most Plus and Pro plans don’t include; without it, paste an API key below instead."))
+        }
+        panel.push(note("Paste your $label API key. Stored only in this browser."))
+        panel.push(row("token-row", "${input("password", p.get("keyHint").or("API key"), "key")}$save"))
+        if p.get("docsUrl").truthy() {
+            panel.push("<a class=\"key-toggle\" data-act=\"docs\">Get a key ↗</a>")
+        }
+    }
+    let models: str = ""
+    for m in p.get("models").list() {
+        models.push("<option value=\"${esc(m.get("value").show())}\">${model_name(m)}</option>")
+    }
+    let html: str = """
+    <div class="svc-row"><div class="svc-left"><div class="svc-dot" id="cc-dot-$id"></div><div><div class="svc-name">${esc(label)}<span class="svc-tag">$api</span></div><div class="svc-status" id="cc-status-$id"></div><div class="svc-hint">${esc(p.get("hint").or(""))}</div></div></div><button class="svc-btn" id="cc-btn-$id"></button></div>
+    """
+    if !panel.is_empty() {
+        html.push("<div class=\"token-panel\" id=\"cc-panel-$id\">$panel</div>")
+    }
+    html.push("""
+    <div class="model-row" id="cc-model-row-$id"><span class="model-label">Model</span><select class="model-select" data-in="model">$models<option value="__custom__">Custom…</option></select><input type="text" placeholder="model id" style="display:none" data-in="modelCustom"></div>
+    """)
+    if !custom && !azure {
+        html.push("""
+        <details class="cc-adv"><summary>Advanced — override endpoint</summary><div class="cc-row">${input("text", p.get("endpoint").or("endpoint URL"), "endpoint")}<button class="cc-test-btn" data-act="endpoint">Save endpoint</button></div></details>
+        """)
+    }
+    html.push("""
+    <div class="cc-tests"><button class="cc-test-btn" data-act="connection">Test connection</button><button class="cc-test-btn" data-act="function">Test function</button><span class="cc-test-result"></span></div>
+    """)
+    html
+}
+
+/// Whether the letters of `needle` appear in `hay` in order, ignoring case.
+priv fn fuzzy(needle: str, hay: str) -> bool {
+    let want: Vec<u64> = []
+    for ch in std.text.lower(needle).chars() {
+        want.push(ch.to_u64())
+    }
+    let i: u64 = 0
+    for ch in std.text.lower(hay).chars() {
+        if i < want.len() && ch.to_u64() == want[i] {
+            i += 1
+        }
+    }
+    i == want.len()
+}
+
+pub fn palette_call(f: str, a: V) -> Option<str> {
+    if f == "shell" {
+        return .Some(as_text("""
+
+    <div id="palette-modal">
+      <input id="palette-input" type="text" placeholder="Type a command…" autocomplete="off" spellcheck="false"
+             aria-label="Search commands" aria-autocomplete="list" aria-controls="palette-list">
+      <div id="palette-list" role="listbox"></div>
+      <div id="palette-footer">
+        <span>↑↓ navigate</span>
+        <span>↵ run</span>
+        <span>Esc close</span>
+        <kbd>⌘K</kbd>
+      </div>
+    </div>
+"""
+        ))
+    }
+    if f != "view" {
+        return .None
+    }
+    // The commands matching the query, and the list's markup.
+    let q: str = a.at(1).or("")
+    let hits: Vec<u64> = []
+    let html: str = ""
+    let selected: u64 = a.at(2).num0().to_u64()
+    let section: str = ""
+    let cmds: Vec<V> = a.at(0).list()
+    for i in 0..cmds.len() {
+        let c: V = cmds[i]
+        if q.is_empty() || fuzzy(q, c.get("name").show()) || (c.get("description").truthy() && fuzzy(q, c.get("description").show())) {
+            hits.push(i)
+        }
+    }
+    if selected >= hits.len() {
+        selected = 0
+    }
+    for i in 0..hits.len() {
+        let c: V = cmds[hits[i]]
+        if c.get("section").truthy() && c.get("section").show() != section {
+            section = c.get("section").show()
+            html.push("<div class=\"pl-section\">${esc(section)}</div>")
+        }
+        html.push("""
+${""}<div class="pl-item${if i == selected { " pl-selected" } else { "" }}" data-idx="${i}" role="option" aria-selected="${i == selected}">
+        <span class="pl-name">${esc(c.get("name").text())}</span>
+        ${if c.get("description").truthy() { "<span class=\"pl-desc\">${esc(c.get("description").show())}</span>" } else { "" }}
+        ${if c.get("shortcut").truthy() { "<kbd class=\"pl-shortcut\">${esc(c.get("shortcut").show())}</kbd>" } else { "" }}
+      </div>
+"""
+        )
+    }
+    let o = Obj.new()
+    o.raw("hits", json_idx(hits))
+    o.int("selected", selected)
+    o.text("html", if hits.is_empty() { "<div class=\"pl-empty\">No commands match</div>" } else { html })
+    .Some(o.done())
+}
+
+pub fn batch_call(f: str, a: V) -> Option<str> {
+    if f == "parseUrls" {
+        let out: Vec<str> = []
+        for line in a.at(0).or("").split("\n") {
+            let l: str = js_trim(line)
+            if l.starts_with("http") {
+                out.push(l)
+            }
+        }
+        return .Some(json_list(out))
+    }
+    if f == "labels" {
+        let n: u64 = a.at(0).num0().to_u64()
+        let o = Obj.new()
+        o.text("count", if n > 0 { "$n URL${if n == 1 { "" } else { "s" }}" } else { "" })
+        o.text("button", if n > 0 { "Scan ${count_of(n, "repo")}" } else { "Scan" })
+        return .Some(o.done())
+    }
+    if f == "view" {
+        // The rows, how many are finished, and the closing line.
+        let html: str = ""
+        let ended: u64 = 0
+        let done: u64 = 0
+        let failed: u64 = 0
+        let i: u64 = 0
+        for item in a.at(0).list() {
+            let s: V = item.get("status")
+            ended += if s.is("queued") || s.is("scanning") { 0 } else { 1 }
+            done += if s.is("done") { 1 } else { 0 }
+            failed += if s.is("error") { 1 } else { 0 }
+            html.push(batch_row(item, i))
+            i += 1
+        }
+        let o = Obj.new()
+        o.text("html", html)
+        o.text("progress", "$ended / $i")
+        o.text("summary", "${count_of(done, "repo")} saved${if failed > 0 { ", $failed failed" } else { "" }}.")
+        return .Some(o.done())
+    }
+    .None
+}
+
+priv fn batch_row(item: V, i: u64) -> str {
+    let status: str = item.get("status").show()
+    let mark: str = match status {
+        "queued" => "·",
+        "done" => "✓",
+        "error" => "✕",
+        _ => "",
+    }
+    let word: str = match status {
+        "scanning" => "scanning…",
+        "done" => "saved",
+        "error" => "failed",
+        _ => status,
+    }
+    let icon: str = if status == "scanning" { "<span class=\"row-dot\"></span>" } else { "<span class=\"row-icon\">$mark</span>" }
+    let note: str = "<span class=\"row-status\">${esc(word)}</span>"
+    let fit: V = item.get("fit")
+    if fit.truthy() {
+        let name: str = match fit.show() {
+            "strong" => "Strong",
+            "solid" => "Solid",
+            "care" => "Care",
+            "risky" => "Risky",
+            _ => fit.show(),
+        }
+        note = "<span class=\"row-fit fit-${esc(fit.show())}\">${esc(name)}</span>"
+    } else if item.get("error").truthy() {
+        note = "<span class=\"row-status\" style=\"color:var(--bad-ink)\">${esc(slice16(item.get("error").show(), 60))}</span>"
+    }
+    let id: str = item.get("repoId").or("")
+    if id.is_empty() {
+        id = item.get("url").or("")
+        for p in ["https://", "http://", "www."] {
+            if id.starts_with(p) && (p != "www." || id.len() < item.get("url").or("").len()) {
+                id = id[p.len()..id.len()].clone()
+            }
+        }
+        if id.ends_with("/") {
+            id = id[0..id.len() - 1].clone()
+        }
+        if id.is_empty() {
+            id = "#${i + 1}"
+        }
+    }
+    """
+<div class="batch-row ${esc(status)}" data-idx="${i}">
+    ${icon}
+    <span class="row-id" title="${esc(id)}">${esc(id)}</span>
+    ${note}
+  </div>
+"""
+}
+
+priv fn stack_error(title: str, text: str) -> str { "<div class=\"st-error\"><h2>$title</h2><p>${esc(text)}</p></div>" }
+
+pub fn stack_tab_call(f: str, a: V) -> Option<str> {
+    if f == "error" {
+        return .Some(as_text(stack_error(a.at(0).show(), a.at(1).show())))
+    }
+    if f != "view" {
+        return .None
+    }
+    let d: V = a.at(0)
+    let r: V = d.get("result")
+    let title: str = ""
+    let html: str = if !d.truthy() {
+        "<div class=\"st-loading\"><span class=\"st-dot\"></span>Waiting for data…</div>"
+    } else if d.get("loading").truthy() {
+        "<div class=\"st-loading\"><span class=\"st-dot\"></span>${if d.get("status").is("thinking") { "Designing your stack…" } else { "Loading repo data…" }}</div>"
+    } else if d.get("error").truthy() {
+        stack_error("Build failed", d.get("error").show())
+    } else if !r.truthy() {
+        stack_error("No result", "The stack build returned no data.")
+    } else {
+        title = "RepoLens — ${r.get("title").or("Stack Builder")}"
+        stack_view(r)
+    }
+    let o = Obj.new()
+    o.text("html", html)
+    o.text("title", title)
+    .Some(o.done())
+}
+
+priv fn st_section(label: str, cls: str, inner: str) -> str {
+    if inner.is_empty() { "" } else { "<div class=\"section-label\">$label</div><div class=\"$cls\">$inner</div>" }
+}
+
+priv fn stack_view(r: V) -> str {
+    let roles: str = ""
+    for role in r.get("roles").list() {
+        let layer: str = role.get("layer").text()
+        if !STACK_LAYERS.split(" ").contains(layer) {
+            layer = "tooling"
+        }
+        roles.push("""
+<div class="role-card">
+      <span class="role-layer ${layer}">${layer}</span>
+      <div>
+        <div class="role-name">${esc(role.get("repoId").or(""))}</div>
+        <div class="role-desc">${esc(role.get("role").or(""))}</div>
+      </div>
+    </div>
+"""
+        )
+    }
+    let joins: str = ""
+    for i in r.get("integrations").list() {
+        joins.push("""
+
+    <div class="integ-row">
+      <span class="integ-from">${esc(repo_name(i.get("from"), ""))}</span>
+      <span class="integ-arrow">→</span>
+      <span class="integ-to">${esc(repo_name(i.get("to"), ""))}</span>
+      <span class="integ-glue">${esc(i.get("glue").or(""))}</span>
+    </div>
+"""
+        )
+    }
+    let gaps: str = ""
+    for g in r.get("gaps").list() {
+        gaps.push("<div class=\"gap-item\">${esc(g.or(""))}</div>")
+    }
+    let order: str = ""
+    let steps: Vec<V> = r.get("order").list()
+    for i in 0..steps.len() {
+        order.push("<span class=\"order-step\"><span class=\"order-num\">${i + 1}</span>${esc(repo_name(V.of(jstr(steps[i].show())), ""))}</span>")
+        if i + 1 < steps.len() {
+            order.push("<span class=\"order-arrow\">→</span>")
+        }
+    }
+    """
+
+    <h1 class="stack-title">${esc(r.get("title").or(""))}</h1>
+    ${if r.get("summary").truthy() { "<p class=\"stack-summary\">${esc(r.get("summary").show())}</p>" } else { "" }}
+    ${st_section("Roles", "roles-grid", roles)}
+    ${st_section("Integrations", "integrations", joins)}
+    ${st_section("Gaps to fill", "gaps", gaps)}
+    ${st_section("Adoption order", "order", order)}
+  
+"""
+}
+
+const VEE_STATES: str = "idle scanning strong risky thinking empty error"
+
+pub fn mascot_call(f: str, a: V) -> Option<str> {
+    if f == "VEE_STATES" {
+        return .Some(json_list(VEE_STATES.split(" ")))
+    }
+    if f == "svg" {
+        return .Some(as_text("""
+
+  <svg viewBox="0 0 48 48" width="40" height="40" fill="none" role="presentation" xmlns="http://www.w3.org/2000/svg">
+    <circle class="vee-barrel" cx="24" cy="24" r="17" stroke="currentColor" stroke-width="2" opacity="0.32"/>
+    <g class="vee-ticks" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" opacity="0.28">
+      <line x1="24" y1="3.5" x2="24" y2="7.5"/><line x1="24" y1="40.5" x2="24" y2="44.5"/>
+      <line x1="3.5" y1="24" x2="7.5" y2="24"/><line x1="40.5" y1="24" x2="44.5" y2="24"/>
+    </g>
+    <circle class="vee-aperture" cx="24" cy="24" r="9" stroke="var(--accent)" stroke-width="3"/>
+    <circle class="vee-pupil" cx="24" cy="24" r="2.4" fill="var(--accent)"/>
+  </svg>
+"""
+        ))
+    }
+    if f == "state" {
+        let s: str = a.at(0).text()
+        return .Some(as_text(if VEE_STATES.split(" ").contains(s) { s } else { "idle" }))
+    }
+    if f == "stateForFit" {
+        // Only the two extremes earn a face of their own.
+        return .Some(if a.at(0).is("strong") || a.at(0).is("risky") { a.at(0).json() } else { "\"idle\"" })
+    }
+    .None
+}

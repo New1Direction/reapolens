@@ -1,0 +1,1284 @@
+namespace workshop
+
+// What one source file imports, offers and touches, read from its code. JavaScript and Python are
+// here, Rust, Go and Blood in facts_more.blood.
+
+/// One thing a file offers to others.
+pub struct Give {
+    pub name: str,
+    /// The name others import it by: "default" for a default export.
+    pub slot: str,
+    /// function, class, type or value.
+    pub kind: str,
+    pub sig: str,
+    pub line: u64,
+    pub doc: str,
+    pub takes: Vec<Port>,
+    pub gives: Port,
+    /// A class's public methods.
+    pub ways: Vec<Way>,
+    /// C++: the namespace it's in, `a::b`, and what its template takes, `typename T, int N`. Only known while a repo is
+    /// open: a build reads it again when it needs them.
+    pub home: str = "",
+    pub form: str = "",
+}
+
+/// One method: another plug on the same part.
+pub struct Way {
+    pub name: str,
+    pub takes: Vec<Port>,
+    pub gives: Port,
+    /// Read like a field, without calling it.
+    pub field: bool = false,
+    /// Called on the class itself, before there is one: `QrCode.encodeText(text)`.
+    pub direct: bool = false,
+}
+
+pub fn way_names(g: Give) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in g.ways {
+        out.push(w.name.clone())
+    }
+    out
+}
+
+priv fn has_way(g: Give, name: str) -> bool {
+    for w in g.ways {
+        if w.name == name {
+            return true
+        }
+    }
+    false
+}
+
+pub struct Import {
+    /// As written: `./clock`, `..a.b`, `crate::a::b`, `github.com/x/y`.
+    pub spec: str,
+    pub names: Vec<str>,
+    /// Everything, or it isn't known which names.
+    pub star: bool,
+    /// Passed on to whoever imports this file, under the names in `outs`.
+    pub again: bool,
+    pub outs: Vec<str>,
+    /// Not needed for the file to load: only its types are used, or it is imported later on.
+    pub soft: bool = false,
+    /// Never loaded at all, not even later.
+    pub never: bool = false,
+}
+
+pub struct FileFacts {
+    pub path: str,
+    pub lang: Lang,
+    pub lines: u64,
+    pub doc: str,
+    pub imports: Vec<Import>,
+    pub gives: Vec<Give>,
+    /// The outside world it uses: network, files, web page.
+    pub touches: Vec<str>,
+    /// What the project's own names stand for: type aliases and parent classes.
+    pub known: Vec<(str, str)>,
+    /// It only passes on what other files offer.
+    pub barrel: bool,
+    /// Go and Blood: files that share a name space see each other's names without importing them.
+    pub space: str,
+    pub defines: Vec<str>,
+    pub uses: Vec<str>,
+    /// Names of data files in its text.
+    pub reads: Vec<str> = [],
+    /// Its top-level statements; none when it can only be taken as a whole.
+    pub bits: Vec<Bit> = [],
+    /// What a test file says its tests are about, each with the names it uses.
+    pub titles: Vec<(str, Vec<str>)> = [],
+    /// It starts with a license of its own.
+    pub signed: bool = false,
+    /// C and C++: only declared here, so another file has to finish it.
+    pub header: bool = false,
+    /// What has its code here: `Ring.push`, the comment above it, and its line.
+    pub said: Vec<(str, str, u64)> = [],
+    /// A program starts here.
+    pub starts: bool = false,
+    /// A tool wrote it. Only Go's come along, for the files that lean on them.
+    pub made: bool = false,
+}
+
+const DATA_FILES: [str; 13] = [".json", ".toml", ".txt", ".yaml", ".yml", ".csv", ".html", ".css", ".woff2", ".sql", ".tmpl", ".j2", ".wasm"]
+
+pub fn is_data(path: str) -> bool {
+    for e in DATA_FILES { if path.ends_with(e) { return true } }
+    false
+}
+
+/// The data files a file names in quotes. The package files of JavaScript aren't data: they change how the code around them is read.
+priv fn data_named(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < text.len() && out.len() < 8 {
+        let q: u8 = text.byte(i)
+        i += 1
+        if q != 34 && q != 39 { continue }
+        let end: u64 = i
+        while end < text.len() && end - i < 80 && (std.text.is_ascii_alnum(text.byte(end)) || text.byte(end) == 46 || text.byte(end) == 47 || text.byte(end) == 95 || text.byte(end) == 45) { end += 1 }
+        if end >= text.len() { break }
+        if text.byte(end) != q || end - i < 5 { continue }
+        let name: str = text[i..end].clone()
+        if name.starts_with("./") { name = name[2..name.len()].clone() }
+        i = end + 1
+        if name.starts_with("/") || name.contains("..") || one_of(file_name(name), ["package.json", "tsconfig.json", "package-lock.json"]) || out.contains(name) { continue }
+        for e in DATA_FILES { if name.ends_with(e) && name.len() > e.len() {
+            out.push(name.clone())
+            break
+        } }
+    }
+    out
+}
+
+const TOUCH_JS: str = """
+network: fetch XMLHttpRequest WebSocket EventSource RTCPeerConnection navigator.sendBeacon
+web page: document window HTMLElement customElements requestAnimationFrame IntersectionObserver ResizeObserver MutationObserver
+browser storage: localStorage sessionStorage indexedDB
+sound: AudioContext OfflineAudioContext webkitAudioContext AudioWorkletNode
+graphics card: WebGLRenderingContext WebGL2RenderingContext navigator.gpu GPUDevice
+browser extension: chrome.runtime chrome.storage chrome.tabs chrome.action chrome.scripting browser.runtime browser.storage
+environment: process.env process.argv
+randomness: Math.random crypto.getRandomValues crypto.randomUUID
+clock: Date.now performance.now setTimeout setInterval
+background threads: Worker SharedWorker
+"""
+
+const TOUCH_MODULES: str = """
+files: fs fs/promises node:fs node:fs/promises os pathlib shutil tempfile glob io/ioutil std::fs path/filepath
+other programs: child_process node:child_process subprocess os/exec std::process
+network: http https net dgram dns tls node:http node:https node:net node:tls node:dns socket urllib urllib.request http.client asyncio.streams ssl std::net net/http
+database: sqlite3 node:sqlite database/sql
+randomness: random secrets math/rand
+clock: time datetime sched std::time
+background threads: worker_threads node:worker_threads threading multiprocessing std::thread
+environment: std::env
+"""
+
+/// Word lists that every file is checked against.
+pub struct Tables {
+    pub shapes: Shapes,
+    words: Map<str, str>,
+    modules: Map<str, str>,
+    habits: Habits,
+}
+
+pub fn Tables.new() -> Tables {
+    let words: Map<str, str> = Map.new()
+    let modules: Map<str, str> = Map.new()
+    for r in table_rows(TOUCH_JS) {
+        words.insert(r.1.clone(), r.0.clone())
+    }
+    for r in table_rows(TOUCH_MODULES) {
+        modules.insert(r.1.clone(), r.0.clone())
+    }
+    Tables { shapes: Shapes.new(), words, modules, habits: Habits.new() }
+}
+
+pub fn read_file(path: str, src: str, lang: Lang, t: Tables, tests: bool = false) -> FileFacts {
+    let row: Option<Tongue> = if lang is .Tongue(n) { .Some(row_of(n)) } else { .None }
+    let page: str = if row is .Some(r) { if r.how == .Pages || r.how == .Notes { r.name.clone() } else { "" } } else { "" }
+    // The code in a page or a notebook is JavaScript or Python with something around it.
+    let c: Code = if page.is_empty() { lex(src, lang) } else if page == "Jupyter Notebook" { lex(notebook_code(src), .Python) } else { lex(page_code(src, page), .Js) }
+    let f = FileFacts { path: path.clone(), lang, lines: c.lines, doc: file_doc(c), imports: [], gives: [], touches: [], known: [], barrel: false, space: "", defines: [], uses: [] }
+    if lang == .Js || lang == .Python { f.reads = data_named(src) }
+    match lang {
+        .Js => js_facts(c, mut f),
+        .Python => py_facts(c, mut f),
+        .Rust | .Rattle => rust_facts(c, mut f),
+        .Go => go_facts(c, mut f),
+        .Blood => blood_facts(c, mut f),
+        .C | .Cpp => cpp_facts(c, mut f),
+        .Tongue(_) => if page == "Jupyter Notebook" { py_facts(c, mut f) } else if !page.is_empty() {
+            js_facts(c, mut f)
+            read_page(c, path, page, mut f)
+        } else if row is .Some(r) { read_tongue(c, r, mut f) },
+    }
+    if lang == .Js {
+        for i in 0..c.toks.len() {
+            if c.toks[i].kind == .Word && !(i > 0 && c.sym(i - 1, 46)) {
+                let one: str = c.text(i)
+                let pair: str = if c.sym(i + 1, 46) { "$one.${c.text(i + 2)}" } else { "" }
+                if t.words.lookup(one) is .Some(w) {
+                    touch(mut f, w)
+                }
+                if !pair.is_empty() && t.words.lookup(pair) is .Some(w) {
+                    touch(mut f, w)
+                }
+            }
+        }
+    }
+    let seen: Vec<str> = []
+    for m in f.imports {
+        if m.never {
+            continue
+        }
+        if t.modules.lookup(m.spec) is .Some(w) {
+            seen.push(w)
+        } else if lang.is_rust() && t.modules.lookup(first_parts(m.spec, 2)) is .Some(w) {
+            seen.push(w)
+        }
+    }
+    for w in seen {
+        touch(mut f, w)
+    }
+    // Code for another program than Node.
+    if lang == .Js {
+        let bun: bool = false
+        for m in f.imports { bun = bun || m.spec == "bun" || m.spec.starts_with("bun:") }
+        for i in 0..c.toks.len() { bun = bun || (c.word(i, "Bun") && c.sym(i + 1, 46) && !c.sym(i - std.num.min(i, 1), 46)) }
+        if bun { touch(mut f, "Bun") }
+    }
+    if tests {
+        let names: Set<str> = Set.new()
+        for m in f.imports { for n in m.names { let _ = names.insert(n.clone()) } }
+        f.titles = test_titles(c, names)
+    } else if lang.is_c() || lang.is_tongue() {
+        // A header and the file that finishes it come whole, so there's nothing to split. The same for what's only for reading.
+        for n in c.notes { if (n.next == 0 || n.next == TOP_TOKEN) && is_legal(n.text) { f.signed = true } }
+    } else {
+        f.bits = split_up(c, f, t)
+        for n in c.notes { if n.next == 0 && is_legal(n.text) { f.signed = true } }
+        if f.lang == .Python { plain_types(mut f) }
+        work_out(c, t.habits, mut f)
+    }
+    f
+}
+
+/// Python lets a type that comes later be written in quotes: `-> "Badge"` is `Badge`.
+priv fn plain_types(mut f: FileFacts) {
+    for g in mut f.gives {
+        g.gives.ty = without_quotes(g.gives.ty)
+        for p in mut g.takes { p.ty = without_quotes(p.ty) }
+        for w in mut g.ways {
+            w.gives.ty = without_quotes(w.gives.ty)
+            for p in mut w.takes { p.ty = without_quotes(p.ty) }
+        }
+    }
+}
+
+priv fn without_quotes(ty: str) -> str { if ty.contains("Literal") { ty.clone() } else { ty.replace("\"", "").replace("'", "") } }
+
+priv fn touch(mut f: FileFacts, what: str) {
+    if !f.touches.contains(what) {
+        f.touches.push(what.clone())
+    }
+}
+
+/// `a::b` of `a::b::c`.
+priv fn first_parts(spec: str, n: u64) -> str {
+    let out: Vec<str> = []
+    for p in spec.split("::") {
+        if out.len() < n {
+            out.push(p.clone())
+        }
+    }
+    std.text.join(out, "::")
+}
+
+// ---- Comments ----
+
+/// The first sentence of a comment, without its markers; "" for licenses and tool instructions.
+pub fn first_sentence(note: str) -> str { sentence_after(comment_text(note)).0 }
+
+/// The first paragraph of a comment on one line, without its markers.
+priv fn comment_text(note: str) -> str {
+    let out: str = ""
+    let rows: u64 = 0
+    let named: bool = false
+    for raw in unlinked(note).lines() {
+        let l: str = raw.trim()
+        for m in ["/**", "/*!", "/*", "*/", "//!", "///", "//", "#!", "#", "*"] {
+            if l.starts_with(m) {
+                l = l[m.len()..l.len()].trim()
+                break
+            }
+        }
+        if l.ends_with("*/") {
+            l = l[0..l.len() - 2].trim()
+        }
+        // The right edge of a box drawn with stars.
+        if l.ends_with(" *") { l = l[0..l.len() - 2].trim() }
+        // Doxygen's word for "in short".
+        for m in ["@brief ", "\\brief ", "@file "] {
+            // `@file ring.h` only repeats the name.
+            if l.starts_with(m) && !(m == "@file " && (!l[m.len()..l.len()].trim().contains(" ") || l.contains(".h ") || l.contains(".c"))) { l = l[m.len()..l.len()].trim() }
+        }
+        if (l.starts_with("@file") || l.starts_with("\\file") || l.starts_with("\\class ") || l.starts_with("@class ")) && out.is_empty() { continue }
+        if l.starts_with("@") || l.starts_with("\\") || (l.is_empty() && !out.is_empty()) || l.starts_with("```") {
+            break
+        }
+        // Rules and headings made of punctuation say nothing.
+        if words_of(l).is_empty() {
+            // `Thread safety` with a line below it is a heading.
+            if rows == 1 && l.len() > 3 && words_of(out).len() < 5 { out = "" }
+            continue
+        }
+        // `Name: crc16_add`, an empty line, `Description:` and only then what it does.
+        if out.is_empty() && (l.starts_with("Name:") || l == "Description:") {
+            named = true
+            continue
+        }
+        if named && out.is_empty() && l.starts_with("Description:") { l = l[12..l.len()].trim() }
+        // `--- NOTES ---`
+        if l.starts_with("---") || l.starts_with("===") { continue }
+        // `DESCRIPTION`
+        if out.is_empty() && is_shout(l) && !l.contains(" ") { continue }
+        if !out.is_empty() {
+            // A title on a line of its own, then what it's about.
+            let title: bool = rows == 1 && out.len() < 45 && words_of(out).len() > 1 && std.text.is_ascii_alpha(out.byte(out.len() - 1)) && l.len() > 20 && l.byte(0) >= 65 && l.byte(0) <= 90 && !is_shout(l[0..l.find(" ") ?? l.len()])
+            out.push(if title { ": " } else { " " })
+        }
+        out.push(l)
+        rows += 1
+    }
+    if says_nothing(out) { "" } else { out }
+}
+
+/// The first sentence of `out`, and what comes after it.
+priv fn sentence_after(out: str) -> (str, str) {
+    let end: u64 = out.len()
+    for stop in [". ", ".\n", "? ", "! "] {
+        let at: u64 = out.find(stop) ?? continue
+        if at >= 8 && at + 1 < end && !short_for(out, at) && !(at > 1 && out.byte(at - 1) == 46) {
+            end = at + 1
+        }
+    }
+    // "Usage: …" and "Args: …" explain how, not what. "The caches: values kept …" goes on with what matters.
+    let colon: u64 = out.find(": ") ?? end
+    if colon >= 8 && colon < end && (end > 150 || one_of(std.text.ascii_lower_str(last_word(out[0..colon])), ["usage", "example", "examples", "args", "arguments", "parameters", "returns", "note", "warning", "following"])) {
+        end = colon + 1
+    }
+    if out.ends_with(":") && end == out.len() && end > 0 {
+        end -= 1
+    }
+    let rest: str = out[end..out.len()].trim().clone()
+    let s: str = out[0..end].trim()
+    if s.ends_with(":") {
+        s = s[0..s.len() - 1].clone()
+    }
+    (if s.len() > 200 { "${s[0..s.floor_char_boundary(197)].trim()}…" } else { s }, rest)
+}
+
+/// The sentence of a comment that says what `name` does; "" when it only has side notes, such as "Undefined means
+/// no host is available", and the name itself says more.
+pub fn sentence_about(note: str, name: str, kind: str) -> str {
+    let (first, rest): (str, str) = sentence_after(comment_text(note))
+    if first.is_empty() || tells(first, name) { return first }
+    for _ in 0..3 {
+        if rest.is_empty() { break }
+        let (next, more): (str, str) = sentence_after(rest)
+        if tells(next, name) { return next }
+        rest = more
+    }
+    if aside(first) || (kind == "function" && !said_by_verb(name).is_empty()) { "" } else { first }
+}
+
+/// Whether a comment is about something else than the code: a license, or a tool's instructions.
+priv fn says_nothing(text: str) -> bool {
+    let low: str = std.text.ascii_lower_str(text)
+    for w in ["copyright", "eslint", "lint-disable", "noqa", "nolint", "tslint", "mypy:", "@ts-", "prettier-", "istanbul", "jshint", "pylint", "usr/bin", "coding:", "spdx", "biome-", "use strict", "<reference", "type: ignore", "all rights", "licensed under", "license:", "mit license", "apache license", "noqa"] {
+        if low.contains(w) { return true }
+    }
+    // As the first word only: a todo list is something, "TODO: tidy" isn't.
+    let ws: Vec<str> = words_of(low)
+    !ws.is_empty() && one_of(ws[0], ["todo", "fixme", "region", "endregion", "hack", "xxx", "license"])
+}
+
+priv fn last_word(s: str) -> str {
+    let ws: Vec<str> = words_of(s)
+    if ws.is_empty() { "" } else { ws[ws.len() - 1].clone() }
+}
+
+/// Whether the dot at `at` ends an abbreviation instead of a sentence.
+priv fn short_for(s: str, at: u64) -> bool {
+    for w in ["e.g", "i.e", "etc", "vs", "cf", "approx", "resp", "incl"] {
+        if at >= w.len() && std.text.ascii_lower_str(s[s.floor_char_boundary(at - w.len())..at].clone()) == w { return true }
+    }
+    false
+}
+
+/// `[text](address)` as just the text.
+pub fn unlinked(s: str) -> str {
+    let out: str = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 91 {
+            let mid: u64 = s.find_from("](", i) ?? break
+            let end: u64 = s.find_from(")", mid) ?? break
+            if mid - i < 200 && end - mid < 400 && !s[i + 1..mid].contains("[") && !s[i..end].contains("\n\n") {
+                out.push(s[from..i])
+                out.push(s[i + 1..mid])
+                from = end + 1
+                i = end
+            }
+        }
+        i += 1
+    }
+    out.push(s[from..s.len()])
+    out
+}
+
+/// What the file says about itself at the top.
+priv fn file_doc(c: Code) -> str {
+    if c.lang == .Python && c.is_str(0) && c.toks[0].first {
+        let s: str = first_sentence(c.text(0))
+        if !s.is_empty() { return s }
+    }
+    // A comment right above the first declaration belongs to that, but still says what the file is for.
+    for n in c.notes {
+        if n.next == 0 || n.next == TOP_TOKEN {
+            let s: str = first_sentence(if c.lang.is_c() || c.lang.is_tongue() { past_legal(n.text) } else { n.text.clone() })
+            // `ring.h - a ring buffer`
+            if (c.lang.is_c() && s.len() < 30 && (s.contains(".h") || s.contains(".c")) && !s.contains(" ")) || ((c.lang.is_c() || c.lang.is_tongue()) && is_aside(s)) { continue }
+            if c.lang.is_tongue() && !s.contains(" ") { continue }
+            if !s.is_empty() {
+                return s
+            }
+        }
+    }
+    ""
+}
+
+/// A remark for whoever works on the file.
+fn is_aside(s: str) -> bool {
+    let low: str = std.text.ascii_lower_str(s)
+    for x in ["this work is based on", "this file is part of", "lint.", "forward decl", "usage example", "array index", "must not ", "do not ", "don't ", "note:", "note ", "todo", "fixme", "warning", "clang-format", "nolint", "iwyu", "vim:", "-*-"] { if low.starts_with(x) { return true } }
+    false
+}
+
+const LEGAL_WORDS: [str; 20] = [
+    "origin of this software", "altered source", "source distribution",
+    "this file is part of",
+    "copyright", "licen", "all rights reserved", "redistribut", "warrant", "liab", "permission is", "permitted provided", "endorse", "damages", "disclaim", "spdx", "notice, this list", "patents", "authors file", "written permission",
+]
+
+/// What a comment at the top of a file says after its license.
+priv fn past_legal(note: str) -> str {
+    let whole: str = std.text.ascii_lower_str(note)
+    if !is_legal(note) && !whole.contains("origin of this software") && !whole.contains("without any express") { return note.clone() }
+    let paras: Vec<str> = [""]
+    for raw in note.lines() {
+        let l: str = raw.trim()
+        for m in ["/**", "/*!", "/*", "*/", "///", "//", "*"] {
+            if l.starts_with(m) {
+                l = l[m.len()..l.len()].trim()
+                break
+            }
+        }
+        if words_of(l).is_empty() { paras.push("") } else { paras[paras.len() - 1].push("$l\n") }
+    }
+    let from: u64 = 0
+    for i in 0..paras.len() {
+        let low: str = std.text.ascii_lower_str(paras[i])
+        for w in LEGAL_WORDS { if low.contains(w) { from = i + 1 } }
+    }
+    // `rshapes - Basic functions to draw 2d shapes`, and the license far below it.
+    if from > 0 { for i in 0..paras.len() {
+        if words_of(paras[i]).len() < 3 { continue }
+        let low: str = std.text.ascii_lower_str(paras[i])
+        let legal: bool = low.starts_with("author") || low.contains("(c)")
+        for w in LEGAL_WORDS { legal = legal || low.contains(w) }
+        if !legal { return paras[i].clone() }
+        break
+    } }
+    for i in from..paras.len() { if words_of(paras[i]).len() > 2 && !std.text.ascii_lower_str(paras[i]).starts_with("author") { return paras[i].clone() } }
+    ""
+}
+
+/// `{string}` of `@param {string} name` in a JSDoc comment.
+priv fn jsdoc_type(doc: str, tag: str, name: str) -> str {
+    for l in doc.lines() {
+        let at: u64 = l.find(tag) ?? continue
+        let rest: str = l[at + tag.len()..l.len()].trim()
+        if !rest.starts_with("{") {
+            continue
+        }
+        let depth: u64 = 0
+        for i in 0..rest.len() {
+            let b: u8 = rest.byte(i)
+            if b == 123 {
+                depth += 1
+            } else if b == 125 {
+                depth -= 1
+                if depth == 0 {
+                    let after: str = rest[i + 1..rest.len()].trim()
+                    let said: str = head_of(if after.starts_with("[") { after[1..after.len()].clone() } else { after })
+                    if name.is_empty() || said == name {
+                        let ty: str = rest[1..i].trim()
+                        return if ty.ends_with("=") { ty[0..ty.len() - 1].clone() } else { ty }
+                    }
+                    break
+                }
+            }
+        }
+    }
+    ""
+}
+
+// ---- Signatures ----
+
+/// The token after `<…>` when one starts at `i`, else `i`.
+priv fn past_angles(c: Code, i: u64) -> u64 {
+    if !c.sym(i, 60) {
+        return i
+    }
+    let depth: u64 = 0
+    let j: u64 = i
+    while j < c.toks.len() {
+        if c.sym(j, 60) {
+            depth += 1
+        } else if c.sym(j, 62) && !(j > 0 && (c.arrow(j - 1, 61) || c.arrow(j - 1, 45))) {
+            depth -= 1
+            if depth == 0 {
+                return j + 1
+            }
+        } else if c.sym(j, 40) || c.sym(j, 123) || c.sym(j, 91) {
+            j = c.past(j)
+            continue
+        } else if c.sym(j, 59) {
+            return i
+        }
+        j += 1
+    }
+    i
+}
+
+/// The parameters between the brackets that open at `open`.
+pub fn ports(c: Code, open: u64, doc: str) -> Vec<Port> {
+    let out: Vec<Port> = []
+    let end: u64 = std.num.max(c.past(open), open + 2) - 1
+    let from: u64 = open + 1
+    let j: u64 = from
+    let angle: u64 = 0
+    // Behind a star, Python only takes things by name.
+    let starred: bool = false
+    while j <= end {
+        if j == end || (c.sym(j, 44) && angle == 0) {
+            if j > from {
+                let p: Port = one_port(c, from, j)
+                if !p.name.is_empty() {
+                    if p.ty.is_empty() && !doc.is_empty() {
+                        p.ty = jsdoc_type(doc, "@param", p.name)
+                        p.free = p.free || doc.contains("[${p.name}]") || doc.contains("[${p.name}=")
+                    }
+                    if !p.rest { p.named = starred }
+                    out.push(p)
+                }
+                starred = starred || (c.lang == .Python && c.sym(from, 42))
+            }
+            from = j + 1
+            j += 1
+            continue
+        }
+        if c.sym(j, 40) || c.sym(j, 91) || c.sym(j, 123) {
+            j = std.num.min(c.past(j), end)
+            continue
+        }
+        if c.sym(j, 60) {
+            angle += 1
+        } else if c.sym(j, 62) && angle > 0 && !(c.arrow(j - 1, 61) || c.arrow(j - 1, 45)) {
+            angle -= 1
+        }
+        j += 1
+    }
+    out
+}
+
+/// `name: type = default` between tokens `a` and `b`. An empty name means it isn't a real parameter.
+priv fn one_port(c: Code, a: u64, b: u64) -> Port {
+    let i: u64 = a
+    while i < b && (c.sym(i, 46) || c.sym(i, 42) || c.sym(i, 38) || c.sym(i, 39) || c.sym(i, 47) || (i + 1 < b && c.is_word(i + 1) && c.any(i, ["public", "private", "protected", "readonly", "override", "mut", "move", "linear", "a"]))) {
+        i += 1
+    }
+    // A decorator.
+    while c.sym(i, 64) && i < b {
+        i += 2
+        if c.sym(i, 40) {
+            i = c.past(i)
+        }
+    }
+    if i >= b || c.any(i, ["self", "cls", "this"]) {
+        return Port.of("", "")
+    }
+    let name: str = c.text(i)
+    let k: u64 = i + 1
+    let p: Port = Port.of("", "")
+    p.rest = i > a && ((c.lang == .Js && c.sym(a, 46)) || (c.lang == .Python && c.sym(a, 42)))
+    p.free = p.rest
+    // `**options` takes what's left by name.
+    p.named = p.rest && c.lang == .Python && c.sym(a + 1, 42)
+    if c.sym(i, 123) {
+        name = "settings"
+        k = c.past(i)
+        p.base = short_base(c.slice(i, k))
+    } else if c.sym(i, 91) {
+        name = "list"
+        k = c.past(i)
+    } else if !c.is_word(i) {
+        return Port.of("", "")
+    }
+    p.name = name.clone()
+    if c.sym(k, 63) && k < b {
+        p.free = true
+        k += 1
+    }
+    if !c.sym(k, 58) || k >= b {
+        if c.sym(k, 61) && k + 1 < b {
+            p.free = true
+            if p.base.is_empty() { p.base = short_base(c.slice(k + 1, b)) }
+        }
+        return p
+    }
+    let e: u64 = k + 1
+    while e < b {
+        if c.sym(e, 61) && !c.arrow(e, 61) {
+            break
+        }
+        e = if c.sym(e, 40) || c.sym(e, 91) || c.sym(e, 123) { std.num.min(c.past(e), b) } else { e + 1 }
+    }
+    p.ty = c.slice(k + 1, e)
+    if e + 1 < b && c.sym(e, 61) {
+        p.free = true
+        if p.base.is_empty() { p.base = short_base(c.slice(e + 1, b)) }
+    }
+    p
+}
+
+priv fn short_base(s: str) -> str { if s.len() > 60 { "" } else { s.trim().clone() } }
+
+pub fn short_sig(s: str) -> str { if s.len() > 220 { "${s[0..s.floor_char_boundary(217)].trim()}…" } else { s.clone() } }
+
+priv fn give(name: str, slot: str, kind: str, sig: str, line: u64, doc: str) -> Give {
+    Give { name: name.clone(), slot: slot.clone(), kind: kind.clone(), sig: short_sig(sig), line, doc: sentence_about(doc, name, kind), takes: [], gives: Port.of("", ""), ways: [] }
+}
+
+// ---- JavaScript and TypeScript ----
+
+priv fn js_facts(c: Code, mut f: FileFacts) {
+    // Names exported by `export { a as b }`, declared elsewhere in the file.
+    let later: Vec<(str, str)> = []
+    let own_code: bool = false
+    let n: u64 = c.toks.len()
+    let i: u64 = 0
+    while i < n {
+        let after_dot: bool = i > 0 && c.sym(i - 1, 46)
+        if c.word(i, "import") && !after_dot && !c.sym(i + 1, 46) && !c.sym(i + 1, 58) {
+            i = js_import(c, i, mut f)
+            continue
+        }
+        if c.word(i, "require") && c.sym(i + 1, 40) && c.is_str(i + 2) && !after_dot {
+            f.imports.push(Import { spec: c.text(i + 2), names: [], star: true, again: false, outs: [] })
+            own_code = true
+            i += 3
+            continue
+        }
+        let top: bool = c.toks[i].first && c.toks[i].col == 0
+        if c.word(i, "export") && !after_dot && (c.toks[i].first || (i > 0 && c.sym(i - 1, 59))) {
+            i = js_export(c, i, mut f, mut later, mut own_code)
+            continue
+        }
+        if top && (c.word(i, "module") || c.word(i, "exports")) {
+            common_js(c, i, mut f, mut later)
+        }
+        if top && (c.word(i, "type") || c.word(i, "class") || c.word(i, "interface") || c.word(i, "abstract")) {
+            js_known(c, i, mut f)
+        }
+        if !c.sym(i, 59) {
+            own_code = true
+        }
+        i += 1
+    }
+    for l in later {
+        js_local(c, l.0, l.1, mut f)
+    }
+    f.barrel = !own_code && f.gives.is_empty() && !f.imports.is_empty()
+}
+
+priv fn js_import(c: Code, i: u64, mut f: FileFacts) -> u64 {
+    if c.is_str(i + 1) {
+        f.imports.push(Import { spec: c.text(i + 1), names: [], star: false, again: false, outs: [] })
+        return i + 2
+    }
+    if c.sym(i + 1, 40) {
+        if c.is_str(i + 2) {
+            f.imports.push(Import { spec: c.text(i + 2), names: [], star: true, again: false, outs: [] })
+        }
+        return i + 2
+    }
+    let m = Import { spec: "", names: [], star: false, again: false, outs: [] }
+    // `{ type A, b }`: A is gone when it runs.
+    let only: Vec<str> = []
+    let j: u64 = i + 1
+    if c.word(j, "type") && !c.word(j + 1, "from") && !c.sym(j + 1, 44) {
+        m.soft = true
+        m.never = true
+        j += 1
+    }
+    while j < c.toks.len() && j < i + 600 {
+        if c.word(j, "from") && c.is_str(j + 1) {
+            m.spec = c.text(j + 1)
+            let real: bool = only.is_empty() || !m.names.is_empty() || m.star
+            if !only.is_empty() { f.imports.push(Import { spec: m.spec.clone(), names: only.clone(), star: false, again: false, outs: [], soft: true, never: true }) }
+            if real { f.imports.push(move m) }
+            return j + 2
+        }
+        if c.sym(j, 42) {
+            m.star = true
+            j += 3
+            continue
+        }
+        if c.sym(j, 123) {
+            let e: u64 = c.past(j)
+            for p in js_names(c, j, e) {
+                if p.2 { only.push(p.0.clone()) } else { m.names.push(p.0.clone()) }
+            }
+            j = e
+            continue
+        }
+        if c.is_word(j) {
+            m.names.push("default")
+        } else if !c.sym(j, 44) {
+            return j
+        }
+        j += 1
+    }
+    j
+}
+
+/// The names in `{ a, type b, c as d }`: each with what it's called here, and whether it's only a type.
+priv fn js_names(c: Code, open: u64, end: u64) -> Vec<(str, str, bool)> {
+    let out: Vec<(str, str, bool)> = []
+    let j: u64 = open + 1
+    while j < end {
+        let kind: bool = c.word(j, "type") && c.is_word(j + 1) && !c.word(j + 1, "as")
+        if kind {
+            j += 1
+        }
+        if c.is_word(j) || c.is_str(j) {
+            let a: str = c.text(j)
+            let b: str = a.clone()
+            if c.word(j + 1, "as") {
+                b = c.text(j + 2)
+                j += 2
+            }
+            out.push((a, b, kind))
+        }
+        j += 1
+    }
+    out
+}
+
+priv fn js_export(c: Code, i: u64, mut f: FileFacts, mut later: Vec<(str, str)>, mut own_code: bool) -> u64 {
+    let j: u64 = i + 1
+    let soft: bool = c.word(j, "type") && (c.sym(j + 1, 123) || c.sym(j + 1, 42))
+    if soft {
+        j += 1
+    }
+    if c.sym(j, 42) {
+        let outs: Vec<str> = []
+        if c.word(j + 1, "as") {
+            outs.push(c.text(j + 2))
+            j += 2
+        }
+        if c.word(j + 1, "from") && c.is_str(j + 2) {
+            f.imports.push(Import { spec: c.text(j + 2), names: [], star: true, again: true, outs, soft, never: soft })
+            return j + 3
+        }
+        return j + 1
+    }
+    if c.sym(j, 123) {
+        let e: u64 = c.past(j)
+        let pairs: Vec<(str, str, bool)> = js_names(c, j, e)
+        if c.word(e, "from") && c.is_str(e + 1) {
+            let m = Import { spec: c.text(e + 1), names: [], star: false, again: true, outs: [], soft, never: soft }
+            for p in pairs {
+                m.names.push(p.0.clone())
+                m.outs.push(p.1.clone())
+            }
+            f.imports.push(move m)
+            return e + 2
+        }
+        for p in pairs {
+            later.push((p.0.clone(), p.1.clone()))
+        }
+        return e
+    }
+    own_code = true
+    let slot: str = ""
+    if c.word(j, "default") {
+        slot = "default"
+        j += 1
+    }
+    let done: Option<u64> = js_decl(c, j, slot, c.doc(i), mut f)
+    if done is .Some(e) {
+        return e
+    }
+    if slot == "default" {
+        if c.is_word(j) && !c.sym(j + 1, 40) && !c.sym(j + 1, 46) && !c.word(j, "new") {
+            later.push((c.text(j), slot))
+        } else {
+            let g: Give = give(name_from(f.path), slot, "value", "default", c.toks[i].line, c.doc(i))
+            f.gives.push(move g)
+        }
+    }
+    j
+}
+
+/// A name for something without one: the file's, or its folder's for an index file.
+pub fn name_from(path: str) -> str {
+    let s: str = file_name(stem_of(path))
+    let up: str = folder_of(path)
+    while one_of(s, ["index", "mod", "main", "lib", "__init__", "package", "src", "source"]) && !up.is_empty() {
+        s = file_name(up)
+        up = folder_of(up)
+    }
+    s
+}
+
+/// A declaration at `i`; returns where to read on. `slot` "" means it is exported by its own name.
+priv fn js_decl(c: Code, i: u64, slot: str, doc: str, mut f: FileFacts) -> Option<u64> {
+    let j: u64 = i
+    while c.any(j, ["declare", "async", "abstract"]) {
+        j += 1
+    }
+    let line: u64 = if j < c.toks.len() { c.toks[j].line } else { 0 }
+    if c.word(j, "function") {
+        j += if c.sym(j + 1, 42) { 2 } else { 1 }
+        let name: str = if c.is_word(j) { c.text(j) } else { name_from(f.path) }
+        let from: u64 = j
+        if c.is_word(j) {
+            j += 1
+        }
+        j = past_angles(c, j)
+        if !c.sym(j, 40) {
+            return .None
+        }
+        let k: u64 = c.past(j)
+        let end: u64 = js_return_end(c, k, false)
+        let g: Give = give(name, if slot.is_empty() { name } else { slot }, "function", c.slice(from, end), line, doc)
+        g.takes = ports(c, j, doc)
+        g.gives.ty = if c.sym(k, 58) { c.slice(k + 1, end) } else { jsdoc_type(doc, "@return", "") }
+        if g.gives.ty.is_empty() {
+            g.gives.ty = jsdoc_type(doc, "@returns", "")
+        }
+        // Overloads: the first one says enough.
+        for x in f.gives {
+            if x.name == name {
+                return .Some(end)
+            }
+        }
+        f.gives.push(move g)
+        return .Some(end)
+    }
+    if c.word(j, "class") {
+        js_known(c, j, mut f)
+        return .Some(js_class(c, j, slot, line, doc, mut f))
+    }
+    if c.any(j, ["interface", "type", "enum", "namespace"]) || (c.word(j, "const") && c.word(j + 1, "enum")) {
+        js_known(c, j, mut f)
+        let at: u64 = if c.word(j, "const") { j + 2 } else { j + 1 }
+        if !c.is_word(at) {
+            return .None
+        }
+        let name: str = c.text(at)
+        let g: Give = give(name, if slot.is_empty() { name } else { slot }, "type", "${c.text(at - 1)} $name", line, doc)
+        f.gives.push(move g)
+        return .Some(at + 1)
+    }
+    if c.any(j, ["const", "let", "var"]) {
+        if !c.is_word(j + 1) {
+            return .Some(j + 1)
+        }
+        let g: Give = js_const(c, j + 1, doc)
+        if !slot.is_empty() {
+            g.slot = slot.clone()
+        }
+        f.gives.push(move g)
+        return .Some(j + 2)
+    }
+    .None
+}
+
+/// Where a return type ends: at the body, or at the arrow of an arrow function.
+priv fn js_return_end(c: Code, k: u64, arrow: bool) -> u64 {
+    if !c.sym(k, 58) {
+        return k
+    }
+    let j: u64 = k + 1
+    if c.sym(j, 123) {
+        j = c.past(j)
+    }
+    while j < c.toks.len() && j < k + 200 {
+        if c.sym(j, 123) {
+            if !(c.sym(j - 1, 124) || c.sym(j - 1, 38) || c.sym(j - 1, 58)) {
+                return j
+            }
+            j = c.past(j)
+            continue
+        }
+        if c.sym(j, 59) || (arrow && c.arrow(j, 61)) {
+            return j
+        }
+        if c.sym(j, 40) || c.sym(j, 91) {
+            j = c.past(j)
+            continue
+        }
+        // A declaration without a body ends with its line.
+        if c.toks[j].first && c.toks[j].col == 0 {
+            return j
+        }
+        j += 1
+    }
+    j
+}
+
+/// `name: Type = value`, where the value may be a function.
+priv fn js_const(c: Code, i: u64, doc: str) -> Give {
+    let name: str = c.text(i)
+    let line: u64 = c.toks[i].line
+    let ty: str = ""
+    let j: u64 = i + 1
+    if c.sym(j, 58) {
+        let e: u64 = j + 1
+        while e < c.toks.len() && !(c.sym(e, 61) && !c.arrow(e, 61)) && !c.sym(e, 59) && !(c.toks[e].first && c.toks[e].col == 0) {
+            e = if c.sym(e, 40) || c.sym(e, 91) || c.sym(e, 123) { c.past(e) } else { e + 1 }
+        }
+        ty = c.slice(j + 1, e)
+        j = e
+    }
+    let v: u64 = j + 1
+    if c.word(v, "async") {
+        v += 1
+    }
+    let named: bool = c.word(v, "function")
+    if named {
+        v += if c.sym(v + 1, 42) { 2 } else { 1 }
+        if c.is_word(v) {
+            v += 1
+        }
+    }
+    v = past_angles(c, v)
+    if c.sym(v, 40) {
+        let k: u64 = c.past(v)
+        let end: u64 = js_return_end(c, k, true)
+        if named || c.arrow(end, 61) {
+            let g: Give = give(name, name, "function", "$name${c.slice(v, end)}", line, doc)
+            g.takes = ports(c, v, doc)
+            g.gives.ty = if c.sym(k, 58) { c.slice(k + 1, end) } else { jsdoc_type(doc, "@return", "") }
+            if g.gives.ty.is_empty() {
+                g.gives.ty = jsdoc_type(doc, "@returns", "")
+            }
+            return g
+        }
+    }
+    if c.is_word(v) && c.arrow(v + 1, 61) {
+        let g: Give = give(name, name, "function", "$name(${c.text(v)})", line, doc)
+        g.takes = [Port.of(c.text(v), jsdoc_type(doc, "@param", c.text(v)))]
+        return g
+    }
+    if ty.is_empty() {
+        ty = if c.is_str(v) { "string" } else if c.sym(v, 91) { "[]" } else if c.sym(v, 123) { "{}" } else if c.word(v, "new") { c.text(v + 1) } else { "" }
+    }
+    let g: Give = give(name, name, "value", if ty.is_empty() { name } else { "$name: $ty" }, line, doc)
+    g.gives.ty = ty
+    g
+}
+
+/// `class Name extends Parent { … }` at `j`; returns where its body starts, so what is in it is read too.
+priv fn js_class(c: Code, j: u64, slot: str, line: u64, doc: str, mut f: FileFacts) -> u64 {
+    let named: bool = c.is_word(j + 1) && !c.word(j + 1, "extends")
+    let name: str = if named { c.text(j + 1) } else { name_from(f.path) }
+    let k: u64 = j + 1
+    while k < c.toks.len() && !c.sym(k, 123) && k < j + 200 {
+        k = if c.sym(k, 60) { std.num.max(past_angles(c, k), k + 1) } else { k + 1 }
+    }
+    let g: Give = give(name, if slot.is_empty() { name } else { slot }, "class", c.slice(j, k), line, doc)
+    g.gives.ty = name
+    let end: u64 = if c.sym(k, 123) { c.past(k) } else { k }
+    let m: u64 = k + 1
+    while m < end {
+        if c.sym(m, 123) || c.sym(m, 40) || c.sym(m, 91) {
+            m = std.num.max(c.past(m), m + 1)
+            continue
+        }
+        let starts: bool = c.is_word(m) && (c.toks[m].first || c.sym(m - 1, 125) || c.sym(m - 1, 123) || c.sym(m - 1, 59) || c.any(m - 1, ["async", "static", "public", "private", "protected", "get", "set", "override"]))
+        if starts && (c.sym(m + 1, 40) || c.sym(m + 1, 60)) {
+            let w: str = c.text(m)
+            let open: u64 = past_angles(c, m + 1)
+            let said: Vec<str> = words_before(c, m)
+            let hidden: bool = said.contains("private") || said.contains("protected")
+            if w == "constructor" {
+                if g.takes.is_empty() {
+                    g.takes = ports(c, open, c.doc(m))
+                }
+                // `private constructor`: only its own makers get to call it.
+                if hidden { g.takes = [Port.of("itself", ONLY_ITSELF)] }
+            } else if !w.starts_with("_") && !hidden && !said.contains("set") && !(said.contains("static") && said.contains("get")) && !c.sym(m - 1, 35) && g.ways.len() < 24 && !has_way(g, w) {
+                let k: u64 = c.past(open)
+                let note: str = c.doc(m)
+                let ret: str = if c.sym(k, 58) { c.slice(k + 1, js_return_end(c, k, false)) } else { jsdoc_type(note, "@return", "") }
+                if ret.is_empty() {
+                    ret = jsdoc_type(note, "@returns", "")
+                }
+                g.ways.push(Way { name: w, takes: ports(c, open, note), gives: Port.of("", ret), field: said.contains("get"), direct: said.contains("static") })
+            }
+        }
+        m += 1
+    }
+    f.gives.push(move g)
+    k
+}
+
+/// What a class only its own makers can make says it takes.
+pub const ONLY_ITSELF: str = "something only its own makers have"
+
+/// The words in front of a method: `private static async`.
+priv fn words_before(c: Code, m: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = m
+    while i > 0 && out.len() < 6 && c.any(i - 1, ["public", "private", "protected", "static", "async", "override", "abstract", "readonly", "get", "set"]) {
+        i -= 1
+        out.push(c.text(i))
+    }
+    out
+}
+
+/// The decorators right above a Python method: `@staticmethod`.
+priv fn marks_above(c: Code, k: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = k
+    while i > 1 && c.is_word(i - 1) && c.sym(i - 2, 64) {
+        out.push(c.text(i - 1))
+        i -= 2
+    }
+    out
+}
+
+/// Remembers what `type A = B` and `class A extends B` say about A.
+priv fn js_known(c: Code, i: u64, mut f: FileFacts) {
+    let j: u64 = if c.word(i, "abstract") { i + 1 } else { i }
+    if !c.is_word(j + 1) || c.word(j, "enum") || c.word(j, "const") {
+        return
+    }
+    let name: str = c.text(j + 1)
+    let k: u64 = past_angles(c, j + 2)
+    if c.word(j, "type") && c.sym(k, 61) {
+        let e: u64 = k + 1
+        while e < c.toks.len() && e < k + 60 && !c.sym(e, 59) && !(e > k + 1 && c.toks[e].first && c.toks[e].col == 0) {
+            e = if c.sym(e, 40) || c.sym(e, 91) || c.sym(e, 123) { c.past(e) } else { e + 1 }
+        }
+        f.known.push((name, c.slice(k + 1, e)))
+    } else if (c.word(j, "class") || c.word(j, "interface")) && c.word(k, "extends") && c.is_word(k + 1) {
+        let e: u64 = k + 2
+        while c.sym(e, 46) && c.is_word(e + 1) {
+            e += 2
+        }
+        f.known.push((name, c.slice(k + 1, e)))
+    }
+}
+
+/// `module.exports = …` and `exports.name = …`.
+priv fn common_js(c: Code, i: u64, mut f: FileFacts, mut later: Vec<(str, str)>) {
+    let j: u64 = if c.word(i, "module") && c.sym(i + 1, 46) && c.word(i + 2, "exports") { i + 2 } else if c.word(i, "exports") { i } else { return }
+    if c.sym(j + 1, 46) && c.is_word(j + 2) && c.sym(j + 3, 61) && !c.sym(j + 4, 61) {
+        let slot: str = c.text(j + 2)
+        if c.is_word(j + 4) && !c.word(j + 4, "function") && !c.sym(j + 5, 40) && !c.sym(j + 5, 46) {
+            later.push((c.text(j + 4), slot))
+        } else {
+            let g: Give = js_const(c, j + 2, c.doc(i))
+            f.gives.push(move g)
+        }
+        return
+    }
+    if !c.sym(j + 1, 61) {
+        return
+    }
+    let v: u64 = j + 2
+    if c.sym(v, 123) {
+        for p in js_names(c, v, c.past(v)) {
+            if !declared(c, p.0) {
+                continue
+            }
+            later.push((p.0.clone(), p.0.clone()))
+        }
+    } else if c.word(v, "function") || c.word(v, "class") || c.word(v, "async") {
+        let _ = js_decl(c, v, "default", c.doc(i), mut f)
+    } else if c.is_word(v) && !c.sym(v + 1, 40) && !c.word(v, "new") {
+        later.push((c.text(v), "default"))
+    } else {
+        let g: Give = give(name_from(f.path), "default", "value", "module.exports", c.toks[i].line, c.doc(i))
+        f.gives.push(move g)
+    }
+}
+
+/// Whether the file declares this name at its top level.
+priv fn declared(c: Code, name: str) -> bool {
+    for i in 1..std.num.max(c.toks.len(), 1) {
+        if c.word(i, name) && c.any(i - 1, ["function", "class", "const", "let", "var"]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Finds the declaration behind `export { name as slot }`, or passes on an imported name.
+priv fn js_local(c: Code, name: str, slot: str, mut f: FileFacts) {
+    for i in 0..c.toks.len() {
+        if !c.toks[i].first || c.toks[i].col != 0 || !c.any(i, ["function", "class", "const", "let", "var", "async", "abstract", "interface", "type", "enum"]) {
+            continue
+        }
+        let j: u64 = i
+        while c.any(j, ["async", "abstract"]) {
+            j += 1
+        }
+        if c.word(j + 1, name) || (c.sym(j + 1, 42) && c.word(j + 2, name)) {
+            let _ = js_decl(c, i, slot, c.doc(i), mut f)
+            return
+        }
+    }
+    for m in mut f.imports {
+        if !m.again && m.names.contains(name) {
+            f.imports.push(Import { spec: m.spec.clone(), names: [name.clone()], star: false, again: true, outs: [slot.clone()] })
+            return
+        }
+    }
+    f.gives.push(give(name, slot, "value", name, 0, ""))
+}
+
+// ---- Python ----
+
+priv fn py_facts(c: Code, mut f: FileFacts) {
+    let n: u64 = c.toks.len()
+    let i: u64 = 0
+    // Imports inside a function run later, and those under TYPE_CHECKING never do.
+    let later: bool = false
+    let never: bool = false
+    while i < n {
+        if !c.toks[i].first {
+            i += 1
+            continue
+        }
+        if c.toks[i].col == 0 {
+            later = c.any(i, ["def", "class", "async"]) || c.sym(i, 64)
+            never = c.word(i, "if") && (c.word(i + 1, "TYPE_CHECKING") || c.word(i + 3, "TYPE_CHECKING"))
+        }
+        if c.word(i, "import") {
+            let j: u64 = i + 1
+            while j < n && !c.toks[j].first {
+                let e: u64 = py_dotted_end(c, j)
+                if e == j {
+                    j += 1
+                    continue
+                }
+                f.imports.push(Import { spec: c.slice(j, e), names: [], star: true, again: false, outs: [], soft: later || never, never })
+                j = if c.word(e, "as") { e + 2 } else { e }
+            }
+            i = j
+            continue
+        }
+        if c.word(i, "from") {
+            let j: u64 = i + 1
+            while c.sym(j, 46) {
+                j += 1
+            }
+            let e: u64 = py_dotted_end(c, j)
+            let m = Import { spec: c.slice(i + 1, e).replace(" ", "").clone(), names: [], star: false, again: false, outs: [], soft: later || never, never }
+            let k: u64 = e + 1
+            let stop: u64 = if c.sym(k, 40) { c.past(k) } else { n }
+            while k < stop && (stop < n || !c.toks[k].first) {
+                if c.sym(k, 42) {
+                    m.star = true
+                } else if c.word(k, "as") {
+                    k += 1
+                } else if c.is_word(k) {
+                    m.names.push(c.text(k))
+                }
+                k += 1
+            }
+            f.imports.push(move m)
+            i = std.num.max(k, i + 1)
+            continue
+        }
+        let def: u64 = if c.word(i, "async") { i + 1 } else { i }
+        if c.toks[i].col == 0 && c.word(def, "def") && !c.text(def + 1).starts_with("_") {
+            let g: Give = py_def(c, def)
+            f.gives.push(move g)
+        } else if c.toks[i].col == 0 && c.word(i, "class") && !c.text(i + 1).starts_with("_") {
+            py_class(c, i, mut f)
+        }
+        i += 1
+    }
+    f.barrel = f.gives.is_empty() && file_name(f.path) == "__init__.py"
+    if f.barrel {
+        for m in mut f.imports {
+            m.again = true
+            m.outs = m.names.clone()
+        }
+    }
+}
+
+/// The end of `a.b.c`.
+priv fn py_dotted_end(c: Code, i: u64) -> u64 {
+    let j: u64 = i
+    if !c.is_word(j) || c.word(j, "import") {
+        return i
+    }
+    j += 1
+    while c.sym(j, 46) && c.is_word(j + 1) {
+        j += 2
+    }
+    j
+}
+
+priv fn py_def(c: Code, i: u64) -> Give {
+    let name: str = c.text(i + 1)
+    let open: u64 = i + 2
+    let k: u64 = if c.sym(open, 40) { c.past(open) } else { open }
+    let end: u64 = k
+    while end < c.toks.len() && !c.sym(end, 58) && end < k + 80 {
+        end = if c.sym(end, 40) || c.sym(end, 91) { c.past(end) } else { end + 1 }
+    }
+    let doc: str = if c.is_str(end + 1) && c.toks[end + 1].first { c.text(end + 1) } else { "" }
+    let g: Give = give(name, name, "function", c.slice(i + 1, end), c.toks[i].line, doc)
+    if c.sym(open, 40) {
+        g.takes = ports(c, open, "")
+    }
+    if c.arrow(k, 45) {
+        g.gives.ty = c.slice(k + 2, end)
+    }
+    g
+}
+
+priv fn py_class(c: Code, i: u64, mut f: FileFacts) {
+    let name: str = c.text(i + 1)
+    let j: u64 = i + 2
+    if c.sym(j, 40) {
+        if c.is_word(j + 1) {
+            f.known.push((name.clone(), c.slice(j + 1, py_dotted_end(c, j + 1))))
+        }
+        j = c.past(j)
+    }
+    let doc: str = if c.is_str(j + 1) && c.toks[j + 1].first { c.text(j + 1) } else { "" }
+    let g: Give = give(name, name, "class", c.slice(i, j), c.toks[i].line, doc)
+    g.gives.ty = name
+    let k: u64 = j + 1
+    let inner: u64 = if k < c.toks.len() { c.toks[k].col } else { 0 }
+    while k < c.toks.len() && !(c.toks[k].first && c.toks[k].col == 0 && !c.sym(k, 41)) {
+        let d: u64 = if c.word(k, "async") { k + 1 } else { k }
+        if c.toks[k].first && c.toks[k].col == inner && c.word(d, "def") {
+            let w: str = c.text(d + 1)
+            if w == "__init__" {
+                g.takes = ports(c, d + 2, "")
+            } else if !w.starts_with("_") && g.ways.len() < 24 && !has_way(g, w) {
+                let made: Give = py_def(c, d)
+                let marks: Vec<str> = marks_above(c, k)
+                g.ways.push(Way { name: w, takes: made.takes.clone(), gives: made.gives.clone(), field: marks.contains("property") || marks.contains("cached_property"), direct: marks.contains("staticmethod") || marks.contains("classmethod") })
+            }
+        }
+        k += 1
+    }
+    f.gives.push(move g)
+}

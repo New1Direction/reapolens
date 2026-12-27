@@ -1,0 +1,618 @@
+namespace rl
+
+// The analysis page (output-tab.js), part three: what to do next, the models built from a scan
+// (with a stand-in for each part an older or partial scan lacks), history, the understanding
+// check, the loading screen and the two rows of tabs.
+
+pub fn output_verdict_call(f: str, a: V) -> Option<str> {
+    let d: V = a.at(0)
+    if f == "loading" {
+        return .Some(loading_view(d, a.at(1).num0(), a.at(2).num0()))
+    }
+    if f == "timeoutHint" {
+        return .Some(as_text(if d.show().contains("stopped responding") {
+            "The background scan stopped responding. Reload the extension, then retry this repo."
+        } else {
+            "The provider may be slow or overloaded. Retry, or pick a faster model/provider in Settings."
+        }))
+    }
+    if f == "history" {
+        return .Some(as_text(scan_history(d)))
+    }
+    if f == "quizCard" {
+        return .Some(as_text(quiz_card(d, a.at(1).num0(), a.at(2).num0(), a.at(3).truthy())))
+    }
+    if f == "quizDone" {
+        return .Some(quiz_done(d, a.at(1), a.at(2).show()))
+    }
+    if f == "acts" {
+        let html: str = ""
+        for act in V.of(ACTS).list() {
+            html.push("<button class=\"act-tab\" data-act=\"${act.get("id").show()}\">${act.get("label").show()}</button>")
+        }
+        return .Some(as_text(html))
+    }
+    if f == "subnav" {
+        return .Some(as_text(tab_row(d.show())))
+    }
+    if f == "canvasBar" {
+        let html: str = "<div class=\"canvas-export-bar\"><button>▶ Guided Tour</button><button>.excalidraw</button><button>SVG</button></div><div class=\"canvas-legend\">"
+        for k in [("entrypoint", "Entry"), ("subsystem", "Core"), ("module", "Module"), ("data", "Data"), ("concept", "Concept")] {
+            html.push("<span class=\"lg lg-${k.0}\">${k.1}</span>")
+        }
+        html.push("</div>")
+        return .Some(as_text(html))
+    }
+    .None
+}
+
+/// The first `n` entries.
+priv fn first_of(v: V, n: u64) -> Vec<V> {
+    let out: Vec<V> = []
+    for x in v.list() {
+        if out.len() < n {
+            out.push(x.clone())
+        }
+    }
+    out
+}
+
+/// The red flags that are warnings.
+priv fn warnings(d: V, n: u64) -> Vec<V> {
+    let out: Vec<V> = []
+    for x in d.get("red_flags").list() {
+        if x.truthy() && !x.get("severity").is("ok") && out.len() < n {
+            out.push(x.clone())
+        }
+    }
+    out
+}
+
+priv fn any_filled(v: V, keys: Vec<str>) -> bool {
+    for k in keys {
+        if v.get(k).truthy() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn any_listed(v: V, keys: Vec<str>) -> bool {
+    for k in keys {
+        if v.get(k).len() > 0 {
+            return true
+        }
+    }
+    false
+}
+
+/// `html`, or nothing when the value it shows is empty.
+priv fn when_filled(v: V, before: str, after: str) -> str {
+    if v.truthy() { "$before${esv(v)}$after" } else { "" }
+}
+
+// ── The next step ──
+
+/// { action, title, rationale, next }
+priv fn next_step(d: V, level: str) -> str {
+    let given: V = d.get("recommendation")
+    if any_filled(given, ["action", "title", "rationale", "next"]) {
+        return given.json()
+    }
+    let alt: V = d.get("alternatives").at(0).get("name")
+    let other: str = alt.text()
+    let start: V = d.get("start_here").at(0).get("desc")
+    let o = Obj.new()
+    match level {
+        "strong" => {
+            o.text("action", "adopt")
+            o.text("title", "Adopt with a quick proof")
+            o.text("rationale", "The repo looks healthy enough that the fastest path is a small integration spike, not more reading.")
+            o.text("next", start.or("Run the documented quickstart and wire the smallest useful example into a scratch project."))
+        },
+        "care" => {
+            o.text("action", if alt.truthy() { "compare" } else { "hold" })
+            o.text("title", if alt.truthy() { "Compare against $other" } else { "Trial only if the fit is exact" })
+            o.text("rationale", "There are enough tradeoffs that adoption needs a direct comparison or a narrow proof first.")
+            o.text("next", if alt.truthy() { "Open Alternatives and compare this against $other." } else { "Write down the exact requirement this satisfies, then test only that path." })
+        },
+        "risky" => {
+            o.text("action", "avoid")
+            o.text("title", "Avoid for production for now")
+            o.text("rationale", "The risk signals are high enough that this should not enter a critical path without stronger evidence.")
+            o.text("next", if alt.truthy() { "Start with $other instead, then revisit this only if the alternative fails." } else { "Look for a maintained alternative before spending integration time." })
+        },
+        _ => {
+            o.text("action", "trial")
+            o.text("title", "Run a focused trial")
+            o.text("rationale", "The signals are good, but you should validate setup friction and fit before committing.")
+            o.text("next", start.or("Spend 30 minutes on install, quickstart, and one real use case from your stack."))
+        },
+    }
+    o.done()
+}
+
+priv fn action_card(rec: V) -> str {
+    let label: str = match rec.get("action").show() {
+        "adopt" => "Adopt",
+        "trial" => "Trial",
+        "compare" => "Compare",
+        "hold" => "Hold",
+        "avoid" => "Avoid",
+        _ => "Next",
+    }
+    """
+<div class="v-action v-action-${esc(rec.get("action").or("trial"))}">
+    <div class="v-sec v-sec-tight">Best next action</div>
+    <div class="v-action-head"><span>${label}</span>${esc(rec.get("title").or("Run a focused trial"))}</div>
+    ${when_filled(rec.get("rationale"), "<p>", "</p>")}
+    ${when_filled(rec.get("next"), "<div class=\"v-next\"><b>Do next:</b> ", "</div>")}
+  </div>
+"""
+}
+
+priv fn confidence_card(d: V) -> str {
+    let c: V = d.get("confidence")
+    let read: bool = d.get("eli5").truthy() || d.get("technical").truthy()
+    let level: str = c.get("level").or("medium")
+    let reason: str = c.get("reason").or("Run a Deep Dive for source-level confidence.")
+    if !any_filled(c, ["level", "reason"]) {
+        level = if read && d.get("health").get("score").num0() > 0.0 && d.get("red_flags").len() > 0 { "medium" } else { "low" }
+        reason = if read { "Based on README/metadata and provider analysis. Run Deep Dive for source-level confidence." } else { "Limited repository evidence was available; treat this as a first-pass read." }
+    }
+    """
+<div class="v-confidence v-conf-${esc(level)}">
+    <span class="v-conf-label">${esc(level)} confidence</span>
+    <span>${esc(reason)}</span>
+  </div>
+"""
+}
+
+priv fn proof(kind: str, claim: str, why: str) -> str {
+    let more: str = if why.is_empty() { "" } else { "<div class=\"v-ev-why\">${esc(why)}</div>" }
+    "<div class=\"v-ev v-ev-${esc(kind)}\"><div class=\"v-ev-claim\">${esc(claim)}</div>$more</div>"
+}
+
+priv fn why_this(d: V) -> str {
+    let rows: Vec<str> = []
+    for e in d.get("evidence").list() {
+        rows.push(proof(e.get("type").text(), e.get("claim").text(), e.get("why").text()))
+    }
+    if rows.is_empty() {
+        let health: V = d.get("health").get("summary")
+        if health.truthy() {
+            rows.push(proof("health", health.text(), "Maintenance health changes adoption risk."))
+        }
+        for p in first_of(d.get("pros"), 2) {
+            rows.push(proof("strength", p.text(), "This is a concrete upside to validate."))
+        }
+        for x in warnings(d, 2) {
+            rows.push(proof("risk", x.get("title").or(x.get("text").text()), x.get("text").or("This can change the adoption decision.")))
+        }
+    }
+    if rows.is_empty() { "" } else { "<div class=\"v-sec\">Why this verdict</div><div class=\"v-evidence\">${std.text.join(rows, "")}</div>" }
+}
+
+priv fn plan_step(time: str, title: str, action: str, success: str) -> str {
+    "{\"time\":${jstr(time)},\"title\":${jstr(title)},\"action\":${jstr(action)},\"success\":${jstr(success)}}"
+}
+
+/// { goal, steps, validation_checklist, questions }
+priv fn trial_plan(d: V, rec: V) -> str {
+    let given: V = d.get("action_plan")
+    if any_listed(given, ["steps", "validation_checklist", "questions"]) {
+        return given.json()
+    }
+    let start: V = d.get("start_here")
+    let o = Obj.new()
+    o.text("goal", "Know whether this repo can handle ${d.get("use_cases").get("core_fit").or("the main use case you care about")} without hidden setup or maintenance cost.")
+    o.raw("steps", json_arr([
+        plan_step("5 min", "Read the shortest path", start.at(0).get("desc").or("Open the README and find install, quickstart, and the smallest complete example."), "You can explain what problem it solves and where it plugs in."),
+        plan_step("15 min", "Run the smallest example", start.at(1).get("desc").or("Install it in a scratch project and run the smallest documented workflow."), "The happy path works without undocumented steps."),
+        plan_step("10 min", "Test your real constraint", rec.get("next").or("Try the one requirement that would make or break adoption for your project."), "You know whether to adopt, compare, or stop."),
+    ]))
+    o.raw("validation_checklist", json_list(["Can you run the quickstart from a clean environment?", "Is the license acceptable for your use case?", "Are the red flags acceptable or easy to mitigate?"]))
+    o.raw("questions", json_list(["Who will own upgrades and debugging if this enters your stack?"]))
+    o.done()
+}
+
+priv fn plan_block(plan: V) -> str {
+    let steps: str = ""
+    let n: u64 = 0
+    for s in plan.get("steps").list() {
+        n += 1
+        steps.push("""
+<div class="v-step"><div class="v-step-num">${"$n"}</div><div><div class="v-step-title">${when_filled(s.get("time"), "<span>", "</span>")}${esc(s.get("title").or("Step"))}</div><div class="v-step-action">${esv(s.get("action"))}</div>${when_filled(s.get("success"), "<div class=\"v-step-success\">Good sign: ", "</div>")}</div></div>
+"""
+        )
+    }
+    let checks: str = list_items(plan.get("validation_checklist"))
+    let asks: str = list_items(plan.get("questions"))
+    if steps.is_empty() && checks.is_empty() && asks.is_empty() {
+        return ""
+    }
+    let lists: str = if checks.is_empty() && asks.is_empty() { "" } else {
+        """
+<div class="v-plan-lists">
+      ${if checks.is_empty() { "" } else { "<div><div class=\"v-minihead\">Validate before adoption</div><ul>$checks</ul></div>" }}
+      ${if asks.is_empty() { "" } else { "<div><div class=\"v-minihead\">Questions to answer</div><ul>$asks</ul></div>" }}
+    </div>
+"""
+    }
+    """
+<div class="v-plan">
+    <div class="v-sec v-sec-tight">30-minute trial plan</div>
+    ${when_filled(plan.get("goal"), "<p class=\"v-plan-goal\">", "</p>")}
+    ${if steps.is_empty() { "" } else { "<div class=\"v-steps\">$steps</div>" }}
+    ${lists}
+  </div>
+"""
+}
+
+/// The next step, how sure it is, why, and the 30-minute trial.
+pub fn verdict_advice(d: V, level: str) -> (str, str, str, str) {
+    let step: str = next_step(d, level)
+    let rec: V = V.of(step)
+    let plan: str = trial_plan(d, rec)
+    (action_card(rec), confidence_card(d), why_this(d), plan_block(V.of(plan)))
+}
+
+// ── Models of the repo ──
+
+priv fn names_of(rows: Vec<V>, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in rows {
+        if x.get(key).truthy() {
+            out.push(x.get(key).text())
+        }
+    }
+    out
+}
+
+priv fn mental_model(d: V) -> str {
+    let m: V = d.get("mental_model")
+    if any_filled(m, ["kind", "stack_role"]) || any_listed(m, ["inputs", "outputs", "core_abstractions", "extension_points", "hidden_assumptions", "failure_boundaries"]) {
+        return m.json()
+    }
+    let o = Obj.new()
+    o.text("kind", if d.get("category").truthy() { "library" } else { "" })
+    o.text("stack_role", d.get("use_cases").get("core_fit").or(d.get("description").text()))
+    o.raw("inputs", json_list(names_of(first_of(d.get("tech_stack").get("key_dependencies"), 3), "name")))
+    let gives: Vec<str> = []
+    if d.get("enables").truthy() {
+        gives.push(first_sentence(d.get("enables").c))
+    }
+    o.raw("outputs", json_list(gives))
+    let parts: Vec<str> = []
+    for x in first_of(d.get("tech_stack").get("built_with"), 4) {
+        parts.push(x.text())
+    }
+    o.raw("core_abstractions", json_list(parts))
+    o.raw("extension_points", json_list(names_of(first_of(d.get("start_here"), 2), "title")))
+    let hidden: Vec<str> = []
+    for k in ["needs_care", "overkill"] {
+        if d.get("skip_if").get(k).truthy() {
+            hidden.push(d.get("skip_if").get(k).text())
+        }
+    }
+    o.raw("hidden_assumptions", json_list(hidden))
+    let limits: Vec<str> = []
+    for x in warnings(d, 3) {
+        limits.push(x.get("title").or(x.get("text").text()))
+    }
+    o.raw("failure_boundaries", json_list(limits))
+    o.done()
+}
+
+priv fn schema_cell(label: str, items: V) -> str {
+    if items.len() == 0 { "" } else { "<div class=\"schema-cell\"><div class=\"schema-k\">$label</div><ul>${list_items(items)}</ul></div>" }
+}
+
+priv fn model_panel(d: V) -> str {
+    let json: str = mental_model(d)
+    let m: V = V.of(json)
+    if !m.get("stack_role").truthy() && !any_listed(m, ["inputs", "outputs", "core_abstractions"]) {
+        return ""
+    }
+    """
+<div class="schema-panel">
+    <div class="schema-head"><span>System model</span>${when_filled(m.get("kind"), "<b>", "</b>")}</div>
+    ${when_filled(m.get("stack_role"), "<p class=\"schema-role\">", "</p>")}
+    <div class="schema-grid">
+      ${schema_cell("Inputs", m.get("inputs"))}
+      ${schema_cell("Outputs", m.get("outputs"))}
+      ${schema_cell("Core abstractions", m.get("core_abstractions"))}
+      ${schema_cell("Extension points", m.get("extension_points"))}
+      ${schema_cell("Hidden assumptions", m.get("hidden_assumptions"))}
+      ${schema_cell("Failure boundaries", m.get("failure_boundaries"))}
+    </div>
+  </div>
+"""
+}
+
+priv fn adoption_panel(d: V) -> str {
+    let s: V = d.get("adoption_simulation")
+    let given: bool = any_filled(s, ["day_1", "week_1", "month_1", "exit_cost"])
+    let skip: V = d.get("skip_if")
+    let uses: V = d.get("use_cases")
+    let alt: V = d.get("alternatives").at(0).get("name")
+    let day: str = d.get("action_plan").get("steps").at(0).get("action").or(d.get("start_here").at(0).get("desc").or("Install it and run the smallest documented example."))
+    let week: str = skip.get("needs_care").or(uses.get("works_well").or("Validate the real integration path and discover edge cases."))
+    let month: str = uses.get("long_term").or(d.get("health").get("summary").or("Own updates, debugging, and any operational sharp edges."))
+    let leave: str = if alt.truthy() { "Compare early with ${alt.show()} to keep migration optional." } else { skip.get("consider").or("Keep the first integration narrow so it remains replaceable.") }
+    let rows: str = ""
+    for r in [("Day 1", "day_1", day), ("Week 1", "week_1", week), ("Month 1", "month_1", month), ("Exit cost", "exit_cost", leave)] {
+        let text: str = if given { s.get(r.1).text() } else { r.2.clone() }
+        if !text.is_empty() {
+            rows.push("<div class=\"sim-row\"><b>${r.0}</b><span>${esc(text)}</span></div>")
+        }
+    }
+    if rows.is_empty() {
+        return ""
+    }
+    """
+<div class="schema-panel"><div class="schema-head"><span>Adoption simulation</span></div>
+    <div class="sim-grid">${rows}</div>
+  </div>
+"""
+}
+
+priv fn lesson_card(concept: str, why: str, exercise: str) -> str {
+    let more: str = if why.is_empty() { "" } else { "<span>${esc(why)}</span>" }
+    let task: str = if exercise.is_empty() { "" } else { "<em>${esc(exercise)}</em>" }
+    "<div class=\"learn-card\"><b>${esc(concept)}</b>$more$task</div>"
+}
+
+priv fn learning_panel(d: V) -> str {
+    let cards: str = ""
+    for x in d.get("learning_path").list() {
+        cards.push(lesson_card(x.get("concept").text(), x.get("why").text(), x.get("exercise").text()))
+    }
+    if cards.is_empty() {
+        for x in first_of(d.get("start_here"), 3) {
+            cards.push(lesson_card(x.get("title").text(), x.get("desc").text(), "Use this ${x.get("tag").or("entry point")} to explain the repo in your own words."))
+        }
+        for x in first_of(d.get("tech_stack").get("built_with"), 3) {
+            cards.push(lesson_card(x.text(), "Part of the detected implementation stack.", "Find where ${x.show()} appears in the docs or source structure."))
+        }
+    }
+    if cards.is_empty() {
+        return ""
+    }
+    """
+<div class="schema-panel"><div class="schema-head"><span>Learning path</span></div>
+    <div class="learn-grid">${cards}</div>
+  </div>
+"""
+}
+
+/// The panels under the Technical text.
+pub fn repo_models(d: V) -> str { "${model_panel(d)}${adoption_panel(d)}${learning_panel(d)}" }
+
+priv fn risk_row(risk: str, evidence: str, odds: str, impact: str, mitigate: str, validate: str) -> str {
+    """
+<div class="risk-row"><div><b>${esc(risk)}</b><span>${esc(evidence)}</span></div><div class="risk-badges"><i class="risk-${esc(odds)}">P: ${esc(odds)}</i><i class="risk-${esc(impact)}">I: ${esc(impact)}</i></div>${if mitigate.is_empty() { "" } else { "<p><strong>Mitigate:</strong> ${esc(mitigate)}</p>" }}${if validate.is_empty() { "" } else { "<p><strong>Validate:</strong> ${esc(validate)}</p>" }}</div>
+"""
+}
+
+pub fn risk_panel(d: V) -> str {
+    let rows: Vec<str> = []
+    for r in d.get("risk_register").list() {
+        rows.push(risk_row(r.get("risk").text(), r.get("evidence").text(), r.get("probability").text(), r.get("impact").text(), r.get("mitigation").text(), r.get("validate").text()))
+    }
+    if rows.is_empty() {
+        for x in warnings(d, 6) {
+            rows.push(risk_row(x.get("title").or("Adoption risk"), x.get("text").text(), "medium", if x.get("severity").is("critical") { "high" } else { "medium" }, "Validate this during the trial before putting it on a critical path.", "Reproduce the concern in a scratch project or inspect the relevant docs/issues."))
+        }
+        for c in first_of(d.get("cons"), if rows.len() < 4 { 4 - rows.len() } else { 0 }) {
+            rows.push(risk_row(c.text(), "Derived from the scan cons.", "medium", "medium", "Decide whether this cost is acceptable for your team and stack.", "Test the affected workflow in the 30-minute trial."))
+        }
+    }
+    if rows.is_empty() {
+        return ""
+    }
+    """
+<div class="schema-panel"><div class="schema-head"><span>Risk register</span></div>
+    <div class="risk-table">${std.text.join(rows, "")}</div>
+  </div>
+"""
+}
+
+priv fn either_of(v: V, a: str, b: str) -> V { if v.get(a).truthy() { v.get(a) } else { v.get(b) } }
+
+/// What the runner's code graph found, under the measured facts.
+pub fn graph_facts(f: V) -> str {
+    let g: V = if f.get("codeGraph").truthy() { f.get("codeGraph") } else { f.get("graph") }
+    let counts: Vec<str> = []
+    for k in [("nodes", "nodeCount"), ("edges", "edgeCount")] {
+        let n: V = either_of(g, k.0, k.1)
+        if n.truthy() {
+            counts.push("${n.show()} ${k.0}")
+        }
+    }
+    let kinds: u64 = 0
+    for k in g.get("symbols").keys() {
+        if g.get("symbols").get(k).truthy() && kinds < 4 {
+            kinds += 1
+            counts.push("${g.get("symbols").get(k).show()} $k")
+        }
+    }
+    let busy: Vec<str> = []
+    for h in first_of(either_of(g, "hotspots", "hotSpots"), 4) {
+        let name: str = if h.is_str() { h.text() } else { h.get("name").or(h.get("qualifiedName").or(h.get("qualified_name").or(h.get("path").text()))) }
+        if !name.is_empty() {
+            busy.push(name)
+        }
+    }
+    let dead: u64 = either_of(g, "deadCode", "dead_code").len()
+    if counts.is_empty() && busy.is_empty() && dead == 0 {
+        return ""
+    }
+    let html: str = "<div class=\"df-graph\"><b>code graph</b>"
+    if !counts.is_empty() {
+        html.push("<span>${esc(std.text.join(counts, " · "))}</span>")
+    }
+    if !busy.is_empty() {
+        html.push("<span>hotspots: ${esc(std.text.join(busy, " · "))}</span>")
+    }
+    if dead > 0 {
+        html.push("<span>$dead possible dead symbols</span>")
+    }
+    html.push("</div>")
+    html
+}
+
+// ── History and the understanding check ──
+
+priv fn scan_history(snaps: V) -> str {
+    let .Some(json) = snapshot_trend(snaps) else { return "" }
+    let t: V = V.of(json)
+    let svg: str = sparkline(t.get("series"), V.of("{\"metric\":\"health\",\"width\":160,\"height\":30}")) ?? ""
+    let health: Vec<str> = []
+    let fits: Vec<str> = []
+    for s in t.get("series").list() {
+        health.push(if s.get("health").nullish() { "–" } else { s.get("health").show() })
+        fits.push(esv(s.get("fit")))
+    }
+    let by: V = t.get("healthDelta")
+    let changed: Vec<str> = []
+    if t.get("flagsResolved").len() > 0 {
+        changed.push("−${t.get("flagsResolved").len()} resolved")
+    }
+    if t.get("flagsNew").len() > 0 {
+        changed.push("+${t.get("flagsNew").len()} new")
+    }
+    """
+<div class="sh-card sh-fit-${esv(t.get("fitTo"))}">
+    <div class="sh-head">History · ${t.get("count").show()} scans${if t.get("daysSpan").truthy() { " · ${t.get("daysSpan").show()}d" } else { "" }}</div>
+    <div class="sh-row"><span class="sh-k">Health</span><span class="sh-v">${svg} ${esc(std.text.join(health, " → "))} ${if by.nullish() { "" } else { "<b>(${if by.num0() > 0.0 { "+" } else { "" }}${by.show()})</b>" }}</span></div>
+    <div class="sh-row"><span class="sh-k">Fit</span><span class="sh-v">${std.text.join(fits, " → ")} <span class="sh-arrow">${match t.get("fitDirection").show() { "up" => "↑", "down" => "↓", _ => "" }}</span></span></div>
+    <div class="sh-row"><span class="sh-k">Flags</span><span class="sh-v">${if changed.is_empty() { "no flag changes" } else { std.text.join(changed, " · ") }}</span></div>
+  </div>
+"""
+}
+
+/// Question `i` (from 0) of `n`, with its answer and the three grades once `open`.
+priv fn quiz_card(q: V, i: f64, n: f64, open: bool) -> str {
+    if !open {
+        return """
+<div class="uc">
+      <div class="uc-progress">Question ${num_str(i + 1.0)} of ${num_str(n)}</div>
+      <div class="uc-q">${esv(q.get("q"))}</div>
+      <button class="uc-btn" data-uc="reveal">Reveal answer</button>
+    </div>
+"""
+    }
+    let inner: str = """
+
+      <div class="uc-progress">Question ${num_str(i + 1.0)} of ${num_str(n)}</div>
+      <div class="uc-q">${esv(q.get("q"))}</div>
+      <div class="uc-a">${esv(q.get("a"))}</div>
+      <button class="uc-btn" data-uc="gotIt">Got it</button>
+      <button class="uc-btn" data-uc="shaky">Shaky</button>
+      <button class="uc-btn" data-uc="missed">Missed</button>
+"""
+    "<div class=\"uc\">$inner</div>"
+}
+
+priv fn quiz_list(title: str, items: V) -> str {
+    if items.len() == 0 { "" } else { "<div class=\"uc-gg-title\">$title</div><ul class=\"uc-gg\">${list_items(items)}</ul>" }
+}
+
+/// { record, html }: what to save for the repo, and the summary to show.
+priv fn quiz_done(questions: V, ratings: V, now: str) -> str {
+    let json: str = check_result(questions, ratings)
+    let r: V = V.of(json)
+    let level: str = r.get("level").show()
+    let html: str = """
+<div class="uc uc-done">
+      <span class="uc-level ${level}">${esc(mastery_label(level))}</span>
+      ${quiz_list("Solid on", r.get("glows"))}
+      ${quiz_list("Revisit", r.get("grows"))}
+      <div class="uc-saved" hidden>Saved to your library</div>
+    </div>
+"""
+    let counts = Obj.new()
+    for k in ["gotIt", "shaky", "missed", "total"] {
+        counts.val(k, r.get(k))
+    }
+    let record = Obj.new()
+    record.text("level", level)
+    record.text("lastCheckedAt", now)
+    record.raw("lastResult", counts.done())
+    "{\"record\":${record.done()},\"html\":${jstr(html)}}"
+}
+
+// ── Loading ──
+
+const FETCH_SIGNALS: [str; 4] = ["Peeking at the README…", "Counting languages…", "Checking license clues…", "Sketching the repo shape…"]
+const THINK_SIGNALS: [str; 4] = ["Turning repo facts into a verdict…", "Looking for sharp edges…", "Building a trial plan…", "Separating signal from hype…"]
+const READY_SIGNALS: [str; 3] = ["Warming the lens…", "Checking your route…", "Looking for a cached scan…"]
+
+/// What the loading screen shows for the session's state, or { error } once it is clear no result will come.
+priv fn loading_view(s: V, began: f64, now: f64) -> str {
+    let waited: f64 = now - began
+    let failed: str = ""
+    if s.nullish() {
+        if waited <= 15000.0 {
+            return "{}"
+        }
+        failed = "Analysis session was not found — please re-run the scan from the extension."
+    }
+    let pulse: f64 = std.num.max(s.get("updatedAt").num0(), std.num.max(s.get("heartbeatAt").num0(), s.get("startedAt").num0()))
+    let alive: bool = pulse > 0.0 && now - pulse < 45000.0
+    if failed.is_empty() && waited > 360000.0 {
+        failed = "Analysis timed out after 6 minutes — please retry."
+    }
+    if failed.is_empty() && waited > 90000.0 && pulse > 0.0 && !alive {
+        failed = "Analysis timed out — the background scan stopped responding."
+    }
+    if !failed.is_empty() {
+        return "{\"error\":${jstr(failed)}}"
+    }
+
+    let start: f64 = if s.get("startedAt").truthy() { s.get("startedAt").num0() } else { now }
+    let age_ms: f64 = std.num.max(0.0f64, now - start)
+    let tick: u64 = (age_ms / 2600.0).to_u64()
+    let o = Obj.new()
+    if s.get("status").is("thinking") {
+        o.int("stage", 2)
+        o.text("phase", "Judge fit")
+        o.text("signal", THINK_SIGNALS[tick % 4])
+        o.int("pct", if s.get("quick").truthy() { 55 } else { 40 })
+    } else if s.get("status").is("fetching") {
+        o.int("stage", 1)
+        o.text("phase", "Read repo")
+        o.text("signal", FETCH_SIGNALS[tick % 4])
+        o.int("pct", 18)
+    } else {
+        o.int("stage", 0)
+        o.text("phase", "Ready lens")
+        o.text("signal", READY_SIGNALS[tick % 3])
+        o.int("pct", 8)
+    }
+    if s.get("statusMsg").truthy() {
+        o.text("msg", if waited > 90000.0 && alive { "Still working — the provider is taking longer than usual…" } else { s.get("statusMsg").text() })
+    }
+    o.done()
+}
+
+// ── Tabs ──
+
+/// The tabs of one act. An act with a single tab needs no row.
+priv fn tab_row(act: str) -> str {
+    let html: str = if act == "deeper" { "<button class=\"tab-menu-run\" id=\"run-all-lenses\">▸ Run all lenses <span id=\"lens-progress\" style=\"font:500 10px/1 ui-monospace,monospace;opacity:.7;margin-left:4px\"></span></button>" } else { "" }
+    let labels: V = V.of(TAB_LABELS)
+    let tips: V = V.of(EXPLAINERS)
+    for a in V.of(ACTS).list() {
+        if !a.get("id").is(act) || a.get("tabs").len() < 2 {
+            continue
+        }
+        for t in a.get("tabs").list() {
+            let n: str = t.show()
+            let tip: str = if tips.get(n).truthy() { "<span class=\"tip-i\">ⓘ</span>" } else { "" }
+            html.push("<button class=\"tab-btn\"${if n == "14" { " id=\"tab-sktpg\"" } else { "" }} data-tab=\"$n\">${labels.get(n).show()}$tip</button>")
+        }
+    }
+    html
+}

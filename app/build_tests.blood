@@ -1,0 +1,313 @@
+namespace app
+
+fn text_brick() -> workshop.Brick { step_brick("text") }
+
+fn step_brick(key: str) -> workshop.Brick { workshop.plain_brick(key) ?? workshop.plain_bricks()[0].clone() }
+
+/// A text, and a step that puts it into another one.
+fn two_bricks() -> workshop.Flow {
+    let f = workshop.Flow { name: "Digest" }
+    let one: u64 = f.snap(text_brick(), 0)
+    f.type_in(one, 0, "abc")
+    let two: u64 = f.add(step_brick("fill"), 1)
+    f.type_in(two, 0, "<{a}>")
+    f.plug(two, 1, one)
+    f
+}
+
+fn came(how: str) -> workshop.Told { workshop.Told { at: 1, how: how.clone(), kind: .Text, size: 3, text: "abc", short: "abc", why: if how == "+" { "" } else { "it broke" } } }
+
+fn lit(s: State) -> str {
+    match s.table.focus { .After { id } => "after $id", .Plug { id, hole } => "plug $id.$hole", .Brick { id } => "brick $id" }
+}
+
+test "adding a brick writes the build down and goes on to what it needs" {
+    let s: State = opened()
+    update(mut s, .Go(.Build))
+    assert sent(mut s) == ["fits"]
+    update(mut s, .Craft(.Add { brick: text_brick() }))
+    assert sent(mut s) == ["keep-build", "fits"]
+    assert s.builds.len() == 1 && s.table.id == s.builds[0].id && repolen.build_id(s.table.id)
+    assert lit(s) == "plug 1.0"
+    update(mut s, .Craft(.Type { id: 1, hole: 0, text: "abc" }))
+    assert sent(mut s) == ["keep-build"] && lit(s) == "plug 1.0"
+    update(mut s, .Craft(.Next))
+    assert lit(s) == "after 1"
+    // The next one takes what the first one gives.
+    update(mut s, .Craft(.Add { brick: step_brick("keep") }))
+    assert s.table.flow.bricks.len() == 2 && s.builds.len() == 1
+}
+
+test "taking the last brick away takes the build away" {
+    let s: State = opened()
+    update(mut s, .Craft(.Add { brick: text_brick() }))
+    let _ = sent(mut s)
+    update(mut s, .Craft(.Remove { id: 1 }))
+    assert s.builds.is_empty() && s.table.id == "" && sent(mut s).contains("drop-build")
+}
+
+test "a run starts with a click, fills the bricks, and stops with a click" {
+    let s: State = opened()
+    hear(mut s, .BuildRead { id: "77", flow: .Some(two_bricks()) })
+    let _ = sent(mut s)
+    s.waiting = 0
+    update(mut s, .Craft(.Run))
+    update(mut s, .Craft(.Run))
+    assert sent(mut s) == ["run"] && s.table.running
+    let n: u64 = s.table.run_no
+    hear(mut s, .RunSaid { n, id: 1, told: workshop.Told { at: 1 } })
+    assert s.table.at_work == 1
+    hear(mut s, .RunSaid { n, id: 1, told: came("+") })
+    assert s.table.at_work == 0 && s.table.gave.len() == 1 && s.table.flow.bricks[0].real == .Text
+    update(mut s, .Craft(.Stop))
+    assert !s.table.running && sent(mut s) == ["stop-run"]
+    // What still comes in from the stopped run is too late.
+    hear(mut s, .RunSaid { n, id: 2, told: came("x") })
+    hear(mut s, .RunOver { n, why: "Too late.", missing: [] })
+    assert s.table.gave.len() == 1 && s.table.trouble == ""
+}
+
+test "a build with an open plug doesn't run, it shows the plug" {
+    let s: State = opened()
+    update(mut s, .Craft(.Add { brick: text_brick() }))
+    update(mut s, .Craft(.Look { at: .Brick { id: 1 } }))
+    let _ = sent(mut s)
+    update(mut s, .Craft(.Run))
+    update(mut s, .Craft(.Keep))
+    assert !s.table.running && !s.table.keeping && lit(s) == "plug 1.0" && !sent(mut s).contains("run")
+}
+
+test "changing a brick forgets what came out of it and what came after" {
+    let s: State = opened()
+    hear(mut s, .BuildRead { id: "77", flow: .Some(two_bricks()) })
+    s.table.gave = [Gave { id: 1, told: came("+") }, Gave { id: 2, told: came("+") }]
+    update(mut s, .Craft(.Type { id: 2, hole: 0, text: "({a})" }))
+    assert s.table.gave.len() == 1 && s.table.gave[0].id == 1
+    update(mut s, .Craft(.Type { id: 1, hole: 0, text: "x" }))
+    assert s.table.gave.is_empty()
+}
+
+test "a brick that breaks is the one that's shown, and packages wait for a click" {
+    let s: State = opened()
+    hear(mut s, .BuildRead { id: "77", flow: .Some(two_bricks()) })
+    update(mut s, .Craft(.Run))
+    let n: u64 = s.table.run_no
+    hear(mut s, .RunSaid { n, id: 2, told: came("x") })
+    hear(mut s, .RunOver { n, why: "", missing: [] })
+    assert lit(s) == "brick 2" && !s.table.running
+    let _ = sent(mut s)
+    update(mut s, .Craft(.GetPacks))
+    assert sent(mut s) == []
+    update(mut s, .Craft(.Run))
+    hear(mut s, .RunOver { n: s.table.run_no, why: "", missing: ["marked"] })
+    assert sent(mut s) == ["run", "keep-build"] && s.table.missing == ["marked"]
+    update(mut s, .Craft(.GetPacks))
+    assert sent(mut s) == ["packs"] && s.table.getting
+    // The click was "Get it and run".
+    hear(mut s, .GotPacks { n: s.table.run_no, why: "" })
+    assert sent(mut s) == ["run"] && s.table.running
+}
+
+test "an answer about an older question is ignored" {
+    let s: State = opened()
+    update(mut s, .Go(.Build))
+    let old: u64 = s.table.ask_no
+    update(mut s, .Craft(.Ask { text: "draw" }))
+    hear(mut s, .Fitting { n: old, fits: [workshop.Choice { brick: text_brick(), hole: .None, score: 1 }] })
+    assert s.table.fits.is_empty() && s.table.asking
+    hear(mut s, .Fitting { n: s.table.ask_no, fits: [] })
+    assert !s.table.asking
+}
+
+test "what's typed on the Build page goes to the chat, with the build beside it" {
+    let s: State = opened()
+    update(mut s, .Craft(.Wish { text: "a daily digest" }))
+    update(mut s, .Craft(.Send))
+    assert question_in(s).words == "Build this out of bricks: a daily digest" && s.wish == ""
+    let t: State = opened()
+    hear(mut t, .BuildRead { id: "77", flow: .Some(two_bricks()) })
+    t.table.gave = [Gave { id: 2, told: workshop.Told { how: "x", why: "no </window> here" } }]
+    update(mut t, .Craft(.Wish { text: "make it shorter" }))
+    update(mut t, .Craft(.Send))
+    let q: Question = question_in(t)
+    assert q.words == "Change the build on the table: make it shorter"
+    assert q.note.contains("build 77, “Digest”, 2 bricks") && q.note.contains("no ‹/window› here")
+}
+
+test "the Build page can be clicked from the first brick to a run" {
+    let s: State = opened()
+    s.page = .Build
+    s.table.steps = workshop.next_plain(s.table.flow, .None, .None)
+    s.builds = [repolen.BuildName { id: "5", name: "Old one", bricks: 3, at: 1 }]
+    let seen: Vec<str> = []
+    for w in [1180.0f32, 820.0] {
+        for full in [false, true] {
+            if full { hear(mut s, .BuildRead { id: "77", flow: .Some(two_bricks()) }); s.table.gave = [Gave { id: 1, told: came("+") }] }
+            for f in [Focus.After { id: 1 }, .Plug { id: 2, hole: 1 }, .Plug { id: 1, hole: 0 }, .Brick { id: 1 }] {
+                s.table.focus = f.clone()
+                for m in click_all(s, w, 680.0) {
+                    let what: str = match m {
+                        .Craft(.Run) => "run", .Craft(.New) => "new", .Craft(.Keep) => "keep", .Craft(.Add { .. }) => "add", .Craft(.Open { .. }) => "open", .Craft(.Drop { .. }) => "drop",
+                        .Craft(.Remove { .. }) => "remove", .Craft(.Unplug { .. }) => "unplug", .Craft(.Look { at: .Plug { .. } }) => "plug", .Craft(.Look { at: .Brick { .. } }) => "brick",
+                        .Craft(.Look { at: .After { .. } }) => "after", .Craft(.Next) => "next", _ => "",
+                    }
+                    if !what.is_empty() && !seen.contains(what) { seen.push(what) }
+                }
+            }
+        }
+        s.table = Table { steps: workshop.next_plain(workshop.Flow {}, .None, .None) }
+    }
+    for x in ["run", "new", "keep", "add", "open", "drop", "remove", "unplug", "plug", "brick", "after", "next"] { assert seen.contains(x) }
+}
+
+/// The desk light on the table, started.
+fn lit_up() -> State {
+    let s: State = opened()
+    update(mut s, .Craft(.Light))
+    let _ = sent(mut s)
+    s.waiting = 0
+    update(mut s, .Craft(.Run))
+    s
+}
+
+fn is_on() -> workshop.Told { workshop.Told { on: true, doors: workshop.Doors { page: "http://localhost:4811/" } } }
+
+test "a build that stays on starts with a click, goes on behind other pages, and stops with a click" {
+    let s: State = lit_up()
+    assert sent(mut s) == ["start"] && s.ons.len() == 1 && !s.table.running && s.waiting == 0
+    update(mut s, .Craft(.Run))
+    assert sent(mut s) == [] && s.tempo() == 120
+    let n: u64 = s.on_no
+    let light: str = s.table.id.clone()
+    hear(mut s, .LiveSaid { n, id: 0, told: is_on() })
+    hear(mut s, .LiveSaid { n, id: 1, told: came("+") })
+    hear(mut s, .LiveSaid { n, id: 2, told: came("+") })
+    assert s.ons[0].up && s.ons[0].doors.page == "http://localhost:4811/" && s.table.gave.len() == 2 && s.tempo() == 300
+    // Another build on the table doesn't turn it off.
+    update(mut s, .Craft(.New))
+    update(mut s, .Go(.Chat))
+    s.waiting = 0
+    assert !sent(mut s).contains("turn-off") && s.table.gave.is_empty() && s.tempo() == 1000
+    hear(mut s, .LiveSaid { n, id: 1, told: came("x") })
+    assert s.table.gave.is_empty() && s.ons[0].gave.len() == 1
+    hear(mut s, .BuildRead { id: light, flow: .Some(workshop.desk_light()) })
+    assert s.table.gave.len() == 1
+    let _ = sent(mut s)
+    update(mut s, .Craft(.Stop))
+    assert sent(mut s) == ["turn-off"] && s.ons.is_empty()
+    s.waiting = 0
+    assert s.tempo() == 0
+    // What still comes in is too late.
+    hear(mut s, .LiveSaid { n, id: 1, told: came("+") })
+    hear(mut s, .LiveOver { n, why: "Too late.", missing: [] })
+    assert s.ons.is_empty() && s.table.trouble == ""
+}
+
+test "changing or deleting a build turns it off, renaming it doesn't" {
+    let s: State = lit_up()
+    let _ = sent(mut s)
+    update(mut s, .Craft(.Name { text: "Lamp" }))
+    assert s.ons[0].name == "Lamp" && !sent(mut s).contains("turn-off")
+    update(mut s, .Craft(.Type { id: 2, hole: 1, text: "My agents" }))
+    assert sent(mut s).contains("turn-off") && s.ons.is_empty()
+    update(mut s, .Craft(.Run))
+    let _ = sent(mut s)
+    update(mut s, .Craft(.Drop { id: s.table.id.clone() }))
+    assert sent(mut s).contains("turn-off") && s.ons.is_empty()
+}
+
+test "a build that stops by itself says so until the user has seen it, and nothing starts it again" {
+    let s: State = lit_up()
+    let _ = sent(mut s)
+    update(mut s, .Go(.Shelf))
+    hear(mut s, .LiveOver { n: s.on_no, why: "It broke.", missing: [] })
+    assert s.ons.len() == 1 && s.ons[0].ended == "It broke." && s.table.trouble == ""
+    s.waiting = 0
+    assert s.tempo() == 0
+    update(mut s, .Go(.Build))
+    assert s.ons.is_empty() && s.table.trouble == "It broke." && !sent(mut s).contains("start")
+    // Packages it needs wait for a click, and then it starts.
+    update(mut s, .Craft(.Run))
+    hear(mut s, .LiveOver { n: s.on_no, why: "", missing: ["marked"] })
+    assert sent(mut s) == ["start"] && s.table.missing == ["marked"] && s.ons.is_empty()
+    update(mut s, .Craft(.GetPacks))
+    hear(mut s, .GotPacks { n: s.table.run_no, why: "" })
+    assert sent(mut s) == ["packs", "start"]
+}
+
+test "four builds are on at most, each in a place of its own" {
+    let s: State = opened()
+    for i in 0..5 {
+        s.now += 1
+        update(mut s, .Craft(.Light))
+        update(mut s, .Craft(.Run))
+    }
+    assert s.ons.len() == 4 && s.table.trouble.starts_with("4 builds are on already")
+    for i in 0..4 { assert s.ons[i].place == i + 1 }
+    update(mut s, .Craft(.Off { build: s.ons[1].build.clone() }))
+    update(mut s, .Craft(.Run))
+    assert s.ons.len() == 4 && s.ons[3].place == 2 && s.table.trouble == ""
+}
+
+test "only a build's own page opens in the browser" {
+    assert own_page("http://localhost:4811/")
+    for bad in ["http://localhost:4811/call", "http://localhost:4811/../x/", "http://localhost.evil.example/", "http://localhost:80@evil.example/", "http://localhost:/", "https://localhost:4811/"] { assert !own_page(bad) }
+}
+
+test "a list of things is shown by their names" {
+    assert gist("[{\"name\":\"Port it\",\"state\":\"waiting\"},{\"title\":\"Two\"}]") == "Port it waiting, Two"
+    assert gist("[\n  {\n    \"name\": \"Port it\",\n    \"state\": \"done\"\n  }\n]") == "Port it done"
+    assert gist("[{\"id\":1}]") == "" && gist("[1,2]") == "" && gist("[{\"name\":\"cut off") == ""
+}
+
+/// A build that only waits for a text.
+fn waits() -> workshop.Flow {
+    let f = workshop.Flow { name: "Clean log" }
+    let one: u64 = f.snap(text_brick(), 0)
+    let two: u64 = f.add(step_brick("fill"), one)
+    f.type_in(two, 0, "<{a}>")
+    f.plug(two, 1, one)
+    f
+}
+
+test "a text is pasted and run with one click, copied with another, and kept nowhere" {
+    let s: State = opened()
+    hear(mut s, .BuildRead { id: "77", flow: .Some(waits()) })
+    let _ = sent(mut s)
+    s.waiting = 0
+    assert s.table.takes_paste() && s.table.outcome().is_none()
+    update(mut s, .Craft(.Paste))
+    assert s.clip is .WantText && sent(mut s) == []
+    s.clip = .Nothing
+    update(mut s, .Craft(.Pasted { text: "  \n" }))
+    assert s.table.trouble.starts_with("There's no text") && sent(mut s) == []
+    update(mut s, .Craft(.Pasted { text: std.text.repeat("x", workshop.MOST_PASTED + 1) }))
+    assert s.table.trouble.starts_with("That's too long") && sent(mut s) == []
+    update(mut s, .Craft(.Pasted { text: "my own words" }))
+    let ran: str = ""
+    for j in s.outbox { if j is .RunBuild { pasted, flow, .. } { ran = pasted.clone(); assert flow.loose() && !workshop.flow_json(flow).contains("my own words") } }
+    assert ran == "my own words" && s.table.running && s.table.trouble == ""
+    let _ = sent(mut s)
+    let n: u64 = s.table.run_no
+    hear(mut s, .RunSaid { n, id: 1, told: came("+") })
+    hear(mut s, .RunSaid { n, id: 2, told: came("+") })
+    assert s.table.outcome().is_none()
+    hear(mut s, .RunOver { n, why: "", missing: [] })
+    // The result is what's shown, ready to be copied.
+    assert lit(s) == "brick 2" && s.table.outcome() == .Some("abc")
+    update(mut s, .Craft(.CopyOut))
+    assert s.clip is .Give { text } && text == "abc" && s.table.copied
+    // It can be pasted again, but a project would start with nothing in it.
+    assert s.table.takes_paste()
+    update(mut s, .Craft(.Keep))
+    assert s.table.keep_failed.contains("isn't saved") && !sent(mut s).contains("project")
+    update(mut s, .Craft(.New))
+    assert s.table.pasted == ""
+}
+
+test "a build that needs more than a text isn't run with a paste" {
+    let f: workshop.Flow = waits()
+    let _ = f.add(step_brick("fill"), 2)
+    let t = Table { flow: f }
+    assert !t.takes_paste()
+}

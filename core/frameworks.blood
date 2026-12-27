@@ -1,0 +1,438 @@
+namespace rl
+
+// Ports of ideate.js, systems.js and sktpg.js (framework prompts and their parsers), plus
+// lens-guide.js and lens-runs.js.
+
+/// Whether a framework list (JSON) has an entry with this key.
+priv fn has_key(list: str, key: V) -> bool {
+    for x in V.of(list).list() {
+        if key.is(x.get("key").text()) {
+            return true
+        }
+    }
+    false
+}
+
+pub const IDEATE: str = """
+[{"key":"triz","label":"TRIZ","blurb":"Resolve a contradiction with inventive principles."},
+{"key":"scamper","label":"SCAMPER","blurb":"Substitute · Combine · Adapt · Modify · Put · Eliminate · Reverse."},
+{"key":"lateral","label":"Lateral Thinking","blurb":"A random provocation → a radical angle."},
+{"key":"morph","label":"Morphological","blurb":"Cross every variable to find novel combos."}]
+"""
+
+pub fn ideate_call(f: str, a: V) -> Option<str> fails { Thrown } {
+    if f == "IDEATE_FRAMEWORKS" {
+        return .Some(IDEATE)
+    }
+    if f == "isIdeateFramework" {
+        return .Some(jbool(has_key(IDEATE, a.at(0))))
+    }
+    if f == "buildIdeatePrompt" {
+        return .Some(as_text(ideate_prompt(a.at(0).show(), source_context(a.at(1), a.at(2)))))
+    }
+    if f == "parseIdeate" {
+        return .Some(parse_ideate(a.at(0).show(), a.at(1))?)
+    }
+    .None
+}
+
+priv fn ideate_prompt(framework: str, ctx: str) -> str {
+    if framework == "scamper" {
+        return """
+${ctx}
+
+Apply SCAMPER to invent new features for this project. Give one concrete, specific idea for each of the seven lenses.
+
+Return ONLY valid JSON, no markdown fences:
+{
+  "items": [
+    { "lens": "Substitute", "idea": "..." },
+    { "lens": "Combine", "idea": "..." },
+    { "lens": "Adapt", "idea": "..." },
+    { "lens": "Modify", "idea": "..." },
+    { "lens": "Put to another use", "idea": "..." },
+    { "lens": "Eliminate", "idea": "..." },
+    { "lens": "Reverse", "idea": "..." }
+  ]
+}
+"""
+    }
+    if framework == "lateral" {
+        return """
+${ctx}
+
+Apply LATERAL THINKING (Edward de Bono). Introduce a deliberately RANDOM, unrelated provocation, make the lateral leap from it to this project, and propose 2–3 radical features or approaches that a straight logical analysis would never reach.
+
+Return ONLY valid JSON, no markdown fences:
+{
+  "provocation": "A random, unrelated provocation.",
+  "leap": "How that provocation reframes the project.",
+  "ideas": ["A radical idea it unlocks."]
+}
+"""
+    }
+    if framework == "morph" {
+        return """
+${ctx}
+
+Apply MORPHOLOGICAL ANALYSIS. Break this project's design space into 2–4 variables (axes), give each 2–4 options, then surface 2–3 NOVEL combinations that no one would naturally pick, with the concept each yields.
+
+Return ONLY valid JSON, no markdown fences:
+{
+  "dimensions": [ { "axis": "Variable name", "options": ["option a", "option b"] } ],
+  "combinations": [ { "picks": ["option per axis, in order"], "concept": "The novel solution this combo produces." } ]
+}
+"""
+    }
+"""
+${ctx}
+
+You are inventing improvements for this project using TRIZ (Theory of Inventive Problem Solving). Identify a core engineering CONTRADICTION (something that gets worse when you improve something else, e.g. "richer analysis vs. speed"), then apply 2–4 of the 40 TRIZ inventive principles to resolve it WITHOUT compromise, and state the resulting invention.
+
+Return ONLY valid JSON, no markdown fences:
+{
+  "contradiction": { "improving": "What we want to improve.", "worsening": "What that normally makes worse." },
+  "principles": [ { "number": 15, "name": "Dynamics", "application": "How this principle applies here." } ],
+  "idea": "The resolved inventive concept."
+}
+"""
+}
+
+/// `{ key: v.key || '', … }`
+priv fn texts(v: V, keys: str) -> str {
+    let o = Obj.new()
+    for k in keys.split(" ") {
+        o.raw(k, v.get(k).json_or("\"\""))
+    }
+    o.done()
+}
+
+priv fn parse_ideate(framework: str, raw: V) -> str fails { Thrown } {
+    let t: str = extract_json(raw)?
+    let d: V = V.of(t)
+    let o = Obj.new()
+    if framework == "scamper" {
+        o.raw("items", pick_all(d.get("items"), [("lens", ""), ("idea", "")]))
+    } else if framework == "lateral" {
+        o.raw("provocation", d.get("provocation").json_or("\"\""))
+        o.raw("leap", d.get("leap").json_or("\"\""))
+        o.raw("ideas", d.get("ideas").json_strs())
+    } else if framework == "morph" {
+        let dims: Vec<str> = []
+        for x in d.get("dimensions").list() {
+            let p = Obj.new()
+            p.raw("axis", x.get("axis").json_or("\"\""))
+            p.raw("options", x.get("options").json_strs())
+            dims.push(p.done())
+        }
+        let combos: Vec<str> = []
+        for x in d.get("combinations").list() {
+            let p = Obj.new()
+            p.raw("picks", x.get("picks").json_strs())
+            p.raw("concept", x.get("concept").json_or("\"\""))
+            combos.push(p.done())
+        }
+        o.raw("dimensions", json_arr(dims))
+        o.raw("combinations", json_arr(combos))
+    } else {
+        let principles: Vec<str> = []
+        for x in d.get("principles").list() {
+            let p = Obj.new()
+            p.raw("number", x.get("number").json_nn("\"\""))
+            p.raw("name", x.get("name").json_or("\"\""))
+            p.raw("application", x.get("application").json_or("\"\""))
+            principles.push(p.done())
+        }
+        o.raw("contradiction", texts(d.get("contradiction"), "improving worsening"))
+        o.raw("principles", json_arr(principles))
+        o.raw("idea", d.get("idea").json_or("\"\""))
+    }
+    o.done()
+}
+
+pub const SYSTEMS: str = """
+[{"key":"toc","label":"Theory of Constraints","blurb":"Find & break the single bottleneck."},
+{"key":"loops","label":"Feedback Loops","blurb":"Reinforcing vs balancing loops."},
+{"key":"pdca","label":"PDCA","blurb":"Plan · Do · Check · Act cycle."},
+{"key":"dmaic","label":"DMAIC","blurb":"Define · Measure · Analyze · Improve · Control."}]
+"""
+
+pub fn systems_call(f: str, a: V) -> Option<str> fails { Thrown } {
+    if f == "SYSTEMS_FRAMEWORKS" {
+        return .Some(SYSTEMS)
+    }
+    if f == "isFramework" {
+        return .Some(jbool(has_key(SYSTEMS, a.at(0))))
+    }
+    if f == "buildSystemsPrompt" {
+        return .Some(as_text(systems_prompt(a.at(0).show(), source_context(a.at(1), a.at(2)))))
+    }
+    if f == "parseSystems" {
+        return .Some(parse_systems(a.at(0).show(), a.at(1))?)
+    }
+    .None
+}
+
+priv fn systems_prompt(framework: str, ctx: str) -> str {
+    if framework == "loops" {
+        return """
+${ctx}
+
+Apply SYSTEMS THINKING: map the feedback loops in this project. Reinforcing loops drive growth or collapse; balancing loops are self-stabilizing. Each loop is a cycle of 2–5 nodes that returns to its start.
+
+Return ONLY valid JSON, no markdown fences:
+{
+  "loops": [
+    { "type": "reinforcing", "name": "Loop name", "cycle": ["Node A", "Node B", "Node C"], "effect": "What this loop does to the system over time." }
+  ]
+}
+"""
+    }
+    if framework == "pdca" {
+        return """
+${ctx}
+
+Apply PDCA (the Deming cycle) to this project's continuous improvement. Describe how the project iterates — or should — across the four phases.
+
+Return ONLY valid JSON, no markdown fences:
+{
+  "plan": "What gets planned each cycle (goals, hypotheses).",
+  "do": "How changes are implemented / shipped.",
+  "check": "How outcomes are measured and verified.",
+  "act": "How learnings are standardized or rolled back."
+}
+"""
+    }
+    if framework == "dmaic" {
+        return """
+${ctx}
+
+Apply DMAIC (Six Sigma) to reduce variance and defects in this project's workflow.
+
+Return ONLY valid JSON, no markdown fences:
+{
+  "define": "The core goal / problem to improve.",
+  "measure": ["A concrete, trackable metric."],
+  "analyze": "The main sources of variance or defects.",
+  "improve": ["A concrete improvement action."],
+  "control": ["A mechanism to hold the gains."]
+}
+"""
+    }
+"""
+${ctx}
+
+Apply the THEORY OF CONSTRAINTS: a system moves only as fast as its slowest part. Identify the SINGLE biggest bottleneck constraining this project (performance, architecture, or process), how to ruthlessly exploit/optimize it, and what becomes the NEXT constraint once it is resolved.
+
+Return ONLY valid JSON, no markdown fences:
+{
+  "bottleneck": { "name": "The one constraint", "why": "Why it limits the whole system." },
+  "exploit": ["Concrete action to relieve the constraint."],
+  "next_bottleneck": { "name": "What constrains next", "why": "Why it surfaces once the first is fixed." }
+}
+"""
+}
+
+/// `Array.isArray(v) ? v.join(' ') : (v || '')`
+priv fn joined(v: V) -> str { if v.is_list() { jstr(v.join(" ")) } else { v.json_or("\"\"") } }
+
+priv fn parse_systems(framework: str, raw: V) -> str fails { Thrown } {
+    let t: str = extract_json(raw)?
+    let d: V = V.of(t)
+    let o = Obj.new()
+    if framework == "loops" {
+        let loops: Vec<str> = []
+        for l in d.get("loops").list() {
+            let p = Obj.new()
+            p.text("type", if l.get("type").is("balancing") { "balancing" } else { "reinforcing" })
+            p.raw("name", l.get("name").json_or("\"\""))
+            p.raw("cycle", l.get("cycle").json_strs())
+            p.raw("effect", l.get("effect").json_or("\"\""))
+            loops.push(p.done())
+        }
+        o.raw("loops", json_arr(loops))
+    } else if framework == "pdca" {
+        for k in "plan do check act".split(" ") {
+            o.raw(k, joined(d.get(k)))
+        }
+    } else if framework == "dmaic" {
+        o.raw("define", joined(d.get("define")))
+        o.raw("measure", d.get("measure").json_strs())
+        o.raw("analyze", joined(d.get("analyze")))
+        o.raw("improve", d.get("improve").json_strs())
+        o.raw("control", d.get("control").json_strs())
+    } else {
+        o.raw("bottleneck", texts(d.get("bottleneck"), "name why"))
+        o.raw("exploit", d.get("exploit").json_strs())
+        o.raw("next_bottleneck", texts(d.get("next_bottleneck"), "name why"))
+    }
+    o.done()
+}
+
+const BANDS: str = "Noise Interesting Watchlist Actionable Urgent"
+const EVIDENCE: str = "Confirmed Likely Speculative Contradicted Unknown"
+
+pub fn sktpg_call(f: str, a: V) -> Option<str> fails { Thrown } {
+    if f == "SKTPG_DEFAULT_ENABLED" {
+        return .Some("true")
+    }
+    if f == "SKTPG_BANDS" {
+        return .Some(json_list(BANDS.split(" ")))
+    }
+    if f == "buildSktpgPrompt" {
+        return .Some(as_text(sktpg_prompt(source_context(a.at(0), a.at(1)))))
+    }
+    if f == "parseSktpg" {
+        return .Some(parse_sktpg(a.at(0))?)
+    }
+    .None
+}
+
+priv fn sktpg_prompt(ctx: str) -> str {
+"""
+${ctx}
+
+Apply the SKTPG protocol ("Skate Where The Puck Is Going") to this repository. Do NOT summarize what it is — answer what it is BECOMING, what it forces next, what that unlocks, and what to do before the market sees it.
+
+Reason through this chain: outside-view base rate → weak signals → hype vs real motion → bottleneck shift → 6–18 month forecast → what becomes obvious later → action map → pre-mortem (argue the bear case as hard as the bull case) → tracking signals → thesis.
+
+Rules:
+- Outside view FIRST: anchor on how often things of this reference class actually pan out; the default prior is usually low. Signals adjust the prior, they don't override a bad base rate.
+- Classify evidence as one of: Confirmed, Likely, Speculative, Contradicted, Unknown.
+- The pre-mortem must bite: list real kill-paths. If 2+ high-likelihood kill-paths are unaddressed, cap the score.
+- Use directional language ("the evidence suggests…", "this becomes interesting if…"), never "this will definitely / guaranteed / the future".
+- Score 0–100 and assign a band: Noise (0–20), Interesting (21–40), Watchlist (41–60), Actionable (61–80), Urgent (81–100).
+
+Return ONLY valid JSON, no markdown fences:
+{
+  "thesis": { "becoming": "This is becoming…", "forced_next": "The forced next move is…", "opportunity": "The non-obvious opportunity is…", "before_consensus": "The thing to do before consensus is…", "wrong_if": "The forecast is wrong if…" },
+  "score": { "value": 0, "band": "Noise|Interesting|Watchlist|Actionable|Urgent" },
+  "base_rate": { "reference_class": "The honest comparison set.", "rate": "e.g. ~15% become what the bull case claims", "cause_of_death": "How things in this class normally die.", "prior": "low|moderate|high", "evidence": "Confirmed|Likely|Speculative|Contradicted|Unknown" },
+  "weak_signals": [ { "signal": "…", "why": "Why it matters.", "evidence": "Likely", "forces_next": "What it may force." } ],
+  "hype_vs_motion": [ { "claim": "A narrative claim.", "verdict": "Hype|Motion|Mixed", "evidence": "Why." } ],
+  "bottleneck": { "current": "The bottleneck limiting adoption now.", "weakening": "What's weakening it.", "next": "The next bottleneck if it succeeds.", "who_profits": "Who profits from solving that next one." },
+  "forecast": { "base": "Base case.", "bull": "Bull case.", "bear": "Bear case.", "wildcard": "The surprising event that changes the trajectory." },
+  "becomes_obvious": ["What becomes obvious 6–18 months out that's non-obvious today."],
+  "actions": [ { "action": "…", "timeframe": "24h|7d|30d|pre-consensus", "why_now": "Why now." } ],
+  "premortem": [ { "kill_path": "A concrete failure mechanism.", "likelihood": "low|moderate|high", "survives": false } ],
+  "tracking": [ { "signal": "What to watch.", "flag": "green|yellow|red", "why": "Why it matters." } ]
+}
+"""
+}
+
+priv fn parse_sktpg(raw: V) -> str fails { Thrown } {
+    let t: str = extract_json(raw)?
+    let d: V = V.of(t)
+    let value: f64 = clamp100(d.get("score").get("value"))
+    let bands: Vec<str> = BANDS.split(" ")
+    let step: u64 = std.f64.floor(value / 20.0001).to_u64()
+    let score = Obj.new()
+    score.num("value", value)
+    score.text("band", one_of(d.get("score").get("band"), BANDS, bands[std.num.min(4u64, step)]))
+
+    let b: V = d.get("base_rate")
+    let base = Obj.new()
+    for k in "reference_class rate cause_of_death".split(" ") {
+        base.raw(k, b.get(k).json_or("\"\""))
+    }
+    base.raw("prior", b.get("prior").json_or("\"low\""))
+    base.text("evidence", one_of(b.get("evidence"), EVIDENCE, "Unknown"))
+
+    let signals: Vec<str> = []
+    for w in d.get("weak_signals").list() {
+        let p = Obj.new()
+        p.raw("signal", w.get("signal").json_or("\"\""))
+        p.raw("why", w.get("why").json_or("\"\""))
+        p.text("evidence", one_of(w.get("evidence"), EVIDENCE, "Unknown"))
+        p.raw("forces_next", w.get("forces_next").json_or("\"\""))
+        signals.push(p.done())
+    }
+    let kills: Vec<str> = []
+    for x in d.get("premortem").list() {
+        let p = Obj.new()
+        p.raw("kill_path", x.get("kill_path").json_or("\"\""))
+        p.raw("likelihood", x.get("likelihood").json_or("\"moderate\""))
+        p.bool("survives", x.get("survives").json() == "true")
+        kills.push(p.done())
+    }
+    let tracking: Vec<str> = []
+    for x in d.get("tracking").list() {
+        let p = Obj.new()
+        p.raw("signal", x.get("signal").json_or("\"\""))
+        p.text("flag", one_of(x.get("flag"), "green yellow red", "yellow"))
+        p.raw("why", x.get("why").json_or("\"\""))
+        tracking.push(p.done())
+    }
+
+    let o = Obj.new()
+    o.raw("thesis", texts(d.get("thesis"), "becoming forced_next opportunity before_consensus wrong_if"))
+    o.raw("score", score.done())
+    o.raw("base_rate", base.done())
+    o.raw("weak_signals", json_arr(signals))
+    o.raw("hype_vs_motion", pick_all(d.get("hype_vs_motion"), [("claim", ""), ("verdict", "Mixed"), ("evidence", "")]))
+    o.raw("bottleneck", texts(d.get("bottleneck"), "current weakening next who_profits"))
+    o.raw("forecast", texts(d.get("forecast"), "base bull bear wildcard"))
+    o.raw("becomes_obvious", d.get("becomes_obvious").json_strs())
+    o.raw("actions", pick_all(d.get("actions"), [("action", ""), ("timeframe", ""), ("why_now", "")]))
+    o.raw("premortem", json_arr(kills))
+    o.raw("tracking", json_arr(tracking))
+    o.done()
+}
+
+/// "How to use it" and "Common misconceptions" copy, keyed by framework or lens.
+pub const GUIDE: str = """
+{"triz":{"howToUse":"Reach for it when two goals fight (speed vs richness). Name the contradiction, then use the principles as a menu of escapes, not a verdict.","misconceptions":["It's not a ranking of options — it resolves a trade-off without compromising either side.","The principles are prompts to adapt, not patterns to copy literally."]},
+"scamper":{"howToUse":"Each letter forces a specific transformation — read them as prompts, not finished answers. Take the 1–2 that spark something and push them further yourself.","misconceptions":["It's not free-form brainstorming — each lens is a constraint that forces a different angle.","\\"Put to another use\\" ≠ \\"Modify\\" — keep them distinct or you get duplicate ideas.","One strong reframe beats six safe ideas; quantity isn't the goal."]},
+"lateral":{"howToUse":"Use it when straight logic keeps landing on the obvious. The random provocation is bait — judge the leap it triggers, not the provocation itself.","misconceptions":["A weird provocation is not the idea — the value is the bridge from it back to your project.","If nothing leaps, that's fine; lateral thinking misses more than it hits, by design."]},
+"morph":{"howToUse":"Use it to escape one-dimensional thinking. Read the axes, then chase the combinations no one would naturally pick.","misconceptions":["The value is in the off-diagonal combos, not the obvious one-per-axis defaults.","More axes is not better — 2–4 sharp variables beat ten fuzzy ones."]},
+"toc":{"howToUse":"Use it to stop optimizing things that do not matter. Fix only the named bottleneck; everything upstream of it is wasted effort until it moves.","misconceptions":["There is only ever one binding constraint at a time — improving anything else is noise.","When you relieve it, the constraint moves; the report names where, so expect a new bottleneck, not \\"done\\"."]},
+"loops":{"howToUse":"Use it to see why the system accelerates or stalls. Trace each cycle back to its start; reinforcing loops compound, balancing loops resist.","misconceptions":["A loop is a cycle that returns to itself — a one-way chain of effects isn't a loop.","Reinforcing is not \\"good\\" and balancing is not \\"bad\\" — runaway reinforcement also means collapse."]},
+"pdca":{"howToUse":"Use it to judge whether the project actually learns. Look for a real Check step — that's the one teams skip.","misconceptions":["It's a loop, not a launch checklist — without Act feeding the next Plan it's just waterfall.","Shipping (Do) is the easy phase; the value is in Check and Act."]},
+"dmaic":{"howToUse":"Use it when the problem is variance/defects, not features. Insist on a measurable baseline before any improvement.","misconceptions":["Without Measure it's just opinion — a number before and after is the whole point.","Control is not optional — un-held gains regress."]},
+"pareto":{"howToUse":"Use it to find the few factors worth your time. Act on the vital few; consciously defer the long tail.","misconceptions":["80/20 is a heuristic, not a law — don't treat the exact split as measured.","The trivial many are deferred, not deleted — some become vital later."]},
+"eisenhower":{"howToUse":"Sort honestly by urgency vs importance, then act on the quadrant, not the task: Do, Schedule, Delegate/automate, or Drop.","misconceptions":["Urgent ≠ important — most urgent work lands in Delegate or Eliminate.","The high-value work (architecture, hardening) is almost never urgent — it lives in Schedule and gets skipped."]},
+"deepdive":{"howToUse":"Run it when you need to actually understand the code, not just decide on it. Read the atoms first, then how they depend on each other.","misconceptions":["It reads real source on GitHub; elsewhere it falls back to the README, so depth varies.","The Feynman gaps are the point — they flag what even the analysis isn't sure of."]},
+"sktpg":{"howToUse":"Use it to judge trajectory, not present state — where this is heading in 6–18 months and what to do before consensus.","misconceptions":["It's a directional bet, not a forecast — the band is confidence, not a guarantee.","Weak signals are weak on purpose; treat them as hypotheses to track, not facts."]}}
+"""
+
+pub fn lens_guide_call(f: str, a: V) -> Option<str> {
+    if f == "LENS_GUIDE" {
+        return .Some(GUIDE)
+    }
+    if f == "guideFor" {
+        return .Some(V.of(GUIDE).get(a.at(0).show()).json())
+    }
+    .None
+}
+
+const EMPTY_LENS: str = "{\"active\":\"\",\"runs\":{}}"
+
+/// Run state of a multi-framework lens: { active, runs: { [framework]: { status, … } } }.
+pub fn lens_runs_call(f: str, a: V) -> Option<str> {
+    let lens: V = a.at(0)
+    if f == "emptyLens" {
+        return .Some(EMPTY_LENS)
+    }
+    if f == "ranFrameworks" {
+        return .Some(json_list(lens.get("runs").keys()))
+    }
+    let key: str = a.at(1).show()
+    if f == "runOf" {
+        return .Some(lens.get("runs").get(key).json_or("null"))
+    }
+    let empty: str = EMPTY_LENS
+    let base: V = if lens.truthy() { lens } else { V.of(empty) }
+    if f == "setActive" {
+        return .Some(with_fields(base, [("active", a.at(1).json())]))
+    }
+    if f == "withRun" {
+        let patch: Vec<(str, str)> = []
+        for k in a.at(2).keys() {
+            patch.push((k.clone(), a.at(2).get(k).json()))
+        }
+        let runs: V = base.get("runs")
+        let run: str = with_fields(runs.get(key), patch)
+        return .Some(with_fields(base, [("runs", with_fields(runs, [(key, run)]))]))
+    }
+    .None
+}

@@ -1,0 +1,556 @@
+namespace repolen
+
+// Phase 8, 9 & V2.1: Unified invention pipeline CLI (`repolen challenge` and `repolen workshop`)
+// Connects LIVE multi-hop complaint snowballing (GitHub Issues, Hacker News, Stack Exchange,
+// Reddit, Dev.to, plus Critique & Thread-comment hops), strict evidence integrity, demand ledger,
+// competitor investigation, 11 assumption probes, rival-grounded mechanism synthesis (deterministic
+// + optional `--synthesize` via Claude Code), Seihon-inspired specs, shelf recombination, memory,
+// and transparent verification — preserving offline mode and strict local privacy.
+
+priv fn is_discussion_sort(s: research.Sort) -> bool {
+    match s { .Thread | .Comment | .Answer | .Post | .Forum | .Review | .Discussion => true, _ => false }
+}
+
+priv fn study_to_discovery_items(s: research.Study) -> Vec<research.DiscoveryItem> {
+    let out: Vec<research.DiscoveryItem> = []
+    let seen_urls: Vec<str> = []
+    for c in s.claims {
+        for p in c.proofs {
+            if p.url.is_empty() || seen_urls.contains(p.url) || !is_discussion_sort(p.sort) { continue }
+            seen_urls.push(p.url.clone())
+            out.push(research.DiscoveryItem {
+                id: p.id.clone(),
+                source: if p.source.is_empty() { p.sort.label() } else { p.source.clone() },
+                url: p.url.clone(),
+                title: rl.one_line(c.says, 160),
+                text: p.said.clone(),
+                who: p.who.clone(),
+                date: p.date.clone(),
+                got: p.got,
+                sort: p.sort,
+            })
+        }
+    }
+    out
+}
+
+/// Extract 4-5 high-signal core keywords from a long natural-language topic so public search
+/// endpoints (GitHub Issues, HN Algolia, Reddit, Stack Exchange) return real complaint threads.
+priv fn core_search_query(topic: str) -> str {
+    let stop: [str; 22] = [
+        "find", "unresolved", "problems", "developers", "experience", "when", "what", "how",
+        "with", "from", "that", "this", "their", "they", "them", "have", "about", "into",
+        "locally", "using", "there", "some",
+    ]
+    let kept: Vec<str> = []
+    for raw in std.text.ascii_lower_str(topic).split(" ") {
+        let w: str = ""
+        for i in 0..raw.len() {
+            let b: u8 = raw.byte(i)
+            if std.text.is_ascii_alnum(b) || b == 45 || b == 46 { w.push(raw[i..i + 1]) }
+        }
+        if w.len() < 2 || workshop.one_of(w, stop) || kept.contains(w) { continue }
+        kept.push(w)
+        if kept.len() >= 5 { break }
+    }
+    if kept.is_empty() { rl.one_line(topic, 60) } else { std.text.join(kept, " ") }
+}
+
+priv fn leaf_to_item(l: research.Leaf, source: str, axis: research.StrategyAxis) -> research.DiscoveryItem {
+    research.DiscoveryItem {
+        source: source.clone(),
+        url: l.url.clone(),
+        title: if l.title.is_empty() { rl.one_line(l.text, 140) } else { l.title.clone() },
+        text: l.text.clone(),
+        who: l.who.clone(),
+        day: workshop.day_in(l.date),
+        date: l.date.clone(),
+        got: l.got,
+        sort: l.sort,
+        axis,
+        own: l.own,
+    }
+}
+
+priv fn push_item_uniq(mut items: Vec<research.DiscoveryItem>, mut seen: Vec<str>, it: research.DiscoveryItem) {
+    if it.url.is_empty() || seen.contains(it.url) { return }
+    seen.push(it.url.clone())
+    items.push(it.clone())
+}
+
+/// Execute LIVE multi-hop complaint snowballing under `workshop.Guard` and `ResearchBudget.for_m4_air()`:
+///   Hop 1 (Seed):     GitHub Issues, Hacker News, Stack Exchange, Reddit, Dev.to
+///   Hop 2 (Critique): Independent criticism & workaround search on topic / strongest rival (makers excluded)
+///   Hop 3 (Thread):   Expand top 2 GitHub Issues + top HN story to capture multi-author comments & corrections
+/// All fetches flow through `research_page` (persistent TTL disk cache, backoff, zero credentials).
+priv fn harvest_live_complaints(
+    topic: str,
+    rival_name: str,
+    makers: Vec<str>,
+    shelf: str,
+    token: str,
+    g: workshop.Guard,
+    again: bool,
+    now: u64,
+) -> (Vec<research.DiscoveryItem>, u64) needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if g.stops(topic) { return ([], 0) }
+    let q: str = core_search_query(topic)
+    if g.stops(q) { return ([], 0) }
+    let items: Vec<research.DiscoveryItem> = []
+    let seen_urls: Vec<str> = []
+    let hops_run: u64 = 0
+
+    // ---- Hop 1: Seed multi-forum complaint discovery ----
+    std.sys.Stdio.eprintln("repolen: [snowball hop 1/3: seed complaints] searching GitHub Issues, HN, Stack Exchange, Reddit, Dev.to for \"$q\" ...")
+    hops_run += 1
+    for f in research.talk_asks(q) {
+        let got: research.Fetched = research_page(f, shelf, token, again)
+        if !got.came.told() || got.text.is_empty() { continue }
+        for l in research.talk_in(got.text, f.place, now) {
+            push_item_uniq(mut items, mut seen_urls, leaf_to_item(l, f.place, .Seed))
+        }
+    }
+    let rf: research.Fetch = research.reddit_ask(q)
+    let rgot: research.Fetched = research_page(rf, shelf, token, again)
+    if rgot.came.told() && !rgot.text.is_empty() {
+        for it in research.reddit_items_in(rgot.text, now) { push_item_uniq(mut items, mut seen_urls, it) }
+    }
+    let df: research.Fetch = research.devto_ask(q)
+    let dgot: research.Fetched = research_page(df, shelf, token, again)
+    if dgot.came.told() && !dgot.text.is_empty() {
+        for it in research.devto_items_in(dgot.text, now) { push_item_uniq(mut items, mut seen_urls, it) }
+    }
+
+    // ---- Hop 2: Independent Critique & Workaround Snowball (excluding official makers) ----
+    let crit_target: str = if !rival_name.is_empty() && !g.stops(rival_name) { "$rival_name $q" } else { "$q slow OR broken OR workaround OR fallback" }
+    if !g.stops(crit_target) {
+        std.sys.Stdio.eprintln("repolen: [snowball hop 2/3: independent critique] checking limitations & workarounds ...")
+        hops_run += 1
+        for f in research.talk_asks(crit_target) {
+            if f.place == "Stack Exchange" { continue }
+            let crit_step = research.StrategyStep {
+                axis: .Critique, place: f.place.clone(), query: crit_target.clone(), fetch: f.clone(),
+                exclude_authors: makers.clone(), purpose: "Independent criticism excluding makers",
+            }
+            let got: research.Fetched = research_page(f, shelf, token, again)
+            if !got.came.told() || got.text.is_empty() { continue }
+            let leaves: Vec<research.Leaf> = research.filter_step_leaves(crit_step, research.talk_in(got.text, f.place, now))
+            for l in leaves { push_item_uniq(mut items, mut seen_urls, leaf_to_item(l, f.place, .Critique)) }
+        }
+    }
+
+    // ---- Hop 3: Thread & Author Expansion on top 2 GitHub Issues + top 1 HN item ----
+    std.sys.Stdio.eprintln("repolen: [snowball hop 3/3: thread expansion] reading multi-author comments & corrections ...")
+    hops_run += 1
+    let gh_expanded: u64 = 0
+    let hn_expanded: u64 = 0
+    let seed_urls: Vec<str> = []
+    for it in items { seed_urls.push(it.url.clone()) }
+    for u in seed_urls {
+        if gh_expanded >= 2 && hn_expanded >= 1 { break }
+        let .Some(asked) = research.asked_at(u) else { continue }
+        match asked {
+            .Issue { repo, n, pull } => {
+                if gh_expanded >= 2 { continue }
+                gh_expanded += 1
+                for cf in research.comment_asks(repo, n, pull, 1) {
+                    let cgot: research.Fetched = research_page(cf, shelf, token, again)
+                    if !cgot.came.told() || cgot.text.is_empty() { continue }
+                    let cs: Vec<research.Leaf> = research.read_comments(cgot.text, now)
+                    for i in 0..std.num.min(cs.len(), 6) {
+                        push_item_uniq(mut items, mut seen_urls, leaf_to_item(cs[i], "GitHub", .Thread))
+                    }
+                }
+            },
+            .News { n } => {
+                if hn_expanded >= 1 { continue }
+                hn_expanded += 1
+                for nf in research.thread_asks(.News { n }) {
+                    let ngot: research.Fetched = research_page(nf, shelf, token, again)
+                    if !ngot.came.told() || ngot.text.is_empty() { continue }
+                    if research.read_news(ngot.text, now) is .Some(h) {
+                        for i in 1..std.num.min(h.leaves.len(), 7) {
+                            push_item_uniq(mut items, mut seen_urls, leaf_to_item(h.leaves[i], "Hacker News", .Thread))
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    (items, hops_run)
+}
+
+/// Optional isolated Python discovery adapter (`tools/discovery_adapter.py`).
+/// Runs ONLY when the user explicitly asks via `--adapter <sources>` and NEVER sends
+/// private repo names, local paths, or credentials.
+priv fn run_optional_adapter(topic: str, sources_csv: str, g: workshop.Guard, now: u64) -> Vec<research.DiscoveryItem> needs { std.sys.Fs, std.sys.Process } {
+    if sources_csv.trim().is_empty() || g.stops(topic) { return [] }
+    let script: str = "tools/discovery_adapter.py"
+    if !(std.sys.Fs.exists(script) ?? false) { return [] }
+    let cmd = std.sys.command("/usr/bin/env")
+    for a in ["python3", script, "--query", rl.one_line(topic, 140), "--sources", sources_csv.clone(), "--max", "8"] {
+        std.sys.arg(mut cmd, a)
+    }
+    let o = std.sys.Process.run(cmd) catch { _ => return [] }
+    let raw: str = match o.status { .Code { code: 0 } => std.bytes.to_str(o.stdout) ?? "", _ => "" }
+    if raw.trim().is_empty() { return [] }
+    research.envelope_items_in(raw, now)
+}
+
+/// `repolen challenge <idea-id | topic> [--synthesize] [--json]`
+pub fn challenge_command(args: Vec<str>, words: Vec<str>, set: Settings) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { rl.Thrown } {
+    let target: str = std.text.join(words, " ").trim().clone()
+    if target.is_empty() {
+        fail thrown("usage: repolen challenge <idea-id | problem statement> [--synthesize] [--json]")
+    }
+    let bad: Vec<str> = []
+    let parts: Vec<workshop.Part> = if !set.shelf.is_empty() { all_parts(read_shelf(set.shelf, mut bad)) } else { [] }
+    let (problem, needs, rival, authors, has_gap, ev_pairs, rival_pairs): (str, Vec<str>, str, u64, bool, Vec<(str, str)>, Vec<(str, str)>) = if read_study(set.shelf, target) is .Some(st) {
+        let ns: Vec<str> = []
+        let who_seen: Vec<str> = []
+        let evs: Vec<(str, str)> = []
+        for c in st.of(.Need) {
+            ns.push(c.says.clone())
+            for p in c.proofs {
+                if !p.who.is_empty() && !who_seen.contains(p.who) { who_seen.push(p.who.clone()) }
+                if !p.said.is_empty() && evs.len() < 6 { evs.push((if p.id.is_empty() { "EV" } else { p.id.clone() }, p.said.clone())) }
+            }
+        }
+        let best_name: str = if st.best() is .Some(b) { b.name.clone() } else { "" }
+        let rvs: Vec<(str, str)> = []
+        for r in st.rivals { if rvs.len() < 5 { rvs.push((r.name.clone(), r.what.clone())) } }
+        let gap: bool = false
+        for cell in st.cells { if cell.gap == .Missing { gap = true } }
+        (if st.title.is_empty() { target.clone() } else { st.title.clone() }, ns, best_name, who_seen.len(), gap, evs, rvs)
+    } else {
+        (target.clone(), [target.clone()], "", 0, false, [], [])
+    }
+    let suite: workshop.ChallengeSuite = workshop.challenge_problem(problem, needs, rival, [], parts, authors, has_gap)
+    let ev_quotes: Vec<str> = []
+    for e in ev_pairs { ev_quotes.push(e.1.clone()) }
+    let rv_notes: Vec<str> = []
+    for r in rival_pairs { if !r.1.is_empty() { rv_notes.push("${r.0}: ${r.1}") } }
+    workshop.enrich_candidates_with_evidence(mut suite, ev_quotes, rv_notes)
+
+    let local_model: str = option(args, "--local-model")
+    if args.contains("--synthesize") || !local_model.is_empty() {
+        let g: workshop.Guard = own_guard(set.shelf, set.me)
+        if !g.stops(problem) {
+            let prompt: str = workshop.synthesizer_words(problem, ev_pairs, rival_pairs, parts, suite.probes)
+            if !local_model.is_empty() {
+                std.sys.Stdio.eprintln("repolen: synthesizing rival-grounded mechanisms locally via Apple Silicon MLX ($local_model) ...")
+                if (try ask_local_mlx(local_model, workshop.SYNTHESIZER, prompt)) is .Ok(rep) {
+                    let _ = workshop.apply_synthesized_candidates(mut suite, rep.0, authors, has_gap)
+                }
+            } else if any_ai() is .Some(ai) {
+                std.sys.Stdio.eprintln("repolen: synthesizing rival-grounded mechanisms via ${ai.name()} (verified deterministically) ...")
+                let room: str = if set.shelf.is_empty() { "/tmp" } else { "${workshop.folder_of(set.shelf)}/research/room" }
+                if (ask_alone(ai, workshop.SYNTHESIZER, prompt, 3, room, "medium", || true) catch { _ => .None }) is .Some(rep) {
+                    let _ = workshop.apply_synthesized_candidates(mut suite, rep.text, authors, has_gap)
+                }
+            }
+        }
+    }
+    if args.contains("--json") { return "${workshop.challenge_json(suite)}\n" }
+    "${workshop.challenge_text(suite)}\n"
+}
+
+/// `repolen workshop "<topic>" [--offline] [--synthesize] [--adapter reddit,arxiv] [--complexity small|medium|large] [--out <dir>] [--json]`
+/// End-to-end 10-section autonomous invention workflow optimized for local Apple Silicon (16 GB unified memory).
+pub fn workshop_pipeline_command(args: Vec<str>, words: Vec<str>, set: Settings) -> str needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { rl.Thrown } {
+    let topic: str = std.text.join(words, " ").trim().clone()
+    if topic.is_empty() {
+        fail thrown("usage: repolen workshop \"<topic or problem>\" [--offline] [--synthesize] [--adapter reddit,arxiv] [--complexity small|medium|large] [--out <dir>] [--json]")
+    }
+    let now: u64 = now_secs()
+    let today_day: u64 = now / 86400
+    let offline: bool = args.contains("--offline")
+    let g: workshop.Guard = own_guard(set.shelf, set.me)
+    let id: str = "wk-${short_hash(topic)[0..12]}"
+    let comp: spec.Complexity = match std.text.ascii_lower_str(option(args, "--complexity")) {
+        "medium" => .Medium,
+        "large" => .Large,
+        _ => .Small,
+    }
+
+    // Consult invention memory first so unchanged rejected ideas are not endlessly re-investigated.
+    let events: Vec<workshop.Event> = if !set.shelf.is_empty() { read_events(set.shelf).0 } else { [] }
+    let bad: Vec<str> = []
+    let shelf: Vec<Shelved> = if !set.shelf.is_empty() { read_shelf(set.shelf, mut bad) } else { [] }
+    let parts: Vec<workshop.Part> = all_parts(shelf)
+    let prior_note: str = workshop.memory_consult(events, topic, 600)
+    let reconsider: workshop.Reconsider = workshop.should_reconsider(events, topic, [], now, shelf.len(), short_hash(topic)[0..12].clone())
+
+    let local_model: str = option(args, "--local-model")
+    // 1. Acquire / load rival research study (strictly preserving offline capability and privacy guard).
+    // When online with `--synthesize` or `--local-model`, also run ReapoLens's independent second reader (`study_with`)
+    // so rivals are independently verified and genuine gaps can legitimately earn `.Build`!
+    let study: research.Study = if offline {
+        if read_study(set.shelf, id) is .Some(cached) {
+            cached
+        } else {
+            research.Study {
+                id: id.clone(), title: topic.clone(), at: now,
+                claims: [research.Claim { id: "need-1", kind: .Need, says: topic.clone(), standing: .Unknown }],
+                holes: ["Offline mode enabled with no cached study for this topic; live external sources were not queried."],
+            }
+        }
+    } else {
+        std.sys.Stdio.eprintln("repolen: researching public sources for \"$topic\" (private repos & credentials stay local) ...")
+        let q = research.Subject { id: id.clone(), title: topic.clone(), needs: [(topic.clone(), topic.clone())] }
+        let last: str = ""
+        let use_second: bool = (args.contains("--synthesize") || !local_model.is_empty()) && !g.stops(topic)
+        let second: Option<Ai> = if use_second && local_model.is_empty() { any_ai() } else { .None }
+        if use_second && (!local_model.is_empty() || second.is_some()) {
+            let seen_urls: Vec<str> = []
+            let r_opt: Option<research.Looked> = study_with(q, { t => match t {
+                .Look { q: sq, short } => {
+                    let l: research.Looked = research.look_into(sq, g, now, { f =>
+                        if f.place != last { last = f.place.clone(); std.sys.Stdio.eprintln("  ${f.place} ...") }
+                        let fresh: bool = args.contains("--again") && !seen_urls.contains(f.url)
+                        seen_urls.push(f.url.clone())
+                        research_page(f, set.shelf, set.github_token, fresh)
+                    }, short)
+                    .Some(.Looked { l })
+                },
+                .Say { step, rules, words: w } => {
+                    if !local_model.is_empty() {
+                        match try ask_local_mlx(local_model, rules, w) {
+                            .Ok(rep) => .Some(.Said { text: rep.0, who: rep.1 }),
+                            .Err(e) => .Some(.Said { text: "", who: e.msg }),
+                        }
+                    } else if second is .Some(ai) {
+                        if ask_reader(ai, step, rules, w, set.shelf, { => true }) is .Some(x) { .Some(.Said { text: x.0.clone(), who: x.1.clone() }) } else { .None }
+                    } else { .None }
+                },
+            } })
+            if r_opt is .Some(lk) {
+                if !set.shelf.is_empty() { let _ = try keep_study(set.shelf, lk.study) }
+                lk.study
+            } else {
+                research_it(q, set.shelf, set.github_token, g, args.contains("--again"), { f =>
+                    if f.place != last { last = f.place.clone(); std.sys.Stdio.eprintln("  ${f.place} ...") }
+                    true
+                })?.study
+            }
+        } else {
+            research_it(q, set.shelf, set.github_token, g, args.contains("--again"), { f =>
+                if f.place != last { last = f.place.clone(); std.sys.Stdio.eprintln("  ${f.place} ...") }
+                true
+            })?.study
+        }
+    }
+
+    // 2. Plan 7 imozuru-x strategies + execute LIVE multi-hop complaint snowballing (when online) + optional adapter.
+    let makers: Vec<str> = []
+    for r in study.rivals { if !r.owner.is_empty() && !makers.contains(r.owner) { makers.push(r.owner.clone()) } }
+    let rival_name: str = if study.best() is .Some(b) { b.name.clone() } else if !study.rivals.is_empty() { study.rivals[0].name.clone() } else { "" }
+    let plan: research.StrategyPlan = research.plan_seven_strategies(topic, study.from, "", makers, today_day, research.ResearchBudget.for_m4_air())
+
+    let items: Vec<research.DiscoveryItem> = study_to_discovery_items(study)
+    let snowball_hops: u64 = 0
+    if !offline {
+        let (live_items, hops) = harvest_live_complaints(topic, rival_name, makers, set.shelf, set.github_token, g, args.contains("--again"), now)
+        snowball_hops = hops
+        for it in live_items { items.push(it.clone()) }
+        let adapter_csv: str = option(args, "--adapter")
+        if !adapter_csv.is_empty() {
+            for it in run_optional_adapter(topic, adapter_csv, g, now) { items.push(it.clone()) }
+        }
+    }
+    let ledger: research.DemandLedger = research.analyze_demand(topic, items, makers, today_day)
+
+    // Attach top verified deduplicated live complaints onto `study`'s primary Need claim so Study + SpecSuite share EV-* IDs!
+    if !ledger.observed.is_empty() {
+        if study.claims.is_empty() {
+            study.claims.push(research.Claim { id: "need-1", kind: .Need, says: topic.clone(), standing: .Supported })
+        }
+        for i in 0..std.num.min(ledger.observed.len(), 8) {
+            let f: view research.ObservedFact = ledger.observed[i]
+            let exists: bool = false
+            for p in study.claims[0].proofs { if p.url == f.url { exists = true; break } }
+            if !exists {
+                study.claims[0].proofs.push(research.Proof {
+                    id: f.evidence_id.clone(), source: f.source.clone(), url: f.url.clone(),
+                    date: f.date.clone(), said: f.quote.clone(), got: now, who: f.who.clone(),
+                    sort: .Thread, status: "verified-exact", quote_only: true,
+                })
+            }
+        }
+        study.claims[0].proofs = research.dedupe_proofs(study.claims[0].proofs).unique
+        if !study.claims[0].proofs.is_empty() { study.claims[0].standing = .Supported }
+    }
+    study.assign_evidence_ids()
+    if !offline && !set.shelf.is_empty() { let _ = try keep_study(set.shelf, study) }
+
+    // 3. Decision engine (preserving all 9 verdicts).
+    let ruling: research.Ruling = research.decide(study, now)
+    let has_gap: bool = ruling.verdict == .Build || !ruling.gaps.is_empty()
+
+    // 4 & 5. Assumption challenging (all 11 probes) + grounded mechanism synthesis.
+    let needs_list: Vec<str> = []
+    for n in study.of(.Need) { needs_list.push(n.says.clone()) }
+    let work_list: Vec<str> = []
+    for w in ledger.workarounds { work_list.push(w.said.clone()) }
+    let challenge: workshop.ChallengeSuite = workshop.challenge_problem(topic, needs_list, rival_name, work_list, parts, ledger.independent_authors, has_gap)
+    let ev_quotes: Vec<str> = []
+    let ev_pairs: Vec<(str, str)> = []
+    for i in 0..std.num.min(ledger.observed.len(), 6) {
+        ev_quotes.push(ledger.observed[i].quote.clone())
+        ev_pairs.push((ledger.observed[i].evidence_id.clone(), ledger.observed[i].quote.clone()))
+    }
+    let rival_gaps: Vec<str> = []
+    let rival_pairs: Vec<(str, str)> = []
+    for r in study.rivals {
+        if rival_pairs.len() < 5 { rival_pairs.push((r.name.clone(), r.what.clone())) }
+        if rival_gaps.len() < 3 && !r.what.is_empty() { rival_gaps.push("${r.name}: ${r.what}") }
+    }
+    workshop.enrich_candidates_with_evidence(mut challenge, ev_quotes, rival_gaps)
+
+    let synth_tokens: u64 = 0
+    if (args.contains("--synthesize") || !local_model.is_empty()) && !g.stops(topic) {
+        let prompt: str = workshop.synthesizer_words(topic, ev_pairs, rival_pairs, parts, challenge.probes)
+        if !local_model.is_empty() {
+            std.sys.Stdio.eprintln("repolen: synthesizing rival-grounded mechanisms locally via Apple Silicon MLX ($local_model, 100% offline) ...")
+            if (try ask_local_mlx(local_model, workshop.SYNTHESIZER, prompt)) is .Ok(rep) {
+                synth_tokens = rep.2
+                let _ = workshop.apply_synthesized_candidates(mut challenge, rep.0, ledger.independent_authors, has_gap)
+            }
+        } else if !offline {
+            if any_ai() is .Some(ai) {
+                std.sys.Stdio.eprintln("repolen: synthesizing rival-grounded mechanisms via ${ai.name()} (verified deterministically) ...")
+                let room: str = if set.shelf.is_empty() { "/tmp" } else { "${workshop.folder_of(set.shelf)}/research/room" }
+                if (ask_alone(ai, workshop.SYNTHESIZER, prompt, 3, room, "medium", || true) catch { _ => .None }) is .Some(rep) {
+                    synth_tokens = rep.tokens
+                    let _ = workshop.apply_synthesized_candidates(mut challenge, rep.text, ledger.independent_authors, has_gap)
+                }
+            }
+        }
+    }
+
+    // Pick the strongest recommended candidate (preferring synthesized/unconventional winners that passed evaluation).
+    let best_cand: Option<workshop.InventionCandidate> = .None
+    for c in challenge.candidates {
+        if c.eval.recommended { best_cand = .Some(c.clone()) }
+    }
+    if best_cand.is_none() && !challenge.candidates.is_empty() {
+        best_cand = .Some(challenge.candidates[challenge.candidates.len() - 1].clone())
+    }
+
+    // Populate Study.case_ cleanly from the winning candidate + verified multi-author demand, then re-evaluate ruling!
+    // Never bypasses rivals or research holes: `decide()` still rejects/defers whenever rivals meet the need or holes remain.
+    if best_cand is .Some(cand) && ledger.meets_confidence_floor {
+        if study.case_.who.is_empty() { study.case_.who = "Developers reporting recurring friction (${ledger.independent_authors} independent authors)" }
+        if study.case_.outcome.is_empty() { study.case_.outcome = rl.one_line(cand.measurable_improvement, 180) }
+        if study.case_.advantage.is_empty() { study.case_.advantage = rl.one_line(cand.measurable_improvement, 180) }
+        if study.case_.how.is_empty() { study.case_.how = rl.one_line(cand.mechanism, 220) }
+        if study.case_.success.is_empty() { study.case_.success = rl.one_line(cand.measurable_improvement, 180) }
+        if study.case_.falsify.is_empty() { study.case_.falsify = rl.one_line(cand.falsification_test, 220) }
+        if study.case_.today.is_empty() { study.case_.today = if !work_list.is_empty() { rl.one_line(work_list[0], 140) } else { cand.baseline_rival.clone() } }
+        if study.case_.assumptions.is_empty() && !cand.challenged_assumptions.is_empty() { study.case_.assumptions = cand.challenged_assumptions.clone() }
+        // Re-score ruling now that both independent second-reading and inventor Case are populated!
+        ruling = research.decide(study, now)
+        if !offline && !set.shelf.is_empty() { let _ = try keep_study(set.shelf, study) }
+    }
+
+    // 7. Complexity-appropriate engineering specification + audit (and optional Markdown export).
+    let spec_suite: spec.SpecSuite = spec.from_study(study, .None, best_cand, comp, now)
+    let spec_audit: spec.SpecAudit = spec.validate_suite(spec_suite)
+    if !set.shelf.is_empty() { let _ = try keep_spec(set.shelf, spec_suite) }
+    let out_dir: str = option(args, "--out")
+    let exported: Vec<str> = if !out_dir.is_empty() { export_spec_docs(spec_suite, out_dir)? } else { [] }
+
+    // 8. Reusable shelf components.
+    let reusable: Vec<str> = []
+    for idx in workshop.parts_for_wish(parts, topic, 6) {
+        let p: view workshop.Part = parts[idx]
+        reusable.push("${p.id} — ${rl.clip(p.about, 80)}")
+    }
+
+    // 9 & 10. Build gate check + transparent verification status.
+    let permit: research.Permit = research.may_build_with_spec(study.id, .Some(study.clone()), .Some(spec_audit.clone()), true, .None, now)
+    let empty_hard = workshop.HardTest { of: "", hardware: host_hardware_label(), spec_id: spec_suite.id.clone() }
+    let ver_rep: workshop.VerificationReport = workshop.verification_summary(empty_hard, .Some(spec_suite.clone()))
+
+    if args.contains("--json") {
+        let o = rl.Obj.new()
+        o.text("topic", topic)
+        o.text("id", study.id)
+        o.bool("offline", offline)
+        o.text("hardware", host_hardware_label())
+        o.text("verdict", ruling.verdict.label())
+        o.text("verdictWhy", ruling.why)
+        o.int("strategiesPlanned", plan.steps.len())
+        o.int("snowballHopsExecuted", snowball_hops)
+        o.int("independentAuthors", ledger.independent_authors)
+        o.bool("meetsConfidenceFloor", ledger.meets_confidence_floor)
+        o.int("synthesisTokens", synth_tokens)
+        o.raw("study", research.study_json(study))
+        o.raw("challenge", workshop.challenge_json(challenge))
+        o.raw("specAudit", spec.audit_json(spec_audit))
+        o.raw("reusableParts", rl.json_list(reusable))
+        o.raw("exportedSpecs", rl.json_list(exported))
+        o.text("buildPermit", match permit { .Yes => "yes", .Trial => "trial", .No { why } => "no: $why" })
+        return "${o.done()}\n"
+    }
+
+    let o: str = "\n======================================================================\n"
+    o.push("  REPOLEN INVENTION WORKSHOP: $topic\n")
+    o.push("  Host: ${host_hardware_label()} | Mode: ${if offline { "offline" } else { "live-snowball ($snowball_hops hops)" }} | Strategies planned: ${plan.steps.len()}${if synth_tokens > 0 { " | Synth tokens: $synth_tokens" } else { "" }}\n")
+    o.push("======================================================================\n")
+    if !prior_note.is_empty() {
+        o.push("\n[History Consulted]\n$prior_note")
+    }
+    match reconsider {
+        .Skip { why, .. } => o.push("  Note: $why\n"),
+        .Reconsider { why } => o.push("  Reconsidering: $why\n"),
+        .Fresh => {},
+    }
+
+    // 1. Real complaints with original sources
+    o.push("\n1. REAL COMPLAINTS & ORIGINAL SOURCES\n")
+    if ledger.observed.is_empty() {
+        o.push("  No verified external complaint excerpts collected yet (${if offline { "offline mode" } else { "try broadening query or --adapter" }}).\n")
+    } else {
+        for i in 0..std.num.min(ledger.observed.len(), 8) {
+            let f: view research.ObservedFact = ledger.observed[i]
+            o.push("  - [${f.evidence_id}] (${f.source}, ${f.who}, ${f.date}): “${rl.clip(f.quote, 180)}”\n    Source: ${f.url}\n")
+        }
+    }
+
+    // 2. Independent evidence of recurring demand
+    o.push("\n2. INDEPENDENT EVIDENCE OF RECURRING DEMAND\n${research.demand_text(ledger)}")
+
+    // 3. Existing solutions and their limitations
+    o.push("\n3. EXISTING SOLUTIONS & LIMITATIONS\n${research.study_text(study, now)}")
+
+    // 4. Assumptions worth challenging + 5. Differentiated candidates + 6. Build/reject reasons
+    o.push("\n4 & 5 & 6. ASSUMPTIONS, DIFFERENTIATED CANDIDATES & BUILD/REJECT RATIONALE\n${workshop.challenge_text(challenge)}")
+    o.push("  Research ruling: ${ruling.verdict.words()} (${ruling.verdict.label()}) — ${ruling.why}\n")
+
+    // 7. Engineering specifications
+    o.push("\n7. ENGINEERING SPECIFICATIONS (${spec_suite.complexity.label()} profile)\n${spec.audit_text(spec_suite, spec_audit)}")
+    if !exported.is_empty() { o.push("  Exported ${exported.len()} Markdown spec files to $out_dir\n") }
+
+    // 8. Reusable shelf components
+    o.push("\n8. REUSABLE SHELF COMPONENTS\n")
+    if reusable.is_empty() {
+        o.push("  (No matching parts on shelf yet; run `repolen teardown <repo>` to add reusable bricks.)\n")
+    } else {
+        for r in reusable { o.push("  - $r\n") }
+    }
+
+    // 9. Build gate / executable implementation status
+    o.push("\n9. BUILD GATE & EXECUTABLE STATUS\n")
+    match permit {
+        .Yes => o.push("  PERMITTED: Both research decision (Build) and specification audit (PASS) are ready.\n"),
+        .Trial => o.push("  EXPERIMENTAL OVERRIDE (${research.TRIAL}).\n"),
+        .No { why } => o.push("  BLOCKED BEFORE AUTOMATIC BUILD: $why\n  (Use explicit user override `--anyway` only for labeled experimental prototypes.)\n"),
+    }
+
+    // 10. Independent verification status
+    o.push("\n10. INDEPENDENT VERIFICATION STATUS\n${workshop.verification_text(ver_rep)}\n")
+    o
+}

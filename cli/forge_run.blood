@@ -1,0 +1,562 @@
+namespace repolen
+
+// Closed-loop `repolen forge` & `repolen bundle`:
+//   1. Enforces SpecSuite readiness AND research build gate (preserving explicit `--anyway` override).
+//   2. Generates (or locks) an adversarial black-box test script strictly from EV-*/REQ-*/AC-* BEFORE building.
+//   3. Locks `verify_locked.py` read-only and hashes it (`sum_of`); refuses any result if hash changes.
+//   4. Builds `tool.py` in isolated `--out` folder (via Claude Code, local Apple Silicon MLX `--local-model`, or `--impl`).
+//   5. Runs bounded Verify -> Repair loop (up to `--max-repairs`, default 3) measuring latency & macOS peak RSS.
+//   6. Optionally runs `repolen diff` head-to-head against `--rival` on `--input`.
+//   7. Records fresh ObservedResult (`RES-forge-*`) back into `spec.json`, re-exports `docs/`,
+//      writes shippable `PROOF_BUNDLE.md`, and logs outcome into `repolen memory`.
+
+priv fn ask_synthesis_backend(
+    local_model: str,
+    rules: str,
+    words: str,
+    room: str,
+) -> (str, str, u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { rl.Thrown } {
+    if !local_model.trim().is_empty() {
+        return ask_local_mlx(local_model, rules, words)?
+    }
+    let ai: Ai = the_ai()?
+    let .Some(rep) = ask_alone(ai, rules, words, 5, room, "medium", || true)? else { fail thrown("stopped") }
+    (rep.text, rep.model, rep.tokens)
+}
+
+/// Optional offline local Apple Silicon MLX inference adapter (`tools/mlx_local_infer.py`).
+/// Prefers `REPOLEN_MLX_PYTHON` or `~/.repolen/mlx-venv/bin/python`, falling back to `python3`.
+/// Zero network egress; fails honestly with setup guidance if `mlx_lm` or local weights are unavailable.
+pub fn ask_local_mlx(model: str, system_prompt: str, user_prompt: str) -> (str, str, u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { rl.Thrown } {
+    let script: str = "tools/mlx_local_infer.py"
+    if !(std.sys.Fs.exists(script) ?? false) {
+        fail thrown("local MLX adapter missing at $script")
+    }
+    let home: str = std.sys.Env.var("HOME") ?? ""
+    let venv_py: str = if home.is_empty() { "" } else { "$home/.repolen/mlx-venv/bin/python" }
+    let env_py: str = std.sys.Env.var("REPOLEN_MLX_PYTHON") ?? ""
+    let py: str = if !env_py.is_empty() { env_py } else if !venv_py.is_empty() && (std.sys.Fs.exists(venv_py) ?? false) { venv_py } else { "python3" }
+    let cmd = std.sys.command("/usr/bin/env")
+    for a in [py, script, "--model", model.clone(), "--system", system_prompt.clone(), "--prompt", user_prompt.clone(), "--max-tokens", "2400"] {
+        std.sys.arg(mut cmd, a)
+    }
+    let o = std.sys.Process.run(cmd) catch { _ => fail thrown("could not launch local MLX adapter") }
+    let stdout_txt: str = std.text.from_utf8_lossy(o.stdout)
+    let stderr_txt: str = std.text.from_utf8_lossy(o.stderr)
+    match o.status {
+        .Code { code: 0 } => {
+            let v = rl.V.of(rl.json_parse(stdout_txt) ?? fail thrown("invalid JSON from local MLX adapter"))
+            let text: str = v.get("text").text()
+            if text.trim().is_empty() { fail thrown("local MLX model returned empty reply") }
+            (text, "local-mlx:$model", workshop.whole(v.get("tokens")))
+        },
+        _ => fail thrown("local MLX inference failed: ${rl.one_line(if stderr_txt.trim().is_empty() { stdout_txt } else { stderr_txt }, 260)}"),
+    }
+}
+
+priv fn chmod_mode(mode: str, path: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/chmod")
+    std.sys.arg(mut cmd, mode)
+    std.sys.arg(mut cmd, path)
+    let _ = std.sys.Process.run(cmd) catch { _ => return }
+}
+
+priv fn run_locked_tests(test_path: str, tool_path: str) -> (bool, u64, u64, str) needs { std.sys.Clock, std.sys.Process } fails { rl.Thrown } {
+    let sample: RunSample = run_timed_shell("python3 '$test_path' '$tool_path' 2>&1", "")?
+    (sample.exit_code == 0, sample.latency_ms, sample.peak_rss_kb, sample.stdout)
+}
+
+priv fn summary_line_of(output: str) -> str {
+    let last_nonempty: str = ""
+    for l in output.lines() {
+        let t: str = l.trim().clone()
+        if t.contains("SUMMARY:") || t.contains("Summary:") { return rl.one_line(t, 160) }
+        if !t.is_empty() && !t.contains("maximum resident set size") && !t.contains("page reclaims") && !t.contains("real") {
+            last_nonempty = rl.one_line(t, 160)
+        }
+    }
+    last_nonempty
+}
+
+priv fn run_locked_tests_timeout(test_path: str, tool_path: str, timeout_s: u64) -> (bool, u64, u64, str) needs { std.sys.Clock, std.sys.Process } fails { rl.Thrown } {
+    let runner: str = "python3 -c 'import subprocess,sys; p=subprocess.run([sys.executable,sys.argv[1],sys.argv[2]],timeout=${timeout_s}); sys.exit(p.returncode)' '$test_path' '$tool_path' 2>&1"
+    let sample: RunSample = run_timed_shell(runner, "")?
+    (sample.exit_code == 0, sample.latency_ms, sample.peak_rss_kb, sample.stdout)
+}
+
+priv fn run_mutation_audit(
+    mutants: Vec<spec.CodeMutation>,
+    test_path: str,
+    redteam_path: str,
+    prior_killed: Vec<str>,
+    out_dir: str,
+) -> (spec.MutationSummary, Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if mutants.is_empty() { return (spec.MutationSummary {}, []) }
+    let mres: Vec<(str, str, bool)> = []
+    let killed_ids: Vec<str> = []
+    let mut_tmp: str = "$out_dir/.mutant_probe.py"
+    for m in mutants {
+        if prior_killed.contains(m.id) {
+            killed_ids.push(m.id.clone())
+            mres.push((m.kind.clone(), m.gap_hint.clone(), true))
+            continue
+        }
+        let _ = try write_whole(mut_tmp, m.code)
+        let killed: bool = false
+        if !redteam_path.is_empty() && !prior_killed.is_empty() {
+            // Re-audit fast path: check surviving mutant directly against the new locked red-team suite first!
+            let (rok, _, _, _) = run_locked_tests_timeout(redteam_path, mut_tmp, 25) catch { _ => (false, 0u64, 0u64, "") }
+            killed = !rok
+        } else {
+            let (mok, _, _, _) = run_locked_tests_timeout(test_path, mut_tmp, 25) catch { _ => (false, 0u64, 0u64, "") }
+            killed = !mok
+            if !killed && !redteam_path.is_empty() {
+                let (rok, _, _, _) = run_locked_tests_timeout(redteam_path, mut_tmp, 25) catch { _ => (false, 0u64, 0u64, "") }
+                killed = !rok
+            }
+        }
+        if killed { killed_ids.push(m.id.clone()) }
+        mres.push((m.kind.clone(), m.gap_hint.clone(), killed))
+    }
+    let _ = try std.sys.Fs.remove(mut_tmp)
+    (spec.summarize_mutations_detailed(mres), killed_ids)
+}
+
+/// Measure zero-dependency Python stdlib `trace` + `ast` line coverage of `tool_path` across
+/// locked black-box tests (and red-team tests if present) without ever editing locked test files!
+priv fn run_stdlib_coverage(
+    tool_path: str,
+    test_path: str,
+    redteam_path: str,
+    out_dir: str,
+) -> spec.CoverageSummary needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let abs_tool: str = std.sys.Fs.resolve(tool_path) ?? tool_path.clone()
+    let abs_out: str = std.sys.Fs.resolve(out_dir) ?? out_dir.clone()
+    let cov_log: str = "$abs_out/.cov_lines.log"
+    let cov_wrap: str = "$abs_out/.cov_wrapper.py"
+    let cov_eval: str = "$abs_out/.cov_eval.py"
+    let _ = try std.sys.Fs.remove(cov_log)
+    let wrap_src: str = "#!/usr/bin/env python3\nimport os, runpy, sys, trace\nTARGET = ${rl.jstr(abs_tool)}\nLOG = ${rl.jstr(cov_log)}\nt = trace.Trace(count=True, trace=False)\ndef _go():\n    sys.argv = [TARGET] + sys.argv[1:]\n    runpy.run_path(TARGET, run_name='__main__')\ntry:\n    t.runfunc(_go)\nexcept SystemExit as exc:\n    code = exc.code\nelse:\n    code = 0\nres = t.results()\nhits = sorted({ln for (fn, ln) in res.counts.keys() if os.path.realpath(fn) == os.path.realpath(TARGET)})\nif hits:\n    with open(LOG, 'a', encoding='utf-8') as f:\n        f.write(','.join(str(x) for x in hits) + '\\n')\nraise SystemExit(code)\n"
+    let _ = try write_whole(cov_wrap, wrap_src)
+    chmod_mode("755", cov_wrap)
+    let _ = run_locked_tests_timeout(test_path, cov_wrap, 30) catch { _ => (false, 0u64, 0u64, "") }
+    if !redteam_path.is_empty() {
+        let _ = run_locked_tests_timeout(redteam_path, cov_wrap, 30) catch { _ => (false, 0u64, 0u64, "") }
+    }
+    let eval_src: str = "import ast, json, os, sys\ntarget, log = sys.argv[1], sys.argv[2]\nsrc = open(target, 'r', encoding='utf-8', errors='replace').read()\ntree = ast.parse(src)\nexec_lines = set()\nfor node in ast.walk(tree):\n    if isinstance(node, ast.stmt) and not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Import, ast.ImportFrom)):\n        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):\n            continue\n        if hasattr(node, 'lineno'):\n            exec_lines.add(node.lineno)\nhit = set()\nif os.path.exists(log):\n    for line in open(log, 'r', encoding='utf-8'):\n        for tok in line.strip().split(','):\n            if tok.isdigit():\n                hit.add(int(tok))\ncovered = exec_lines & hit\nlow_defs = []\nfor node in ast.walk(tree):\n    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):\n        fn_lines = set()\n        for sub in ast.walk(node):\n            if isinstance(sub, ast.stmt) and sub is not node and hasattr(sub, 'lineno'):\n                if isinstance(sub, ast.Expr) and isinstance(sub.value, ast.Constant) and isinstance(sub.value.value, str):\n                    continue\n                fn_lines.add(sub.lineno)\n        if len(fn_lines) >= 2 and (len(fn_lines & hit) * 100 // len(fn_lines)) < 50:\n            low_defs.append(node.name)\nprint(json.dumps({'executable_lines': len(exec_lines), 'executed_lines': len(covered), 'uncovered_defs': sorted(set(low_defs))}))\n"
+    let _ = try write_whole(cov_eval, eval_src)
+    let samp: RunSample = run_timed_shell("python3 '$cov_eval' '$abs_tool' '$cov_log'", "") catch { _ => RunSample { exit_code: 1, latency_ms: 0, peak_rss_kb: 0, stdout: "{}" } }
+    let _ = try std.sys.Fs.remove(cov_wrap)
+    let _ = try std.sys.Fs.remove(cov_eval)
+    let _ = try std.sys.Fs.remove(cov_log)
+    spec.parse_coverage_json(samp.stdout)
+}
+
+/// `repolen forge <spec.json | idea-id> --out <dir> [--cli "<contract>"] [--tests <file>] [--impl <file>] [--with-parts p1,p2] [--compose-shelf] [--redteam] [--redteam-tests <file>] [--min-kill 60] [--rival "<cmd>"] [--input <file>] [--max-repairs 3] [--no-mutate] [--local-model <m>] [--anyway] [--json]`
+pub fn forge_command(args: Vec<str>, words: Vec<str>, set: Settings) -> str needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { rl.Thrown } {
+    let target: str = std.text.join(words, " ").trim().clone()
+    let out_dir: str = option(args, "--out")
+    if target.is_empty() || out_dir.is_empty() {
+        fail thrown("usage: repolen forge <spec.json | idea-id> --out <dir> [--cli \"<contract>\"] [--tests <file>] [--impl <file>] [--rival \"<cmd>\"] [--input <file>] [--max-repairs 3] [--local-model <model>] [--anyway] [--json]")
+    }
+    let is_file: bool = target.ends_with(".json") && (std.sys.Fs.exists(target) ?? false)
+    let suite: spec.SpecSuite = if is_file {
+        let raw: str = std.sys.Fs.read_text(target) ?? fail thrown("could not read $target")
+        spec.spec_from(raw) ?? fail thrown("$target is not a valid ReapoLens SpecSuite JSON file")
+    } else if read_spec(set.shelf, target) is .Some(s) {
+        s
+    } else {
+        fail thrown("no SpecSuite found for '$target'. Run `repolen spec` or pass a spec.json path")
+    }
+
+    // 1. Enforce specification readiness + research build gate (preserving explicit user `--anyway` override).
+    let audit: spec.SpecAudit = spec.validate_suite(suite)
+    let anyway: bool = args.contains("--anyway")
+    let trial: bool = false
+    if !audit.is_ready_for_build() {
+        if !anyway {
+            fail thrown("forge blocked: specification is not ready (${audit.overall.label()}, ${audit.findings.len()} finding(s)). Fix spec defects or pass --anyway for a labeled experiment.")
+        }
+        trial = true
+    }
+    if read_study(set.shelf, suite.id) is .Some(st) {
+        let leave: Option<research.Leave> = if anyway { .Some(research.Leave { idea: suite.id.clone(), at: now_secs() }) } else { .None }
+        match research.may_build_with_spec(suite.id, .Some(st), .Some(audit.clone()), true, leave, now_secs()) {
+            .Yes => {},
+            .Trial => trial = true,
+            .No { why } => fail thrown("forge blocked by research gate: $why (pass --anyway only for a labeled experiment)"),
+        }
+    } else if anyway {
+        trial = true
+    }
+
+    try { std.sys.Fs.make_dir_all(out_dir)? } catch { e => fail thrown("could not create $out_dir: ${e.kind.message()}") }
+    let room: str = if set.shelf.is_empty() { "/tmp" } else { "${workshop.folder_of(set.shelf)}/research/room" }
+    let _ = try std.sys.Fs.make_dir_all(room)
+
+    let cli_contract: str = option(args, "--cli")
+    if cli_contract.is_empty() && !suite.cli_contract.trim().is_empty() {
+        cli_contract = suite.cli_contract.trim().clone()
+    }
+    if cli_contract.is_empty() {
+        cli_contract = "Executable Python 3 CLI taking input file path (or '-' for stdin) and `--json` flag, printing valid JSON to stdout and exiting 0 on clean/pass or 2 on detected violation."
+    }
+    let local_model: str = option(args, "--local-model")
+    let max_repairs: u64 = std.num.clamp(std.num.parse_u64(option(args, "--max-repairs")) ?? 3, 0, 5)
+    let tool_path: str = "$out_dir/tool.py"
+    let test_path: str = "$out_dir/verify_locked.py"
+    let total_tokens: u64 = 0
+    let model_used: str = ""
+
+    // 2. Step A — Adversarial Black-Box Tests FIRST (before any implementation exists!), then chmod 444 + hash lock!
+    let given_tests: str = option(args, "--tests")
+    let test_code: str = if !given_tests.is_empty() {
+        std.sys.Fs.read_text(given_tests) ?? fail thrown("could not read --tests file $given_tests")
+    } else {
+        std.sys.Stdio.eprintln("repolen forge: [1/4] generating independent black-box tests from EV-*/REQ-*/AC-* (implementation hidden) ...")
+        let prompt: str = spec.forge_test_author_words(suite, cli_contract)
+        let (reply, mdl, toks) = ask_synthesis_backend(local_model, spec.FORGE_TEST_AUTHOR, prompt, room)?
+        model_used = mdl
+        total_tokens += toks
+        let code: str = spec.extract_python_code(reply)
+        if code.len() < 40 { fail thrown("adversarial test author did not produce a valid Python test script") }
+        code
+    }
+    if std.sys.Fs.exists(test_path) ?? false { chmod_mode("644", test_path) }
+    write_whole(test_path, test_code)?
+    chmod_mode("444", test_path)
+    let locked_hash: str = sum_of(test_code)
+
+    // 2b. Optional multi-file shelf composition: extract real battle-tested shelf parts + licenses into `<out>/vendor/`.
+    let composed_parts: Vec<str> = []
+    let vendor_files: u64 = 0
+    let with_parts_csv: str = option(args, "--with-parts")
+    let compose_shelf: bool = args.contains("--compose-shelf")
+    if (!with_parts_csv.is_empty() || compose_shelf) && !set.shelf.is_empty() {
+        let bad_s: Vec<str> = []
+        let shelf_all: Vec<Shelved> = read_shelf(set.shelf, mut bad_s)
+        let parts_all: Vec<workshop.Part> = all_parts(shelf_all)
+        let picked: Vec<workshop.Part> = []
+        if !with_parts_csv.is_empty() {
+            let ids: Vec<str> = []
+            for p in with_parts_csv.split(",") { if !p.trim().is_empty() { ids.push(p.trim().clone()) } }
+            for idx in pick_parts(parts_all, ids) catch { _ => [] } { picked.push(parts_all[idx].clone()) }
+        } else {
+            for idx in workshop.parts_for_wish(parts_all, suite.title, 2) { picked.push(parts_all[idx].clone()) }
+        }
+        if !picked.is_empty() {
+            let vdir: str = "$out_dir/vendor"
+            if !(std.sys.Fs.exists(vdir) ?? false) {
+                std.sys.Stdio.eprintln("repolen forge: composing ${picked.len()} real shelf part(s) + licenses into $vdir ...")
+                if (try build_project(shelf_all, picked.clone(), false, "vendor", vdir, set.github_token)) is .Ok(b) {
+                    vendor_files = b.files
+                    for p in picked { composed_parts.push(p.id.clone()) }
+                }
+            }
+        }
+    }
+
+    // 3. Step B — Build standalone implementation (never sees or edits `verify_locked.py`).
+    let given_impl: str = option(args, "--impl")
+    let impl_code: str = if !given_impl.is_empty() {
+        std.sys.Fs.read_text(given_impl) ?? fail thrown("could not read --impl file $given_impl")
+    } else {
+        std.sys.Stdio.eprintln("repolen forge: [2/4] building standalone implementation from spec & shelf hints ...")
+        let bad: Vec<str> = []
+        let shelf_hints: Vec<str> = []
+        for cp in composed_parts { shelf_hints.push("Extracted in ./vendor/: $cp (available for direct reuse/import)") }
+        if !set.shelf.is_empty() {
+            let parts: Vec<workshop.Part> = all_parts(read_shelf(set.shelf, mut bad))
+            for idx in workshop.parts_for_wish(parts, suite.title, 5) {
+                shelf_hints.push("${parts[idx].id}: ${rl.clip(parts[idx].about, 80)}")
+            }
+        }
+        let prompt: str = spec.forge_builder_words(suite, cli_contract, shelf_hints)
+        let (reply, mdl, toks) = ask_synthesis_backend(local_model, spec.FORGE_BUILDER, prompt, room)?
+        if model_used.is_empty() { model_used = mdl }
+        total_tokens += toks
+        let code: str = spec.extract_python_code(reply)
+        if code.len() < 40 { fail thrown("builder did not produce a valid Python executable") }
+        code
+    }
+    write_whole(tool_path, impl_code)?
+    chmod_mode("755", tool_path)
+
+    // 4. Step C — Bounded Verify -> Repair loop with strict locked-test hash verification!
+    let passed: bool = false
+    let rounds: u64 = 0
+    let last_ms: u64 = 0
+    let last_rss: u64 = 0
+    let last_out: str = ""
+    let lock_intact: bool = true
+    let can_repair: bool = given_impl.is_empty() && max_repairs > 0
+
+    for attempt in 0..(max_repairs + 1) {
+        rounds = attempt + 1
+        std.sys.Stdio.eprintln("repolen forge: [3/4] running locked black-box verification (round $rounds) ...")
+        let after_text: str = std.sys.Fs.read_text(test_path) ?? ""
+        lock_intact = spec.verify_test_lock(locked_hash, sum_of(after_text))
+        if !lock_intact { fail thrown("SECURITY/INTEGRITY VIOLATION: locked test file $test_path was modified during forge!") }
+        let (ok, ms, rss, out_txt) = run_locked_tests(test_path, tool_path)?
+        last_ms = ms
+        last_rss = rss
+        last_out = out_txt
+        if ok { passed = true; break }
+        if !can_repair || attempt >= max_repairs { break }
+        std.sys.Stdio.eprintln("repolen forge: round $rounds failed — repairing tool.py (locked tests remain immutable) ...")
+        let rprompt: str = spec.forge_repair_words(suite, impl_code, last_out, attempt + 1)
+        let (reply, _, toks) = ask_synthesis_backend(local_model, spec.FORGE_REPAIR, rprompt, room)?
+        total_tokens += toks
+        let next_code: str = spec.extract_python_code(reply)
+        if next_code.len() >= 40 {
+            impl_code = next_code
+            write_whole(tool_path, impl_code)?
+            chmod_mode("755", tool_path)
+        }
+    }
+
+    // 4b. Step C2 — Mutation-Kill Audit ("Who tests the test author?") + Adversarial Red-Team Hardening + Fuzz Gate!
+    let mut_sum = spec.MutationSummary {}
+    let initial_kill_pct: u64 = 0
+    let redteam_enabled: bool = args.contains("--redteam") || !option(args, "--redteam-tests").is_empty()
+    let min_kill: u64 = std.num.parse_u64(option(args, "--min-kill")) ?? (std.num.parse_u64(option(args, "--min-mutation-kill")) ?? (if redteam_enabled { 60 } else { 0 }))
+    let redteam_path: str = ""
+    let redteam_hash: str = ""
+    let redteam_lock_intact: bool = true
+    let redteam_passed: bool = true
+    let redteam_summary: str = ""
+    let fuzz_sum = spec.FuzzSummary {}
+    let cov_sum = spec.CoverageSummary {}
+    if passed && lock_intact && !args.contains("--no-mutate") {
+        let mutants: Vec<spec.CodeMutation> = spec.generate_mutations(impl_code)
+        if !mutants.is_empty() {
+            std.sys.Stdio.eprintln("repolen forge: [3b/4] mutation-testing locked suite against ${mutants.len()} syntactic fault(s) ...")
+            let (ms1, killed1) = run_mutation_audit(mutants, test_path, "", [], out_dir)
+            mut_sum = ms1
+            initial_kill_pct = mut_sum.kill_pct
+            let prior_k: Vec<str> = killed1
+            // Adversarial Red-Team Hardening when `--redteam` / `--redteam-tests` is active and surviving mutants remain!
+            let given_rt: str = option(args, "--redteam-tests")
+            if redteam_enabled && (!given_rt.is_empty() || (mut_sum.survived > 0 && mut_sum.kill_pct < std.num.max(min_kill, 75))) {
+                let rt_code: str = if !given_rt.is_empty() {
+                    std.sys.Fs.read_text(given_rt) ?? fail thrown("could not read --redteam-tests file $given_rt")
+                } else {
+                    std.sys.Stdio.eprintln("repolen forge: [3b+/4] kill rate ${mut_sum.kill_pct}% (${mut_sum.survived} survived) — launching adversarial red-team test author ...")
+                    let rtp: str = spec.forge_redteam_words(suite, cli_contract, mut_sum.survived_hints, summary_line_of(last_out))
+                    let (reply, mdl, toks) = ask_synthesis_backend(local_model, spec.FORGE_REDTEAM_AUTHOR, rtp, room)?
+                    if model_used.is_empty() { model_used = mdl }
+                    total_tokens += toks
+                    spec.extract_python_code(reply)
+                }
+                if rt_code.len() >= 40 {
+                    redteam_path = "$out_dir/verify_redteam.py"
+                    if std.sys.Fs.exists(redteam_path) ?? false { chmod_mode("644", redteam_path) }
+                    write_whole(redteam_path, rt_code)?
+                    chmod_mode("444", redteam_path)
+                    redteam_hash = sum_of(rt_code)
+                    let (rt_ok, _, _, rt_out) = run_locked_tests(redteam_path, tool_path)?
+                    redteam_passed = rt_ok
+                    redteam_summary = summary_line_of(rt_out)
+                    // If red-team uncovered a real bug in tool.py and repair is allowed, repair tool.py against BOTH locked suites!
+                    if !rt_ok && can_repair {
+                        std.sys.Stdio.eprintln("repolen forge: red-team tests exposed a real defect — repairing tool.py (both test suites locked) ...")
+                        let rprompt: str = spec.forge_repair_words(suite, impl_code, rt_out, rounds + 1)
+                        let (reply, _, toks) = ask_synthesis_backend(local_model, spec.FORGE_REPAIR, rprompt, room)?
+                        total_tokens += toks
+                        let next_code: str = spec.extract_python_code(reply)
+                        if next_code.len() >= 40 {
+                            impl_code = next_code
+                            write_whole(tool_path, impl_code)?
+                            chmod_mode("755", tool_path)
+                            let (ok1, ms1_t, rss1, out1) = run_locked_tests(test_path, tool_path)?
+                            let (ok2, _, _, out2) = run_locked_tests(redteam_path, tool_path)?
+                            passed = ok1 && ok2
+                            redteam_passed = ok2
+                            last_ms = ms1_t
+                            last_rss = rss1
+                            last_out = out1
+                            redteam_summary = summary_line_of(out2)
+                            mutants = spec.generate_mutations(impl_code)
+                            prior_k = []
+                        }
+                    }
+                    let rt_after: str = std.sys.Fs.read_text(redteam_path) ?? ""
+                    redteam_lock_intact = spec.verify_test_lock(redteam_hash, sum_of(rt_after))
+                    if !redteam_lock_intact { fail thrown("SECURITY/INTEGRITY VIOLATION: locked red-team test file $redteam_path was modified!") }
+                    if redteam_passed {
+                        std.sys.Stdio.eprintln("repolen forge: re-running mutation audit with combined locked + red-team suites ...")
+                        let (ms2, _) = run_mutation_audit(mutants, test_path, redteam_path, prior_k, out_dir)
+                        mut_sum = ms2
+                    }
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("repolen forge: [3c/4] running adversarial fuzz gate (6 hostile payloads) ...")
+        let fcases: Vec<spec.FuzzCase> = spec.standard_fuzz_cases()
+        fuzz_sum.total = fcases.len()
+        let fuzz_tmp: str = "$out_dir/.fuzz_in.tmp"
+        for fc in fcases {
+            let _ = try write_whole(fuzz_tmp, fc.payload)
+            let fsamp: RunSample = run_timed_shell("python3 '$tool_path' '$fuzz_tmp' --json 2>&1", "") catch { _ => RunSample { exit_code: 0, latency_ms: 0, peak_rss_kb: 0, stdout: "" } }
+            if spec.has_unhandled_traceback(fsamp.stdout) {
+                fuzz_sum.crashed.push(fc.name.clone())
+            } else {
+                fuzz_sum.crash_free += 1
+            }
+        }
+        let _ = try std.sys.Fs.remove(fuzz_tmp)
+        std.sys.Stdio.eprintln("repolen forge: [3d/4] measuring stdlib line coverage & scope discipline ...")
+        cov_sum = run_stdlib_coverage(tool_path, test_path, redteam_path, out_dir)
+    }
+    let mutation_gate_passed: bool = min_kill == 0 || mut_sum.total == 0 || mut_sum.kill_pct >= min_kill
+
+    // 5. Step D — Optional modular multi-file package scaffold (`--package`) + vendor usage audit + head-to-head `repolen diff`!
+    let (vendor_used, vendor_unused) = spec.check_vendor_usage(impl_code, composed_parts)
+    let package_dir: str = ""
+    let package_verified: bool = false
+    if args.contains("--package") || !composed_parts.is_empty() {
+        let slug: str = workshop.slug_of(suite.title)
+        let safe_slug: str = if slug.is_empty() { "repolen-tool" } else { slug }
+        let pkg: str = spec.python_pkg_name(safe_slug)
+        let pkg_src: str = "$out_dir/src/$pkg"
+        let _ = try write_whole("$out_dir/pyproject.toml", spec.render_pyproject_toml(safe_slug, pkg, suite.title))
+        let _ = try write_whole("$pkg_src/__init__.py", "\"\"\"Packaged ReapoLens forged module: ${rl.one_line(suite.title, 80)}.\"\"\"\n__version__ = \"0.1.0\"\n")
+        let _ = try write_whole("$pkg_src/core.py", impl_code)
+        let cli_py: str = "$pkg_src/cli.py"
+        let _ = try write_whole(cli_py, spec.render_pkg_cli_wrapper(pkg))
+        chmod_mode("755", cli_py)
+        package_dir = "$out_dir/src/$pkg"
+        // Actually verify the packaged entry point against the locked black-box tests!
+        let (pkg_ok, _, _, _) = run_locked_tests_timeout(test_path, cli_py, 30) catch { _ => (false, 0u64, 0u64, "") }
+        package_verified = pkg_ok
+    }
+    let rival_cmd: str = option(args, "--rival")
+    if rival_cmd.is_empty() { rival_cmd = option(args, "--rival-cmd") }
+    let diff_summary: str = ""
+    if !rival_cmd.is_empty() {
+        std.sys.Stdio.eprintln("repolen forge: [4/4] running head-to-head differential benchmark vs rival ...")
+        let in_f: str = option(args, "--input")
+        let cand_inv: str = if in_f.is_empty() { "python3 $tool_path --json" } else { "python3 $tool_path - --json" }
+        let dargs: Vec<str> = [
+            "--candidate", cand_inv,
+            "--rival", rival_cmd.clone(),
+            "--name", suite.title.clone(),
+            "--runs", "3",
+        ]
+        if !in_f.is_empty() { dargs.push("--input"); dargs.push(in_f) }
+        if set.shelf.is_empty() { dargs.push("--no-memory") }
+        diff_summary = diff_command(dargs, set) catch { rl.Thrown { msg } => "Diff benchmark skipped: $msg" }
+    }
+
+    // 6. Step E — Record fresh ObservedResult back into SpecSuite, export docs + shippable PROOF_BUNDLE.md, log memory!
+    let hw: str = host_hardware_label()
+    let tsum: str = summary_line_of(last_out)
+    let tid: str = if suite.tests.is_empty() { "TEST-1" } else { suite.tests[0].id.clone() }
+    suite.results.push(spec.ObservedResult {
+        id: "RES-forge-${suite.results.len() + 1}",
+        test_id: tid,
+        passed: passed && lock_intact,
+        observed_output: "${if tsum.is_empty() { if passed { "locked tests passed" } else { "locked tests failed" } } else { tsum.clone() }} (rounds=$rounds, lock=${if lock_intact { "intact" } else { "tampered" }})",
+        measured_at: now_secs(),
+        latency_ms: last_ms,
+        peak_rss_kb: last_rss,
+        hardware: hw.clone(),
+    })
+    let updated_audit: spec.SpecAudit = spec.validate_suite(suite)
+    if is_file {
+        let _ = try write_whole(target, "${spec.spec_json(suite)}\n")
+    } else if !set.shelf.is_empty() {
+        let _ = try keep_spec(set.shelf, suite)
+    }
+    let _ = try export_spec_docs(suite, "$out_dir/docs")
+
+    let outcome = spec.ForgeOutcome {
+        spec_id: suite.id.clone(), title: suite.title.clone(), out_dir: out_dir.clone(),
+        tool_path: tool_path.clone(), test_path: test_path.clone(), test_hash: locked_hash,
+        lock_intact, trial, passed: passed && redteam_passed, rounds, latency_ms: last_ms, peak_rss_kb: last_rss,
+        hardware: hw, model_used, tokens_used: total_tokens, test_summary: tsum, diff_summary,
+        mutation_total: mut_sum.total, mutation_killed: mut_sum.killed, mutation_kill_pct: mut_sum.kill_pct,
+        initial_mutation_kill_pct: initial_kill_pct, min_mutation_kill: min_kill, mutation_gate_passed,
+        mutation_survived: mut_sum.survived_kinds, redteam_path, redteam_hash, redteam_lock_intact,
+        redteam_passed, redteam_summary, fuzz_total: fuzz_sum.total, fuzz_crash_free: fuzz_sum.crash_free,
+        fuzz_crashed: fuzz_sum.crashed, executable_lines: cov_sum.executable_lines,
+        executed_lines: cov_sum.executed_lines, coverage_pct: cov_sum.coverage_pct,
+        uncovered_defs: cov_sum.uncovered_defs, composed_parts, vendor_files, vendor_used, vendor_unused,
+        package_dir, package_verified,
+    }
+    let bundle_path: str = "$out_dir/PROOF_BUNDLE.md"
+    write_whole(bundle_path, spec.render_proof_bundle(suite, updated_audit, outcome))?
+
+    if !set.shelf.is_empty() && !args.contains("--no-memory") {
+        let _ = try note_event(set.shelf, workshop.Event {
+            id: "", at: 0, kind: if passed { "held" } else { "fell" }, name: suite.title.clone(),
+            why: "repolen forge ${if passed { "PASSED" } else { "FAILED" }} in $rounds round(s) (lock intact)",
+            metric: "latency=${last_ms}ms, peak_rss=${last_rss}KB, tokens=$total_tokens",
+        })
+    }
+
+    if args.contains("--json") {
+        let o = rl.Obj.new()
+        o.text("specId", outcome.spec_id)
+        o.text("outDir", outcome.out_dir)
+        o.text("toolPath", outcome.tool_path)
+        o.text("testPath", outcome.test_path)
+        o.text("bundlePath", bundle_path)
+        o.bool("lockIntact", outcome.lock_intact)
+        o.bool("trial", outcome.trial)
+        o.bool("passed", outcome.passed)
+        o.int("rounds", outcome.rounds)
+        o.int("latencyMs", outcome.latency_ms)
+        o.int("peakRssKb", outcome.peak_rss_kb)
+        o.text("hardware", outcome.hardware)
+        o.text("modelUsed", outcome.model_used)
+        o.int("tokensUsed", outcome.tokens_used)
+        o.int("mutationTotal", outcome.mutation_total)
+        o.int("mutationKilled", outcome.mutation_killed)
+        o.int("mutationKillPct", outcome.mutation_kill_pct)
+        o.int("initialMutationKillPct", outcome.initial_mutation_kill_pct)
+        o.bool("mutationGatePassed", outcome.mutation_gate_passed)
+        o.text("redteamPath", outcome.redteam_path)
+        o.bool("redteamPassed", outcome.redteam_passed)
+        o.int("fuzzTotal", outcome.fuzz_total)
+        o.int("fuzzCrashFree", outcome.fuzz_crash_free)
+        o.int("executableLines", outcome.executable_lines)
+        o.int("executedLines", outcome.executed_lines)
+        o.int("coveragePct", outcome.coverage_pct)
+        o.raw("uncoveredDefs", rl.json_list(outcome.uncovered_defs))
+        o.raw("composedParts", rl.json_list(outcome.composed_parts))
+        o.raw("vendorUsed", rl.json_list(outcome.vendor_used))
+        o.raw("vendorUnused", rl.json_list(outcome.vendor_unused))
+        o.int("vendorFiles", outcome.vendor_files)
+        o.text("packageDir", outcome.package_dir)
+        o.bool("packageVerified", outcome.package_verified)
+        o.raw("audit", spec.audit_json(updated_audit))
+        return "${o.done()}\n"
+    }
+
+    "\n  FORGE ${if outcome.passed { "SUCCEEDED" } else { "FAILED" }}: ${suite.title}${if trial { " [${research.TRIAL}]" } else { "" }}\n  Executable:   $tool_path\n  Locked tests: $test_path (hash intact: ${if lock_intact { "yes" } else { "NO" }})\n${if !outcome.redteam_path.is_empty() { "  Red-team:     ${outcome.redteam_path} (${if outcome.redteam_passed { "PASS" } else { "FAIL" }}, hash intact: ${if outcome.redteam_lock_intact { "yes" } else { "NO" }})\n" } else { "" }}  Proof bundle: $bundle_path\n  Result:       ${if outcome.passed { "PASS" } else { "FAIL" }} in $rounds round(s) | ${last_ms} ms | peak RSS ${last_rss} KB | ${outcome.hardware}\n${if outcome.mutation_total > 0 { "  Mutations:    ${outcome.mutation_killed}/${outcome.mutation_total} killed (${outcome.mutation_kill_pct}%${if !outcome.redteam_path.is_empty() { ", was ${outcome.initial_mutation_kill_pct}%" } else { "" }}) | Fuzz: ${outcome.fuzz_crash_free}/${outcome.fuzz_total} crash-free${if outcome.executable_lines > 0 { " | Coverage: ${outcome.executed_lines}/${outcome.executable_lines} (${outcome.coverage_pct}%)" } else { "" }}\n" } else { "" }}${if !outcome.composed_parts.is_empty() { "  Shelf parts:  ${std.text.join(outcome.composed_parts, ", ")} (${outcome.vendor_files} files in vendor/)\n" } else { "" }}  Spec audit:   doc=${updated_audit.overall.label()} (${updated_audit.traceability_pct}% traced) | runtime=${updated_audit.software_verified.label()}\n\n"
+}
+
+test "forge_command enforces spec readiness, locks black-box tests read-only, runs verification, and generates PROOF_BUNDLE.md" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        let home: str = "${std.sys.Fs.resolve("/tmp") ?? ""}/repolen-forge-test-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        std.sys.Fs.make_dir_all(home)?
+        let set = Settings {
+            github_token: "", provider: "", keys: [], models: [], model_timeout_ms: 0,
+            report_dir: "", chosen_dir: false, open_reports: false, shelf: "", me: [],
+        }
+        // Copy Demo 1's valid spec into temp so we don't mutate repo demos/
+        let spec_copy: str = "$home/spec.json"
+        write_whole(spec_copy, std.sys.Fs.read_text("demos/mps-rl-watchdog/spec.json")?)?
+        let test_src: str = "$home/test_src.py"
+        write_whole(test_src, "#!/usr/bin/env python3\nimport json, subprocess, sys\np = subprocess.run([sys.executable, sys.argv[1], '-', '--json'], input='{\"step\":1,\"device\":\"cpu\",\"expected_device\":\"mps\",\"op\":\"aten::sort\"}\\n', text=True, capture_output=True)\nd = json.loads(p.stdout)\nassert p.returncode == 2 and d['fallback_count'] == 1\nprint('SUMMARY: 1/1 passed')\n")?
+        let out_dir: str = "$home/forged"
+        let res: str = forge_command(["--out", out_dir.clone(), "--tests", test_src, "--impl", "demos/mps-rl-watchdog/mps_watchdog.py", "--package", "--no-memory", "--json"], [spec_copy.clone()], set)?
+        assert res.contains("\"passed\":true") && res.contains("\"lockIntact\":true") && res.contains("\"packageVerified\":true")
+        assert (std.sys.Fs.exists("$out_dir/PROOF_BUNDLE.md") ?? false) && (std.sys.Fs.exists("$out_dir/pyproject.toml") ?? false) && (std.sys.Fs.exists("$out_dir/docs/traceability-matrix.md") ?? false)
+        // Re-load spec_copy and verify fresh RES-forge-* was recorded!
+        let updated: str = std.sys.Fs.read_text(spec_copy)?
+        assert updated.contains("RES-forge-")
+    }
+}

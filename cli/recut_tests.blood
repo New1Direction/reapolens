@@ -1,0 +1,45 @@
+namespace repolen
+
+test "the shelf is cut again in the same place, with its verdict and with what builds are made of" {
+    provide { std.sys.Host, http.DnsLookup, http.Client.Live, std.tasks.PoolTasks } {
+        let home: str = "${std.sys.Fs.resolve("/tmp") ?? ""}/repolen-recut-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        std.sys.Fs.make_dir_all("$home/tools/src")?
+        std.sys.write_text("$home/tools/package.json", "{\"name\":\"tools\",\"license\":\"MIT\"}")?
+        let one: str = "/** Says hello to someone. */\nexport function greet(name: string): string {\n  const said = 'Hi ' + name;\n  return said.trim();\n}\n"
+        std.sys.write_text("$home/tools/src/greet.ts", one)?
+        let dir: str = "$home/shelf"
+        let first: Shelved = shelve("$home/tools", dir, "", false)?
+        first.teardown.verdict = "USE IT"
+        put_on_shelf(dir, first.teardown, first.source)?
+        let f: workshop.Flow = workshop.flow_from(rl.V.of("{\"name\":\"Hello\",\"bricks\":[{\"brick\":\"${first.teardown.repo}#greet\",\"in\":{\"name\":\"Ann\"}}]}"), first.teardown.parts)?
+        keep_build(dir, "17", f, 1)?
+        // What's known from before sizes were written down can't be trusted for parts that are cut again.
+        let part: workshop.Part = first.teardown.parts[0].clone()
+        let was = workshop.Trial { repo: first.teardown.repo.clone(), commit: first.teardown.commit.clone(), at: 1, parts: [workshop.TriedPart { id: part.id.clone(), fared: .Works, why: "", gives: [] }] }
+        keep_tried(dir, was, first.teardown, first.source)?
+        let bad: Vec<str> = []
+        assert untried(read_shelf(dir, mut bad)[0]) == 0
+
+        let said: str = recut_command("", dir, "")?
+        assert said.contains("1 part before, 1 now")
+        let now: Vec<Shelved> = read_shelf(dir, mut bad)
+        assert now[0].teardown.verdict == "USE IT" && now[0].source == first.source && untried(now[0]) == 1
+        assert read_build(dir, "17", all_parts(now)) is .Some(g) && workshop.part_for(all_parts(now), g.bricks[0].ref, "greet").is_some()
+
+        // With its size known, a result stays for the same code and goes when the code changed.
+        was.parts[0].lines = workshop.size_of(now[0].teardown.parts[0])
+        keep_tried(dir, was, now[0].teardown, now[0].source)?
+        let _ = recut_command("", dir, "")?
+        assert untried(read_shelf(dir, mut bad)[0]) == 0
+        was.parts[0].lines += 3
+        keep_tried(dir, was, now[0].teardown, now[0].source)?
+        assert untried(read_shelf(dir, mut bad)[0]) == 1
+
+        // One that's gone stays on the shelf as it was.
+        std.sys.Fs.remove_tree("$home/tools")?
+        assert recut_command("", dir, "")?.contains("left as it was") && read_shelf(dir, mut bad)[0].teardown.parts.len() == 1
+        let other = try { recut_command("no/such", dir, "")? }
+        assert other.is_err()
+    }
+}

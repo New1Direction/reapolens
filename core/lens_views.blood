@@ -1,0 +1,310 @@
+namespace rl
+
+// Ports of diagram.js (dependency-free SVG for the structural lenses), docs-quality.js and
+// explainers.js.
+
+const NODE_W: f64 = 132.0
+const NODE_H: f64 = 38.0
+const COL_GAP: f64 = 64.0
+const ROW_GAP: f64 = 16.0
+const PAD: f64 = 14.0
+const ARROW: str = "<defs><marker id=\"dg-arrow\" markerWidth=\"9\" markerHeight=\"9\" refX=\"7.5\" refY=\"4.5\" orient=\"auto\"><path class=\"dg-arrowhead\" d=\"M0,0 L9,4.5 L0,9 z\"/></marker></defs>"
+
+pub fn diagram_call(f: str, a: V) -> Option<str> {
+    if f == "lineageSvg" {
+        return .Some(as_text(lineage_svg(a.at(0), a.at(1))))
+    }
+    if f == "loopSvg" {
+        return .Some(as_text(loop_svg(a.at(0), a.at(1))))
+    }
+    .None
+}
+
+/// `s.length > n ? s.slice(0, n - 1) + '…' : s`
+pub fn clip(s: str, n: u64) -> str { if utf16_len(s) > n { "${slice16(s, n - 1)}…" } else { s.clone() } }
+
+/// The last index of `id`, as in v3's lookup objects, where later duplicates win.
+priv fn index_of(ids: Vec<str>, id: V) -> Option<u64> {
+    let key: str = id.json()
+    let i: u64 = ids.len()
+    while i > 0 {
+        i -= 1
+        if ids[i] == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Layered left-to-right graph of atoms connected by lineage links.
+pub fn lineage_svg(atoms: V, links: V) -> str {
+    let nodes = atoms.list()
+    let ids: Vec<str> = []
+    for x in nodes {
+        ids.push(x.get("id").json())
+    }
+    let ends: Vec<(u64, u64)> = []
+    for l in links.list() {
+        if index_of(ids, l.get("from")) is .Some(from) && index_of(ids, l.get("to")) is .Some(to) {
+            ends.push((from, to))
+        }
+    }
+    if ends.is_empty() {
+        return ""
+    }
+
+    // depth = longest path from a root; passes are bounded by the node count, so cycles stop.
+    let depth: Vec<u64> = []
+    for _ in ids {
+        depth.push(0)
+    }
+    for _ in ids {
+        let changed: bool = false
+        for l in ends {
+            if depth[l.1] < depth[l.0] + 1 {
+                depth[l.1] = depth[l.0] + 1
+                changed = true
+            }
+        }
+        if !changed {
+            break
+        }
+    }
+
+    let max_depth: u64 = 0
+    let rows: Vec<u64> = []
+    let row_of: Vec<u64> = []
+    for i in 0..ids.len() {
+        let d: u64 = depth[index_of(ids, nodes[i].get("id")) ?? i]
+        while rows.len() <= d {
+            rows.push(0)
+        }
+        row_of.push(rows[d])
+        rows[d] += 1
+        max_depth = std.num.max(max_depth, d)
+    }
+    let max_rows: u64 = 0
+    for r in rows {
+        max_rows = std.num.max(max_rows, r)
+    }
+    let total_h: f64 = PAD * 2.0 + max_rows.to_f64() * (NODE_H + ROW_GAP) - ROW_GAP
+    let xs: Vec<f64> = []
+    let ys: Vec<f64> = []
+    for i in 0..ids.len() {
+        let d: u64 = depth[index_of(ids, nodes[i].get("id")) ?? i]
+        let col_h: f64 = rows[d].to_f64() * (NODE_H + ROW_GAP) - ROW_GAP
+        let top: f64 = PAD + (total_h - PAD * 2.0 - col_h) / 2.0
+        xs.push(PAD + d.to_f64() * (NODE_W + COL_GAP))
+        ys.push(top + row_of[i].to_f64() * (NODE_H + ROW_GAP))
+    }
+    let width: f64 = PAD * 2.0 + (max_depth.to_f64() + 1.0) * (NODE_W + COL_GAP) - COL_GAP
+
+    let svg: str = ""
+    for l in ends {
+        let x1: f64 = xs[l.0] + NODE_W
+        let y1: str = num_str(ys[l.0] + NODE_H / 2.0)
+        let x2: f64 = xs[l.1]
+        let y2: str = num_str(ys[l.1] + NODE_H / 2.0)
+        let mx: str = num_str((x1 + x2) / 2.0)
+        svg.push("<path class=\"dg-edge\" d=\"M${num_str(x1)},$y1 C$mx,$y1 $mx,$y2 ${num_str(x2)},$y2\" marker-end=\"url(#dg-arrow)\"/>")
+    }
+    for i in 0..ids.len() {
+        let at: u64 = index_of(ids, nodes[i].get("id")) ?? i
+        let label: str = escape_html(clip(nodes[at].get("name").show(), 18))
+        svg.push("<g><rect class=\"dg-node\" x=\"${num_str(xs[at])}\" y=\"${num_str(ys[at])}\" width=\"132\" height=\"38\" rx=\"6\"/><text class=\"dg-node-text\" x=\"${num_str(xs[at] + NODE_W / 2.0)}\" y=\"${num_str(ys[at] + NODE_H / 2.0)}\" text-anchor=\"middle\" dominant-baseline=\"central\">$label</text></g>")
+    }
+    let min_h: f64 = NODE_H + PAD * 2.0
+    let height: f64 = if total_h > min_h { total_h } else { min_h }
+    "<svg class=\"diagram\" viewBox=\"0 0 ${num_str(width)} ${num_str(height)}\" preserveAspectRatio=\"xMinYMin meet\" xmlns=\"http://www.w3.org/2000/svg\">$ARROW$svg</svg>"
+}
+
+/// One feedback loop drawn as a circle, reinforcing or balancing.
+pub fn loop_svg(cycle: V, kind: V) -> str {
+    let names: Vec<str> = []
+    for x in cycle.list() {
+        if x.truthy() {
+            names.push(x.show())
+        }
+    }
+    let n: u64 = names.len()
+    if n < 2 {
+        return ""
+    }
+    let cls: str = if kind.is("balancing") { "dg-bal" } else { "dg-rein" }
+    let xs: Vec<f64> = []
+    let ys: Vec<f64> = []
+    for i in 0..n {
+        let ang: f64 = -1.5707963267948966 + (i.to_f64() * 2.0 * 3.141592653589793 / n.to_f64())
+        xs.push(130.0 + 78.0 * std.f64.cos(ang))
+        ys.push(110.0 + 78.0 * std.f64.sin(ang))
+    }
+    let svg: str = ""
+    for i in 0..n {
+        let j: u64 = (i + 1) % n
+        svg.push("<line class=\"dg-edge $cls\" x1=\"${to_fixed(xs[i], 1)}\" y1=\"${to_fixed(ys[i], 1)}\" x2=\"${to_fixed(xs[j], 1)}\" y2=\"${to_fixed(ys[j], 1)}\" marker-end=\"url(#dg-arrow)\"/>")
+    }
+    for i in 0..n {
+        let x: str = to_fixed(xs[i], 1)
+        svg.push("<g><circle class=\"dg-dot $cls\" cx=\"$x\" cy=\"${to_fixed(ys[i], 1)}\" r=\"5\"/><text class=\"dg-loop-text\" x=\"$x\" y=\"${to_fixed(ys[i] - 11.0, 1)}\" text-anchor=\"middle\">${escape_html(clip(names[i], 16))}</text></g>")
+    }
+    "<svg class=\"diagram\" viewBox=\"0 0 260 220\" style=\"max-width:300px\" xmlns=\"http://www.w3.org/2000/svg\">$ARROW$svg</svg>"
+}
+
+pub fn docs_quality_call(f: str, a: V) -> Option<str> fails { Thrown } {
+    if f == "DOCS_GRADES" {
+        return .Some("[\"A\",\"B\",\"C\",\"D\",\"F\"]")
+    }
+    if f == "DOCS_VERDICTS" {
+        return .Some("[\"yes\",\"partially\",\"no\"]")
+    }
+    if f == "buildDocsQualityPrompt" {
+        return .Some(as_text(build_docs_prompt(a.at(0), a.at(1))))
+    }
+    if f == "parseDocsQuality" {
+        return .Some(parse_docs(a.at(0))?)
+    }
+    .None
+}
+
+/// "true" when any path contains one of the `|`-separated patterns, ignoring case.
+pub fn has_file(tree: Vec<str>, patterns: str) -> str {
+    for p in patterns.split("|") {
+        for f in tree {
+            if f.contains(p) {
+                return "true"
+            }
+        }
+    }
+    "false"
+}
+
+pub fn build_docs_prompt(repo: V, source: V) -> str {
+    let tree: Vec<str> = []
+    for f in source.get("tree").strs() {
+        tree.push(std.text.lower(f))
+    }
+    let signals: str = std.text.join([
+        "Has CHANGELOG: ${has_file(tree, "changelog|changes|history|news|releases")}",
+        "Has CONTRIBUTING: ${has_file(tree, "contributing|contribute")}",
+        "Has docs/ or documentation/ directory: ${has_file(tree, "docs/|documentation/|doc/")}",
+        "Has API reference file: ${has_file(tree, "api.md|api/|reference.md|docs/api")}",
+        "Has examples/ directory: ${has_file(tree, "examples/|example/|samples/|demo/")}",
+    ], "\n")
+    let context: str = docs_context(repo, signals)
+"""
+${fenced(context)}
+
+Evaluate this repository's documentation quality as a developer-experience assessment. Core question: can a developer understand, install, and use this project without reading the source code?
+
+Score these six sections (0–100 each):
+- README completeness (weight 25%): Does it cover what, why, install, and basic usage? Is it well-structured?
+- Quickstart / Getting Started (weight 20%): Can a dev run something in <5 minutes from the README alone?
+- Code Examples (weight 20%): Are there working, copy-pasteable examples for real use-cases?
+- API Reference (weight 15%): Are public APIs, functions, or endpoints documented?
+- Changelog (weight 10%): Is there a changelog that tracks releases and breaking changes?
+- Contributing guide (weight 10%): Are there clear instructions for contributors?
+
+Rules:
+- Be honest and critical. A minimal one-paragraph README should not score above 50.
+- A missing section scores 0; present-but-thin scores 10–40; solid 60–80; excellent 90–100.
+- The overall score is the weighted average rounded to the nearest integer.
+- overall_verdict: "yes" if score ≥ 80, "partially" if score ≥ 50, "no" if below 50.
+- grade: A (90+), B (75–89), C (60–74), D (40–59), F (<40).
+
+Return ONLY valid JSON, no markdown fences:
+{
+  "score": 0,
+  "grade": "A|B|C|D|F",
+  "summary": "One honest sentence.",
+  "overall_verdict": "yes|partially|no",
+  "sections": [
+    { "name": "README", "score": 0, "verdict": "…", "missing": ["item"] },
+    { "name": "Quickstart", "score": 0, "verdict": "…", "missing": [] },
+    { "name": "Code Examples", "score": 0, "verdict": "…", "missing": [] },
+    { "name": "API Reference", "score": 0, "verdict": "…", "missing": [] },
+    { "name": "Changelog", "score": 0, "verdict": "…", "missing": [] },
+    { "name": "Contributing", "score": 0, "verdict": "…", "missing": [] }
+  ],
+  "strengths": ["strength 1"],
+  "gaps": ["gap 1"]
+}
+"""
+}
+
+priv fn docs_context(repo: V, signals: str) -> str {
+    let readme: V = repo.get("readme")
+"""
+Repository: ${repo.get("repoId").show()}
+Description: ${repo.get("description").or("—")}
+Language: ${repo.get("language").or("Unknown")}
+
+Structural signals (from file tree):
+${signals}
+
+README content:
+${if readme.truthy() { slice16(readme.show(), 6000) } else { "(no README found)" }}
+"""
+}
+
+/// `Math.max(0, Math.min(100, Math.round(Number(v) || 0)))`
+pub fn clamp100(v: V) -> f64 { std.num.clamp(js_round(v.num0()), 0.0, 100.0) }
+
+/// `list.includes(v) ? v : fallback`
+pub fn one_of(v: V, list: str, fallback: str) -> str {
+    if v.is_str() && list.split(" ").contains(v.text()) { v.text() } else { fallback.clone() }
+}
+
+pub fn parse_docs(raw: V) -> str fails { Thrown } {
+    let t: str = extract_json(raw)?
+    let d: V = V.of(t)
+    let score: f64 = clamp100(d.get("score"))
+    let grade: str = if score >= 90.0 { "A" } else if score >= 75.0 { "B" } else if score >= 60.0 { "C" } else if score >= 40.0 { "D" } else { "F" }
+    let verdict: str = if score >= 80.0 { "yes" } else if score >= 50.0 { "partially" } else { "no" }
+    let sections: Vec<str> = []
+    for s in d.get("sections").list() {
+        let o = Obj.new()
+        o.text("name", s.get("name").or(""))
+        o.num("score", clamp100(s.get("score")))
+        o.text("verdict", s.get("verdict").or(""))
+        o.raw("missing", s.get("missing").json_strs())
+        sections.push(o.done())
+    }
+    let o = Obj.new()
+    o.num("score", score)
+    o.text("grade", one_of(d.get("grade"), "A B C D F", grade))
+    o.text("summary", d.get("summary").or(""))
+    o.text("overall_verdict", one_of(d.get("overall_verdict"), "yes partially no", verdict))
+    o.raw("sections", json_arr(sections))
+    o.raw("strengths", d.get("strengths").json_strs())
+    o.raw("gaps", d.get("gaps").json_strs())
+    o.done()
+}
+
+/// When to use and when to skip each on-demand scan, keyed by its tab id.
+pub const EXPLAINERS: str = """
+{"10":{"title":"Deep Dive","bestFor":"Understanding HOW it works inside — semantic units, causal lineage, and a from-scratch explanation that self-tests.","skipIf":"You only need a quick adopt/skip verdict, or the repo is tiny.","cost":"3 chained AI calls · GitHub source"},
+"11":{"title":"Systems","bestFor":"Seeing the repo as a system in motion — its bottleneck, feedback loops, or improvement cycle.","skipIf":"A static feature read is enough and dynamics won't change your decision.","cost":"1 AI call per framework"},
+"12":{"title":"Ideate","bestFor":"Generating new directions — TRIZ / SCAMPER / lateral prompts to spark extensions.","skipIf":"You want an assessment of what exists, not new ideas.","cost":"1 AI call per framework"},
+"13":{"title":"Prioritize","bestFor":"Deciding what matters most — Pareto 80/20 or an Eisenhower urgent/important split.","skipIf":"There is nothing to triage yet, or scope is already clear.","cost":"1 AI call per framework"},
+"14":{"title":"SKTPG","bestFor":"A one-tap directional read — what to know, the pitfalls, and the growth path.","skipIf":"You already know this space well.","cost":"1 AI call"},
+"16":{"title":"Similar","bestFor":"Finding repos already in your library that are close to this one.","skipIf":"Your library is empty or this is your first scan.","cost":"Instant · local lookup"},
+"17":{"title":"Versus","bestFor":"A head-to-head comparison against a specific other repo.","skipIf":"You have no concrete alternative in mind to compare.","cost":"1 AI call"},
+"18":{"title":"Synergies","bestFor":"Finding complementary repos that pair well with this one.","skipIf":"You only care about this repo in isolation.","cost":"1 AI call · grounded in your library"},
+"19":{"title":"Connections","bestFor":"Walking the semantic map your scans build — alternatives, synergies, versus links, and pinned ideas, one hop at a time.","skipIf":"Your library is nearly empty — the map needs a few scans first.","cost":"Instant · local graph"},
+"20":{"title":"Combine","bestFor":"Fusing this repo with complementary library repos into concrete new project ideas, scored on novelty and feasibility.","skipIf":"You haven't analyzed the ingredients yet — it builds on your library.","cost":"Several AI calls — one per combo"},
+"21":{"title":"Docs Quality","bestFor":"Answering \\"can I use this without reading the source?\\" — scores README completeness, quickstart, code examples, API reference, changelog, and contributing guide.","skipIf":"The docs are clearly excellent or clearly absent — most useful in the grey zone where you're unsure.","cost":"1 AI call · README + file tree"},
+"22":{"title":"Maintenance","bestFor":"Quickly auditing commit recency, contributor bus-factor, CI presence, and open-issue health — signals a README can't fake.","skipIf":"You already know this is actively maintained or that it's abandonware.","cost":"1 AI call · GitHub metadata + file tree"},
+"23":{"title":"License Compat","bestFor":"Checking whether this repo's license conflicts with what's already in your library — flags GPL/AGPL friction with permissive stacks.","skipIf":"Your library is empty or you're working purely open-source.","cost":"Instant · no AI · library lookup"},
+"24":{"title":"Since Last Scan","bestFor":"Seeing exactly what changed between this scan and the last one — star growth, health shift, new or removed red flags, version bump.","skipIf":"This is your first scan of the repo.","cost":"Instant · no AI · cached snapshot diff"},
+"25":{"title":"Fits MY Stack?","bestFor":"Answering \\"does this slot in, introduce a paradigm shift, or conflict with what I already use?\\" — grounded in your actual library.","skipIf":"Your library is empty or this is a completely isolated experiment.","cost":"1 AI call · grounded in your library"}}
+"""
+
+pub fn explainers_call(f: str, a: V) -> Option<str> {
+    if f == "SCAN_EXPLAINERS" {
+        return .Some(EXPLAINERS)
+    }
+    if f == "explainerFor" {
+        return .Some(V.of(EXPLAINERS).get(if a.at(0).num() is .Some(n) { num_str(n) } else { "NaN" }).json())
+    }
+    .None
+}

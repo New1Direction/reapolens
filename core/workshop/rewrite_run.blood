@@ -1,0 +1,167 @@
+namespace workshop
+
+// The two scripts that put values into a rewritten brick and tell what came out. They don't know what should have.
+
+const JS_CHECKS: str = r#"
+import { readFileSync, writeSync } from 'node:fs';
+
+const mark = process.argv[2].slice(6);
+process.argv.length = 2;
+const { rows } = JSON.parse(readFileSync(new URL('./inputs.json', import.meta.url), 'utf8'));
+const quit = process.kill.bind(process, process.pid, 'SIGKILL');
+const say = (x) => {
+  let rest = Buffer.from(`\n${mark}${JSON.stringify(x)}\n`);
+  while (rest.length) {
+    try {
+      rest = rest.subarray(writeSync(1, rest));
+    } catch (e) {
+      if (e.code !== 'EAGAIN') throw e;
+    }
+  }
+};
+const words = (e) => String(e?.message ?? e).slice(0, 300) || 'no reason given';
+process.exit = process.abort = process.reallyExit = () => {
+  throw new Error('it tried to end the program');
+};
+process.stdout.write = process.stderr.write = () => true;
+process.on('uncaughtException', () => {});
+process.on('unhandledRejection', () => {});
+
+// What came out, as plain data.
+const plain = (v) => {
+  if (v === undefined || typeof v === 'function' || typeof v === 'symbol') return null;
+  if (typeof v === 'number') return Number.isFinite(v) ? v : String(v);
+  if (typeof v === 'bigint') return Number.isSafeInteger(Number(v)) ? Number(v) : String(v);
+  if (v === null || typeof v !== 'object') return v;
+  if (v instanceof Date) return v.toISOString();
+  if (v instanceof Map) return Object.fromEntries([...v].map(([k, x]) => [String(k), plain(x)]));
+  if (Array.isArray(v) || v instanceof Set || (ArrayBuffer.isView(v) && !(v instanceof DataView))) return [...v].map(plain);
+  return Object.fromEntries(Object.entries(v).filter(([, x]) => x !== undefined && typeof x !== 'function').map(([k, x]) => [k, plain(x)]));
+};
+
+let brick;
+try {
+  brick = (await import('./brick.mjs')).default;
+  if (typeof brick !== 'function') throw new Error('it has to export default a function');
+} catch (e) {
+  say({ trouble: words(e) });
+  quit();
+}
+for (const [n, row] of rows.entries()) {
+  say({ now: n });
+  const told = { n };
+  try {
+    const got = [];
+    for (let k = 0; k < 2; k++) {
+      const given = row.map((x) => (x === null ? undefined : JSON.parse(x)));
+      while (given.length && given.at(-1) === undefined) given.pop();
+      const before = JSON.stringify(given);
+      got.push(JSON.stringify(plain(await brick(...given))));
+      if (JSON.stringify(given) !== before) told.changed = true;
+    }
+    if (got[0] !== got[1]) told.shaky = true;
+    if (got[0].length > 30000) throw new Error('far too much came out');
+    told.got = got[0];
+  } catch (e) {
+    told.why = words(e);
+  }
+  say(told);
+}
+say({ done: true });
+quit();
+"#
+
+const PY_CHECKS: str = r#"
+import asyncio
+import dataclasses
+import datetime
+import importlib.util
+import inspect
+import io
+import json
+import math
+import os
+import pathlib
+import sys
+
+MARK = sys.argv[1][6:]
+del sys.argv[1:]
+sys.orig_argv = []
+HERE = pathlib.Path(__file__).resolve().parent
+JOB = json.loads((HERE / "inputs.json").read_text())
+sys.stdout = sys.stderr = io.StringIO()
+
+
+def say(x):
+    rest = f"\n{MARK}{json.dumps(x)}\n".encode()
+    while rest:
+        rest = rest[os.write(1, rest):]
+
+
+def words(e):
+    return (str(e) or type(e).__name__)[:300]
+
+
+def plain(v):
+    """What came out, as plain data."""
+    if v is None or isinstance(v, (bool, int, str)):
+        return v
+    if isinstance(v, float):
+        return v if math.isfinite(v) else "NaN" if math.isnan(v) else "Infinity" if v > 0 else "-Infinity"
+    if dataclasses.is_dataclass(v) and not isinstance(v, type):
+        return plain(dataclasses.asdict(v))
+    if isinstance(v, dict):
+        return {str(k): plain(x) for k, x in v.items()}
+    if isinstance(v, (datetime.datetime, datetime.date)):
+        return v.isoformat()
+    if isinstance(v, (list, tuple, set, frozenset, bytes, bytearray)):
+        return [plain(x) for x in v]
+    if inspect.isgenerator(v):
+        return [plain(x) for _, x in zip(range(10000), v)]
+    return str(v)
+
+
+try:
+    spec = importlib.util.spec_from_file_location("brick", HERE / "brick.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["brick"] = module
+    spec.loader.exec_module(module)
+    brick = getattr(module, JOB["name"])
+except BaseException as e:
+    say({"trouble": words(e)})
+    os._exit(0)
+
+for n, row in enumerate(JOB["rows"]):
+    say({"now": n})
+    told = {"n": n}
+    try:
+        got = []
+        for _ in range(2):
+            # The way a build calls it: one that's left out makes those behind it go by name.
+            given, named = [], {}
+            left_out = False
+            for name, x in zip(JOB["plugs"], row):
+                if x is None:
+                    left_out = True
+                elif left_out:
+                    named[name] = json.loads(x)
+                else:
+                    given.append(json.loads(x))
+            before = json.dumps([given, named])
+            out = brick(*given, **named)
+            if inspect.isawaitable(out):
+                out = asyncio.run(out)
+            got.append(json.dumps(plain(out)))
+            if json.dumps([given, named], default=str) != before:
+                told["changed"] = True
+        if got[0] != got[1]:
+            told["shaky"] = True
+        if len(got[0]) > 30000:
+            raise ValueError("far too much came out")
+        told["got"] = got[0]
+    except BaseException as e:
+        told["why"] = words(e)
+    say(told)
+say({"done": True})
+os._exit(0)
+"#

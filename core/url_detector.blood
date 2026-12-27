@@ -1,0 +1,164 @@
+namespace rl
+
+// Port of url-detector.js: is this a supported repo page, and which repo?
+
+pub fn url_detector_call(f: str, args: std.json.Cursor) -> Option<str> {
+    if f == "detectPlatform" {
+        let .Some(hit) = detect_platform(text(arg(args, 0))) else { return .Some("null") }
+        return .Some("{\"platform\":${jstr(hit.platform)},\"repoId\":${jstr(hit.repo_id)}}")
+    }
+    .None
+}
+
+@derive(std.Eq, std.Show)
+pub struct Platform {
+    pub platform: str,
+    pub repo_id: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Url {
+    pub scheme: str,
+    pub hostname: str,
+    pub pathname: str,
+}
+
+/// The parts of a WHATWG URL RepoLens reads. `None` where `new URL()` would throw.
+pub fn parse_url(input: str) -> Option<Url> {
+    let s: str = js_trim(input).replace("\t", "").replace("\n", "").replace("\r", "")
+    let colon: u64 = s.find(":") ?? return .None
+    if colon == 0 {
+        return .None
+    }
+    let scheme: str = std.text.ascii_lower_str(s[0..colon].clone())
+    for i in 0..scheme.len() {
+        let b: u8 = scheme.byte(i)
+        let ok: bool = (b >= 97 && b <= 122) || (i > 0 && ((b >= 48 && b <= 57) || b == 43 || b == 45 || b == 46))
+        if !ok {
+            return .None
+        }
+    }
+    let rest: str = s[colon + 1..s.len()].clone()
+    let special: bool = scheme == "http" || scheme == "https" || scheme == "ws" || scheme == "wss" || scheme == "ftp"
+    if !special {
+        return .Some(Url { scheme, hostname: "", pathname: rest })
+    }
+    let r: str = rest.replace("\\", "/")
+    let i: u64 = 0
+    while i < r.len() && r.byte(i) == 47 {
+        i += 1
+    }
+    let after: str = r[i..r.len()].clone()
+    let end: u64 = after.len()
+    for j in 0..after.len() {
+        let b: u8 = after.byte(j)
+        if b == 47 || b == 63 || b == 35 {
+            end = j
+            break
+        }
+    }
+    let authority: str = after[0..end].clone()
+    let tail: str = after[end..after.len()].clone()
+    let host_port: str = if (try authority.find("@")) is .Ok(at) { authority[at + 1..authority.len()].clone() } else { authority }
+    let host: str = if host_port.starts_with("[") {
+        host_port
+    } else if (try host_port.find(":")) is .Ok(c) {
+        host_port[0..c].clone()
+    } else {
+        host_port
+    }
+    if host.is_empty() {
+        return .None
+    }
+    let path_end: u64 = tail.len()
+    for j in 0..tail.len() {
+        let b: u8 = tail.byte(j)
+        if b == 63 || b == 35 {
+            path_end = j
+            break
+        }
+    }
+    .Some(Url { scheme, hostname: std.text.ascii_lower_str(host), pathname: normal_path(tail[0..path_end].clone()) })
+}
+
+/// Percent-encodes a special URL's path and resolves its `.` and `..` segments.
+priv fn normal_path(path: str) -> str {
+    let out: Vec<str> = []
+    let parts: Vec<str> = []
+    for p in path.split("/") {
+        parts.push(p.clone())
+    }
+    for i in 1..parts.len() {
+        let last: bool = i + 1 == parts.len()
+        let dots: str = std.text.ascii_lower_str(parts[i]).replace("%2e", ".")
+        if dots == ".." {
+            let _ = try out.pop()
+        }
+        if dots == "." || dots == ".." {
+            if last {
+                out.push("")
+            }
+        } else {
+            out.push(encode_path(parts[i]))
+        }
+    }
+    "/${std.text.join(out, "/")}"
+}
+
+/// The WHATWG path percent-encode set: controls, non-ASCII, space and `"#<>?`{}`.
+priv fn encode_path(s: str) -> str {
+    let out: str = ""
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let bad: bool = b <= 32 || b >= 127 || b == 34 || b == 35 || b == 60 || b == 62 || b == 63 || b == 96 || b == 123 || b == 125
+        if bad {
+            if i > from {
+                out.push(s[from..i])
+            }
+            out.push(percent(b))
+            from = i + 1
+        }
+    }
+    if from < s.len() {
+        out.push(s[from..s.len()])
+    }
+    out
+}
+
+priv fn segments(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in path.split("/") {
+        if !p.is_empty() {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+pub fn detect_platform(url: str) -> Option<Platform> {
+    let .Some(u) = parse_url(url) else { return .None }
+    if u.hostname == "github.com" || u.hostname == "gitlab.com" {
+        let parts = segments(u.pathname)
+        if parts.len() >= 2 {
+            let platform: str = if u.hostname == "github.com" { "github" } else { "gitlab" }
+            return .Some(Platform { platform, repo_id: "${parts[0]}/${parts[1]}" })
+        }
+    }
+    if u.hostname == "www.npmjs.com" && u.pathname.starts_with("/package/") {
+        let rest: str = u.pathname["/package/".len()..u.pathname.len()].clone()
+        let name: str = rest.split("/v/")[0].clone()
+        if !name.is_empty() {
+            return .Some(Platform { platform: "npm", repo_id: name })
+        }
+    }
+    if u.hostname == "pypi.org" && u.pathname.starts_with("/project/") {
+        let rest: str = u.pathname["/project/".len()..u.pathname.len()].clone()
+        let trimmed: str = if rest.ends_with("/") { rest[0..rest.len() - 1].clone() } else { rest }
+        let name: str = trimmed.split("/")[0].clone()
+        if !name.is_empty() {
+            return .Some(Platform { platform: "pypi", repo_id: name })
+        }
+    }
+    .None
+}

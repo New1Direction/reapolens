@@ -1,0 +1,277 @@
+namespace repolen
+
+// Asking an AI over the web with the user's own key. ReapoLens starts itself again for that, and this copy writes its answers
+// down the way Claude Code does: so whoever reads them needs to know only one way, and stopping it is stopping a program.
+// OpenAI and DeepSeek understand the same requests (the "Responses API"). Nothing is kept there: every request has it all.
+
+/// What this program is called with to do this. The question comes in through the pipe, the key with it.
+pub const WEB_WORD: str = "web-talk"
+
+/// An answer that needs more requests than this is going around in circles.
+const MOST_ROUNDS: u64 = 80
+
+/// For trying it out: an AI that's pretended on this Mac. Nothing else can be put here.
+priv fn pretend_host() -> str needs { std.sys.Env } {
+    let h: str = std.sys.Env.var("REPOLEN_AI_HOST") ?? ""
+    if h.starts_with("http://127.0.0.1:") { h } else { "" }
+}
+
+pub fn web_rules() -> http.ClientReactorConfig needs { std.sys.Env } {
+    let pretend: bool = !pretend_host().is_empty()
+    http.ClientReactorConfig { allow_http: pretend, allow_private_ips: pretend }
+}
+
+/// A tool the AI wants to use.
+pub struct WebCall { pub id: str, pub name: str, pub args: str }
+
+/// What came out of one request so far.
+pub struct WebTurn {
+    /// Everything it said, thought and asked for, as it came. All of it goes back with the next request.
+    pub items: Vec<str> = [],
+    pub calls: Vec<WebCall> = [],
+    pub said: str = "",
+    pub tokens_in: u64 = 0,
+    pub tokens_out: u64 = 0,
+    pub over: bool = false,
+    pub why: str = "",
+}
+
+/// Takes one event in, and gives back the lines to write down for it.
+pub fn WebTurn.take(mut t: WebTurn, event: str) -> Vec<str> {
+    let v = rl.V.of(rl.json_parse(event) ?? return [])
+    let item = v.get("item")
+    match v.get("type").text() {
+        "response.output_item.added" => if item.get("type").is("message") { return ["{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\"}}}"] },
+        "response.output_text.delta" => return ["{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":${rl.jstr(v.get("delta").text())}}}}"],
+        "response.output_item.done" => {
+            t.items.push(item.json())
+            if item.get("type").is("function_call") { t.calls.push(WebCall { id: item.get("call_id").text(), name: item.get("name").text(), args: item.get("arguments").text() }) }
+            if item.get("type").is("message") {
+                let all: str = ""
+                for c in item.get("content").list() { all.push(if c.get("type").is("refusal") { c.get("refusal").text() } else { c.get("text").text() }) }
+                t.said = all
+            }
+        },
+        "response.completed" | "response.incomplete" | "response.failed" => {
+            let r = v.get("response")
+            t.over = true
+            t.tokens_in = std.num.max(r.get("usage").get("input_tokens").num0(), 0.0).to_u64()
+            t.tokens_out = std.num.max(r.get("usage").get("output_tokens").num0(), 0.0).to_u64()
+            if v.get("type").is("response.failed") { t.why = r.get("error").get("message").text(); if t.why.is_empty() { t.why = "it broke off" } }
+            if v.get("type").is("response.incomplete") { t.why = "the answer got too long and was cut off" }
+        },
+        "error" => { t.over = true; t.why = if v.get("message").text().is_empty() { v.get("error").get("message").text() } else { v.get("message").text() } },
+        _ => {},
+    }
+    []
+}
+
+/// Takes the events out of a stream, however it's cut into pieces. What isn't whole yet stays.
+pub fn events_in(mut buf: std.bytes.Bytes) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < buf.len() {
+        if buf.view_of()[i] != 10 { i += 1; continue }
+        let line: str = std.text.from_utf8_lossy(buf.view_of()[0..i])
+        buf.consume(i + 1)
+        i = 0
+        if line.starts_with("data:") {
+            let data: str = line[5..line.len()].trim().clone()
+            if !data.is_empty() && data != "[DONE]" { out.push(data) }
+        }
+    }
+    out
+}
+
+/// The whole request. ReapoLens's tools become the kind this API knows.
+pub fn web_body(b: Brain, model: str, rules: str, input: Vec<str>, tools: rl.V, effort: str) -> str {
+    let o = rl.Obj.new()
+    o.text("model", model)
+    o.text("instructions", rules)
+    o.raw("input", rl.json_arr(input))
+    let all: Vec<str> = []
+    for t in tools.list() {
+        let x = rl.Obj.new()
+        x.text("type", "function")
+        x.text("name", t.get("name").text())
+        x.text("description", t.get("description").text())
+        x.raw("parameters", t.get("inputSchema").json())
+        x.bool("strict", false)
+        all.push(x.done())
+    }
+    if !all.is_empty() { o.raw("tools", rl.json_arr(all)) }
+    // DeepSeek has nothing between low and high.
+    if !effort.is_empty() { o.raw("reasoning", "{\"effort\":${rl.jstr(if b == .DeepSeek && effort == "medium" { "high" } else { effort })}}") }
+    o.bool("stream", true)
+    o.bool("store", false)
+    // Its thoughts come back sealed, so that it can go on from them after a tool.
+    if b == .ChatGpt { o.raw("include", "[\"reasoning.encrypted_content\"]") }
+    o.done()
+}
+
+/// Why it said no, in words that say what to do about it.
+pub fn web_trouble(b: Brain, status: u64, body: str) -> str {
+    let more: str = rl.one_line(rl.V.of(rl.json_parse(body) ?? "{}").get("error").get("message").text(), 240)
+    match status {
+        401 => "${b.maker()} doesn't know this key. Paste a new one in Settings.",
+        402 => "There's no money left on your ${b.maker()} account.",
+        403 => "${b.maker()} doesn't let this key do that.${if more.is_empty() { "" } else { " $more" }}",
+        429 => if more.contains("quota") || more.contains("billing") { "There's no money left on your ${b.maker()} account." } else { "${b.maker()} is getting too many requests from this key. Try again in a minute." },
+        _ => if status >= 500 { "${b.maker()} has trouble right now ($status). Try again in a minute." } else if more.is_empty() { "${b.maker()} said no ($status)." } else { more },
+    }
+}
+
+/// Reads the question, asks, runs the tools it wants, and goes on until there's an answer.
+pub fn web_talk() -> u8 needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let buf = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut buf) ?? 0) > 0 {}
+    let q = rl.V.of(rl.json_parse(std.text.from_utf8_lossy(buf.view_of())) ?? "{}")
+    let .Some(b) = brain_named(q.get("host").text()) else { return 2 }
+    let .Some(h) = host_of(b) else { return 2 }
+    if !pretend_host().is_empty() { h.base = pretend_host() }
+    let key: str = q.get("key").text()
+    if q.get("check").truthy() {
+        write_line(key_trouble(b, h, key))
+        return 0
+    }
+    write_line("{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"\"}")
+    let why: str = ""
+    let said: str = ""
+    let (read, written): (u64, u64) = (0, 0)
+    try { web_answer(b, h, key, q, mut said, mut read, mut written)? } catch { rl.Thrown { msg } => why = msg }
+    let o = rl.Obj.new()
+    o.text("type", "result")
+    o.bool("is_error", !why.is_empty())
+    o.text("result", if why.is_empty() { said } else { why })
+    o.raw("usage", "{\"input_tokens\":$read,\"output_tokens\":$written}")
+    o.raw("modelUsage", "{${rl.jstr(h.model)}:{}}")
+    write_line(o.done())
+    0
+}
+
+priv fn write_line(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str("$text\n")) ?? () }
+
+priv fn web_answer(b: Brain, h: Host, key: str, q: rl.V, mut said: str, mut read: u64, mut written: u64) needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { rl.Thrown } {
+    let first = rl.Obj.new()
+    first.text("role", "user")
+    first.text("content", q.get("words").text())
+    let input: Vec<str> = [first.done()]
+    let kit: Kit = chat_kit()
+    let set: Settings = read_settings()
+    for _ in 0..MOST_ROUNDS {
+        let t: WebTurn = web_turn(b, h, key, web_body(b, h.model, q.get("rules").text(), input, q.get("tools"), q.get("effort").text()))?
+        read += t.tokens_in
+        written += t.tokens_out
+        if !t.why.is_empty() { fail thrown(rl.one_line(t.why, 300)) }
+        if !t.said.trim().is_empty() { said = t.said.clone() }
+        if t.calls.is_empty() {
+            if said.trim().is_empty() { fail thrown("${b.maker()} gave no answer") }
+            return
+        }
+        for i in t.items { input.push(i.clone()) }
+        for c in t.calls {
+            write_line("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":${rl.jstr(c.id)},\"name\":${rl.jstr(c.name)},\"input\":${rl.json_parse(c.args) ?? "{}"}}]}}")
+            let known: bool = false
+            for t in q.get("tools").list() { known = known || t.get("name").is(c.name) }
+            let (bad, text): (bool, str) = if known { web_hand(c, kit, set) } else { (true, "there's no tool called ${c.name}") }
+            write_line("{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":${rl.jstr(c.id)},\"is_error\":$bad,\"content\":${rl.jstr(text)}}]}}")
+            let o = rl.Obj.new()
+            o.text("type", "function_call_output")
+            o.text("call_id", c.id)
+            o.text("output", text)
+            input.push(o.done())
+        }
+    }
+    fail thrown("${b.maker()} went around in circles, so it was stopped")
+}
+
+/// Runs a tool: whether it went wrong, and what it says.
+priv fn web_hand(c: WebCall, kit: Kit, set: Settings) -> (bool, str) needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    if (try rl.json_parse(c.args)) is .Err(_) { return (true, "the arguments aren't JSON") }
+    let v = rl.V.of(kit_answer(kit, c.name, c.args, set))
+    let text: str = ""
+    for x in v.get("content").list() { text.push(x.get("text").text()) }
+    (v.get("isError").truthy(), text)
+}
+
+/// One request, from its start to the end of its answer. When they're busy it's tried again, twice.
+priv fn web_turn(b: Brain, h: Host, key: str, body: str) -> WebTurn needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { rl.Thrown } {
+    let left: u64 = 2
+    loop {
+        // The first word can take minutes when it thinks hard, and the whole answer longer still.
+        let limits = http.ClientTimeout { connect_ms: 15000, headers_ms: 180000, total_ms: 0, idle_ms: 180000 }
+        let req: http.ClientRequest = try {
+            http.ClientRequest.post("${h.base}/responses").with_json_body(body).with_timeout(limits).with_header("Authorization", "Bearer $key")?.with_header("Accept", "text/event-stream")?
+        } catch { _ => fail thrown("this key has letters a request can't carry") }
+        // No redirects: a model API never needs one, and following it could hand the key to somebody else.
+        let (status, _, body_in) = (http.Client.open(req) catch { e => fail thrown("${b.maker()} can't be reached: ${e.describe()}") }).into_parts()
+        if status != 200 {
+            let no: str = rest_of(move body_in)
+            if (status == 429 || status >= 500) && left > 0 && !web_trouble(b, status.to_u64(), no).contains("no money") {
+                left -= 1
+                std.sys.Clock.sleep(std.time.nanos(if left == 1 { 2000000000 } else { 8000000000 }))
+                continue
+            }
+            fail thrown(web_trouble(b, status.to_u64(), no))
+        }
+        let t = WebTurn {}
+        let buf = std.bytes.Bytes.new()
+        while !t.over {
+            let part: http.ClientBodyChunk = http.Client.read_body(mut body_in, 65536) catch {
+                e => { http.Client.close_body_quiet(move body_in); fail thrown("${b.maker()} broke off: ${e.describe()}") },
+            }
+            buf.push_bytes(part.data)
+            for e in events_in(mut buf) { for line in t.take(e) { write_line(line) } }
+            if part.done { break }
+        }
+        http.Client.close_body_quiet(move body_in)
+        if !t.over { t.why = "${b.maker()} broke off in the middle" }
+        return t
+    }
+    fail thrown("${b.maker()} gave no answer")
+}
+
+/// A short answer, whole.
+priv fn rest_of(move body: http.BodyHandle) -> str needs { http.Client } {
+    let bytes: Vec<u8> = []
+    while bytes.len() < 100000 {
+        let part: http.ClientBodyChunk = http.Client.read_body(mut body, 65536) catch { _ => break }
+        bytes.append_copy(part.data)
+        if part.done { break }
+    }
+    http.Client.close_body_quiet(move body)
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// What's wrong with this key, or "". Asking for the list of models costs nothing.
+priv fn key_trouble(b: Brain, h: Host, key: str) -> str needs { http.Client } {
+    let limits = http.ClientTimeout { connect_ms: 10000, headers_ms: 20000, total_ms: 30000, idle_ms: 20000 }
+    let req: http.ClientRequest = try { http.ClientRequest.get("${h.base}/models").with_timeout(limits).with_header("Authorization", "Bearer $key")? } catch { _ => return "That key has letters a request can't carry." }
+    let r: http.ClientResponse = http.Client.execute(req) catch { _ => return "${b.maker()} can't be reached right now. Try again in a minute." }
+    if r.status == 200 { return "" }
+    if r.status == 401 { "${b.maker()} doesn't know this key." } else { web_trouble(b, r.status.to_u64(), std.text.from_utf8_lossy(r.bytes())) }
+}
+
+/// The same from outside: whether this key works, asked by a copy of this program.
+pub fn why_not_key(b: Brain, key: str) -> str needs { std.sys.Env, std.sys.Process } {
+    let me: str = std.sys.Process.self_path() catch { _ => return "ReapoLens can't find itself." }
+    let o = rl.Obj.new()
+    o.text("host", b.word())
+    o.text("key", key)
+    o.bool("check", true)
+    let cmd = std.sys.command(me)
+    std.sys.arg(mut cmd, WEB_WORD)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { _ => return "The key couldn't be checked." }
+    let _ = try child.write_all(o.done())
+    child.close_stdin()
+    let out = std.bytes.Bytes.new()
+    loop {
+        match try child.read_stdout_within(mut out, 40000000000) {
+            .Ok(n) => if n == 0 { break },
+            .Err(_) => { child.abort(); return "${b.maker()} doesn't answer right now. Try again in a minute." },
+        }
+    }
+    child.abort()
+    if out.is_empty() { return "The key couldn't be checked." }
+    std.text.from_utf8_lossy(out.view_of()).trim().clone()
+}

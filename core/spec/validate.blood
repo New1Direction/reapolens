@@ -1,0 +1,838 @@
+namespace spec
+
+// Deterministic specification validator, bidirectional traceability & change-impact analyzer,
+// bilingual (EN + JP) ambiguity/leak checker, and bounded-context glossary linter.
+//
+// Explicitly fixes all three known Seihon limitations:
+//   1. Nonexistent reference IDs (e.g., US-999) FAIL actual existence, type, and relationship checks.
+//   2. Explicit 5-state check algebra (Pass, Fail, Skipped, NotApplicable, Unknown):
+//      a required Skipped or Unknown check NEVER collapses into an overall Pass.
+//   3. English-language vague acceptance criteria and HOW-leaks are caught alongside Japanese phrases.
+//
+// Keeps document compliance strictly separate from demonstrated software correctness. Pure core: no I/O.
+
+/// Five-state verification outcome (fixing Seihon's pass/skipped collapse).
+@derive(Copy, std.Eq, std.Show)
+pub enum CheckStatus { Pass, Fail, Skipped, NotApplicable, Unknown }
+
+pub fn CheckStatus.label(s: CheckStatus) -> str {
+    match s {
+        .Pass => "PASS",
+        .Fail => "FAIL",
+        .Skipped => "SKIPPED",
+        .NotApplicable => "NOT_APPLICABLE",
+        .Unknown => "UNKNOWN",
+    }
+}
+
+/// Defect categories detected across specs, requirements, glossary, and traceability.
+@derive(Copy, std.Eq, std.Show)
+pub enum FindingKind {
+    InventedRequirement,
+    MissingEvidence,
+    ContradictoryRequirement,
+    UnnecessaryFeature,
+    AmbiguousTerminology,
+    UnmeasurableAC,
+    ImplementationLeak,
+    MissingTest,
+    WeakTest,
+    BrokenReference,
+    InvalidLinkType,
+    OrphanComponent,
+    StaleResult,
+    MissingRequiredSection,
+    RequiredCheckSkipped,
+}
+
+pub fn FindingKind.label(k: FindingKind) -> str {
+    match k {
+        .InventedRequirement => "invented-requirement",
+        .MissingEvidence => "missing-evidence",
+        .ContradictoryRequirement => "contradictory-requirement",
+        .UnnecessaryFeature => "unnecessary-feature",
+        .AmbiguousTerminology => "ambiguous-terminology",
+        .UnmeasurableAC => "unmeasurable-ac",
+        .ImplementationLeak => "implementation-leak",
+        .MissingTest => "missing-test",
+        .WeakTest => "weak-test",
+        .BrokenReference => "broken-reference",
+        .InvalidLinkType => "invalid-link-type",
+        .OrphanComponent => "orphan-component",
+        .StaleResult => "stale-result",
+        .MissingRequiredSection => "missing-required-section",
+        .RequiredCheckSkipped => "required-check-skipped",
+    }
+}
+
+pub struct SpecFinding {
+    pub kind: FindingKind,
+    pub item_id: str,
+    pub message: str,
+}
+
+pub struct CheckOutcome {
+    pub name: str,
+    pub required: bool,
+    pub status: CheckStatus,
+    pub note: str = "",
+}
+
+/// Complete audit separating document compliance from demonstrated software correctness.
+pub struct SpecAudit {
+    /// Aggregated spec readiness: Pass ONLY if every required check is Pass (or NotApplicable).
+    pub overall: CheckStatus,
+    /// Document compliance (specs, glossary, traceability, non-vague AC) — NOT runtime correctness!
+    pub doc_compliant: bool,
+    /// Demonstrated software verification (all linked tests executed, passed, and fresh).
+    pub software_verified: CheckStatus,
+    pub checks: Vec<CheckOutcome>,
+    pub findings: Vec<SpecFinding>,
+    pub traceability_pct: u64,
+    pub traced_features: u64,
+    pub total_features: u64,
+}
+
+pub fn SpecAudit.is_ready_for_build(a: SpecAudit) -> bool { a.overall == .Pass && a.doc_compliant }
+
+/// Aggregate check outcomes strictly: a required Skipped or Unknown check NEVER counts as Pass.
+pub fn aggregate_checks(checks: Vec<CheckOutcome>) -> CheckStatus {
+    let has_fail: bool = false
+    let has_incomplete: bool = false
+    let any_applicable: bool = false
+    for c in checks {
+        if !c.required { continue }
+        match c.status {
+            .Fail => has_fail = true,
+            .Skipped | .Unknown => has_incomplete = true,
+            .Pass => any_applicable = true,
+            .NotApplicable => {},
+        }
+    }
+    if has_fail { .Fail } else if has_incomplete { .Unknown } else if any_applicable { .Pass } else { .NotApplicable }
+}
+
+// ---- Bilingual vague AC & HOW-leak phrase tables ----
+
+const VAGUE_AC_EN: [str; 22] = [
+    "works correctly", "works properly", "displays properly", "displays correctly",
+    "handled appropriately", "appropriately handled", "handles properly", "as expected",
+    "user-friendly", "user friendly", "easy to use", "fast enough", "runs quickly",
+    "seamless", "seamlessly", "robust enough", "clean ui", "nice interface",
+    "good performance", "reasonable time", "works fine", "behaves properly",
+]
+
+const VAGUE_AC_JA: [str; 7] = [
+    "正しく表示", "正しく動作", "適切に処理", "適切に", "わかりやすく", "高速に動作", "など",
+]
+
+const HOW_LEAKS_EN: [str; 20] = [
+    "btree", "b-tree", "table schema", "sql index", "class diagram", "sequence diagram",
+    "redis cache", "postgres table", "sqlite table", "mutex lock", "thread pool",
+    "react component", "rest endpoint", "kubernetes pod", "docker container",
+    "already implemented", "in progress", "wip", "todo", "tbd",
+]
+
+const HOW_LEAKS_JA: [str; 7] = [
+    "クラス図", "テーブル定義", "モジュール分割", "インデックス", "実装済み", "実装中", "実装着手",
+]
+
+const WEAK_TEST_EXACT: [str; 10] = [
+    "passes", "pass", "works", "ok", "true", "success", "no error", "works correctly", "as expected", "runs",
+]
+
+priv fn is_ascii_word_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+/// Hybrid ASCII/CJK boundary matcher adapted from Seihon's `check_glossary.py`.
+/// Enforces ASCII word boundaries on ASCII edges while supporting Japanese substring matching.
+pub fn contains_term_bounded(haystack: str, term: str) -> bool {
+    let h: str = std.text.lower(haystack)
+    let t: str = std.text.lower(term.trim().clone())
+    if t.is_empty() || h.len() < t.len() { return false }
+    let ascii_start: bool = is_ascii_word_byte(t.byte(0))
+    let ascii_end: bool = is_ascii_word_byte(t.byte(t.len() - 1))
+    let pos: u64 = 0
+    loop {
+        let at: u64 = h.find_from(t, pos) ?? return false
+        let end: u64 = at + t.len()
+        let left_ok: bool = !ascii_start || at == 0 || !is_ascii_word_byte(h.byte(at - 1))
+        let right_ok: bool = !ascii_end || end >= h.len() || !is_ascii_word_byte(h.byte(end))
+        if left_ok && right_ok { return true }
+        pos = at + 1
+        if pos >= h.len() { return false }
+    }
+    false
+}
+
+/// Mask code fences, inline code, link URLs, AND verbatim direct quotations ("...", “...”, 「...」)
+/// so glossary checking NEVER alters or flags original quoted terminology.
+pub fn mask_non_prose_and_quotes(text: str) -> str {
+    let no_fences: str = research.strip_code_fences_preserve_lines(text)
+    let masked: str = mask_delimited(no_fences, "`", "`")
+    masked = mask_delimited(masked, "](", ")")
+    masked = mask_delimited(masked, "\"", "\"")
+    masked = mask_delimited(masked, "“", "”")
+    masked = mask_delimited(masked, "「", "」")
+    masked = mask_delimited(masked, "『", "』")
+    masked
+}
+
+priv fn mask_delimited(s: str, open: str, close: str) -> str {
+    let out: str = ""
+    let pos: u64 = 0
+    loop {
+        let a: u64 = s.find_from(open, pos) ?? break
+        out.push(s[pos..a])
+        let start: u64 = a + open.len()
+        let b: u64 = s.find_from(close, start) ?? { out.push(" "); return out }
+        out.push(" ")
+        pos = b + close.len()
+    }
+    out.push(s[pos..s.len()])
+    out
+}
+
+/// Check prose against the project glossary (respecting bounded contexts and preserving direct quotes).
+pub fn check_glossary_prose(prose_text: str, glossary: Vec<GlossaryEntry>, context: str = "") -> Vec<(str, str)> {
+    let clean: str = mask_non_prose_and_quotes(prose_text)
+    // Collect terms canonical in OTHER bounded contexts so global checks don't false-positive.
+    let other_canon: Vec<str> = []
+    if context.is_empty() {
+        for g in glossary {
+            if !g.context.is_empty() { other_canon.push(std.text.lower(g.canonical)) }
+        }
+    }
+    let hits: Vec<(str, str)> = []
+    for g in glossary {
+        if !context.is_empty() && !g.context.is_empty() && std.text.lower(g.context) != std.text.lower(context) { continue }
+        for dep in g.deprecated {
+            let low_dep: str = std.text.lower(dep.trim().clone())
+            if low_dep.is_empty() || (context.is_empty() && other_canon.contains(low_dep)) { continue }
+            if contains_term_bounded(clean, dep) { hits.push((dep.clone(), g.canonical.clone())) }
+        }
+    }
+    hits
+}
+
+// ---- ID existence, type, and bidirectional traceability validation ----
+
+priv fn has_ev(s: SpecSuite, id: str) -> Option<EvidenceRef> { for x in s.evidence { if x.id == id { return .Some(x.clone()) } }; .None }
+priv fn has_prob(s: SpecSuite, id: str) -> Option<ProblemDef> { for x in s.problems { if x.id == id { return .Some(x.clone()) } }; .None }
+priv fn has_req(s: SpecSuite, id: str) -> Option<Requirement> { for x in s.requirements { if x.id == id || (!x.story_id.is_empty() && x.story_id == id) { return .Some(x.clone()) } }; .None }
+priv fn has_ac(s: SpecSuite, id: str) -> Option<AcceptanceCriterion> { for x in s.acceptance { if x.id == id { return .Some(x.clone()) } }; .None }
+priv fn has_dec(s: SpecSuite, id: str) -> Option<DesignDecision> { for x in s.decisions { if x.id == id { return .Some(x.clone()) } }; .None }
+priv fn has_impl(s: SpecSuite, id: str) -> Option<ImplComponent> { for x in s.implementations { if x.id == id { return .Some(x.clone()) } }; .None }
+priv fn has_test(s: SpecSuite, id: str) -> Option<TestCaseSpec> { for x in s.tests { if x.id == id { return .Some(x.clone()) } }; .None }
+
+/// Known entity type of an ID in the suite (used to distinguish BrokenReference from InvalidLinkType).
+priv fn id_entity_kind(s: SpecSuite, id: str) -> str {
+    if has_ev(s, id).is_some() { return "EV" }
+    if has_prob(s, id).is_some() { return "PROB" }
+    if has_req(s, id).is_some() { return "REQ" }
+    if has_ac(s, id).is_some() { return "AC" }
+    if has_dec(s, id).is_some() { return "DEC" }
+    if has_impl(s, id).is_some() { return "IMPL" }
+    if has_test(s, id).is_some() { return "TEST" }
+    for r in s.results { if r.id == id { return "RES" } }
+    ""
+}
+
+priv fn check_ref(s: SpecSuite, owner_id: str, target_id: str, want_kind: str, mut findings: Vec<SpecFinding>) -> bool {
+    let actual: str = id_entity_kind(s, target_id)
+    if actual.is_empty() {
+        findings.push(SpecFinding { kind: .BrokenReference, item_id: owner_id.clone(), message: "references nonexistent ID \"$target_id\" (expected $want_kind)" })
+        return false
+    }
+    if actual != want_kind {
+        findings.push(SpecFinding { kind: .InvalidLinkType, item_id: owner_id.clone(), message: "links to \"$target_id\" of type $actual (expected $want_kind)" })
+        return false
+    }
+    true
+}
+
+/// Detect direct requirement contradictions (same core topic with opposing polarity or conflicting numeric thresholds).
+priv fn find_contradictions(reqs: Vec<Requirement>, mut findings: Vec<SpecFinding>) {
+    for i in 0..reqs.len() {
+        for j in i + 1..reqs.len() {
+            let a: view Requirement = reqs[i]
+            let b: view Requirement = reqs[j]
+            let shared_topic: u64 = workshop.echoes(a.statement, b.statement)
+            if shared_topic < 50 { continue }
+            let pdiffs: Vec<str> = research.compare_polarity(a.statement, b.statement)
+            if !pdiffs.is_empty() {
+                findings.push(SpecFinding {
+                    kind: .ContradictoryRequirement, item_id: a.id.clone(),
+                    message: "${a.id} and ${b.id} contradict each other on polarity (${pdiffs[0]})",
+                })
+                continue
+            }
+            // Explicit offline vs cloud server contradiction.
+            let la: str = std.text.ascii_lower_str(a.statement)
+            let lb: str = std.text.ascii_lower_str(b.statement)
+            let offline_cloud: bool = (la.contains("offline") && lb.contains("cloud server")) || (lb.contains("offline") && la.contains("cloud server"))
+            if offline_cloud {
+                findings.push(SpecFinding {
+                    kind: .ContradictoryRequirement, item_id: a.id.clone(),
+                    message: "${a.id} and ${b.id} contradict on offline vs cloud-server execution",
+                })
+            }
+        }
+    }
+}
+
+priv fn has_vague_ac(text: str) -> str {
+    for p in VAGUE_AC_EN { if contains_term_bounded(text, p) { return p.clone() } }
+    for p in VAGUE_AC_JA { if contains_term_bounded(text, p) { return p.clone() } }
+    ""
+}
+
+priv fn has_how_leak(text: str) -> str {
+    let clean: str = mask_non_prose_and_quotes(text)
+    for p in HOW_LEAKS_EN { if contains_term_bounded(clean, p) { return p.clone() } }
+    for p in HOW_LEAKS_JA { if contains_term_bounded(clean, p) { return p.clone() } }
+    ""
+}
+
+/// Validate a complete SpecSuite across all 11 defect categories, bidirectional traceability,
+/// glossary discipline, staleness, and strict 5-state check aggregation.
+pub fn validate_suite(s: SpecSuite, context: str = "") -> SpecAudit {
+    let findings: Vec<SpecFinding> = []
+    let checks: Vec<CheckOutcome> = []
+
+    // Check 1: Evidence grounding & Problem brief (WHY).
+    let why_ok: bool = !s.problems.is_empty()
+    if s.problems.is_empty() {
+        findings.push(SpecFinding { kind: .MissingRequiredSection, item_id: s.id.clone(), message: "ProblemBrief (WHY) has no problem definition" })
+    }
+    for p in s.problems {
+        if p.evidence_ids.is_empty() {
+            why_ok = false
+            findings.push(SpecFinding { kind: .MissingEvidence, item_id: p.id.clone(), message: "problem ${p.id} has no backing evidence IDs" })
+        }
+        let verified_n: u64 = 0
+        for eid in p.evidence_ids {
+            if check_ref(s, p.id, eid, "EV", mut findings) {
+                if has_ev(s, eid) is .Some(ev) && ev.verified { verified_n += 1 }
+            } else { why_ok = false }
+        }
+        if !p.evidence_ids.is_empty() && verified_n == 0 {
+            why_ok = false
+            findings.push(SpecFinding { kind: .MissingEvidence, item_id: p.id.clone(), message: "problem ${p.id} has no verified evidence records" })
+        }
+    }
+    checks.push(CheckOutcome { name: "why-problem-evidence", required: true, status: if why_ok { .Pass } else { .Fail }, note: "${s.problems.len()} problem(s), ${s.evidence.len()} evidence record(s)" })
+
+    // Check 2: Requirements integrity (invented reqs, missing evidence, contradictions, scope creep, HOW-leaks).
+    let req_ok: bool = !s.requirements.is_empty()
+    if s.requirements.is_empty() {
+        findings.push(SpecFinding { kind: .MissingRequiredSection, item_id: s.id.clone(), message: "no requirements defined" })
+    }
+    for r in s.requirements {
+        if r.problem_ids.is_empty() && r.evidence_ids.is_empty() {
+            req_ok = false
+            findings.push(SpecFinding { kind: .InventedRequirement, item_id: r.id.clone(), message: "${r.id} has neither problem nor evidence traceability (invented requirement)" })
+        }
+        for pid in r.problem_ids { if !check_ref(s, r.id, pid, "PROB", mut findings) { req_ok = false } }
+        let ev_ok: bool = false
+        for eid in r.evidence_ids {
+            if check_ref(s, r.id, eid, "EV", mut findings) {
+                if has_ev(s, eid) is .Some(ev) && ev.verified { ev_ok = true }
+            } else { req_ok = false }
+        }
+        if r.evidence_ids.is_empty() || !ev_ok {
+            // Inherit verified evidence from linked problem if present, otherwise flag MissingEvidence.
+            let via_prob: bool = false
+            for pid in r.problem_ids {
+                if has_prob(s, pid) is .Some(pr) {
+                    for eid in pr.evidence_ids { if has_ev(s, eid) is .Some(ev) && ev.verified { via_prob = true } }
+                }
+            }
+            if !via_prob {
+                req_ok = false
+                findings.push(SpecFinding { kind: .MissingEvidence, item_id: r.id.clone(), message: "${r.id} lacks verified supporting evidence" })
+            }
+        }
+        // Check HOW details leaking into WHAT requirements.
+        let leak: str = has_how_leak("${r.title} ${r.statement}")
+        if !leak.is_empty() {
+            req_ok = false
+            findings.push(SpecFinding { kind: .ImplementationLeak, item_id: r.id.clone(), message: "implementation/status term \"$leak\" leaked into WHAT requirement ${r.id}" })
+        }
+        // Check unnecessary features conflicting with declared Non-Goals.
+        for pr in s.problems {
+            for ng in pr.non_goals {
+                if ng.len() >= 8 && workshop.echoes(r.statement, ng) >= 65 {
+                    req_ok = false
+                    findings.push(SpecFinding { kind: .UnnecessaryFeature, item_id: r.id.clone(), message: "${r.id} overlaps declared Non-Goal \"$ng\"" })
+                }
+            }
+        }
+    }
+    let before_contra: u64 = findings.len()
+    find_contradictions(s.requirements, mut findings)
+    if findings.len() > before_contra { req_ok = false }
+    checks.push(CheckOutcome { name: "what-requirements", required: true, status: if req_ok { .Pass } else { .Fail }, note: "${s.requirements.len()} requirement(s)" })
+
+    // Check 3: Acceptance Criteria (vague EN/JP language, measurability, ref validity, HOW leaks).
+    let ac_ok: bool = !s.acceptance.is_empty()
+    if s.acceptance.is_empty() {
+        findings.push(SpecFinding { kind: .MissingRequiredSection, item_id: s.id.clone(), message: "no acceptance criteria defined" })
+    }
+    for ac in s.acceptance {
+        if ac.req_ids.is_empty() {
+            ac_ok = false
+            findings.push(SpecFinding { kind: .BrokenReference, item_id: ac.id.clone(), message: "${ac.id} does not trace to any REQ/US ID" })
+        }
+        for rid in ac.req_ids { if !check_ref(s, ac.id, rid, "REQ", mut findings) { ac_ok = false } }
+        let vague: str = has_vague_ac("${ac.then_} ${ac.metric}")
+        if !vague.is_empty() {
+            ac_ok = false
+            findings.push(SpecFinding { kind: .UnmeasurableAC, item_id: ac.id.clone(), message: "vague acceptance phrase \"$vague\" in ${ac.id}; replace with observable measurable outcome" })
+        }
+        if ac.then_.trim().len() < 8 || ac.metric.trim().len() < 4 {
+            ac_ok = false
+            findings.push(SpecFinding { kind: .UnmeasurableAC, item_id: ac.id.clone(), message: "${ac.id} lacks a concrete observable outcome or metric" })
+        }
+        let leak: str = has_how_leak("${ac.given} ${ac.when_} ${ac.then_}")
+        if !leak.is_empty() {
+            ac_ok = false
+            findings.push(SpecFinding { kind: .ImplementationLeak, item_id: ac.id.clone(), message: "implementation/status term \"$leak\" leaked into ${ac.id}" })
+        }
+    }
+    checks.push(CheckOutcome { name: "what-acceptance-criteria", required: true, status: if ac_ok { .Pass } else { .Fail }, note: "${s.acceptance.len()} acceptance criterion(ia)" })
+
+    // Check 4: Design & Implementation traceability (HOW) + orphan detection.
+    let how_ok: bool = !s.decisions.is_empty()
+    if s.decisions.is_empty() {
+        findings.push(SpecFinding { kind: .MissingRequiredSection, item_id: s.id.clone(), message: "no design decision (DEC-*) defined" })
+    }
+    for d in s.decisions {
+        if d.req_ids.is_empty() {
+            how_ok = false
+            findings.push(SpecFinding { kind: .BrokenReference, item_id: d.id.clone(), message: "${d.id} has no upstream requirement link" })
+        }
+        for rid in d.req_ids { if !check_ref(s, d.id, rid, "REQ", mut findings) { how_ok = false } }
+        for acid in d.ac_ids { if !check_ref(s, d.id, acid, "AC", mut findings) { how_ok = false } }
+    }
+    for im in s.implementations {
+        if im.decision_ids.is_empty() && im.req_ids.is_empty() {
+            how_ok = false
+            findings.push(SpecFinding { kind: .OrphanComponent, item_id: im.id.clone(), message: "orphaned implementation component ${im.id} (${im.name}) has no design or requirement trace" })
+        }
+        for did in im.decision_ids { if !check_ref(s, im.id, did, "DEC", mut findings) { how_ok = false } }
+        for rid in im.req_ids { if !check_ref(s, im.id, rid, "REQ", mut findings) { how_ok = false } }
+    }
+    checks.push(CheckOutcome { name: "how-design-and-impl", required: true, status: if how_ok { .Pass } else { .Fail }, note: "${s.decisions.len()} decision(s), ${s.implementations.len()} component(s)" })
+
+    // Check 5: Verification Plan & Test Traceability (PROOF) + Weak Test detection.
+    let test_ok: bool = !s.tests.is_empty()
+    if s.tests.is_empty() {
+        findings.push(SpecFinding { kind: .MissingTest, item_id: s.id.clone(), message: "no verification tests defined" })
+    }
+    for t in s.tests {
+        if t.ac_ids.is_empty() {
+            test_ok = false
+            findings.push(SpecFinding { kind: .WeakTest, item_id: t.id.clone(), message: "${t.id} is not linked to any acceptance criterion (AC-*)" })
+        }
+        for acid in t.ac_ids { if !check_ref(s, t.id, acid, "AC", mut findings) { test_ok = false } }
+        for rid in t.req_ids { if !check_ref(s, t.id, rid, "REQ", mut findings) { test_ok = false } }
+        for imid in t.impl_ids { if !check_ref(s, t.id, imid, "IMPL", mut findings) { test_ok = false } }
+        let exp_low: str = std.text.ascii_lower_str(t.expected_observable.trim().clone())
+        if t.input_summary.trim().len() < 6 || exp_low.len() < 6 || workshop.one_of(exp_low, WEAK_TEST_EXACT) || !has_vague_ac(t.expected_observable).is_empty() {
+            test_ok = false
+            findings.push(SpecFinding { kind: .WeakTest, item_id: t.id.clone(), message: "${t.id} cannot demonstrate claimed behavior (missing concrete input or observable assertion)" })
+        }
+    }
+    // Every AC must have at least one TEST, and every REQ must have at least one AC + DEC + TEST.
+    for ac in s.acceptance {
+        let covered: bool = false
+        for t in s.tests { if t.ac_ids.contains(ac.id) { covered = true; break } }
+        if !covered {
+            test_ok = false
+            findings.push(SpecFinding { kind: .MissingTest, item_id: ac.id.clone(), message: "acceptance criterion ${ac.id} has no covering test (TEST-*)" })
+        }
+    }
+    checks.push(CheckOutcome { name: "proof-test-coverage", required: true, status: if test_ok { .Pass } else { .Fail }, note: "${s.tests.len()} test spec(s)" })
+
+    // Check 6: Bidirectional end-to-end traceability completeness (EV -> PROB -> REQ -> AC -> DEC -> IMPL -> TEST).
+    let traced: u64 = 0
+    for r in s.requirements {
+        let has_up: bool = !r.problem_ids.is_empty() || !r.evidence_ids.is_empty()
+        let has_a: bool = false
+        let has_d: bool = false
+        let has_t: bool = false
+        for ac in s.acceptance {
+            if ac.req_ids.contains(r.id) || (!r.story_id.is_empty() && ac.req_ids.contains(r.story_id)) {
+                has_a = true
+                for t in s.tests { if t.ac_ids.contains(ac.id) { has_t = true } }
+            }
+        }
+        for d in s.decisions { if d.req_ids.contains(r.id) || (!r.story_id.is_empty() && d.req_ids.contains(r.story_id)) { has_d = true } }
+        for t in s.tests { if t.req_ids.contains(r.id) { has_t = true } }
+        if has_up && has_a && has_d && has_t { traced += 1 }
+    }
+    let trace_pct: u64 = if s.requirements.is_empty() { 0 } else { traced * 100 / s.requirements.len() }
+    let trace_status: CheckStatus = if s.requirements.is_empty() { .Fail } else if traced == s.requirements.len() && how_ok && test_ok { .Pass } else { .Fail }
+    checks.push(CheckOutcome { name: "bidirectional-traceability", required: true, status: trace_status, note: "$traced/${s.requirements.len()} requirements fully traced ($trace_pct%)" })
+
+    // Check 7: Shared Glossary check (preserving verbatim EV quotes).
+    let gloss_status: CheckStatus = if s.glossary.is_empty() {
+        .NotApplicable
+    } else {
+        let g_ok: bool = true
+        for r in s.requirements {
+            for h in check_glossary_prose("${r.title} ${r.statement}", s.glossary, context) {
+                g_ok = false
+                findings.push(SpecFinding { kind: .AmbiguousTerminology, item_id: r.id.clone(), message: "deprecated term \"${h.0}\" used; use canonical \"${h.1}\"" })
+            }
+        }
+        for ac in s.acceptance {
+            for h in check_glossary_prose("${ac.given} ${ac.when_} ${ac.then_} ${ac.metric}", s.glossary, context) {
+                g_ok = false
+                findings.push(SpecFinding { kind: .AmbiguousTerminology, item_id: ac.id.clone(), message: "deprecated term \"${h.0}\" used; use canonical \"${h.1}\"" })
+            }
+        }
+        for d in s.decisions {
+            for h in check_glossary_prose("${d.title} ${d.approach} ${d.rationale}", s.glossary, context) {
+                g_ok = false
+                findings.push(SpecFinding { kind: .AmbiguousTerminology, item_id: d.id.clone(), message: "deprecated term \"${h.0}\" used; use canonical \"${h.1}\"" })
+            }
+        }
+        if g_ok { .Pass } else { .Fail }
+    }
+    checks.push(CheckOutcome { name: "shared-glossary", required: !s.glossary.is_empty(), status: gloss_status, note: "${s.glossary.len()} canonical term(s)" })
+
+    // Check 8: Observed Results freshness & Software Verification (kept strictly separate from doc compliance!).
+    let stale_found: bool = false
+    for res in s.results {
+        if !check_ref(s, res.id, res.test_id, "TEST", mut findings) { stale_found = true; continue }
+        if is_result_stale(s, res) {
+            stale_found = true
+            findings.push(SpecFinding { kind: .StaleResult, item_id: res.id.clone(), message: "verification result ${res.id} for ${res.test_id} is stale (upstream requirement/design/impl/test changed after measurement)" })
+        }
+    }
+    let sw_status: CheckStatus = if s.tests.is_empty() {
+        .Unknown
+    } else if s.results.is_empty() {
+        .Skipped
+    } else if stale_found {
+        .Fail
+    } else {
+        let all_passed: bool = true
+        for t in s.tests {
+            let latest: Option<ObservedResult> = .None
+            for r in s.results {
+                if r.test_id == t.id {
+                    let newer: bool = if latest is .Some(prev) { r.measured_at >= prev.measured_at } else { true }
+                    if newer { latest = .Some(r.clone()) }
+                }
+            }
+            if latest is .Some(r) { if !r.passed { all_passed = false } } else { all_passed = false }
+        }
+        if all_passed { .Pass } else { .Fail }
+    }
+    // Stale results invalidate previously recorded verification, while unrun tests stay Skipped (NOT doc failure).
+    if stale_found {
+        checks.push(CheckOutcome { name: "result-freshness", required: true, status: .Fail, note: "stale verification results detected" })
+    } else {
+        checks.push(CheckOutcome { name: "result-freshness", required: false, status: if s.results.is_empty() { .NotApplicable } else { .Pass }, note: "${s.results.len()} observed result(s)" })
+    }
+
+    let overall: CheckStatus = aggregate_checks(checks)
+    SpecAudit {
+        overall,
+        doc_compliant: overall == .Pass,
+        software_verified: sw_status,
+        checks,
+        findings,
+        traceability_pct: trace_pct,
+        traced_features: traced,
+        total_features: s.requirements.len(),
+    }
+}
+
+/// Whether an ObservedResult is older than its test or any upstream impl/decision/AC/requirement.
+pub fn is_result_stale(s: SpecSuite, res: ObservedResult) -> bool {
+    let .Some(t) = has_test(s, res.test_id) else { return true }
+    if t.modified_at > res.measured_at { return true }
+    for imid in t.impl_ids {
+        if has_impl(s, imid) is .Some(im) {
+            if im.modified_at > res.measured_at { return true }
+            for did in im.decision_ids { if has_dec(s, did) is .Some(d) && d.modified_at > res.measured_at { return true } }
+        }
+    }
+    for acid in t.ac_ids {
+        if has_ac(s, acid) is .Some(ac) {
+            if ac.modified_at > res.measured_at { return true }
+            for rid in ac.req_ids { if has_req(s, rid) is .Some(r) && r.modified_at > res.measured_at { return true } }
+        }
+    }
+    for rid in t.req_ids { if has_req(s, rid) is .Some(r) && r.modified_at > res.measured_at { return true } }
+    false
+}
+
+// ---- Bidirectional change impact analysis ----
+
+pub struct ImpactReport {
+    pub changed_id: str,
+    pub affected_problems: Vec<str> = [],
+    pub affected_reqs: Vec<str> = [],
+    pub affected_acs: Vec<str> = [],
+    pub affected_decisions: Vec<str> = [],
+    pub affected_impls: Vec<str> = [],
+    pub affected_tests: Vec<str> = [],
+    pub stale_results: Vec<str> = [],
+}
+
+priv fn push_uniq(mut xs: Vec<str>, v: str) { if !v.is_empty() && !xs.contains(v) { xs.push(v.clone()) } }
+
+/// Given any modified ID (e.g., REQ-1, US-1, EV-001, AC-1, DEC-1), identify all affected
+/// downstream designs, implementation components, tests, and invalidated verification results.
+pub fn impact_of(s: SpecSuite, changed_id: str) -> ImpactReport {
+    let rep = ImpactReport { changed_id: changed_id.clone() }
+    let kind: str = id_entity_kind(s, changed_id)
+    if kind == "EV" {
+        for p in s.problems { if p.evidence_ids.contains(changed_id) { push_uniq(mut rep.affected_problems, p.id.clone()) } }
+        for r in s.requirements {
+            if r.evidence_ids.contains(changed_id) { push_uniq(mut rep.affected_reqs, r.id.clone()) }
+            for pid in r.problem_ids { if rep.affected_problems.contains(pid) { push_uniq(mut rep.affected_reqs, r.id.clone()) } }
+        }
+    } else if kind == "PROB" {
+        push_uniq(mut rep.affected_problems, changed_id.clone())
+        for r in s.requirements { if r.problem_ids.contains(changed_id) { push_uniq(mut rep.affected_reqs, r.id.clone()) } }
+    } else if kind == "REQ" {
+        if has_req(s, changed_id) is .Some(r) { push_uniq(mut rep.affected_reqs, r.id.clone()) }
+    } else if kind == "AC" {
+        push_uniq(mut rep.affected_acs, changed_id.clone())
+    } else if kind == "DEC" {
+        push_uniq(mut rep.affected_decisions, changed_id.clone())
+    } else if kind == "IMPL" {
+        push_uniq(mut rep.affected_impls, changed_id.clone())
+    } else if kind == "TEST" {
+        push_uniq(mut rep.affected_tests, changed_id.clone())
+    }
+
+    // Propagate forward: REQ -> AC -> DEC -> IMPL -> TEST -> RES.
+    for ac in s.acceptance {
+        for rid in ac.req_ids {
+            if has_req(s, rid) is .Some(r) && rep.affected_reqs.contains(r.id) { push_uniq(mut rep.affected_acs, ac.id.clone()) }
+        }
+    }
+    for d in s.decisions {
+        for rid in d.req_ids { if has_req(s, rid) is .Some(r) && rep.affected_reqs.contains(r.id) { push_uniq(mut rep.affected_decisions, d.id.clone()) } }
+        for acid in d.ac_ids { if rep.affected_acs.contains(acid) { push_uniq(mut rep.affected_decisions, d.id.clone()) } }
+    }
+    for im in s.implementations {
+        for did in im.decision_ids { if rep.affected_decisions.contains(did) { push_uniq(mut rep.affected_impls, im.id.clone()) } }
+        for rid in im.req_ids { if has_req(s, rid) is .Some(r) && rep.affected_reqs.contains(r.id) { push_uniq(mut rep.affected_impls, im.id.clone()) } }
+    }
+    for t in s.tests {
+        for acid in t.ac_ids { if rep.affected_acs.contains(acid) { push_uniq(mut rep.affected_tests, t.id.clone()) } }
+        for rid in t.req_ids { if has_req(s, rid) is .Some(r) && rep.affected_reqs.contains(r.id) { push_uniq(mut rep.affected_tests, t.id.clone()) } }
+        for imid in t.impl_ids { if rep.affected_impls.contains(imid) { push_uniq(mut rep.affected_tests, t.id.clone()) } }
+    }
+    for res in s.results {
+        if rep.affected_tests.contains(res.test_id) { push_uniq(mut rep.stale_results, res.id.clone()) }
+    }
+    rep
+}
+
+// ---- Markdown document checker (Seihon H2-H6 heading rules + strict traceability table + English vocab) ----
+
+pub struct HeadingSpec {
+    pub canonical: str,
+    pub aliases: Vec<str>,
+    pub exclude: Vec<str> = [],
+}
+
+/// Extract H2-H6 headings (ignoring H1 decoys and fenced code blocks, adapted from Seihon).
+pub fn extract_headings(md: str) -> Vec<str> {
+    let clean: str = research.strip_code_fences_preserve_lines(md)
+    let out: Vec<str> = []
+    for raw in clean.lines() {
+        let l: str = raw.trim().clone()
+        let hashes: u64 = 0
+        while hashes < l.len() && l.byte(hashes) == 35 { hashes += 1 }
+        if hashes >= 2 && hashes <= 6 && hashes < l.len() && l.byte(hashes) == 32 {
+            out.push(l[hashes + 1..l.len()].trim().clone())
+        }
+    }
+    out
+}
+
+/// Check required H2-H6 headings using Seihon's canonical + aliases + exclude discipline.
+pub fn check_headings_md(md: str, required: Vec<HeadingSpec>) -> (CheckStatus, Vec<str>) {
+    let hs: Vec<str> = extract_headings(md)
+    let missing: Vec<str> = []
+    for req in required {
+        let found: bool = false
+        for h in hs {
+            let low: str = std.text.lower(h)
+            let excl: bool = false
+            for ex in req.exclude { if low.contains(std.text.lower(ex)) { excl = true } }
+            if excl { continue }
+            if low.contains(std.text.lower(req.canonical)) { found = true; break }
+            for al in req.aliases { if low.contains(std.text.lower(al)) { found = true; break } }
+            if found { break }
+        }
+        if !found { missing.push(req.canonical.clone()) }
+    }
+    (if missing.is_empty() { .Pass } else { .Fail }, missing)
+}
+
+/// Validate a Markdown document's Traceability section against an actual registry of valid upstream IDs.
+/// Fixes both Seihon Limitation A (nonexistent US-999 fails) and Limitation B (missing table on a
+/// required traceability doc produces Skipped/Unknown, NEVER Pass!).
+pub fn check_markdown_doc(
+    md: str,
+    doc: DocKind,
+    valid_ids: Vec<str>,
+    glossary: Vec<GlossaryEntry> = [],
+) -> SpecAudit {
+    let findings: Vec<SpecFinding> = []
+    let checks: Vec<CheckOutcome> = []
+    let trace_required: bool = !(doc == .UserStory || doc == .ArchitectureDecision || doc == .Glossary)
+
+    // 1. Headings check.
+    let req_heads: Vec<HeadingSpec> = match doc {
+        .AcceptanceCriteria => [
+            HeadingSpec { canonical: "Acceptance Scenarios", aliases: ["Acceptance Criteria", "Scenarios", "受入シナリオ"] },
+            HeadingSpec { canonical: "Traceability", aliases: ["トレーサビリティ"] },
+        ],
+        .TechnicalDesign => [
+            HeadingSpec { canonical: "Context", aliases: ["Problem", "背景"] },
+            HeadingSpec { canonical: "Non-Goals", aliases: ["Out of Scope", "非ゴール"] },
+            HeadingSpec { canonical: "Traceability", aliases: ["トレーサビリティ"] },
+        ],
+        .VerificationPlan => [
+            HeadingSpec { canonical: "Scope", aliases: ["スコープ"] },
+            HeadingSpec { canonical: "Exit Criteria", aliases: ["終了基準"] },
+            HeadingSpec { canonical: "Traceability", aliases: ["トレーサビリティ"] },
+        ],
+        _ => [],
+    }
+    if !req_heads.is_empty() {
+        let (hst, miss) = check_headings_md(md, req_heads)
+        for m in miss { findings.push(SpecFinding { kind: .MissingRequiredSection, item_id: doc.label(), message: "missing required heading \"$m\"" }) }
+        checks.push(CheckOutcome { name: "headings", required: true, status: hst })
+    }
+
+    // 2. Bilingual vocabulary check (English + Japanese vague AC / HOW leaks).
+    let prose_only: str = mask_non_prose_and_quotes(md)
+    let vocab_ok: bool = true
+    if doc == .AcceptanceCriteria || doc == .VerificationPlan || doc == .DetailedTestSpec {
+        let v: str = has_vague_ac(prose_only)
+        if !v.is_empty() {
+            vocab_ok = false
+            findings.push(SpecFinding { kind: .UnmeasurableAC, item_id: doc.label(), message: "vague acceptance/test phrase \"$v\"" })
+        }
+    }
+    if doc == .UserStory || doc == .AcceptanceCriteria || doc == .ProblemBrief {
+        let lk: str = has_how_leak(prose_only)
+        if !lk.is_empty() {
+            vocab_ok = false
+            findings.push(SpecFinding { kind: .ImplementationLeak, item_id: doc.label(), message: "implementation/status term \"$lk\" leaked into ${doc.layer().label()} document" })
+        }
+    }
+    checks.push(CheckOutcome { name: "vocabulary", required: true, status: if vocab_ok { .Pass } else { .Fail } })
+
+    // 3. Real Traceability Table Check (verifies actual ID existence; missing table -> Skipped which blocks Pass!).
+    if !trace_required {
+        checks.push(CheckOutcome { name: "traceability", required: false, status: .NotApplicable })
+    } else {
+        let (tr_status, tr_findings) = verify_md_trace_table(md, valid_ids)
+        for f in tr_findings { findings.push(f.clone()) }
+        if tr_status == .Skipped {
+            findings.push(SpecFinding { kind: .RequiredCheckSkipped, item_id: doc.label(), message: "required traceability check was skipped (missing section or table); cannot count as PASS" })
+        }
+        checks.push(CheckOutcome { name: "traceability", required: true, status: tr_status })
+    }
+
+    // 4. Glossary check (preserving verbatim quotes).
+    if !glossary.is_empty() && doc != .Glossary {
+        let hits: Vec<(str, str)> = check_glossary_prose(md, glossary, "")
+        for h in hits { findings.push(SpecFinding { kind: .AmbiguousTerminology, item_id: doc.label(), message: "deprecated term \"${h.0}\"; use canonical \"${h.1}\"" }) }
+        checks.push(CheckOutcome { name: "glossary", required: true, status: if hits.is_empty() { .Pass } else { .Fail } })
+    }
+
+    let overall: CheckStatus = aggregate_checks(checks)
+    SpecAudit {
+        overall,
+        doc_compliant: overall == .Pass,
+        software_verified: .Unknown,
+        checks,
+        findings,
+        traceability_pct: if overall == .Pass { 100 } else { 0 },
+        traced_features: 0,
+        total_features: 0,
+    }
+}
+
+priv fn verify_md_trace_table(md: str, valid_ids: Vec<str>) -> (CheckStatus, Vec<SpecFinding>) {
+    let clean: str = research.strip_code_fences_preserve_lines(md)
+    let lines: Vec<str> = clean.lines()
+    let in_trace: bool = false
+    let trace_level: u64 = 0
+    let table_rows: Vec<Vec<str>> = []
+    for raw in lines {
+        let l: str = raw.trim().clone()
+        let hashes: u64 = 0
+        while hashes < l.len() && l.byte(hashes) == 35 { hashes += 1 }
+        if hashes >= 2 && hashes <= 6 && hashes < l.len() && l.byte(hashes) == 32 {
+            let head: str = std.text.lower(l[hashes + 1..l.len()].trim().clone())
+            if !in_trace && (head.contains("traceability") || head.contains("トレーサビリティ") || head.contains("トレース")) {
+                in_trace = true
+                trace_level = hashes
+                continue
+            } else if in_trace && hashes <= trace_level {
+                break
+            }
+        }
+        if in_trace && l.contains("|") {
+            let trimmed: str = l.clone()
+            if trimmed.starts_with("|") { trimmed = trimmed[1..trimmed.len()].clone() }
+            if trimmed.ends_with("|") { trimmed = trimmed[0..trimmed.len() - 1].clone() }
+            let cols: Vec<str> = []
+            for cell in trimmed.split("|") { cols.push(cell.trim().clone()) }
+            // Skip separator row like --- | ---
+            let sep: bool = !cols.is_empty()
+            for c in cols {
+                let only_dash: bool = !c.is_empty()
+                for i in 0..c.len() { let b: u8 = c.byte(i); if !(b == 45 || b == 58 || b == 32) { only_dash = false } }
+                if !only_dash { sep = false }
+            }
+            if !sep && cols.len() >= 2 { table_rows.push(cols) }
+        }
+    }
+    if !in_trace || table_rows.len() < 2 { return (.Skipped, []) }
+    let header: Vec<str> = table_rows[0].clone()
+    let id_col: Option<u64> = .None
+    for i in 1..header.len() {
+        let h: str = std.text.lower(header[i])
+        if h.contains("id") || h.contains("requirement") || h.contains("story") || h.contains("対応") || h.contains("上位") { id_col = .Some(i); break }
+    }
+    let .Some(col) = id_col else { return (.Skipped, []) }
+    let empty_tokens: [str; 8] = ["", "-", "—", "/", "n/a", "none", "なし", "tbd"]
+    let findings: Vec<SpecFinding> = []
+    for r in 1..table_rows.len() {
+        let row: view Vec<str> = table_rows[r]
+        if col >= row.len() { continue }
+        let raw_cell: str = row[col].trim().clone()
+        let low_cell: str = std.text.lower(raw_cell)
+        if workshop.one_of(low_cell, empty_tokens) {
+            findings.push(SpecFinding { kind: .BrokenReference, item_id: row[0].clone(), message: "empty traceability reference for \"${row[0]}\"" })
+            continue
+        }
+        // Split comma/space separated IDs and validate EVERY referenced ID exists in valid_ids!
+        for part in raw_cell.replace(",", " ").replace(";", " ").split(" ") {
+            let ref_id: str = part.trim().clone()
+            if ref_id.is_empty() { continue }
+            if !valid_ids.contains(ref_id) {
+                findings.push(SpecFinding { kind: .BrokenReference, item_id: row[0].clone(), message: "nonexistent reference ID \"$ref_id\" in traceability table" })
+            }
+        }
+    }
+    (if findings.is_empty() { .Pass } else { .Fail }, findings)
+}

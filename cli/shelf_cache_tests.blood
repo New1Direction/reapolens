@@ -1,0 +1,93 @@
+namespace repolen
+
+priv fn toy_part(repo: str, name: str, about: str, lang: workshop.Lang) -> workshop.Part {
+    let g = workshop.Give { name: name.clone(), slot: name.clone(), kind: "function", sig: "$name()", line: 3, doc: "", takes: [], gives: workshop.Port.of("", "string"), ways: [] }
+    workshop.Part {
+        id: "$repo#$name", repo: repo.clone(), name: name.clone(), lang, about: about.clone(), does: ["parse"], field: "text", license: "MIT", gives: [g], files: [workshop.PartFile { path: "src/$name.ts", lines: 40 }],
+        carries: [], packs: [], touches: [], assets: [], tests: [], used_by: 1, removal: "easy", why: ["needs no outside package"],
+    }
+}
+
+priv fn toy_repo(repo: str, parts: Vec<workshop.Part>, verdict: str = "") -> workshop.Teardown {
+    workshop.Teardown { repo: repo.clone(), commit: "c0", license: "MIT", about: "", field: "text", parts: parts.clone(), frame: [], files: 1, lines: 40, more: 0, unread: [], verdict: verdict.clone() }
+}
+
+const LOOKED_FOR: [str; 7] = ["remove duplicates from a list", "wait longer after each failed try", "limit", "stop a flickering switch", "merge", "hello größe", "no such thing at all"]
+
+/// What the cache finds is what reading the whole shelf finds, down to the last word.
+priv fn same_as_reading(dir: str) -> bool needs { std.sys.Fs } {
+    let bad: Vec<str> = []
+    let parts: Vec<workshop.Part> = all_parts(read_shelf(dir, mut bad))
+    for q in LOOKED_FOR {
+        let (hits, fits) = workshop.look_up(parts, q, 5)
+        let f: OnShelf = find_on_shelf(dir, [q.clone()], 5)
+        if f.fits != fits || f.parts.len() != hits.len() || f.of != parts.len() || f.bad != bad { return false }
+        for i in 0..hits.len() { if workshop.part_json(f.parts[i]) != workshop.part_json(parts[hits[i]]) || f.parts[i].verdict != parts[hits[i]].verdict || f.parts[i].bricks.len() != parts[hits[i]].bricks.len() { return false } }
+    }
+    true
+}
+
+test "the kept catalog finds what reading the shelf finds, and only what changed is read again" {
+    provide { std.sys.Host } {
+        let home: str = "${std.sys.Fs.resolve("/tmp") ?? ""}/repolen-cache-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let dir: str = "$home/shelf"
+        // Nothing there yet, not even the folder.
+        assert find_on_shelf(dir, ["merge"], 5).of == 0
+        put_on_shelf(dir, toy_repo("a/lists", [toy_part("a/lists", "dedupeList", "Removes duplicates.", .Js), toy_part("a/lists", "mergeLists", "Merges two lists.", .Js)], "LOW RISK"), "")?
+        put_on_shelf(dir, toy_repo("b/robot", [toy_part("b/robot", "Hysteresis", "Hysteresis of a value.", .Cpp), toy_part("b/robot", "limitRate", "Limits how fast it changes.", .Cpp)]), "/tmp/robot")?
+        put_on_shelf(dir, toy_repo("c/net", [toy_part("c/net", "withBackoff", "Tries again, waiting longer each time.", .Js)]), "")?
+        std.sys.write_text("$dir/broken.json", "{\"repo\":\"x/y\",\"parts\":")?
+        assert open_shelf(dir).read_again == 4 && open_shelf(dir).read_again == 0 && same_as_reading(dir)
+        assert open_shelf(dir).bad() == ["broken.json"]
+
+        // One repo taken apart again, one gone, one new.
+        put_on_shelf(dir, toy_repo("a/lists", [toy_part("a/lists", "mergeLists", "Merges any number of lists.", .Js), toy_part("a/lists", "sortList", "Sorts.", .Js), toy_part("a/lists", "dedupeList", "Removes duplicates.", .Js)]), "")?
+        assert open_shelf(dir).read_again == 1 && same_as_reading(dir)
+        std.sys.Fs.remove("$dir/${shelf_file("c/net")}")?
+        put_on_shelf(dir, toy_repo("b/also", [toy_part("b/also", "helloSize", "Größe of a hello.", .Python)]), "")?
+        assert open_shelf(dir).read_again == 1 && open_shelf(dir).catalog.many == 6 && same_as_reading(dir)
+        std.sys.Fs.remove("$dir/broken.json")?
+        assert open_shelf(dir).read_again == 0 && open_shelf(dir).bad().is_empty() && same_as_reading(dir)
+
+        // How a part did when it was tried counts, and so does a brick. Only its own repo is read again.
+        let t = workshop.Trial { repo: "a/lists", commit: "c0", at: 1, parts: [workshop.TriedPart { id: "a/lists#mergeLists", fared: .Works, why: "", gives: [] }] }
+        keep_tried(dir, t, toy_repo("a/lists", [toy_part("a/lists", "mergeLists", "Merges any number of lists.", .Js), toy_part("a/lists", "dedupeList", "Removes duplicates.", .Js)]), "")?
+        assert open_shelf(dir).read_again == 1 && same_as_reading(dir) && find_on_shelf(dir, ["merge lists"], 5).parts[0].runs()
+        let r = workshop.Rewrite { part: "b/robot#Hysteresis", repo: "b/robot", commit: "c0", license: "MIT", lang: .Js, name: "steady", about: "Ignores a change until it stays: calms a flickering switch.", takes: [], gives: .List, code: "export default function steady() {}", checks: [] }
+        keep_rewrite(dir, r)?
+        assert open_shelf(dir).read_again == 1 && open_shelf(dir).read_again == 0 && same_as_reading(dir)
+        assert find_on_shelf(dir, ["calm"], 5).parts[0].bricks.len() == 1
+    }
+}
+
+test "a damaged or foreign cache is never trusted, and gone is as good as new" {
+    provide { std.sys.Host } {
+        let home: str = "${std.sys.Fs.resolve("/tmp") ?? ""}/repolen-cache2-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let dir: str = "$home/shelf"
+        put_on_shelf(dir, toy_repo("a/lists", [toy_part("a/lists", "dedupeList", "Removes duplicates.", .Js), toy_part("a/lists", "mergeLists", "Merges two lists.", .Js)]), "")?
+        let _ = open_shelf(dir)
+        let good: Vec<u8> = std.sys.Fs.read(cache_path(dir))?
+        assert kept_from(good, dir).is_some()
+        // Any byte turned, and any end cut off.
+        for i in 0..good.len() {
+            good[i] = good[i] ^ 1
+            assert kept_from(good, dir).is_none()
+            good[i] = good[i] ^ 1
+            if i % 7 == 0 { assert kept_from(good[0..i], dir).is_none() }
+        }
+        good.push(0)
+        assert kept_from(good, dir).is_none()
+        for bad in [good, good[0..good.len() / 2].to_vec(), [], [7u8, 7, 7]] {
+            std.sys.Fs.write(cache_path(dir), bad)?
+            assert open_shelf(dir).read_again == 1 && open_shelf(dir).read_again == 0 && same_as_reading(dir)
+        }
+        std.sys.Fs.remove_tree("$home/cache")?
+        assert same_as_reading(dir) && open_shelf(dir).read_again == 0
+        // Nowhere to write it: slower, and still right.
+        std.sys.Fs.remove_tree("$home/cache")?
+        std.sys.write_text("$home/cache", "in the way")?
+        assert open_shelf(dir).read_again == 1 && same_as_reading(dir)
+    }
+}

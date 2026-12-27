@@ -1,0 +1,305 @@
+namespace decision
+
+// Scores verdicts against what happened to a repo: its owner archived it, its registry marks it as
+// over, or it still releases and many depend on it. eval/outcomes holds the repos; how they were
+// picked and labeled is in eval/outcomes/collect.py.
+//
+// The label must not be read back from the evidence, so each repo is judged in several views.
+
+@derive(std.Json, std.Show)
+pub struct OutcomeCase {
+    pub slug: str,
+    /// What the outcome says about shipping it: "use" or "avoid".
+    pub production: str,
+    /// The same for a throwaway prototype. "" when the outcome doesn't say: an archived repo may be
+    /// fine for that.
+    pub prototype: str,
+    pub why: str,
+    pub group: str,
+    pub split: str,
+    pub registry: str,
+    pub package: str,
+    pub dependents: i64,
+    /// The day the evidence "before" was read for, or "".
+    pub before: str,
+}
+
+@derive(std.Json)
+pub struct OutcomeSet {
+    pub today: str,
+    pub cases: Vec<OutcomeCase>,
+}
+
+/// The evidence on one repo, as ReapoLens would have read it on a day.
+@derive(std.Json, std.Show)
+pub struct SavedCase {
+    pub slug: str,
+    /// "now", or "before": a year before the owner archived it.
+    pub world: str,
+    /// The README's length and its lines about a status.
+    pub bytes: u64,
+    pub status: str,
+    pub evidence: Evidence,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum View {
+    /// Everything ReapoLens reads today, the label's own field included.
+    Everything,
+    /// Without what the label was made from: the archived flag, the registry's notice, a withdrawn
+    /// version, OSV's malware list, and release dates ("good" means released in the last year). It is
+    /// still an easy test: whoever released lately also pushed lately.
+    Hidden,
+    /// Without what the README says about its status either.
+    Blind,
+    /// As it stood a year earlier. Nothing in it was used for the label: the real test.
+    Before,
+}
+
+pub fn View.label(v: View) -> str {
+    match v {
+        .Everything => "all evidence, the label's own fields too",
+        .Hidden => "without those fields",
+        .Blind => "without the README's own words either",
+        .Before => "as it stood a year before",
+    }
+}
+
+pub fn all_views() -> Vec<View> { [.Everything, .Hidden, .Blind, .Before] }
+
+@derive(std.Eq, std.Show)
+pub struct Judged {
+    pub slug: str,
+    pub split: str,
+    pub want: Call,
+    pub got: Call,
+    pub risk: i64,
+    /// It named missing evidence that could change the call.
+    pub asks: bool,
+}
+
+/// A README that reads the same as the one the note was taken from.
+pub fn readme_like(bytes: u64, status: str) -> str {
+    let gap: u64 = if status.len() < bytes { bytes - status.len() } else { 0 }
+    "$status${" ".repeat(gap)}"
+}
+
+/// The evidence of a saved case as one view shows it. `None` when the view has nothing on it.
+pub fn shown(s: SavedCase, v: View) -> Option<(RepoFacts, str, Evidence)> {
+    if (s.world == "before") != (v == .Before) {
+        return .None
+    }
+    let .Ok(f) = try parse_facts(std.bytes.of_str(s.evidence.repo_json)) else { return .None }
+    let e: Evidence = s.evidence.clone()
+    if v != .Everything {
+        f.archived = false
+        e.registry_deprecated = ""
+        e.yanked = false
+        e.malware_now = false
+        if v != .Before {
+            e.last_release_days = -1
+            e.last_publish_days = -1
+        }
+        if e.malicious_ever > 0 {
+            // Its record is an advisory against the latest version too.
+            e.malicious_ever = -1
+            e.vulns_current = -1
+        }
+    }
+    let readme: str = readme_like(s.bytes, if v == .Blind { "" } else { s.status })
+    .Some((f, readme, e))
+}
+
+pub fn judge_outcomes(cases: Vec<OutcomeCase>, saved: Vec<SavedCase>, v: View, prof: Profile, prototype: bool = false) -> Vec<Judged> {
+    let by: Map<str, u64> = Map.new()
+    for i in 0..saved.len() {
+        by.insert("${saved[i].slug} ${saved[i].world}", i)
+    }
+    let out: Vec<Judged> = []
+    for c in cases {
+        let want: Call = match (if prototype { c.prototype } else { c.production }) {
+            "use" => .Use,
+            "avoid" => .Avoid,
+            _ => continue,
+        }
+        let .Some(i) = by.lookup("${c.slug} ${if v == .Before { "before" } else { "now" }}") else { continue }
+        let .Some((f, readme, e)) = shown(saved[i], v) else { continue }
+        let a: Assessment = decide(f, readme, e, prof)
+        out.push(Judged { slug: c.slug.clone(), split: c.split.clone(), want, got: a.call, risk: a.risk, asks: !a.checks.is_empty() })
+    }
+    out
+}
+
+/// Counts of calls on repos that ended badly and on repos that did well.
+@derive(Copy, std.Eq, std.Show)
+pub struct OutcomeScore {
+    pub bad: u64,
+    pub good: u64,
+    pub bad_avoid: u64,
+    pub bad_caution: u64,
+    pub bad_use: u64,
+    pub good_use: u64,
+    pub good_caution: u64,
+    pub good_avoid: u64,
+    pub asks: u64,
+    /// The chance that a repo that ended badly has a higher risk score than one that did well.
+    pub rank: f64,
+}
+
+pub fn score_outcomes(js: Vec<Judged>, split: str) -> OutcomeScore {
+    let s = OutcomeScore { bad: 0, good: 0, bad_avoid: 0, bad_caution: 0, bad_use: 0, good_use: 0, good_caution: 0, good_avoid: 0, asks: 0, rank: 0.0 }
+    // Repos per risk score, for the ranking.
+    let bad_at: Vec<u64> = Vec.filled(101, 0u64)
+    let good_at: Vec<u64> = Vec.filled(101, 0u64)
+    for j in js {
+        if j.split != split {
+            continue
+        }
+        let at: u64 = std.num.clamp(j.risk, 0, 100).to_u64()
+        s.asks += if j.asks { 1 } else { 0 }
+        if j.want == .Avoid {
+            s.bad += 1
+            bad_at[at] += 1
+            match j.got {
+                .Avoid => s.bad_avoid += 1,
+                .Caution => s.bad_caution += 1,
+                .Use => s.bad_use += 1,
+            }
+        } else {
+            s.good += 1
+            good_at[at] += 1
+            match j.got {
+                .Avoid => s.good_avoid += 1,
+                .Caution => s.good_caution += 1,
+                .Use => s.good_use += 1,
+            }
+        }
+    }
+    let below: f64 = 0.0
+    let wins: f64 = 0.0
+    for i in 0..101u64 {
+        wins += bad_at[i].to_f64() * (below + good_at[i].to_f64() / 2.0)
+        below += good_at[i].to_f64()
+    }
+    s.rank = if s.bad == 0 || s.good == 0 { 0.0 } else { wins / (s.bad.to_f64() * s.good.to_f64()) }
+    s
+}
+
+pub fn OutcomeScore.cost(s: OutcomeScore) -> u64 { 3 * s.bad_use + s.bad_caution + 2 * s.good_avoid + s.good_caution }
+
+/// The mean share of right calls over the two outcomes. "Caution" is never right here.
+pub fn OutcomeScore.balanced(s: OutcomeScore) -> u64 { (share(s.bad_avoid, s.bad) + share(s.good_use, s.good) + 1) / 2 }
+
+/// Per hundred, rounded.
+priv fn share(n: u64, of: u64) -> u64 { if of == 0 { 0 } else { (n * 200 + of) / (of * 2) } }
+
+priv fn cell(s: str, width: u64) -> str { "${" ".repeat(if s.len() < width { width - s.len() } else { 0 })}$s" }
+
+/// The table of all views for the given splits.
+pub fn render_outcomes(cases: Vec<OutcomeCase>, saved: Vec<SavedCase>, prof: Profile, splits: Vec<str>, prototype: bool = false) -> str {
+    let o: str = "                 repos  balanced   avoid         use           caution  false  cost     asks  rank\n"
+    o.push("              bad good  accuracy   prec recall   prec recall            use\n")
+    for v in all_views() {
+        let js: Vec<Judged> = judge_outcomes(cases, saved, v, prof, prototype)
+        o.push("  ${v.label()}\n")
+        for sp in splits {
+            let s: OutcomeScore = score_outcomes(js, sp)
+            if s.bad + s.good == 0 {
+                continue
+            }
+            let n: u64 = s.bad + s.good
+            let line: str = "    ${sp}${" ".repeat(12 - std.num.min(sp.len(), 12))}"
+            line = "${line[0..std.num.min(line.len(), 14)]}${cell("${s.bad}", 4)}${cell("${s.good}", 5)}"
+            line.push(cell("${s.balanced()}%", 9))
+            line.push("${cell("${share(s.bad_avoid, s.bad_avoid + s.good_avoid)}%", 8)}${cell("${share(s.bad_avoid, s.bad)}%", 6)}")
+            line.push("${cell("${share(s.good_use, s.good_use + s.bad_use)}%", 8)}${cell("${share(s.good_use, s.good)}%", 6)}")
+            line.push("${cell("${share(s.bad_caution + s.good_caution, n)}%", 11)}${cell("${s.bad_use}", 7)}")
+            line.push("${cell("${s.cost()}/${3 * s.bad + 2 * s.good}", 10)}${cell("${share(s.asks, n)}%", 6)}${cell(rl.to_fixed(s.rank, 2), 6)}")
+            o.push("$line\n")
+        }
+    }
+    o
+}
+
+/// How often repos at each level of risk ended badly. A probability would match its own level.
+pub fn render_levels(cases: Vec<OutcomeCase>, saved: Vec<SavedCase>, prof: Profile, split: str, v: View) -> str {
+    let bad: Vec<u64> = Vec.filled(5, 0u64)
+    let all: Vec<u64> = Vec.filled(5, 0u64)
+    for j in judge_outcomes(cases, saved, v, prof) {
+        if j.split == split {
+            let at: u64 = std.num.clamp(j.risk / 20, 0, 4).to_u64()
+            all[at] += 1
+            bad[at] += if j.want == .Avoid { 1 } else { 0 }
+        }
+    }
+    let o: str = "  Risk score and how it ended ($split, ${v.label()})\n"
+    for i in 0..5u64 {
+        o.push("    ${cell("${i * 20}", 3)}-${cell("${if i == 4 { 100 } else { i * 20 + 19 }}", 3)}  ${cell("${bad[i]}", 4)} of ${cell("${all[i]}", 4)} ended badly (${share(bad[i], all[i])}%)\n")
+    }
+    o
+}
+
+/// One step of collecting evidence offline: a line with the replies so far becomes a line with what
+/// to read next (`ask`), or the saved case. The rules for what to read are the ones ReapoLens uses.
+pub fn collect_step(line: str) -> str {
+    let v: rl.V = rl.V.of(line)
+    let b = Book.new()
+    for r in v.get("replies").list() {
+        b.replies.push(Reply { url: r.get("url").text(), post: r.get("post").text(), status: r.get("status").num0().to_i64(), body: r.get("body").text() })
+    }
+    let slug: str = v.get("slug").text()
+    let world: str = v.get("world").text()
+    let c = Case { platform: "github", id: slug.clone(), day: v.get("day").num0().to_i64() }
+    if investigate(mut b, c) is .Some(d) {
+        if d.found != .Repo {
+            return "{\"slug\":${rl.jstr(slug)},\"world\":${rl.jstr(world)},\"failed\":${rl.jstr(d.gap)}}"
+        }
+        return std.json.encode(SavedCase { slug, world, bytes: d.readme.len(), status: status_lines(d.readme), evidence: d.evidence.clone() })
+    }
+    let asks: Vec<str> = []
+    for a in b.asks {
+        asks.push("{\"url\":${rl.jstr(a.url)},\"post\":${rl.jstr(a.post)}}")
+    }
+    "{\"slug\":${rl.jstr(slug)},\"world\":${rl.jstr(world)},\"ask\":${rl.json_arr(asks)}}"
+}
+
+/// What was found on every repo in every view, for fitting weights. One line each.
+pub fn factor_lines(cases: Vec<OutcomeCase>, saved: Vec<SavedCase>, splits: Vec<str>) -> str {
+    let split_of: Map<str, (str, str)> = Map.new()
+    for c in cases {
+        split_of.insert(c.slug.clone(), (c.split.clone(), c.production.clone()))
+    }
+    let out: Vec<str> = []
+    for v in all_views() {
+        for s in saved {
+            let .Some((split, want)) = split_of.lookup(s.slug) else { continue }
+            if !splits.contains(split) {
+                continue
+            }
+            let .Some((f, readme, e)) = shown(s, v) else { continue }
+            let fs: Vec<str> = []
+            for x in factors_of(f, readme, e) {
+                fs.push("[${rl.jstr(x.id)},${rl.jstr(x.hazard.id())},${rl.jnum(x.weight)}]")
+            }
+            let o = rl.Obj.new()
+            o.text("slug", s.slug)
+            o.text("split", split)
+            o.text("want", want)
+            o.text("view", "$v")
+            o.num("released", e.released_days().to_f64())
+            o.num("deps", e.direct_deps.to_f64())
+            o.num("pushed", days_since(f.pushed_at, e.day).to_f64())
+            o.num("stars", f.stars.to_f64())
+            o.num("people", e.recent_authors.to_f64())
+            o.num("commits", e.recent_commits.to_f64())
+            o.num("top", e.top_share_pct.to_f64())
+            o.num("age", days_since(f.created_at, e.day).to_f64())
+            let said: Banner = status_banner(readme, [f.full_name.clone(), e.package.clone()])
+            o.text("says", said.sentence)
+            o.text("unclear", said.unclear)
+            o.raw("factors", rl.json_arr(fs))
+            out.push(o.done())
+        }
+    }
+    "${std.text.join(out, "\n")}\n"
+}

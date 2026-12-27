@@ -1,0 +1,203 @@
+namespace repolen
+
+// How the shelf holds up when it's large: `repolen shelf --bench-scale`, for whoever works on ReapoLens. The projects are
+// made up by dice from a fixed seed. Nothing here says anything about how good the answers are, only how long they take.
+
+/// Repos, and parts in each. A real shelf of 13 repos had 387 parts in each.
+const SCALES: [(u64, u64); 3] = [(100, 387), (1000, 100), (10000, 12)]
+
+/// Words the way a shelf has them: a few everywhere, most hardly anywhere, and some that only one project has.
+struct Dice {
+    rng: std.rand.Rng,
+    /// The words of any project, the common ones first.
+    common: Vec<str>,
+    /// Those of the project being made.
+    own: Vec<str>,
+}
+
+priv fn made_up(mut r: std.rand.Rng) -> str {
+    let starts: str = "bcdfghjklmnprstvwz"
+    let out: str = ""
+    for _ in 0..2 + r.below(3) {
+        out.push_char(std.text.Char(starts.byte(r.below(18)).to_u32()))
+        out.push_char(std.text.Char("aeiou".byte(r.below(5)).to_u32()))
+        if r.below(3) == 0 { out.push_char(std.text.Char("lmnrsx".byte(r.below(6)).to_u32())) }
+    }
+    out
+}
+
+fn Dice.new(seed: u64) -> Dice {
+    let (r, common): (std.rand.Rng, Vec<str>) = (std.rand.seeded(seed), [])
+    // What people search for has to be in there, or no question has anything to do.
+    let seen: Set<str> = Set.new()
+    for w in "${workshop.MEANINGS}".replace(",", " ").replace("\n", " ").split(" ") { if w.len() > 1 && seen.insert(w.clone()) { common.push(w.clone()) } }
+    for w in workshop.everyday_words().items() { if seen.insert(w.clone()) { common.push(w.clone()) } }
+    // As many again nobody looks for, in between, and then the rest of the language.
+    while common.len() < 4000 {
+        let w: str = made_up(mut r)
+        if seen.insert(w.clone()) { common.push(w) }
+    }
+    r.shuffle(mut common)
+    while common.len() < 20000 {
+        let w: str = made_up(mut r)
+        if seen.insert(w.clone()) { common.push(w) }
+    }
+    Dice { rng: r, common, own: [] }
+}
+
+/// The word in place `n` comes up about `1 / n` as often as the first.
+priv fn Dice.word(mut d: Dice) -> str {
+    if d.rng.below(4) == 0 && !d.own.is_empty() { return d.own[d.rng.below(d.own.len())].clone() }
+    let at: f64 = (d.rng.unit() * d.common.len().to_f64().ln()).exp() - 1.0
+    d.common[std.num.min(at.to_u64(), d.common.len() - 1)].clone()
+}
+
+priv fn Dice.words(mut d: Dice, least: u64, more: u64, between: str) -> str {
+    let out: Vec<str> = []
+    for _ in 0..least + d.rng.below(more + 1) { out.push(d.word()) }
+    std.text.join(out, between)
+}
+
+priv fn Dice.part(mut d: Dice, repo: str, n: u64) -> workshop.Part {
+    let name: str = d.words(2, 2, "_")
+    let gives: Vec<workshop.Give> = []
+    for g in 0..1 + d.rng.below(5) {
+        let ways: Vec<workshop.Way> = []
+        for _ in 0..d.rng.below(4) { ways.push(workshop.Way { name: d.words(1, 1, "_"), takes: [workshop.Port.of(d.word(), "number")], gives: workshop.Port.of("", "string") }) }
+        let called: str = if g == 0 { name.clone() } else { d.words(1, 2, "_") }
+        gives.push(workshop.Give { name: called.clone(), slot: called.clone(), kind: if ways.is_empty() { "function" } else { "class" }, sig: "$called(a: string, b: number): string", line: 3 + g, doc: "", takes: [workshop.Port.of("a", "string"), workshop.Port.of("b", "number")], gives: workshop.Port.of("", "string"), ways })
+    }
+    let telling: Vec<str> = []
+    for _ in 0..19 { telling.push(workshop.word_root(d.word())) }
+    workshop.Part {
+        id: "$repo#${name.replace("_", "-")}-$n", repo: repo.clone(), name, lang: if d.rng.below(2) == 0 { .Js } else { .Cpp }, about: "${d.words(6, 14, " ")}.", telling, does: ["parse"], field: "text", license: "MIT", gives,
+        files: [workshop.PartFile { path: "src/${d.words(2, 1, "/")}.ts", lines: 20 + d.rng.below(400) }], carries: [], packs: [], touches: [], assets: [], tests: [], used_by: d.rng.below(5), removal: "easy", why: ["needs no outside package"],
+    }
+}
+
+fn Dice.repo(mut d: Dice, n: u64, parts: u64) -> workshop.Teardown {
+    d.own = []
+    for _ in 0..20 + parts * 2 { d.own.push(made_up(mut d.rng)) }
+    let repo: str = "synthetic/${made_up(mut d.rng)}-$n"
+    let all: Vec<workshop.Part> = []
+    for i in 0..parts { all.push(d.part(repo, i)) }
+    workshop.Teardown { repo, commit: "c0", license: "MIT", about: "Made up for measuring.", field: "text", parts: all, frame: [], files: parts, lines: 100 * parts, more: 0, unread: [], verdict: "LOW RISK" }
+}
+
+/// What people type: something that means a part, a few words, a name, and now and then several wordings.
+fn Dice.question(mut d: Dice, names: Vec<str>) -> Vec<str> {
+    let lines: Vec<str> = workshop.MEANINGS.lines()
+    let one: str = match d.rng.below(4) {
+        0 => names[d.rng.below(names.len())].clone(),
+        1 | 2 => {
+            let ways: Vec<str> = lines[d.rng.below(lines.len() - 1)].split(",")
+            let way: str = ways[d.rng.below(ways.len())].clone()
+            if d.rng.below(2) == 0 { "$way ${d.word()}" } else { way }
+        },
+        _ => d.words(2, 4, " "),
+    }
+    if d.rng.below(5) > 0 { [one] } else { [one, d.words(1, 2, " "), d.words(1, 2, " ")] }
+}
+
+priv fn ms(from: u64) -> f64 { (std.perf.now_ns() - from).to_f64() / 1000000.0 }
+
+priv fn shown(v: f64) -> str { if v >= 100.0 { "${v.round().to_u64()} ms" } else { "${(v * 10.0).round() / 10.0} ms" } }
+
+priv fn at_share(sorted: Vec<f64>, share: f64) -> f64 { sorted[std.num.min((share * sorted.len().to_f64()).to_u64(), sorted.len() - 1)] }
+
+/// Measures one size, or each of them. The made-up shelf goes into a folder of its own and is deleted after, unless
+/// somebody wants to keep it (`--keep <folder>`).
+pub fn bench_scale(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { rl.Thrown } {
+    let seed: u64 = std.num.parse_u64(option(args, "--seed")) ?? 1
+    let asks: u64 = std.num.clamp(std.num.parse_u64(option(args, "--questions")) ?? 300, 10, 100000)
+    let kept: str = option(args, "--keep")
+    let home: str = if kept.is_empty() { "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/repolen-bench-${std.sys.Process.pid()}" } else { kept.clone() }
+    if std.sys.Fs.exists(home) ?? false { fail thrown("$home is already there; the made-up shelf needs a folder of its own") }
+    let sizes: Vec<(u64, u64)> = []
+    for s in SCALES { sizes.push(s) }
+    let n: u64 = std.num.parse_u64(option(args, "--repos")) ?? 0
+    if n > 0 { sizes = [(std.num.clamp(n, 1, 100000), std.num.clamp(std.num.parse_u64(option(args, "--parts")) ?? 100, 1, 1000))] }
+    let o: str = "\n  Synthetic, made-up projects (seed $seed), $asks questions each. This says how long it takes, not how good the answers are.\n"
+    for s in sizes {
+        std.sys.Stdio.eprintln("repolen: making ${workshop.count(s.0, "project")} with ${workshop.count(s.1, "part")} each ...")
+        defer { if kept.is_empty() { let _ = try std.sys.Fs.remove_tree(home) } }
+        o.push(bench_one(home, s.0, s.1, seed, asks)?)
+    }
+    "$o\n"
+}
+
+priv fn bench_one(home: str, repos: u64, parts: u64, seed: u64, asks: u64) -> str needs { std.sys.Fs, std.sys.Stdio } fails { rl.Thrown } {
+    let dir: str = "$home/shelf"
+    let d: Dice = Dice.new(seed)
+    let names: Vec<str> = []
+    let bytes: u64 = 0
+    let build: u64 = 0
+    let l = workshop.Lister.new()
+    for n in 0..repos {
+        let t: workshop.Teardown = d.repo(n, parts)
+        names.push(t.parts[0].name.replace("_", " "))
+        let from: u64 = std.perf.now_ns()
+        for p in t.parts { l.add(p) }
+        build += std.perf.now_ns() - from
+        let text: str = workshop.teardown_json(t, "")
+        bytes += text.len()
+        write_whole("$dir/${shelf_file(t.repo)}", text)?
+    }
+    let from: u64 = std.perf.now_ns()
+    let size: (u64, u64) = workshop.Lister.done(move l).size()
+    build += std.perf.now_ns() - from
+
+    from = std.perf.now_ns()
+    let cold: KeptShelf = open_shelf(dir)
+    let cold_ms: f64 = ms(from)
+    if cold.read_again != repos || cold.catalog.many != repos * parts { fail thrown("the made-up shelf didn't come back whole") }
+    from = std.perf.now_ns()
+    let k: KeptShelf = open_shelf(dir)
+    let warm_ms: f64 = ms(from)
+    if k.read_again != 0 { fail thrown("the cache wasn't used") }
+
+    let took: Vec<f64> = []
+    let some: u64 = 0
+    for _ in 0..asks {
+        let q: Vec<str> = d.question(names)
+        from = std.perf.now_ns()
+        let (hits, _) = k.catalog.look_up_any(q, 12)
+        took.push(ms(from))
+        if !hits.is_empty() { some += 1 }
+    }
+    took.sort_by { a, b => a.cmp(b) }
+    from = std.perf.now_ns()
+    let one: OnShelf = find_on_shelf(dir, [names[0].clone()], 12)
+    let one_ms: f64 = ms(from)
+    if one.parts.is_empty() { fail thrown("a part wasn't found by its own name") }
+
+    // One project taken apart again.
+    let t: workshop.Teardown = d.repo(repos, parts)
+    t.repo = k.repos[repos / 2].repo.clone()
+    write_whole("$dir/${k.repos[repos / 2].file}", workshop.teardown_json(t, ""))?
+    from = std.perf.now_ns()
+    let again: KeptShelf = open_shelf(dir)
+    let again_ms: f64 = ms(from)
+    if again.read_again != 1 { fail thrown("more than the changed project was read again") }
+
+    let kept: u64 = (std.sys.Fs.stat(cache_path(dir)) ?? fail thrown("no cache was written")).len
+    let mb: u64 = 1048576
+    let o: str = "\n  ${workshop.count(repos, "project")}, ${workshop.count(repos * parts, "part")} (made up), ${bytes / mb} MB on the shelf, ${kept / mb} MB in the cache, ${workshop.count(size.0, "word")}\n"
+    for row in [
+        ("nothing kept yet: read all, list, write the cache", shown(cold_ms)),
+        ("  of that, listing the words", shown(build.to_f64() / 1000000.0)),
+        ("open it again", shown(warm_ms)),
+        ("one search from the command line, all in", shown(one_ms)),
+        ("one project changed", shown(again_ms)),
+        ("a search once it's open: half of them within", shown(at_share(took, 0.5))),
+        ("  95 of 100 within", shown(at_share(took, 0.95))),
+        ("  the slowest", shown(took[took.len() - 1])),
+        ("questions with an answer", "$some of $asks"),
+        ("most memory so far", "${(std.perf.peak_rss_bytes() ?? 0) / mb} MB"),
+    ] {
+        let room: str = ""
+        for _ in row.0.len()..52 { room.push(" ") }
+        o.push("    ${row.0}$room  ${row.1}\n")
+    }
+    o
+}

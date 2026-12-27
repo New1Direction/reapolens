@@ -1,0 +1,356 @@
+namespace workshop
+
+// Which parts really work. Each part of a repo is taken out on its own and called with example input, in the
+// sandbox. What came of it is kept next to the shelf, so the ones that work can be offered first.
+
+/// How a part did when it was tried.
+@derive(Copy, std.Eq, std.Show)
+pub enum Fared {
+    /// Something in it ran with example input and gave something back.
+    Works,
+    /// It ran, but nothing came out to go on with.
+    Quiet,
+    /// It loads, but wants something ReapoLens can't make up.
+    Wants,
+    /// It needs packages first.
+    Packs,
+    /// It only runs somewhere else, such as in a web page.
+    Place,
+    /// It doesn't load on its own.
+    Broken,
+}
+
+const FARED: [(Fared, str); 6] = [(.Works, "works"), (.Quiet, "quiet"), (.Wants, "wants"), (.Packs, "packages"), (.Place, "elsewhere"), (.Broken, "broken")]
+
+pub fn Fared.label(f: Fared) -> str {
+    for x in FARED { if x.0 == f { return x.1.clone() } }
+    "broken"
+}
+
+pub fn fared_named(s: str) -> Fared {
+    for x in FARED { if x.1 == s { return x.0 } }
+    .Broken
+}
+
+/// What one thing a part offers did. `how` is "+" for fine, "." for nothing came out, "~" for it wants something
+/// else, "?" for it can't be tried here, "x" for it isn't there or doesn't load.
+pub struct TriedGive {
+    pub slot: str,
+    /// The method or field; "" for the thing itself.
+    pub way: str = "",
+    pub how: str,
+    pub gave: Shape = .Unknown,
+    /// The class of what came out, if it's the project's own.
+    pub made: str = "",
+    pub given: str = "",
+    pub got: str = "",
+    pub why: str = "",
+    /// The type it needs and ReapoLens couldn't make.
+    pub wants: str = "",
+    /// It didn't even load.
+    pub unloaded: bool = false,
+    /// Called by its author's own test, which held.
+    pub own: bool = false,
+}
+
+pub struct TriedPart {
+    pub id: str,
+    pub fared: Fared,
+    pub why: str,
+    pub gives: Vec<TriedGive>,
+    /// How many lines it had then: cut again, a part of the same name can be other code.
+    pub lines: u64 = 0,
+    /// How it did in its author's own tests; none when it has none that can run here.
+    pub own: Option<Own> = .None,
+}
+
+/// All the code of a part, with what it brings along.
+pub fn size_of(p: Part) -> u64 {
+    let n: u64 = part_lines(p)
+    for f in p.carries { n += f.lines }
+    n
+}
+
+pub struct Trial { pub repo: str, pub commit: str, pub at: u64, pub parts: Vec<TriedPart> }
+
+pub fn Trial.count(t: Trial, f: Fared) -> u64 {
+    let n: u64 = 0
+    for p in t.parts { n += if p.fared == f { 1 } else { 0 } }
+    n
+}
+
+const ONLY_RUNS: str = "ReapoLens can only run "
+
+/// Where a part has to run, when that isn't here; "" when it can be tried.
+pub fn not_here(p: Part) -> str {
+    if !runs_in_builds(p.lang) && !p.lang.compiled() { return "$ONLY_RUNS$WHAT_RUNS" }
+    let o: str = only_in(p)
+    if o.is_empty() { "" } else { "only runs in $o" }
+}
+
+/// What the tester has to know about a part.
+pub fn try_json(p: Part, k: Kit) -> str {
+    let rows: Vec<str> = []
+    for g in tried_gives(p, k) {
+        let o = rl.Obj.new()
+        o.text("slot", g.0.slot)
+        o.text("kind", g.0.kind)
+        if !open_types(g.0).is_empty() { o.text("open", g.0.sig[g.0.name.len()..g.0.sig.len()]) }
+        o.text("path", g.1)
+        o.text("module", g.2)
+        o.raw("takes", ports_json(g.0.takes))
+        let ways: Vec<str> = []
+        for w in g.0.ways {
+            let x = rl.Obj.new()
+            x.text("name", w.name)
+            x.bool("field", w.field)
+            x.bool("direct", w.direct)
+            x.raw("takes", ports_json(w.takes))
+            ways.push(x.done())
+        }
+        o.raw("ways", rl.json_arr(ways))
+        rows.push(o.done())
+    }
+    "{\"gives\":${rl.json_arr(rows)}}"
+}
+
+/// What a part offers that can be tried, with the file and module it's in.
+priv fn tried_gives(p: Part, k: Kit) -> Vec<(Give, str, str)> {
+    let out: Vec<(Give, str, str)> = []
+    for g in p.gives {
+        if g.kind == "type" || g.slot.is_empty() || out.len() >= 40 { continue }
+        for h in k.homes { if h.0 == "${p.id}|${g.slot}" { out.push((g.clone(), h.1.clone(), h.2.clone())); break } }
+    }
+    out
+}
+
+pub fn try_script(k: Kit) -> str { if k.py { py_script(PY_TRY.trim_start().clone(), k.roots) } else { js_script(JS_TRY.trim_start().clone(), k.types, k.alias) } }
+
+/// What a run of the tester said.
+pub struct Heard {
+    pub gives: Vec<TriedGive>,
+    /// Which one it was busy with last.
+    pub now: u64,
+    pub way: str,
+    pub started: bool,
+    pub done: bool,
+}
+
+pub fn hear_try(out: str, mark: str, p: Part, k: Kit) -> Heard {
+    let all: Vec<(Give, str, str)> = tried_gives(p, k)
+    let h = Heard { gives: [], now: 0, way: "", started: false, done: false }
+    for line in out.split("\n") {
+        if mark.is_empty() || !line.starts_with(mark) { continue }
+        let json: str = rl.json_parse(line[mark.len()..line.len()].clone()) ?? continue
+        let v = rl.V.of(json)
+        if v.get("done").truthy() { h.done = true; break }
+        if !v.get("now").undef() {
+            h.now = whole(v.get("now"))
+            h.way = v.get("way").text()
+            h.started = true
+            continue
+        }
+        if v.get("n").undef() { continue }
+        let n: u64 = whole(v.get("n"))
+        if n >= all.len() { continue }
+        h.gives.push(TriedGive {
+            slot: all[n].0.slot.clone(), way: rl.one_line(v.get("way").text(), 80), how: rl.one_line(v.get("how").text(), 1), gave: shape_named(v.get("gave").text()), made: rl.one_line(v.get("made").text(), 60),
+            given: rl.one_line(v.get("given").text(), 160), got: rl.one_line(v.get("got").text(), 160), why: rl.one_line(v.get("why").text(), 300), wants: rl.one_line(v.get("wants").text(), 80), unloaded: v.get("load").truthy(),
+        })
+    }
+    h
+}
+
+/// The one that never came back.
+pub fn cut_short(h: Heard, p: Part, k: Kit) -> Option<TriedGive> {
+    let all: Vec<(Give, str, str)> = tried_gives(p, k)
+    if h.now >= all.len() { return .None }
+    .Some(TriedGive { slot: all[h.now].0.slot.clone(), way: h.way.clone(), how: "~", why: "never ends, or ends the whole program" })
+}
+
+pub fn how_many_tried(p: Part, k: Kit) -> u64 { tried_gives(p, k).len() }
+
+/// What it all comes to for the part.
+pub fn judged(p: Part, gives: Vec<TriedGive>) -> TriedPart {
+    let kind: Map<str, (str, bool)> = Map.new()
+    for g in p.gives { kind.insert(g.slot.clone(), (g.kind.clone(), g.ways.is_empty())) }
+    let works: bool = false
+    let only_values: bool = true
+    for g in gives {
+        let (what, bare): (str, bool) = kind.lookup(g.slot) ?? ("", false)
+        only_values = only_values && what == "value"
+        // A class that can be made but does nothing is no proof yet.
+        // One job, one proof: a helper that works doesn't make the part work.
+        if p.cut && g.slot != p.gives[0].slot { continue }
+        works = works || (g.how == "+" && (what == "function" || (what == "class" && (bare || !g.way.is_empty()))))
+    }
+    let fared: Fared = .Broken
+    let why: str = "offers nothing that can be called"
+    if works {
+        return TriedPart { id: p.id.clone(), fared: .Works, why: "", gives: gives.clone(), lines: size_of(p) }
+    }
+    if !gives.is_empty() && only_values {
+        for g in gives { if g.how == "+" { return TriedPart { id: p.id.clone(), fared: .Works, why: "", gives: gives.clone(), lines: size_of(p) } } }
+    }
+    for pass in ["pack", ".", "~", "?", "x"] {
+        for g in gives {
+            let pack: bool = g.why.starts_with("needs the package")
+            if pass == "pack" && pack { fared = .Packs } else if pass == "." && g.how == "." { fared = .Quiet } else if pass == "~" && g.how == "~" { fared = .Wants } else if pass == "?" && g.how == "?" { fared = .Place } else if pass == "x" && g.how == "x" { fared = .Broken } else { continue }
+            why = if g.why.is_empty() { "ran, but gave nothing back" } else { g.why.clone() }
+            if fared == .Packs { why = why.split(";")[0].clone() }
+            return TriedPart { id: p.id.clone(), fared, why, gives: gives.clone(), lines: size_of(p) }
+        }
+    }
+    TriedPart { id: p.id.clone(), fared, why, gives: gives.clone(), lines: size_of(p) }
+}
+
+/// Writes on the parts how they did.
+pub fn mark_tried(mut parts: Vec<Part>, t: Trial) {
+    let at: Map<str, u64> = Map.new()
+    for i in 0..t.parts.len() { at.insert(t.parts[i].id.clone(), i) }
+    for i in 0..parts.len() {
+        let k: u64 = at.lookup(parts[i].id) ?? continue
+        let x: view TriedPart = t.parts[k]
+        if x.lines != 0 && x.lines != size_of(parts[i]) { continue }
+        // ReapoLens has learned to run this language since.
+        if x.why.starts_with(ONLY_RUNS) && not_here(parts[i]).is_empty() { continue }
+        parts[i].fared = .Some(x.fared)
+        parts[i].hitch = x.why.clone()
+        parts[i].own = x.own.clone()
+        let shown: bool = false
+        for g in x.gives {
+            if g.how == "." || (parts[i].lang.compiled() && g.how != "+" && can_be_called(g.why)) { parts[i].silent.push((g.slot.clone(), g.way.clone())) }
+            if g.how != "+" { continue }
+            parts[i].proven.push((g.slot.clone(), g.way.clone()))
+            // The shortest one is the easiest to read.
+            let one: (str, str) = proof_of(parts[i], g)
+            // What the author called it with says more than what ReapoLens made up.
+            if one.0.is_empty() || (shown && !g.own) || (shown == g.own && !parts[i].proof.is_empty() && how_plain(one.0, one.1) >= how_plain(parts[i].proof, parts[i].gave)) { continue }
+            shown = g.own
+            parts[i].proof = one.0.clone()
+            parts[i].gave = one.1.clone()
+        }
+    }
+}
+
+/// A call and what it gave. Empty when what came out says nothing.
+priv fn proof_of(p: Part, g: TriedGive) -> (str, str) {
+    if g.got.is_empty() || (g.got.len() == 1 && (g.got.byte(0) < 48 || g.got.byte(0) > 57)) || one_of(g.got, ["false", "[]", "{}", "\"\"", "''", "null", "None", "False", "undefined"]) || g.got.contains(" object at 0x") || g.got.contains("[function]") { return ("", "") }
+    let name: str = ""
+    for x in p.gives { if x.slot == g.slot { name = x.name.clone() } }
+    if !g.way.is_empty() { name = "$name.${g.way}" }
+    let given: str = if g.given.starts_with("[") && g.given.ends_with("]") { g.given[1..g.given.len() - 1].clone() } else { g.given.clone() }
+    ("$name(${rl.one_line(given, 90)})", rl.one_line(g.got, 120))
+}
+
+/// Whether something compiled that said no is there all the same, and only wanted better input than made-up numbers: a
+/// thing another function makes, or a list with something in it.
+priv fn can_be_called(why: str) -> bool {
+    for no in ["can't be called", "isn't in this part", "none to give", "takes a function<", "never ends"] { if why.contains(no) { return false } }
+    why.starts_with("it ")
+}
+
+/// Less is better: an answer says more than one digit, and that says more than `gave a PID`.
+priv fn how_plain(call: str, gave: str) -> u64 { call.len() + gave.len() + (if gave.len() == 1 { 150 } else if gave.starts_with("a ") && !gave.contains(".") { 200 } else { 0 }) }
+
+/// How a part did, in a few words; "" when it wasn't tried.
+pub fn fared_words(p: Part) -> str {
+    let .Some(f) = p.fared else { return "" }
+    match f {
+        .Works => "it runs",
+        .Quiet => "ran, but gave nothing back",
+        .Wants => "loads, but couldn't be called without the project's own things",
+        .Packs => if p.hitch.is_empty() { "needs packages first" } else { p.hitch.clone() },
+        .Place => if p.hitch.is_empty() { "only runs somewhere else" } else { p.hitch.clone() },
+        .Broken => "doesn't load on its own",
+    }
+}
+
+pub fn trial_json(t: Trial) -> str {
+    let o = rl.Obj.new()
+    o.num("version", 1.0)
+    o.text("repo", t.repo)
+    o.text("commit", t.commit)
+    o.num("at", t.at.to_f64())
+    let parts: Vec<str> = []
+    for p in t.parts {
+        let x = rl.Obj.new()
+        x.text("id", p.id)
+        x.text("fared", p.fared.label())
+        if p.lines > 0 { x.int("lines", p.lines) }
+        if !p.why.is_empty() { x.text("why", p.why) }
+        if p.own is .Some(o) { x.raw("own", own_result_json(o)) }
+        let gives: Vec<str> = []
+        for g in p.gives {
+            let y = rl.Obj.new()
+            y.text("slot", g.slot)
+            y.text("how", g.how)
+            for w in [("way", g.way.clone()), ("made", g.made.clone()), ("given", g.given.clone()), ("got", g.got.clone()), ("why", g.why.clone()), ("wants", g.wants.clone())] { if !w.1.is_empty() { y.text(w.0, w.1) } }
+            if g.gave != .Unknown { y.text("gave", g.gave.label()) }
+            if g.unloaded { y.bool("unloaded", true) }
+            if g.own { y.bool("own", true) }
+            gives.push(y.done())
+        }
+        x.raw("gives", rl.json_arr(gives))
+        parts.push(x.done())
+    }
+    o.raw("parts", rl.json_arr(parts))
+    o.done()
+}
+
+pub fn trial_from(v: rl.V) -> Trial {
+    let t = Trial { repo: v.get("repo").text(), commit: v.get("commit").text(), at: whole(v.get("at")), parts: [] }
+    for x in v.get("parts").list() {
+        let p = TriedPart { id: x.get("id").text(), fared: fared_named(x.get("fared").text()), why: x.get("why").text(), gives: [], lines: whole(x.get("lines")), own: own_result_from(x.get("own")) }
+        for y in x.get("gives").list() {
+            p.gives.push(TriedGive {
+                slot: y.get("slot").text(), way: y.get("way").text(), how: y.get("how").text(), gave: shape_named(y.get("gave").text()), made: y.get("made").text(), given: y.get("given").text(), got: y.get("got").text(),
+                why: y.get("why").text(), wants: y.get("wants").text(), unloaded: y.get("unloaded").truthy(), own: y.get("own").truthy(),
+            })
+        }
+        t.parts.push(p)
+    }
+    t
+}
+
+// ---- The packages the parts need ----
+
+/// Packages that only mean something on a phone, in a browser or with a window of their own.
+const FAR_PACKS: [str; 6] = ["react-native", "electron", "expo", "nitro-", "@expo/", "playwright"]
+
+/// What the parts that can be tried here need, each package once, as far as the repo lists it.
+pub fn larder_packs(parts: Vec<Part>, s: Stock, py: bool) -> Vec<Pack> {
+    let out: Vec<Pack> = []
+    for p in parts {
+        if !not_here(p).is_empty() || p.lang.compiled() || (p.lang == .Python) != py { continue }
+        for k in p.packs {
+            let had: bool = !s.yard.parts_list.lists(p.lang, k.name) || k.version.starts_with("workspace:") || k.version.starts_with("file:") || k.version.starts_with("link:")
+            for f in FAR_PACKS { had = had || k.name.starts_with(f) }
+            for o in out { had = had || o.name == k.name }
+            if !had { out.push(k.clone()) }
+        }
+    }
+    out
+}
+
+/// The list npm or pip reads.
+pub fn larder_list(packs: Vec<Pack>, py: bool) -> str {
+    let rows: Vec<str> = []
+    for p in packs {
+        if py { rows.push(pip_line(p)) } else { rows.push("${rl.jstr(p.name)}:${rl.jstr(if p.version.is_empty() || p.version.contains(":") { "*" } else { p.version.clone() })}") }
+    }
+    if py { "${std.text.join(rows, "\n")}\n" } else { "{\"private\":true,\"dependencies\":{${std.text.join(rows, ",")}}}\n" }
+}
+
+/// The packages without the ones npm or pip says it can't get.
+pub fn without_missing(packs: Vec<Pack>, said: str, py: bool) -> Vec<Pack> {
+    let out: Vec<Pack> = []
+    let low: str = std.text.ascii_lower_str(said)
+    for p in packs {
+        let n: str = std.text.ascii_lower_str(if py { pip_line(Pack { name: p.name.clone(), version: pip_word(p.version) }) } else { p.name.clone() })
+        let bad: bool = false
+        for m in if py { ["no matching distribution found for $n", "requirement $n", "for $n>", "for $n="] } else { ["'$n@", " $n@", "/${n.replace("/", "%2f")} ", "'$n'"] } { bad = bad || low.contains(m) }
+        if !bad { out.push(p.clone()) }
+    }
+    out
+}

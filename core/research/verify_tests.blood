@@ -1,0 +1,161 @@
+namespace research
+
+// Regression tests for evidence integrity, fixing known imozuru-x quote verification weaknesses,
+// multi-script quotation extraction, X oEmbed REPOST isolation, and cross-source deduplication.
+
+test "regression: altered numerical claim 10 agents vs 10,000 agents must fail" {
+    let source: str = "We deployed 10 agents in production last week for local evaluation on Apple Silicon."
+    let exact: QuoteCheck = verify_quote("We deployed 10 agents in production last week", source, false)
+    assert exact.ok && exact.is_direct_quote && exact.status == .ExactMatch
+    let altered: QuoteCheck = verify_quote("We deployed 10,000 agents in production last week", source, false)
+    assert !altered.ok && altered.status == .NumericalMismatch && !altered.numeric_diffs.is_empty()
+    // Even with paraphrase mode enabled, altered numerical magnitudes must still fail.
+    let altered_para: QuoteCheck = verify_quote("We deployed 10,000 agents in production last week", source, true)
+    assert !altered_para.ok && altered_para.status == .NumericalMismatch
+    // Comma normalization of the SAME number passes as paraphrase, while altered magnitude fails.
+    let source_big: str = "The cluster ran 10,000 agents without crashing."
+    assert !verify_quote("The cluster ran 10 agents without crashing", source_big, false).ok
+    assert !verify_quote("The cluster ran 10 agents without crashing", source_big, true).ok
+    assert verify_quote("The cluster ran 10000 agents without crashing", source_big, true).status == .ParaphraseLabeled
+}
+
+test "numeric boundaries, currencies, multipliers, and units cannot be silently truncated or changed" {
+    // Substring truncation: "$100" must NOT match inside "$100,000".
+    let spent: str = "We spent $100,000 on inference GPUs last quarter."
+    assert !verify_quote("We spent $100", spent, false).ok
+    assert verify_quote("We spent $100,000 on inference", spent, false).ok
+    // Multipliers, decimals, and pricing.
+    assert verify_quote("Our benchmark achieved 100x speedup on 32 cores", "Our benchmark achieved 10x speedup on 32 cores", false).status == .NumericalMismatch
+    assert verify_quote("Latency is 12ms at p99 across regions", "Latency is 1.2ms at p99 across regions", false).status == .NumericalMismatch
+    assert verify_quote("Cost dropped to $1,000/mo after migrating", "Cost dropped to $10/mo after migrating", false).status == .NumericalMismatch
+    assert verify_quote("Fixed 500 critical vulnerabilities", "Fixed 5 critical vulnerabilities", false).status == .NumericalMismatch
+}
+
+test "meaning-reversing wording with high surface similarity must fail polarity gate" {
+    // Direct negation flip.
+    let c1: QuoteCheck = verify_quote("We do support offline local execution on macOS", "We do not support offline local execution on macOS.", false)
+    assert !c1.ok && c1.status == .PolarityMismatch
+    // Prefix negation drop via substring.
+    let c2: QuoteCheck = verify_quote("we support offline execution", "No, we do not think we support offline execution at all.", false)
+    assert !c2.ok && c2.status == .PolarityMismatch
+    // Antonym flip ("safe" vs "unsafe").
+    let c3: QuoteCheck = verify_quote("This tool is safe to run in production", "This tool is unsafe to run in production.", true)
+    assert !c3.ok && c3.status == .PolarityMismatch
+    // Quantifier flip ("never" vs "always").
+    let c4: QuoteCheck = verify_quote("This feature is always enabled by default", "This feature is never enabled by default.", true)
+    assert !c4.ok && c4.status == .PolarityMismatch
+    // Ellipsis cutting out "not".
+    let c5: QuoteCheck = verify_quote("We ... support offline execution", "We do not support offline execution.", false)
+    assert !c5.ok && c5.status == .PolarityMismatch
+    // Unordered ellipsis ("zeta ... alpha").
+    let c6: QuoteCheck = verify_quote("zeta delta ... alpha beta", "alpha beta gamma zeta delta epsilon", false)
+    assert !c6.ok && c6.status == .UnorderedEllipsis
+    // Ordered ellipsis without excised negation passes.
+    let c7: QuoteCheck = verify_quote("alpha beta ... zeta delta", "alpha beta gamma zeta delta epsilon", false)
+    assert c7.ok && c7.is_direct_quote
+    // Japanese negation flip & trailing negation truncation.
+    let c8: QuoteCheck = verify_quote("このツールは本番環境での利用を推奨しています", "このツールは本番環境での利用を推奨していません。", false)
+    assert !c8.ok && c8.status == .PolarityMismatch
+}
+
+test "paraphrases are labeled separately and never pass as direct quotes" {
+    let source: str = "Local RL training on Apple Silicon hits unified memory limits at 16 GB."
+    let direct: QuoteCheck = verify_quote("Apple Silicon hits unified memory limits at 16 GB", source, false)
+    assert direct.ok && direct.is_direct_quote && direct.status == .ExactMatch
+    let para_strict: QuoteCheck = verify_quote("Training RL locally on Apple Silicon hits 16 GB unified memory limits", source, false)
+    assert !para_strict.ok && para_strict.status == .QuoteMismatch
+    let para_ok: QuoteCheck = verify_quote("Training RL locally on Apple Silicon hits 16 GB unified memory limits", source, true)
+    assert para_ok.ok && !para_ok.is_direct_quote && para_ok.status == .ParaphraseLabeled
+}
+
+test "english and japanese quotation marks are checked in report audits, skipping code fences" {
+    let source: str = "We tested 10 agents locally on macOS and memory stayed below 4 GB."
+    let md: str = """
+# Report
+
+Author claimed "We tested 10,000 agents locally on macOS" (https://example.com/1).
+Smart quote: “We tested 10 agents locally on macOS” (https://example.com/1).
+Short numeric quote: "10,000 agents" must not slip past length thresholds.
+Japanese quote: 「100倍高速」 is also caught.
+
+```python
+# Code fences are ignored
+msg = "We tested 999,999 agents in fake code"
+```
+"""
+    let qs: Vec<ExtractedQuote> = extract_quotes(md)
+    // Code fence string must not be extracted; ASCII double, smart double, short numeric, and Japanese kagi are extracted.
+    let has_code_fake: bool = false
+    for q in qs { has_code_fake = has_code_fake || q.text.contains("999,999") }
+    assert !has_code_fake && qs.len() == 4
+    let vs: Vec<ReportViolation> = audit_report_quotes(md, [("https://example.com/1", source)])
+    assert vs.len() == 3
+    assert vs[0].kind == "numeric-mismatch" && vs[1].kind == "numeric-mismatch"
+}
+
+test "x oembed verifier separates reposts, checks handle mismatch, and enforces numeric quote integrity" {
+    assert parse_x_url("https://twitter.com/alice/status/12345") is .Some(r1) && r1.canonical_url == "https://x.com/alice/status/12345"
+    assert parse_x_url("https://x.com/i/web/status/12345") is .Some(r2) && r2.canonical_url == "https://x.com/i/status/12345"
+    assert parse_x_url("https://evil.com/alice/status/12345").is_none()
+    // REPOST isolation: signature points to bob/999 while author_url is alice -> REPOST with empty official_text and repost_of set.
+    let repost_json: str = "{\"author_url\":\"https://twitter.com/alice\",\"html\":\"<blockquote class=\\\"twitter-tweet\\\"><p>We ran 10 agents locally.</p><a href=\\\"https://twitter.com/bob/status/999\\\">Dec 1, 2026</a></blockquote>\"}"
+    let rep: XOEmbedResult = verify_x_oembed("https://x.com/alice/status/12345", 200, repost_json, "We ran 10 agents locally.")
+    assert rep.status == .Repost && rep.official_text.is_empty() && rep.repost_of == "https://x.com/bob/status/999"
+    // Direct verified post with exact vs altered numerical claim.
+    let ok_json: str = "{\"author_url\":\"https://twitter.com/alice\",\"html\":\"<blockquote class=\\\"twitter-tweet\\\"><p>We ran 10 agents locally on M4.</p><a href=\\\"https://twitter.com/alice/status/12345\\\">Dec 1, 2026</a></blockquote>\"}"
+    assert verify_x_oembed("https://x.com/alice/status/12345", 200, ok_json, "We ran 10 agents locally on M4.").status == .Verified
+    let bad_num: XOEmbedResult = verify_x_oembed("https://x.com/alice/status/12345", 200, ok_json, "We ran 10,000 agents locally on M4.")
+    assert bad_num.status == .TextMismatch && bad_num.quote_check is .Some(qc) && qc.status == .NumericalMismatch
+    // Handle mismatch.
+    assert verify_x_oembed("https://x.com/spoofed/status/12345", 200, ok_json, "").status == .HandleMismatch
+    // Deleted/private.
+    assert verify_x_oembed("https://x.com/alice/status/12345", 404, "", "").status == .DeletedOrPrivate
+}
+
+test "dedupe collapses reposts, syndicated copies, and same-author repeats" {
+    let base = Proof { id: "EV-001", url: "https://www.reddit.com/r/ml/comments/abc/oom/?utm_source=share", date: "2026-12-01", said: "PyTorch MPS silently falls back to CPU and OOMs on 16GB M4 during PPO rollouts", got: 100, who: "alice", sort: .Forum }
+    let utm_copy: Proof = base.clone()
+    utm_copy.url = "https://old.reddit.com/r/ml/comments/abc/oom/"
+    utm_copy.who = "bob"
+    let same_person: Proof = base.clone()
+    same_person.url = "https://news.ycombinator.com/item?id=555"
+    same_person.who = "Alice"
+    same_person.said = "Still hitting MPS fallback errors every day"
+    let syndicated: Proof = base.clone()
+    syndicated.url = "https://dev.to/carol/mps-bug"
+    syndicated.who = "carol"
+    syndicated.said = "PyTorch MPS silently falls back to CPU and OOMs on 16GB M4 during PPO rollouts!"
+    let repost: Proof = base.clone()
+    repost.url = "https://x.com/dave/status/77"
+    repost.who = "dave"
+    repost.status = "repost"
+    repost.relation = "repost-of"
+    let independent = Proof { id: "EV-006", url: "https://github.com/org/rl/issues/42", date: "2026-12-05", said: "Metal buffer allocations stall vectorized environments on unified memory laptops", got: 100, who: "erin", sort: .Thread }
+    let rep: DedupeReport = dedupe_proofs([base, utm_copy, same_person, syndicated, repost, independent])
+    assert rep.independent_authors == 2 && rep.unique.len() == 2
+    assert rep.same_author_collapsed == 1 && rep.reposts_collapsed == 3
+}
+
+test "second reader rejects altered numerical quote and reversed polarity quote" {
+    let p = Leaf { url: "https://github.com/a/tool/blob/v1/README.md", sort: .Readme, text: "# Tool\n\nSupports up to 10 agents locally. Cloud sync is not supported.\n", got: 100, own: true }
+    assert found_words("Supports up to 10 agents locally", p.url, [p.clone()]).is_some()
+    assert found_words("Supports up to 10,000 agents locally", p.url, [p.clone()]).is_none()
+    assert found_words("Cloud sync is supported", p.url, [p.clone()]).is_none()
+    // Verified quotation sets quote_only=true for non-code pages so truth of claim stays distinct from quote verification.
+    let .Some(pr) = found_words("Supports up to 10 agents locally", p.url, [p.clone()]) else { assert false; return }
+    assert pr.quote_only && pr.status == "verified" && pr.method == "exact-quote"
+}
+
+test "study assigns stable deduplicated EV IDs across claims and matrix cells" {
+    let pr = Proof { url: "https://github.com/a/tool/blob/v1/README.md?utm_source=x", said: "Exports CSV tables", got: 100, sort: .Readme }
+    let pr2: Proof = pr.clone()
+    pr2.url = "https://github.com/a/tool/blob/v1/README.md"
+    let s = Study {
+        id: "1", title: "CSV", at: 100,
+        claims: [Claim { id: "need-1", kind: .Need, says: "export CSV", standing: .Supported, proofs: [pr] }],
+        cells: [Cell { need: "need-1", rival: "a/tool", fit: .Full, standing: .Supported, proofs: [pr2] }],
+    }
+    s.assign_evidence_ids()
+    assert s.claims[0].proofs[0].id == "EV-001"
+    assert s.cells[0].proofs[0].id == "EV-001"
+}

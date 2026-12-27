@@ -1,0 +1,559 @@
+namespace workshop
+
+// Finds repos before they trend. The rule was picked on GitHub's star history of summer 2025, see
+// docs/WORKSHOP.md: stars in the last three hours count most, then the last day. Only counts are used;
+// nobody who starred is kept or shown. Fetching lives in cli/rising_run.blood.
+
+/// A day like this is about what it takes to be noticed; below it a repo still counts as small.
+pub const LOUD: u64 = 100
+
+/// A young repo with more stars than this has nearly always had its big day.
+const FEW: u64 = 250
+
+/// GitHub numbers accounts in order and adds some 400,000 a day, so this is about three weeks of them.
+const NEW_ACCOUNTS: u64 = 8000000
+
+const THREE_HOURS: f64 = 10800000.0
+
+/// Stars per day, from GitHub's star history. Days are UTC, like GitHub's.
+pub struct Pace {
+    pub read: bool = false,
+    pub today: u64 = 0,
+    pub yesterday: u64 = 0,
+    /// An ordinary day in the two weeks before yesterday.
+    pub usual: u64 = 0,
+    /// The best day before today.
+    pub most: u64 = 0,
+    /// The last fourteen days, oldest first, today last.
+    pub days: Vec<u64> = [],
+}
+
+/// What happened in the last hours, from the repo's public events.
+pub struct Rush {
+    pub read: bool = false,
+    /// Stars in the last three hours.
+    pub stars: u64 = 0,
+    /// Stars among the events GitHub sent, at most a hundred.
+    pub seen: u64 = 0,
+    /// How many of those came from accounts about three weeks old or younger.
+    pub fresh: u64 = 0,
+    /// Forks, issues, pushes: signs of people using it.
+    pub others: u64 = 0,
+    /// How many people, bots left out, pushed code or worked on pull requests in the last two days.
+    pub hands: u64 = 0,
+    /// Seconds since the latest release, when that was in the last week. 0: none seen.
+    pub released: u64 = 0,
+}
+
+/// A repo that may be about to take off.
+pub struct Climber {
+    pub repo: str,
+    pub about: str,
+    pub language: str,
+    pub stars: u64,
+    /// When it was made, in seconds since 1970.
+    pub born: u64,
+    /// Linked from Hacker News in the last two days.
+    pub posted: bool,
+    /// The points of its best story there.
+    pub points: u64 = 0,
+    /// Stars in the public sample of GitHub's events.
+    pub sampled: u64 = 0,
+    /// Stars since ReapoLens's last look, and how many seconds ago that was. 0 seconds: no earlier look.
+    pub gained: u64 = 0,
+    pub since: u64 = 0,
+    pub pace: Pace = Pace {},
+    pub rush: Rush = Rush {},
+}
+
+/// A star count ReapoLens has seen, to measure against next time.
+pub struct Look {
+    pub repo: str,
+    pub stars: u64,
+    /// Seconds since 1970.
+    pub at: u64,
+}
+
+const SPAM: [str; 16] = [
+    "crack", "cracked", "keygen", "cheat", "cheats", "aimbot", "jailbreak", "jailbreaks", "activator", "nulled", "uncensored", "破解", "破甲", "sandwich-bot",
+    "mev-bot", "license key",
+]
+
+/// Names and descriptions that stars are bought for all the time.
+pub fn smells(name: str, about: str) -> bool {
+    let text: str = " "
+    for c in std.text.ascii_lower_str("$name $about").chars() {
+        let word: bool = c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 45 || c > 127
+        text.push_char(if word { c } else { std.text.Char(32) })
+    }
+    text.push(" ")
+    let loose: str = text.replace("-", " ")
+    for w in SPAM {
+        if w.byte(0) > 127 && text.contains(w) || text.contains(" $w ") || loose.contains(" ${w.replace("-", " ")} ") {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether an account is about three weeks old or younger. Unknown (0) counts as no.
+priv fn is_new(account: u64, newest: u64) -> bool { account > 0 && newest > NEW_ACCOUNTS && account + NEW_ACCOUNTS > newest }
+
+/// The code projects in an answer from GitHub's search, and how many smelled of spam. `newest` is the
+/// newest account number known, or 0.
+pub fn climbers_in(v: rl.V, language: str, newest: u64) -> (Vec<Climber>, u64) {
+    let out: Vec<Climber> = []
+    let spam: u64 = 0
+    for r in v.get("items").list() {
+        let slug: str = r.get("full_name").text()
+        let lang: str = r.get("language").text()
+        if !slug_ok(slug) || r.get("archived").truthy() || r.get("fork").truthy() || !r.get("language").is_str() {
+            continue
+        }
+        if !language.is_empty() && std.text.ascii_lower_str(lang) != language {
+            continue
+        }
+        let about: str = if r.get("description").is_str() { brief(rl.one_line(r.get("description").text(), 2000), 200) } else { "" }
+        // Fake repos come by the hundreds: a new account, bought stars, and nobody who forks or asks.
+        let fake: bool = whole(r.get("forks_count")) < 2 && whole(r.get("open_issues_count")) == 0 && is_new(whole(r.get("owner").get("id")), newest)
+        if fake || smells(slug.replace("/", " "), about) {
+            spam += 1
+            continue
+        }
+        let born: f64 = rl.parse_iso(r.get("created_at").text()) ?? 0.0
+        out.push(Climber { repo: slug, about, language: lang, stars: whole(r.get("stargazers_count")), born: (born / 1000.0).to_u64(), posted: false })
+    }
+    (out, spam)
+}
+
+/// A repo linked from Hacker News, with the points of its best story.
+pub struct Story {
+    pub repo: str,
+    pub points: u64,
+}
+
+/// The repos linked from an answer by Hacker News's search.
+pub fn posted_in(v: rl.V) -> Vec<Story> {
+    let out: Vec<Story> = []
+    for h in v.get("hits").list() {
+        let url: str = h.get("url").text()
+        let at: u64 = url.find("github.com/") ?? continue
+        if !(url[0..at] == "https://" || url[0..at] == "http://" || url[0..at] == "https://www.") {
+            continue
+        }
+        let rest: str = url[at + 11..url.len()].clone().replace("?", "/").replace("#", "/")
+        let path: Vec<str> = rest.split("/")
+        if path.len() < 2 {
+            continue
+        }
+        let name: str = if path[1].ends_with(".git") { path[1][0..path[1].len() - 4].clone() } else { path[1].clone() }
+        let slug: str = "${path[0]}/$name"
+        if !slug_ok(slug) {
+            continue
+        }
+        let points: u64 = whole(h.get("points"))
+        let known: bool = false
+        for i in 0..out.len() {
+            if out[i].repo == slug {
+                out[i].points = std.num.max(out[i].points, points)
+                known = true
+            }
+        }
+        if !known {
+            out.push(Story { repo: slug, points })
+        }
+    }
+    out
+}
+
+/// Stars per repo in GitHub's public event files, and the newest account number seen.
+pub struct Tally {
+    pub counts: Map<str, u64>,
+    /// In the order they came by.
+    pub names: Vec<str>,
+    pub newest: u64,
+}
+
+pub fn Tally.new() -> Tally { Tally { counts: Map.new(), names: [], newest: 0 } }
+
+const STAR_EVENT: str = "\"type\":\"WatchEvent\""
+
+/// Adds one line of an event file. Only stars are read any further than their type.
+pub fn Tally.line(mut t: Tally, line: [u8]) {
+    if line.len() < 60 || !std.text.from_utf8_lossy(line[0..60]).contains(STAR_EVENT) {
+        return
+    }
+    let v = rl.V.of(rl.json_parse(std.text.from_utf8_lossy(line)) ?? "{}")
+    let slug: str = v.get("repo").get("name").text()
+    if !slug_ok(slug) {
+        return
+    }
+    t.newest = std.num.max(t.newest, whole(v.get("actor").get("id")))
+    let n: u64 = t.counts.lookup(slug) ?? 0
+    if n == 0 {
+        t.names.push(slug.clone())
+    }
+    t.counts.insert(slug, n + 1)
+}
+
+/// Adds every whole line in `bytes` and returns where the unfinished last one starts.
+pub fn Tally.lines(mut t: Tally, bytes: [u8]) -> u64 {
+    let from: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == 10 {
+            t.line(bytes[from..i])
+            from = i + 1
+        }
+    }
+    from
+}
+
+/// The sampled repos worth a question, most stars first.
+pub fn Tally.best(t: Tally, most: u64) -> Vec<str> {
+    let ranked: Vec<(u64, u64)> = []
+    for i in 0..t.names.len() {
+        ranked.push((t.counts.lookup(t.names[i]) ?? 0, i))
+    }
+    // Equal counts: the one seen last is the freshest.
+    ranked.sort_by { a, b => if a.0 == b.0 { b.1.cmp(a.1) } else { b.0.cmp(a.0) } }
+    let out: Vec<str> = []
+    for r in ranked.slice(0, std.num.min(ranked.len(), most)) {
+        out.push(t.names[r.1].clone())
+    }
+    out
+}
+
+/// In seconds. The first six hours count as six, or one star in the first minute would be a sensation.
+priv fn age_of(c: Climber, now: u64) -> u64 { if c.born + 21600 >= now { 21600 } else { now - c.born } }
+
+priv fn is_young(c: Climber, now: u64) -> bool { age_of(c, now) <= 7776000 }
+
+/// Stars a day since the last look; too short a gap says nothing.
+priv fn gain_a_day(c: Climber) -> Option<u64> { if c.since < 3600 { .None } else { .Some(c.gained * 86400 / c.since) } }
+
+/// Stars a day as far as they can be told without asking GitHub about this one repo.
+priv fn guess(c: Climber, now: u64) -> u64 { gain_a_day(c) ?? if is_young(c, now) { c.stars * 86400 / age_of(c, now) } else { 0 } }
+
+/// Which climbers deserve a closer look. Three in four places go to small ones: young with few stars, or
+/// old and stirring.
+pub fn shortlist(cs: Vec<Climber>, now: u64, room: u64) -> Vec<u64> {
+    let small: Vec<(u64, u64)> = []
+    let loud: Vec<(u64, u64)> = []
+    for i in 0..cs.len() {
+        let c: view Climber = cs[i]
+        let g: u64 = guess(c, now)
+        // The sample holds roughly one star in twenty-five.
+        let promise: u64 = g + c.sampled * 25 + if c.posted { 15 } else { 0 }
+        if promise == 0 {
+            continue
+        }
+        let big: bool = if gain_a_day(c) is .Some(n) { n >= LOUD } else { is_young(c, now) && c.stars > FEW }
+        if big { loud.push((promise, i)) } else { small.push((promise, i)) }
+    }
+    small.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) } }
+    loud.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) } }
+    let few: u64 = std.num.min(loud.len(), room / 4)
+    let many: u64 = std.num.min(small.len(), room - few)
+    let out: Vec<u64> = []
+    for x in small.slice(0, many) {
+        out.push(x.1)
+    }
+    for x in loud.slice(0, few) {
+        out.push(x.1)
+    }
+    out
+}
+
+/// GitHub's star history: weeks of seven days, each week named by the second it starts.
+pub fn pace_from(v: rl.V, now: u64, born: u64) -> Pace {
+    let p = Pace { read: v.is_list() && v.len() > 0 }
+    let day: u64 = now / 86400
+    let sum: u64 = 0
+    // GitHub's weeks come in no promised order, and this week's days to come are in there as zeros.
+    let lately: Vec<(u64, u64)> = []
+    for w in v.list() {
+        let at: u64 = whole(w.get("week")) / 86400
+        for d in w.get("days").list() {
+            let n: u64 = whole(d)
+            if at <= day && at + 14 > day {
+                lately.push((at, n))
+            }
+            if at == day {
+                p.today = n
+            } else if at < day {
+                p.most = std.num.max(p.most, n)
+                if at + 1 == day {
+                    p.yesterday = n
+                } else if at + 15 >= day {
+                    sum += n
+                }
+            }
+            at += 1
+        }
+    }
+    lately.sort_by { a, b => a.0.cmp(b.0) }
+    for x in lately { p.days.push(x.1) }
+    let first: u64 = born / 86400
+    let lived: u64 = if first + 1 >= day { 0 } else { std.num.min(day - 1 - first, 14) }
+    p.usual = if lived == 0 { 0 } else { sum / lived }
+    p
+}
+
+/// Stars in the last 24 hours: today's, and the part of yesterday that still counts.
+pub fn last_day(p: Pace, now: u64) -> u64 { p.today + p.yesterday * (86400 - now % 86400) / 86400 }
+
+/// The newest account number in a repo's events.
+pub fn newest_in(v: rl.V) -> u64 {
+    let top: u64 = 0
+    for e in v.list() {
+        top = std.num.max(top, whole(e.get("actor").get("id")))
+    }
+    top
+}
+
+/// A repo's latest hundred public events.
+pub fn rush_from(v: rl.V, now: u64, newest: u64) -> Rush {
+    let r = Rush { read: v.is_list() }
+    let events: Vec<rl.V> = v.list()
+    let oldest: f64 = 0.0
+    let hands: Set<u64> = Set.new()
+    for e in events {
+        let at: f64 = rl.parse_iso(e.get("created_at").text()) ?? continue
+        let ago: f64 = now.to_f64() * 1000.0 - at
+        if ago > oldest {
+            oldest = ago
+        }
+        if !e.get("type").is("WatchEvent") {
+            r.others += 1
+            let code: bool = e.get("type").is("PushEvent") || e.get("type").is("PullRequestEvent")
+            if code && ago <= 172800000.0 && !e.get("actor").get("login").text().ends_with("[bot]") {
+                let _ = hands.insert(whole(e.get("actor").get("id")))
+            }
+            // Newest first, so the first release is the latest one.
+            if e.get("type").is("ReleaseEvent") && r.released == 0 && ago <= 604800000.0 {
+                r.released = std.num.max((ago / 1000.0).to_u64(), 1)
+            }
+            continue
+        }
+        r.seen += 1
+        if ago <= THREE_HOURS {
+            r.stars += 1
+        }
+        if is_new(whole(e.get("actor").get("id")), newest) {
+            r.fresh += 1
+        }
+    }
+    // A hundred is all GitHub sends. When they don't reach back three hours, there were more.
+    if events.len() >= 100 && oldest < THREE_HOURS && oldest > 0.0 {
+        r.stars = (r.stars.to_f64() * THREE_HOURS / oldest).to_u64()
+    }
+    r.hands = hands.len()
+    r
+}
+
+/// Many brand-new accounts, or a long row of stars and nobody who does anything with the code.
+pub fn looks_bought(r: Rush) -> bool { r.seen >= 20 && r.fresh * 4 >= r.seen || r.seen >= 20 && r.others == 0 }
+
+/// The tested rule: the last three hours at a full day's rate, plus the last 24 hours.
+priv fn heat(c: Climber, now: u64) -> u64 { c.rush.stars * 8 + last_day(c.pace, now) }
+
+pub fn is_small(c: Climber, now: u64) -> bool { c.pace.most < LOUD && last_day(c.pace, now) < LOUD }
+
+/// Which ones to ask about their last hours: read, still moving, the busiest first.
+pub fn busiest(cs: Vec<Climber>, now: u64, small: bool, most: u64) -> Vec<u64> {
+    let ranked: Vec<(u64, u64)> = []
+    for i in 0..cs.len() {
+        let n: u64 = last_day(cs[i].pace, now)
+        if cs[i].pace.read && n >= 5 && is_small(cs[i], now) == small {
+            ranked.push((n, i))
+        }
+    }
+    ranked.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) } }
+    let out: Vec<u64> = []
+    for r in ranked.slice(0, std.num.min(ranked.len(), most)) {
+        out.push(r.1)
+    }
+    out
+}
+
+/// The answer, hottest first. Without a look at the last hours a repo can't be told from bought stars,
+/// so it isn't in here. Nor is one whose rush is over: it must still run at a quarter of the last day's rate.
+pub fn hottest(cs: Vec<Climber>, now: u64, small: bool) -> Vec<Climber> {
+    let out: Vec<Climber> = []
+    for c in cs {
+        if c.pace.read && c.rush.read && c.rush.stars > 0 && c.rush.stars * 32 >= last_day(c.pace, now) && !looks_bought(c.rush) && is_small(c, now) == small && last_day(c.pace, now) > c.pace.usual {
+            out.push(c.clone())
+        }
+    }
+    out.sort_by { a, b => heat(b, now).cmp(heat(a, now)) }
+    out
+}
+
+// ---- Star counts from earlier looks ----
+
+pub fn looks_json(xs: Vec<Look>) -> str {
+    let rows: Vec<str> = []
+    for x in xs {
+        let o = rl.Obj.new()
+        o.text("repo", x.repo)
+        o.int("stars", x.stars)
+        o.int("at", x.at)
+        rows.push(o.done())
+    }
+    "{\"version\":1,\"looks\":[\n${std.text.join(rows, ",\n")}\n]}\n"
+}
+
+pub fn looks_from(v: rl.V) -> Vec<Look> {
+    let out: Vec<Look> = []
+    for x in v.get("looks").list() {
+        let l = Look { repo: x.get("repo").text(), stars: whole(x.get("stars")), at: whole(x.get("at")) }
+        if slug_ok(l.repo) {
+            out.push(l)
+        }
+    }
+    out
+}
+
+/// Fills in what each repo gained since the last look.
+pub fn measure(mut cs: Vec<Climber>, looks: Vec<Look>, now: u64) {
+    let at: Map<str, u64> = Map.new()
+    for i in 0..looks.len() {
+        at.insert(std.text.ascii_lower_str(looks[i].repo), i)
+    }
+    for i in 0..cs.len() {
+        let l: view Look = looks[at.lookup(std.text.ascii_lower_str(cs[i].repo)) ?? continue]
+        if l.at < now {
+            cs[i].since = now - l.at
+            cs[i].gained = if cs[i].stars > l.stars { cs[i].stars - l.stars } else { 0 }
+        }
+    }
+}
+
+/// What to remember for next time: the most promising ones first. A look from less than twenty hours ago
+/// stays, so looking twice a day still compares with yesterday.
+pub fn next_looks(cs: Vec<Climber>, looks: Vec<Look>, now: u64, most: u64) -> Vec<Look> {
+    let old: Map<str, u64> = Map.new()
+    for i in 0..looks.len() {
+        old.insert(std.text.ascii_lower_str(looks[i].repo), i)
+    }
+    let ranked: Vec<(u64, u64)> = []
+    for i in 0..cs.len() {
+        ranked.push((guess(cs[i], now) + cs[i].sampled * 25, i))
+    }
+    ranked.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) } }
+    let out: Vec<Look> = []
+    let taken: Map<str, u64> = Map.new()
+    for r in ranked {
+        if out.len() >= most {
+            break
+        }
+        let c: view Climber = cs[r.1]
+        let key: str = std.text.ascii_lower_str(c.repo)
+        let l = Look { repo: c.repo.clone(), stars: c.stars, at: now }
+        if old.lookup(key) is .Some(i) && looks[i].at + 72000 > now && looks[i].at <= now {
+            l.stars = looks[i].stars
+            l.at = looks[i].at
+        }
+        taken.insert(key, 1)
+        out.push(l)
+    }
+    // Ones that didn't come by this time, for two weeks.
+    for l in looks {
+        if out.len() < most && l.at + 1209600 > now && taken.lookup(std.text.ascii_lower_str(l.repo)).is_none() {
+            out.push(l.clone())
+        }
+    }
+    out
+}
+
+// ---- Text ----
+
+pub fn age_text(c: Climber, now: u64) -> str {
+    if c.born == 0 {
+        return ""
+    }
+    let first: u64 = c.born / 86400
+    let d: u64 = if first >= now / 86400 { 0 } else { now / 86400 - first }
+    if d == 0 {
+        "made today"
+    } else if d < 14 {
+        "made ${count(d, "day")} ago"
+    } else if d < 60 {
+        "made ${d / 7} weeks ago"
+    } else if d < 730 {
+        "made ${d / 30} months ago"
+    } else {
+        "made ${d / 365} years ago"
+    }
+}
+
+/// Why it's on the list, in numbers.
+pub fn reason(c: Climber, now: u64) -> str {
+    let o: str = "${count(c.rush.stars, "star")} in the last 3 hours, ${grouped(last_day(c.pace, now))} in the last day"
+    if c.born + 259200 < now {
+        o.push(if c.pace.usual == 0 { ". Before that, hardly any" } else { "; a normal day is ${grouped(c.pace.usual)}" })
+    }
+    if c.since >= 3600 && c.gained > 0 {
+        let hours: u64 = c.since / 3600
+        o.push(". Up ${grouped(c.gained)} since you looked ${if hours < 48 { count(hours, "hour") } else { count(hours / 24, "day") }} ago")
+    }
+    o
+}
+
+/// What else speaks for it, from answers that were read anyway: a release, people at work, a story.
+pub fn signs(c: Climber) -> str {
+    let out: Vec<str> = []
+    if c.rush.released > 0 {
+        let hours: u64 = c.rush.released / 3600
+        out.push(if hours == 0 { "released just now" } else { "released ${if hours < 48 { count(hours, "hour") } else { count(hours / 24, "day") }} ago" })
+    }
+    if c.rush.hands > 1 {
+        out.push("${grouped(c.rush.hands)} people working on it")
+    }
+    if c.posted {
+        out.push(if c.points == 0 { "on Hacker News" } else { "on Hacker News with ${count(c.points, "point")}" })
+    }
+    std.text.join(out, "  ·  ")
+}
+
+priv fn row_text(c: Climber, now: u64) -> str {
+    let age: str = age_text(c, now)
+    let o: str = "    ${c.repo}  ·  ${count(c.stars, "star")}  ·  ${c.language}${if age.is_empty() { "" } else { "  ·  $age" }}\n"
+    o.push("      ${reason(c, now)}.\n")
+    let more: str = signs(c)
+    if !more.is_empty() {
+        o.push("      $more\n")
+    }
+    if !c.about.is_empty() {
+        o.push("      ${rl.one_line(c.about, 160)}\n")
+    }
+    o
+}
+
+/// The whole answer for the terminal.
+pub fn rising_text(small: Vec<Climber>, loud: Vec<Climber>, now: u64, looked: u64, closely: u64, junk: u64, trouble: Vec<str>) -> str {
+    let o: str = "\n"
+    if !small.is_empty() {
+        o.push("  Still small, climbing right now\n\n")
+        for c in small {
+            o.push(row_text(c, now))
+            o.push("\n")
+        }
+    }
+    if !loud.is_empty() {
+        o.push("  Already growing fast, not on GitHub's trending page\n\n")
+        for c in loud {
+            o.push(row_text(c, now))
+            o.push("\n")
+        }
+    }
+    if small.is_empty() && loud.is_empty() {
+        o.push("  Nothing is climbing that isn't on the trending page already.\n\n")
+    }
+    o.push("  Went through ${count(looked, "repo")}, checked ${grouped(closely)} closely")
+    o.push(if junk == 0 { ".\n\n" } else { ", left out ${grouped(junk)} that ${if junk == 1 { "looks" } else { "look" }} like spam or bought stars.\n\n" })
+    for t in trouble {
+        o.push("  $t\n\n")
+    }
+    o
+}

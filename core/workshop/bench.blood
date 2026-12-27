@@ -1,0 +1,514 @@
+namespace workshop
+
+// The bench: which part plugs into which. One part's output goes into another part's input when both
+// have the same shape; when they don't, a small adapter may do, or a third part from the shelf.
+
+/// An everyday conversion between two shapes, with the code for it.
+pub struct Adapter {
+    pub from: Shape,
+    pub to: Shape,
+    pub how: str,
+    pub js: str,
+    pub py: str,
+}
+
+const ADAPTERS: [(Shape, Shape, str, str, str); 25] = [
+    (.Text, .Bytes, "turn the text into bytes", "new TextEncoder().encode(x)", "x.encode()"),
+    (.Bytes, .Text, "read the bytes as text", "new TextDecoder().decode(x)", "x.decode()"),
+    (.Table, .Text, "write the data as JSON", "JSON.stringify(x)", "json.dumps(x)"),
+    (.Text, .Table, "read the text as JSON", "JSON.parse(x)", "json.loads(x)"),
+    (.List, .Text, "join the items into one text", "x.join('\\n')", "'\\n'.join(map(str, x))"),
+    (.Text, .List, "split the text into lines", "x.split('\\n')", "x.splitlines()"),
+    (.Table, .List, "list the entries", "Object.entries(x)", "list(x.items())"),
+    (.List, .Table, "number the items", "Object.fromEntries(x.entries())", "dict(enumerate(x))"),
+    (.Number, .Text, "write the number out", "String(x)", "str(x)"),
+    (.Text, .Number, "read the number", "Number(x)", "float(x)"),
+    (.Number, .List, "put the numbers in a list", "[x]", "[x]"),
+    (.Time, .Number, "count the time in milliseconds", "x.getTime()", "x.timestamp() * 1000"),
+    (.Number, .Time, "read the milliseconds as a time", "new Date(x)", "datetime.datetime.fromtimestamp(x / 1000)"),
+    (.Time, .Text, "write the time out", "x.toISOString()", "x.isoformat()"),
+    (.Text, .Time, "read the time", "new Date(x)", "datetime.datetime.fromisoformat(x)"),
+    (.Address, .Text, "write the address out", "String(x)", "str(x)"),
+    (.Text, .Address, "use the text as an address", "x", "pathlib.Path(x)"),
+    (.List, .Stream, "hand the items over one by one", "x.values()", "iter(x)"),
+    (.Stream, .List, "collect the stream", "await Array.fromAsync(x)", "list(x)"),
+    (.Stream, .Text, "collect the stream into one text", "(await Array.fromAsync(x)).join('')", "''.join(map(str, x))"),
+    (.Text, .Stream, "hand the text over line by line", "x.split('\\n').values()", "iter(x.splitlines())"),
+    (.Element, .Text, "take the text of the element", "x.textContent", "str(x)"),
+    (.Flag, .Number, "count yes as 1", "Number(x)", "int(x)"),
+    (.Flag, .Text, "write yes or no", "String(x)", "str(x)"),
+    (.List, .Number, "count the items", "x.length", "len(x)"),
+]
+
+pub fn adapter(from: Shape, to: Shape) -> Option<Adapter> {
+    for a in ADAPTERS {
+        if a.0 == from && a.1 == to {
+            return .Some(Adapter { from, to, how: a.2.clone(), js: a.3.clone(), py: a.4.clone() })
+        }
+    }
+    .None
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum FitKind {
+    /// Same shape: plug it in.
+    Direct,
+    /// One part is handed to the other as its function.
+    Callback,
+    Adapter,
+    None,
+}
+
+/// One end of a connection: what to call, and which of its inputs.
+pub struct Plug {
+    /// Position in the part's offers.
+    pub give: u64,
+    /// The method, or "" for the function or class itself.
+    pub way: str,
+    pub port: u64,
+    pub name: str,
+    pub shape: Shape,
+    pub ty: str,
+    pub guess: bool,
+    /// How far this plug is from the main thing the part does.
+    pub far: u64,
+}
+
+/// What comes out of a part, and from where.
+pub fn outs(p: Part) -> Vec<Plug> {
+    let out: Vec<Plug> = []
+    for i in 0..p.gives.len() {
+        let g: view Give = p.gives[i]
+        // A constant is not an output.
+        if g.kind == "type" || (g.kind == "value" && g.gives.shape != .Function) {
+            continue
+        }
+        let far: u64 = std.num.min(i * 4, 20)
+        out.push(Plug { give: i, way: "", port: 0, name: g.name.clone(), shape: g.gives.shape, ty: g.gives.ty.clone(), guess: g.gives.guess, far })
+        for k in 0..g.ways.len() {
+            let w: view Way = g.ways[k]
+            out.push(Plug { give: i, way: w.name.clone(), port: 0, name: "${g.name}.${w.name}", shape: w.gives.shape, ty: w.gives.ty.clone(), guess: w.gives.guess, far: far + std.num.min(3 + k, 12) })
+        }
+    }
+    out
+}
+
+/// What goes into a part, and where.
+pub fn ins(p: Part) -> Vec<Plug> {
+    let out: Vec<Plug> = []
+    for i in 0..p.gives.len() {
+        let g: view Give = p.gives[i]
+        if g.kind == "type" {
+            continue
+        }
+        let far: u64 = std.num.min(i * 4, 20)
+        for j in 0..g.takes.len() {
+            let t: view Port = g.takes[j]
+            out.push(Plug { give: i, way: "", port: j, name: "${g.name}'s `${t.name}`", shape: t.shape, ty: t.ty.clone(), guess: t.guess, far: far + std.num.min(j * 7, 21) })
+        }
+        for k in 0..g.ways.len() {
+            for j in 0..g.ways[k].takes.len() {
+                let t: view Port = g.ways[k].takes[j]
+                out.push(Plug { give: i, way: g.ways[k].name.clone(), port: j, name: "${g.name}.${g.ways[k].name}'s `${t.name}`", shape: t.shape, ty: t.ty.clone(), guess: t.guess, far: far + std.num.min(3 + k, 12) + std.num.min(j * 7, 21) })
+            }
+        }
+    }
+    out
+}
+
+/// How the output of one part reaches the input of the next.
+pub struct Fit {
+    pub kind: FitKind,
+    pub out: Option<Plug>,
+    pub into: Option<Plug>,
+    pub score: u64,
+}
+
+priv fn Fit.nothing() -> Fit { Fit { kind: .None, out: .None, into: .None, score: 0 } }
+
+/// The best way to plug `a` into `b`.
+pub fn fit(a: Part, b: Part) -> Fit {
+    let same: bool = a.repo == b.repo
+    let xs: Vec<Plug> = outs(a)
+    let ys: Vec<Plug> = ins(b)
+    let best: (FitKind, u64, u64, u64) = (.None, 0, 0, 0)
+    for i in 0..xs.len() {
+        let x: view Plug = xs[i]
+        let fun: bool = x.way.is_empty() && a.gives[x.give].kind == "function"
+        if !fun && (x.shape == .Unknown || x.shape == .Nothing) {
+            continue
+        }
+        for j in 0..ys.len() {
+            let y: view Plug = ys[j]
+            let kind: FitKind = .Direct
+            let s: u64 = match y.shape {
+                .Unknown | .Nothing | .Settings => 0,
+                .Function => if fun { 62 } else { 0 },
+                .Own => if x.shape == .Own && same && head_of(x.ty) == head_of(y.ty) { 95 } else { 0 },
+                .Number | .Flag => if x.shape == y.shape { 45 } else { 0 },
+                // Two texts fit each other as badly as any two texts.
+                .Text => if x.shape == y.shape { 58 } else { 0 },
+                .List | .Table => if x.shape == y.shape { if x.ty == y.ty { 88 } else { 74 } } else { 0 },
+                _ => if x.shape == y.shape { 88 } else { 0 },
+            }
+            if s > 0 && y.shape == .Function {
+                kind = .Callback
+            }
+            if s == 0 && adapter(x.shape, y.shape).is_some() {
+                kind = .Adapter
+                s = if y.shape == .Number || y.shape == .Flag { 30 } else { 55 }
+            }
+            if s == 0 {
+                continue
+            }
+            let off: u64 = x.far + y.far + (if x.guess { 8 } else { 0 }) + (if y.guess { 8 } else { 0 })
+            s = if s > off { s - off } else { 1 }
+            if s > best.1 {
+                best = (kind, s, i, j)
+            }
+        }
+    }
+    if best.1 < 15 {
+        return Fit.nothing()
+    }
+    Fit { kind: best.0, out: .Some(xs[best.2].clone()), into: .Some(ys[best.3].clone()), score: best.1 }
+}
+
+/// How `a` reaches `b`, in one sentence.
+pub fn fit_text(a: Part, b: Part, f: Fit) -> str {
+    let .Some(x) = f.out else {
+        let s: Shape = main_out(a)
+        let t: Shape = main_in(b)
+        if s == .Unknown || s == .Own || s == .Nothing || t == .Unknown || t == .Own {
+            return "${a.name} and ${b.name} don't say enough about their plugs to match them; look at the code"
+        }
+        return "nothing turns ${s.label()} into ${t.label()} here: that's the missing piece between ${a.name} and ${b.name}"
+    }
+    let .Some(y) = f.into else { return "" }
+    let sure: str = if x.guess || y.guess { " (guessed from names)" } else { "" }
+    match f.kind {
+        .Direct => {
+            let what: str = if x.shape == .Own { head_of(x.ty) } else { x.shape.label() }
+            let loose: bool = x.shape == .Text || x.shape == .Number || x.shape == .Flag || ((x.shape == .List || x.shape == .Table) && x.ty != y.ty)
+            if loose { "${x.name} gives $what and ${y.name} takes $what: check that they mean the same$sure" } else { "${x.name} gives $what, which goes straight into ${y.name}$sure" }
+        },
+        .Callback => "hand ${x.name} itself to ${y.name}, which wants a function$sure",
+        .Adapter => {
+            let how: str = if adapter(x.shape, y.shape) is .Some(d) { d.how } else { "" }
+            "${x.name} gives ${x.shape.label()}, ${y.name} wants ${y.shape.label()}: $how$sure"
+        },
+        .None => "",
+    }
+}
+
+const VAGUE: [Shape; 6] = [.Unknown, .Nothing, .Own, .Settings, .Flag, .Function]
+
+priv fn main_shape(xs: Vec<Plug>) -> Shape {
+    let best: Shape = .Unknown
+    let near: u64 = 1000
+    for x in xs {
+        let vague: bool = false
+        for v in VAGUE {
+            vague = vague || v == x.shape
+        }
+        // A number says little; anything else nearby says more.
+        let far: u64 = x.far + (if x.shape == .Number { 15 } else { 0 })
+        if !vague && far < near {
+            near = far
+            best = x.shape
+        }
+    }
+    best
+}
+
+/// The shape of the main thing a part puts out.
+pub fn main_out(p: Part) -> Shape { main_shape(outs(p)) }
+
+/// The shape of the main thing it takes.
+pub fn main_in(p: Part) -> Shape { main_shape(ins(p)) }
+
+pub struct Bench {
+    /// The parts in the order they plug together best.
+    pub order: Vec<u64>,
+    /// One fit between each part and the next.
+    pub fits: Vec<Fit>,
+    /// For a pair that doesn't fit: a part from the shelf that would sit between them.
+    pub between: Vec<Option<u64>>,
+    pub notes: Vec<str>,
+    pub license: str,
+}
+
+/// Lays parts next to each other in the best order and looks for bridges on the shelf.
+pub fn lay_bench(picked: Vec<Part>, shelf: Vec<Part>, keep_order: bool) -> Bench {
+    let n: u64 = picked.len()
+    let all: Vec<Vec<Fit>> = []
+    for i in 0..n {
+        let row: Vec<Fit> = []
+        for j in 0..n {
+            row.push(if i == j { Fit.nothing() } else { fit(picked[i], picked[j]) })
+        }
+        all.push(move row)
+    }
+    let order: Vec<u64> = []
+    for i in 0..n {
+        order.push(i)
+    }
+    if !keep_order && n > 1 && n <= 7 {
+        let best: u64 = chain_score(all, order)
+        let cur: Vec<u64> = order.clone()
+        while next_order(mut cur) {
+            let s: u64 = chain_score(all, cur)
+            if s > best {
+                best = s
+                order = cur.clone()
+            }
+        }
+    }
+    let b = Bench { order: order.clone(), fits: [], between: [], notes: [], license: "" }
+    for k in 1..std.num.max(n, 1) {
+        let f: Fit = all[order[k - 1]][order[k]].clone()
+        b.between.push(if f.kind == .None { bridge(picked[order[k - 1]], picked[order[k]], shelf) } else { Option<u64>.None })
+        b.fits.push(f)
+    }
+    let ls = license_check(picked)
+    b.license = ls.0
+    for x in ls.1 {
+        b.notes.push(x.clone())
+    }
+    let warned: Vec<str> = []
+    for p in picked {
+        if !p.verdict.is_empty() && p.verdict != "USE IT" {
+            add_once(mut warned, "${p.repo}: ReapoLens's verdict is ${p.verdict}. You'd own the copied code, so read it first")
+        }
+    }
+    for x in warned {
+        b.notes.push(x.clone())
+    }
+    for x in place_notes(picked) {
+        b.notes.push(x.clone())
+    }
+    b
+}
+
+priv fn chain_score(all: Vec<Vec<Fit>>, order: Vec<u64>) -> u64 {
+    let s: u64 = 0
+    for k in 1..order.len() {
+        s += all[order[k - 1]][order[k]].score
+    }
+    s
+}
+
+/// The next arrangement in dictionary order; false after the last one.
+priv fn next_order(mut xs: Vec<u64>) -> bool {
+    let i: u64 = xs.len() - 1
+    while i > 0 && xs[i - 1] >= xs[i] {
+        i -= 1
+    }
+    if i == 0 {
+        return false
+    }
+    let j: u64 = xs.len() - 1
+    while xs[j] <= xs[i - 1] {
+        j -= 1
+    }
+    let t: u64 = xs[i - 1]
+    xs[i - 1] = xs[j]
+    xs[j] = t
+    let a: u64 = i
+    let b: u64 = xs.len() - 1
+    while a < b {
+        let u: u64 = xs[a]
+        xs[a] = xs[b]
+        xs[b] = u
+        a += 1
+        b -= 1
+    }
+    true
+}
+
+/// A part from the shelf that takes what `a` gives and gives what `b` takes.
+pub fn bridge(a: Part, b: Part, shelf: Vec<Part>) -> Option<u64> {
+    let best: u64 = 60
+    let at: Option<u64> = .None
+    for i in 0..shelf.len() {
+        if shelf[i].id == a.id || shelf[i].id == b.id {
+            continue
+        }
+        let one: Fit = fit(a, shelf[i])
+        if one.score < 30 {
+            continue
+        }
+        let two: Fit = fit(shelf[i], b)
+        if two.score < 30 {
+            continue
+        }
+        let s: u64 = one.score + two.score + (if shelf[i].removal == "easy" { 15 } else { 0 })
+        if s > best {
+            best = s
+            at = .Some(i)
+        }
+    }
+    at
+}
+
+// ---- Licenses and places ----
+
+priv fn bucket(license: str) -> str {
+    // "MIT OR Apache-2.0": the easiest one counts.
+    let best: str = "unknown"
+    for one in license.replace("(", "").replace(")", "").replace(" AND ", " OR ").replace("/", " OR ").split(" OR ") {
+        let id: str = rl.jstr(one.trim())
+        let b: str = rl.bucket_for(rl.V.of(id))
+        if b == "permissive" || best == "unknown" {
+            best = b
+        }
+    }
+    best
+}
+
+/// The license the new project has to carry, and what to watch out for.
+pub fn license_check(parts: Vec<Part>) -> (str, Vec<str>) {
+    let notes: Vec<str> = []
+    let strong: Vec<str> = []
+    let weak: Vec<str> = []
+    let unknown: Vec<str> = []
+    for p in parts {
+        let who: str = if p.license.is_empty() { p.repo.clone() } else { "${p.repo} (${p.license})" }
+        match bucket(p.license) {
+            "strong-copyleft" => add_once(mut strong, who),
+            "weak-copyleft" => add_once(mut weak, who),
+            "permissive" => {},
+            _ => add_once(mut unknown, who),
+        }
+    }
+    if !unknown.is_empty() {
+        notes.push("${std.text.join(unknown, ", ")}: no license ReapoLens knows. Without one you may look but not reuse; ask the author first")
+    }
+    if !weak.is_empty() {
+        notes.push("${std.text.join(weak, ", ")}: changes to those files must stay under their license")
+    }
+    if !strong.is_empty() {
+        notes.push("${std.text.join(strong, ", ")}: the whole new project has to carry that license if you share it")
+        let two: bool = false
+        let three: bool = false
+        let apache: bool = false
+        for p in parts {
+            two = two || (p.license.starts_with("GPL-2.0") && !p.license.contains("later"))
+            three = three || p.license.starts_with("GPL-3.0") || p.license.starts_with("AGPL-3.0")
+            apache = apache || p.license == "Apache-2.0"
+        }
+        if two && (three || apache) {
+            notes.push("GPL-2.0 code can't be mixed with ${if three { "GPL-3.0" } else { "Apache-2.0" }} code in one program")
+        }
+    }
+    let first: str = ""
+    for p in parts {
+        if bucket(p.license) == "strong-copyleft" && (first.is_empty() || p.license.starts_with("AGPL")) {
+            first = p.license.clone()
+        }
+    }
+    (if !unknown.is_empty() { "unclear" } else if !first.is_empty() { first } else { "your choice" }, notes)
+}
+
+pub fn add_once(mut xs: Vec<str>, x: str) {
+    if !xs.contains(x) {
+        xs.push(x.clone())
+    }
+}
+
+const PAGE_ONLY: [str; 5] = ["web page", "browser storage", "sound", "graphics card", "browser extension"]
+const COMPUTER_ONLY: [str; 3] = ["files", "other programs", "database"]
+
+/// "page", "computer" or "anywhere".
+pub fn lives(p: Part) -> str {
+    let page: bool = false
+    let computer: bool = p.lang != .Js
+    for t in p.touches {
+        page = page || one_of(t, PAGE_ONLY)
+        computer = computer || one_of(t, COMPUTER_ONLY)
+    }
+    if page && !computer { "page" } else if computer && !page { "computer" } else { "anywhere" }
+}
+
+priv fn place_notes(parts: Vec<Part>) -> Vec<str> {
+    let out: Vec<str> = []
+    let langs: Vec<str> = []
+    let page: Vec<str> = []
+    let computer: Vec<str> = []
+    for p in parts {
+        add_once(mut langs, p.lang.label())
+        match lives(p) {
+            "page" => add_once(mut page, p.name),
+            "computer" => add_once(mut computer, p.name),
+            _ => {},
+        }
+    }
+    if langs.len() > 1 {
+        out.push("${std.text.join(langs, " and ")} don't run in one program: let them talk through JSON, or rewrite the smaller part")
+    }
+    if !page.is_empty() && !computer.is_empty() {
+        out.push("${std.text.join(page, ", ")} needs a web page and ${std.text.join(computer, ", ")} needs a computer's files or programs: split the project into a page and a small server")
+    }
+    out
+}
+
+pub fn bench_text(picked: Vec<Part>, shelf: Vec<Part>, b: Bench) -> str {
+    let o: str = "\n"
+    for k in 0..b.order.len() {
+        let p: view Part = picked[b.order[k]]
+        o.push("  ${k + 1}. ${p.name}  [${p.id}]  ${p.removal} to take out\n")
+        if k < b.fits.len() {
+            let next: view Part = picked[b.order[k + 1]]
+            o.push("     ↓ ${fit_text(p, next, b.fits[k])}\n")
+            if b.between[k] is .Some(i) {
+                o.push("       from your shelf, ${shelf[i].name} [${shelf[i].id}] could sit in between\n")
+            }
+        }
+    }
+    o.push("\n  license for the new project: ${b.license}\n")
+    for n in b.notes {
+        o.push("  ! $n\n")
+    }
+    o.push("\n")
+    o
+}
+
+pub fn bench_json(picked: Vec<Part>, shelf: Vec<Part>, b: Bench) -> str {
+    let steps: Vec<str> = []
+    for k in 0..b.order.len() {
+        let p: view Part = picked[b.order[k]]
+        let o = rl.Obj.new()
+        o.text("part", p.id)
+        o.text("removal", p.removal)
+        o.text("runsIn", lives(p))
+        if k < b.fits.len() {
+            let f: view Fit = b.fits[k]
+            let next: view Part = picked[b.order[k + 1]]
+            let j = rl.Obj.new()
+            j.text("to", next.id)
+            j.text("fit", match f.kind {
+                .Direct => "direct",
+                .Callback => "as a function",
+                .Adapter => "adapter",
+                .None => "missing piece",
+            })
+            j.text("how", fit_text(p, next, f))
+            if f.out is .Some(x) && f.into is .Some(y) {
+                j.bool("guessed", x.guess || y.guess)
+                if f.kind == .Adapter && adapter(x.shape, y.shape) is .Some(d) {
+                    j.text("code", if p.lang == .Python { d.py } else { d.js })
+                }
+            }
+            if b.between[k] is .Some(i) {
+                j.text("couldSitBetween", shelf[i].id)
+            }
+            o.raw("next", j.done())
+        }
+        steps.push(o.done())
+    }
+    let o = rl.Obj.new()
+    o.raw("chain", rl.json_arr(steps))
+    o.text("license", b.license)
+    o.raw("notes", rl.json_list(b.notes))
+    o.done()
+}

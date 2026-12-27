@@ -1,0 +1,135 @@
+namespace app
+
+/// A shelf with a part in C++ on it, next to what's there already.
+priv fn with_cpp() -> State {
+    let s: State = opened()
+    let p: workshop.Part = s.parts[0].clone()
+    p.id = "px/pilot#gate"
+    p.repo = "px/pilot"
+    p.name = "gate"
+    p.lang = .Cpp
+    p.license = "BSD-3-Clause"
+    p.files = [workshop.PartFile { path: "src/gate.h", lines: 60 }]
+    p.fared = .None
+    s.parts.push(p)
+    s.sift()
+    let _ = sent(mut s)
+    s
+}
+
+priv fn gate_brick(lang: workshop.Lang) -> workshop.Rewrite {
+    workshop.Rewrite {
+        part: "px/pilot#gate", repo: "px/pilot", commit: "0123456789", license: "BSD-3-Clause", lang, name: "debounce", about: "Ignores a signal that flickers.", takes: [], gives: .List,
+        code: if lang == .Python { "def debounce():\n    return []\n" } else { "export default function debounce() {\n  return [];\n}\n" }, checks: [workshop.Probe { ins: [], out: "[]" }],
+    }
+}
+
+priv fn gate(s: State) -> workshop.Part { s.parts[s.part("px/pilot#gate") ?? 0].clone() }
+
+priv fn doing(s: State) -> str { if s.rewriting is .Some(r) { r.words() } else { "" } }
+
+test "a brick is only made on a click, and one at a time" {
+    let s: State = with_cpp()
+    assert s.rewriting.is_none()
+    update(mut s, .Brick(.Stop))
+    assert sent(mut s) == []
+    update(mut s, .Brick(.Go { id: "px/pilot#gate", lang: .Js }))
+    assert s.outbox[0] is .Rewrite { id, lang } && id == "px/pilot#gate" && lang == .Js
+    update(mut s, .Brick(.Go { id: "px/pilot#gate", lang: .Python }))
+    update(mut s, .Make(.Go))
+    assert sent(mut s) == ["rewrite"] && s.making.is_none()
+    update(mut s, .Brick(.Stop))
+    update(mut s, .Brick(.Stop))
+    assert sent(mut s) == ["stop-make"] && doing(s) == "Stopping"
+    hear(mut s, .BrickOver { id: "px/pilot#gate", made: .None, why: "" })
+    assert s.rewriting.is_none() && s.rewrite_failed.is_empty() && s.waiting == 0
+    // While ideas are on their way, a brick waits.
+    update(mut s, .Make(.Go))
+    let _ = sent(mut s)
+    update(mut s, .Brick(.Go { id: "px/pilot#gate", lang: .Js }))
+    assert sent(mut s) == [] && s.rewriting.is_none()
+    // While an idea is being tested, too: the same worker does both.
+    s.making = .None
+    s.testing = .Some(HardGoing { id: "1", since: 0 })
+    update(mut s, .Brick(.Go { id: "px/pilot#gate", lang: .Js }))
+    assert sent(mut s) == [] && s.rewriting.is_none()
+}
+
+test "there's no brick to ask for without Claude Code, without a license, or for what runs already" {
+    let s: State = with_cpp()
+    s.ai = .None
+    update(mut s, .Brick(.Go { id: "px/pilot#gate", lang: .Js }))
+    s.ai = .Some(.Claude)
+    update(mut s, .Brick(.Go { id: s.parts[0].id.clone(), lang: .Js }))
+    s.parts[s.part("px/pilot#gate") ?? 0].license = ""
+    update(mut s, .Brick(.Go { id: "px/pilot#gate", lang: .Js }))
+    assert sent(mut s) == [] && s.rewriting.is_none()
+}
+
+test "what Claude is doing shows, and the finished brick goes into a build" {
+    let s: State = with_cpp()
+    update(mut s, .Brick(.Go { id: "px/pilot#gate", lang: .Js }))
+    let _ = sent(mut s)
+    assert doing(s) == "Reading the original"
+    hear(mut s, .Bricking { heard: .Doing { step: Step { id: "a", tool: "read_original", what: "" } } })
+    hear(mut s, .Bricking { heard: .Done { id: "a", bad: false, text: "{}" } })
+    assert doing(s) == "Writing it in JavaScript"
+    hear(mut s, .Bricking { heard: .Doing { step: Step { id: "b", tool: "make_brick", what: "" } } })
+    assert doing(s) == "Testing the brick"
+    hear(mut s, .Bricking { heard: .Done { id: "b", bad: false, text: "{\"kept\":false,\"checks\":4,\"wrong\":[\"check 1: no\"]}" } })
+    assert doing(s) == "Not right yet, writing it again" && s.rewriting is .Some(r) && r.steps[1].said == "1 of 4 checks wrong"
+    assert !gate(s).runs() && s.tried().0 == 0
+    hear(mut s, .BrickOver { id: "px/pilot#gate", made: .Some(gate_brick(.Js)), why: "" })
+    assert s.rewriting.is_none() && gate(s).runs() && s.rewrite_failed.is_empty() && sent(mut s) == ["load"]
+    // It counts among what runs, and comes first.
+    assert s.tried().0 == 1 && s.parts[s.hits[0]].id == "px/pilot#gate"
+    update(mut s, .OnlyRuns)
+    assert s.hits.len() == 1
+    update(mut s, .Craft(.Part { id: "px/pilot#gate" }))
+    let b: view workshop.Brick = s.table.flow.bricks[0]
+    assert s.page == .Build && b.kind == .Own && b.origin() == "px/pilot#gate" && b.code.contains("export default")
+}
+
+test "a build in Python gets the Python brick, and one language doesn't push out the other" {
+    let s: State = with_cpp()
+    let i: u64 = s.part("px/pilot#gate") ?? 0
+    s.parts[i].bricks = [gate_brick(.Js)]
+    s.rewriting = .Some(Rewriting { part: "px/pilot#gate", lang: .Python })
+    hear(mut s, .BrickOver { id: "px/pilot#gate", made: .Some(gate_brick(.Python)), why: "" })
+    assert gate(s).bricks.len() == 2 && s.brick_lang() == .Js && s.brick_of(gate(s)) is .Some(x) && x.lang == .Js
+    let _ = s.table.flow.snap(workshop.own_brick("a", "", .Python, [], .List, "def a():\n    return []\n")?, 0)
+    assert s.brick_lang() == .Python
+    update(mut s, .Craft(.Part { id: "px/pilot#gate" }))
+    assert s.table.flow.bricks.len() == 2 && s.table.flow.bricks[1].code.contains("def debounce")
+}
+
+test "when it doesn't work out, the reason stands with the part" {
+    let s: State = with_cpp()
+    update(mut s, .Brick(.Go { id: "px/pilot#gate", lang: .Js }))
+    hear(mut s, .Bricking { heard: .Doing { step: Step { id: "a", tool: "give_up", what: "" } } })
+    hear(mut s, .Bricking { heard: .Done { id: "a", bad: false, text: "{\"why\":\"It draws on the screen.\"}" } })
+    hear(mut s, .BrickOver { id: "px/pilot#gate", made: .None, why: "" })
+    assert s.rewrite_bad == "px/pilot#gate" && s.rewrite_failed == "Claude says it can't be one: It draws on the screen."
+    update(mut s, .Brick(.Go { id: "px/pilot#gate", lang: .Js }))
+    assert s.rewrite_failed.is_empty()
+    hear(mut s, .Bricking { heard: .Doing { step: Step { id: "b", tool: "make_brick", what: "" } } })
+    hear(mut s, .Bricking { heard: .Done { id: "b", bad: false, text: "{\"kept\":false,\"checks\":4,\"wrong\":[\"check 1: no\"]}" } })
+    hear(mut s, .BrickOver { id: "px/pilot#gate", made: .None, why: "" })
+    assert s.rewrite_failed.contains("Claude tried once") && s.rewrite_failed.contains("Nothing was kept")
+    update(mut s, .Brick(.Go { id: "px/pilot#gate", lang: .Js }))
+    hear(mut s, .BrickOver { id: "px/pilot#gate", made: .None, why: "Your Claude plan is used up for now." })
+    assert s.rewrite_failed == "Your Claude plan is used up for now."
+}
+
+test "a brick made in the chat shows on the shelf" {
+    let x = Step { id: "1", tool: "make_brick", what: "px/pilot#gate" }
+    x.settle(false, "{\"part\":\"px/pilot#gate\",\"kept\":true,\"checks\":5}")
+    assert x.works && x.ids == ["px/pilot#gate"] && step_words(x) == "Tested the brick: all 5 checks right"
+    let y = Step { id: "1", tool: "make_brick", what: "" }
+    y.settle(false, "{\"kept\":false,\"checks\":2,\"wrong\":[\"a\",\"b\"]}")
+    assert !y.works && y.ids.is_empty() && y.said == "not right yet"
+}
+
+test "the maker's tools are told which part it is" {
+    assert hands_json("/a", "/t", "/h", "/p", "", "77", "px/pilot#gate").contains("\"REPOLEN_PART\":\"px/pilot#gate\"") && !hands_json("/a", "/t", "/h", "/p", "", "77").contains("REPOLEN_PART")
+}

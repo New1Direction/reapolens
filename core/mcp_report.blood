@@ -1,0 +1,403 @@
+namespace rl
+
+// The self-contained HTML reports the MCP server saves next to its answers. Port of mcp/report.js,
+// plus pages for goal checks and product analyses and the evidence section, which it didn't have.
+
+/// A name for the file: lowercase letters, digits and dashes, at most 80.
+pub fn report_slug(id: str) -> str {
+    let out: str = ""
+    for c in std.text.lower(id).chars() {
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) {
+            out.push_char(c)
+        } else if !out.is_empty() && !out.ends_with("-") {
+            out.push("-")
+        }
+    }
+    if out.ends_with("-") {
+        out = out[0..out.len() - 1].clone()
+    }
+    let cut: str = if out.len() > 80 { out[0..80].clone() } else { out }
+    if cut.is_empty() { "repo" } else { cut }
+}
+
+/// `file:///…` for an absolute path.
+pub fn file_url(path: str) -> str { "file://${encode_uri(path).replace("%2F", "/").replace("%40", "@").replace("%3A", ":")}" }
+
+pub fn trim_slash(dir: str) -> str { if dir.len() > 1 && dir.ends_with("/") { dir[0..dir.len() - 1].clone() } else { dir.clone() } }
+
+pub fn report_title(id: str, kind: str) -> str { "RepoLens — $id (${kind.replace("_", " ")})" }
+
+priv fn sheet(title: str, body: str) -> str {
+    """
+<section class="card"><h2>${esc(title)}</h2>${body}</section>
+"""
+}
+
+priv fn muted(t: str) -> str { "<p class=\"muted\">${esc(t)}</p>" }
+
+/// A bullet list of finished text, or a grey line when there is none.
+priv fn lines_list(rows: Vec<str>, empty: str) -> str {
+    let out: str = ""
+    for r in rows {
+        if !r.is_empty() {
+            out.push("<li>${esc(r)}</li>")
+        }
+    }
+    if out.is_empty() { muted(empty) } else { "<ul>$out</ul>" }
+}
+
+/// What a list entry says: the text itself, else its title, text or JSON.
+priv fn entry(x: V) -> str {
+    if x.is_str() { x.text() } else { x.get("title").or(x.get("text").or(x.json())) }
+}
+
+priv fn report_list(v: V, empty: str) -> str {
+    let rows: Vec<str> = []
+    for x in v.list() {
+        if x.truthy() {
+            rows.push(entry(x))
+        }
+    }
+    lines_list(rows, empty)
+}
+
+priv fn chips(v: V) -> str {
+    let out: str = ""
+    let n: u64 = 0
+    for x in v.list() {
+        if x.truthy() && n < 12 {
+            out.push("<span class=\"chip\">${esv(x)}</span>")
+            n += 1
+        }
+    }
+    out
+}
+
+priv fn risk_cards(v: V) -> str {
+    let out: str = ""
+    for x in v.list() {
+        if x.truthy() {
+            let text: str = x.get("text").or(x.get("evidence").or(x.get("mitigation").or("")))
+            out.push("<article class=\"risk\"><strong>${esc(x.get("title").or(x.get("risk").or("Risk")))}</strong>${if text.is_empty() { "" } else { "<p>${esc(text)}</p>" }}</article>")
+        }
+    }
+    if out.is_empty() { muted("No major red flags in this scan.") } else { out }
+}
+
+/// The evidence-based verdict: the call, the score per hazard, every signal and what to check.
+pub fn evidence_card(v: V) -> str {
+    if !v.get("call").truthy() {
+        return ""
+    }
+    if v.get("evidence").len() == 0 {
+        return sheet("Evidence check", "<p>${esv(v.get("why"))}</p>")
+    }
+    let scores: str = ""
+    for h in v.get("hazards").list() {
+        scores.push("<span class=\"chip\">${esv(h.get("hazard"))} ${esv(h.get("risk_score"))}</span>")
+    }
+    let rows: str = ""
+    for s in v.get("evidence").list() {
+        let mark: str = if s.get("tone").is("good") { "✓" } else if s.get("tone").is("bad") { "✗" } else { "!" }
+        rows.push("<li>$mark ${esv(s.get("text"))} <small>${esv(s.get("hazard"))}</small></li>")
+    }
+    let checks: str = if v.get("check_first").len() == 0 { "" } else { "<h3>Check before you decide</h3><ul>${list_items(v.get("check_first"))}</ul>" }
+    let body: str = "<p><strong>${esv(v.get("label"))}</strong> · risk score ${esv(v.get("risk_score"))} of 100, judged for ${esv(v.get("profile"))}</p>"
+    body.push("<div class=\"chips\">$scores</div><ul>$rows</ul>$checks<p class=\"muted\">${esv(v.get("basis"))}</p>")
+    sheet("Evidence check", body)
+}
+
+/// `Number(data?.health?.score ?? data?.health ?? 0) || 0`
+priv fn health_score(d: V) -> f64 {
+    let s: V = d.get("health").get("score")
+    if s.nullish() { d.get("health").num0() } else { s.num0() }
+}
+
+priv fn scan_body(d: V) -> str {
+    let fit: V = d.get("fit")
+    let health: f64 = health_score(d)
+    let proof: str = ""
+    let n: u64 = 0
+    for e in d.get("evidence").list() {
+        if n < 5 {
+            proof.push("<li><strong>${esc(e.get("claim").or("Evidence"))}</strong>${if e.get("why").truthy() { " — ${esv(e.get("why"))}" } else { "" }}</li>")
+        }
+        n += 1
+    }
+    let steps: Vec<str> = []
+    for s in d.get("action_plan").get("steps").list() {
+        let time: str = if s.get("time").truthy() { "${s.get("time").show()}: " } else { "" }
+        let what: V = if s.get("title").truthy() { s.get("title") } else { s.get("action") }
+        steps.push("$time${what.show()} — ${s.get("success").or(s.get("action").or(""))}")
+    }
+    let red: V = if d.get("red_flags").truthy() { d.get("red_flags") } else { d.get("risk_register") }
+    let caps: V = if d.get("capabilities").truthy() { d.get("capabilities") } else { d.get("tags") }
+    """
+
+    <section class="hero-card">
+      <div>
+        <p class="eyebrow">RepoLens MCP scan</p>
+        <h1>${esv(d.get("repoId"))}</h1>
+        <p class="lede">${esc(d.get("bottom_line").or(d.get("description").or("Verdict-first dependency report.")))}</p>
+        <div class="meta">${esc(d.get("language").or("Unknown"))} · ${esc(d.get("license").or("Unknown"))} · ${locale_num(if d.get("stars").truthy() { d.get("stars").num() } else { .Some(0.0) })} stars</div>
+      </div>
+      <div class="verdict ${esc(fit.get("level").or("solid"))}">
+        <span>${esc(fit.get("label").or("Verdict"))}</span>
+        <strong>${if health == 0.0 { "—" } else { num_str(health) }}</strong>
+        <small>${esc(fit.get("why").or("RepoLens fit score"))}</small>
+      </div>
+    </section>
+    <div class="grid two">
+      ${sheet("Pros", report_list(d.get("pros"), "No clear pros returned."))}
+      ${sheet("Cons", report_list(d.get("cons"), "No clear cons returned."))}
+    </div>
+    ${sheet("Risks & red flags", risk_cards(red))}
+    ${sheet("Capabilities", "<div class=\"chips\">${chips(caps)}</div>")}
+    ${if proof.is_empty() { "" } else { sheet("Evidence", "<ul>$proof</ul>") }}
+    ${if d.get("action_plan").get("steps").truthy() { sheet("30-minute trial plan", lines_list(steps, "Nothing notable.")) } else { "" }}
+  
+"""
+}
+
+priv fn deep_dive_body(d: V) -> str {
+    let atoms: str = ""
+    let n: u64 = 0
+    for a in d.get("atoms").list() {
+        if n < 12 {
+            let files: Vec<str> = []
+            for f in a.get("files").list() {
+                if files.len() < 3 {
+                    files.push(f.text())
+                }
+            }
+            atoms.push("<article class=\"atom\"><strong>${esv(if a.get("name").truthy() { a.get("name") } else { a.get("id") })}</strong><p>${esc(a.get("purpose").or(a.get("kind").or("")))}</p><small>${esc(std.text.join(files, ", "))}</small></article>")
+        }
+        n += 1
+    }
+    let links: Vec<str> = []
+    for l in d.get("lineage").get("links").list() {
+        if links.len() < 16 {
+            links.push("${l.get("from").show()} → ${l.get("to").show()}: ${l.get("relation").or(l.get("rel").or("relates"))}")
+        }
+    }
+    let quiz: Vec<str> = []
+    for q in d.get("questions").list() {
+        quiz.push("${q.get("q").show()} — ${q.get("a").show()}")
+    }
+    """
+
+    <section class="hero-card">
+      <div>
+        <p class="eyebrow">RepoLens MCP deep dive</p>
+        <h1>${esv(d.get("repoId"))}</h1>
+        <p class="lede">${esc(d.get("explanation").or("Plain-English architecture explanation."))}</p>
+        ${if d.get("degraded").truthy() { "<p class=\"warn\">README-only fallback: source tree was unavailable.</p>" } else { "" }}
+      </div>
+    </section>
+    <div class="grid two">
+      ${sheet("Gaps", report_list(d.get("gaps"), "No major gaps named."))}
+      ${sheet("Assumptions", report_list(d.get("assumptions"), "No major assumptions named."))}
+    </div>
+    ${sheet("Core atoms", if atoms.is_empty() { muted("No atoms returned.") } else { atoms })}
+    ${sheet("Lineage", lines_list(links, "No lineage links returned."))}
+    ${sheet("Self-test questions", lines_list(quiz, "No self-test questions returned."))}
+  
+"""
+}
+
+priv fn compare_body(d: V) -> str {
+    let winner: V = d.get("winner")
+    let ranks: str = ""
+    for r in d.get("ranking").list() {
+        let repo: V = V { c: .None }
+        for x in d.get("repos").list() {
+            if "${x.get("platform").show()}:${x.get("repoId").show()}" == r.get("repoId").text() {
+                repo = x
+            }
+        }
+        ranks.push("<article class=\"rank\"><div class=\"rank-num\">#${esc(r.get("rank").or(""))}</div><div><strong>${esv(r.get("repoId"))}</strong><p>${esc(r.get("why").or(repo.get("description").or("")))}</p><small>${esc(repo.get("language").or("Unknown"))} · ${esc(repo.get("license").or("Unknown"))} · score ${esc(r.get("score").or("—"))}</small></div></article>")
+    }
+    let matrix: str = ""
+    let n: u64 = 0
+    for m in d.get("matrix").list() {
+        if n < 8 {
+            let scores: str = ""
+            for s in m.get("scores").list() {
+                scores.push("<li><strong>${esv(s.get("repoId"))}</strong> — ${esc(if s.get("score").nullish() { "—" } else { s.get("score").show() })}: ${esc(s.get("note").or(""))}</li>")
+            }
+            matrix.push("<article class=\"matrix\"><h3>${esc(m.get("criterion").or("Criterion"))}</h3><p><strong>Winner:</strong> ${esc(m.get("winner").or("tie"))}</p><p>${esc(m.get("notes").or(""))}</p>${if scores.is_empty() { "" } else { "<ul>$scores</ul>" }}</article>")
+        }
+        n += 1
+    }
+    let choose: str = ""
+    for c in d.get("choose_if").list() {
+        choose.push("<article class=\"atom\"><strong>${esv(c.get("repoId"))}</strong>${report_list(c.get("reasons"), "No choose-if guidance returned.")}</article>")
+    }
+    let risks: str = ""
+    for r in d.get("risks").list() {
+        risks.push("<article class=\"risk\"><strong>${esv(r.get("repoId"))} — ${esc(r.get("risk").or("Risk"))}</strong><p>${esc(r.get("mitigation").or(""))}</p></article>")
+    }
+    let t: V = d.get("trial_plan")
+    """
+
+    <section class="hero-card">
+      <div>
+        <p class="eyebrow">RepoLens MCP comparison</p>
+        <h1>${esc(winner.get("repoId").or(d.get("ranking").at(0).get("repoId").or("Comparison")))}</h1>
+        <p class="lede">${esc(d.get("bottom_line").or(winner.get("rationale").or("Dependency comparison report.")))}</p>
+        <div class="meta">Use case: ${esc(d.get("useCase").or("General production adoption"))}</div>
+      </div>
+      <div class="verdict strong">
+        <span>Default pick</span>
+        <strong>✓</strong>
+        <small>${esc(winner.get("rationale").or("Best fit by RepoLens comparison"))}</small>
+      </div>
+    </section>
+    ${sheet("Ranking", if ranks.is_empty() { muted("No ranking returned.") } else { ranks })}
+    ${sheet("Tradeoff matrix", if matrix.is_empty() { muted("No matrix returned.") } else { matrix })}
+    <div class="grid two">
+      ${sheet("Choose-if guidance", if choose.is_empty() { muted("No choose-if guidance returned.") } else { choose })}
+      ${sheet("Risks to de-risk", if risks.is_empty() { muted("No risks returned.") } else { risks })}
+    </div>
+    ${if t.truthy() { sheet("Bake-off trial plan", "<p>${esc(t.get("goal").or(""))}</p>${report_list(t.get("steps"), "No steps returned.")}<p><strong>Decision rule:</strong> ${esc(t.get("decision_rule").or(""))}</p>") } else { "" }}
+  
+"""
+}
+
+priv fn blueprint_body(d: V) -> str {
+    let left: f64 = 0.0
+    let top: f64 = 0.0
+    let right: f64 = 900.0
+    let bottom: f64 = 500.0
+    let names: Vec<str> = []
+    for n in d.get("nodes").list() {
+        let x: f64 = n.get("x").num0()
+        let y: f64 = n.get("y").num0()
+        left = std.f64.min(left, x)
+        top = std.f64.min(top, y)
+        right = std.f64.max(right, x + 180.0)
+        bottom = std.f64.max(bottom, y + 90.0)
+        names.push("${n.get("label").or(n.get("id").show())} — ${n.get("ref").get("purpose").or(n.get("kind").or(""))}")
+    }
+    let boxes: str = ""
+    for n in d.get("nodes").list() {
+        boxes.push("<g transform=\"translate(${num_str(n.get("x").num0() - left)},${num_str(n.get("y").num0() - top)})\"><rect width=\"180\" height=\"70\" rx=\"16\"/><text x=\"16\" y=\"28\">${esv(if n.get("label").truthy() { n.get("label") } else { n.get("id") })}</text><text class=\"sub\" x=\"16\" y=\"50\">${esc(n.get("kind").or(n.get("layer").or("")))}</text></g>")
+    }
+    let lines: str = ""
+    let rels: Vec<str> = []
+    let places: Map<str, (f64, f64)> = Map.new()
+    for n in d.get("nodes").list() {
+        places.put(n.get("id").json(), (n.get("x").num0(), n.get("y").num0()))
+    }
+    for e in d.get("edges").list() {
+        rels.push("${e.get("from").show()} → ${e.get("to").show()}: ${e.get("rel").show()}")
+        if places.lookup(e.get("from").json()) is .Some(a) && places.lookup(e.get("to").json()) is .Some(b) {
+            lines.push("<line x1=\"${num_str(a.0 - left + 90.0)}\" y1=\"${num_str(a.1 - top + 35.0)}\" x2=\"${num_str(b.0 - left + 90.0)}\" y2=\"${num_str(b.1 - top + 35.0)}\" />")
+        }
+    }
+    """
+
+    <section class="hero-card"><div><p class="eyebrow">RepoLens MCP blueprint</p><h1>${esc(d.get("repoId").or(d.get("title").or("Blueprint")))}</h1><p class="lede">Architecture map generated from RepoLens atoms and lineage.</p></div></section>
+    <section class="card"><h2>Blueprint canvas</h2><svg class="blueprint" viewBox="0 0 ${num_str(right - left + 40.0)} ${num_str(bottom - top + 40.0)}"><g transform="translate(20,20)">${lines}${boxes}</g></svg></section>
+    <div class="grid two">${sheet("Nodes", lines_list(names, "No nodes returned."))}${sheet("Edges", lines_list(rels, "No edges returned."))}</div>
+  
+"""
+}
+
+priv fn hero(eyebrow: str, title: str, lede: str, meta: str, tone: str, label: str, big: str, small: str) -> str {
+    """
+
+        <section class="hero-card">
+          <div>
+            <p class="eyebrow">RepoLens MCP $eyebrow</p>
+            <h1>${esc(title)}</h1>
+            <p class="lede">${esc(lede)}</p>
+            <div class="meta">${esc(meta)}</div>
+          </div>
+          <div class="verdict $tone">
+            <span>${esc(label)}</span>
+            <strong>${esc(big)}</strong>
+            <small>${esc(small)}</small>
+          </div>
+        </section>
+    """
+}
+
+priv fn goal_body(d: V) -> str {
+    let call: str = d.get("decision").or("trial")
+    let tone: str = if call == "adopt" { "strong" } else if call == "trial" { "solid" } else if call == "hold" { "care" } else { "risky" }
+    let costs: str = ""
+    for k in [("integration_cost", "Integration cost"), ("replacement_cost", "Replacement cost"), ("dependency_risk", "Dependency risk")] {
+        costs.push("<span class=\"chip\">${k.1}: ${esc(d.get(k.0).or("unknown"))}</span>")
+    }
+    let proof: str = ""
+    for e in d.get("evidence").list() {
+        proof.push("<li>${esc(e.get("claim").or(entry(e)))} <small>${esc(e.get("source").or("no source"))} · ${if e.get("verified").json() == "true" { "verified" } else { "not verified" }}</small></li>")
+    }
+    let o: str = hero("goal check", d.get("repoId").text(), d.get("bottom_line").or("Goal-specific evaluation."), "Goal: ${d.get("goal").text()}", tone, call, num_str(d.get("fit_score").num0()), "fit score of 100 · ${d.get("confidence").or("low")} confidence")
+    o.push("<div class=\"grid two\">${sheet("Blockers", report_list(d.get("blockers"), "No blockers named."))}${sheet("Constraints", report_list(d.get("constraints"), "None given."))}</div>")
+    o.push(sheet("Costs & risk", "<div class=\"chips\">$costs</div>"))
+    o.push(sheet("Why", if proof.is_empty() { muted("No evidence returned.") } else { "<ul>$proof</ul>" }))
+    o.push(sheet("Trial plan", report_list(d.get("trial_plan"), "No steps returned.")))
+    o
+}
+
+priv fn product_body(d: V) -> str {
+    let claims: str = ""
+    for c in d.get("claims").list() {
+        let needs: str = c.get("needs").join(", ")
+        claims.push("<article class=\"matrix\"><h3>${esc(c.get("claim").or("Claim"))}</h3><p>${esc(c.get("website_evidence").or(""))}</p><small>${esc(c.get("verification_status").or("unknown").replace("_", " "))} · ${esc(c.get("confidence").or("low"))} confidence${if needs.is_empty() { "" } else { " · needs ${esc(needs)}" }}</small></article>")
+    }
+    let o: str = hero("product analysis", d.get("title").or(d.get("url").text()), d.get("verdict").or("Product analysis."), d.get("url").text(), "care", "Confidence", d.get("confidence").or("low"), "from the public page only")
+    o.push(sheet("How it works", "<p>${esc(d.get("product_model").or("No product model returned."))}</p>"))
+    o.push(sheet("Claims to verify", if claims.is_empty() { muted("No claims returned.") } else { claims }))
+    for pair in [("core_loop", "Core loop", "dependencies", "Dependencies"), ("strengths", "Strengths", "failure_modes", "Failure modes")] {
+        o.push("<div class=\"grid two\">${sheet(pair.1, report_list(d.get(pair.0), "None named."))}${sheet(pair.3, report_list(d.get(pair.2), "None named."))}</div>")
+    }
+    o.push(sheet("Critical systems", report_list(d.get("critical_systems"), "None named.")))
+    o.push(sheet("What this covers", "<p>${esv(d.get("source_scope"))}</p>"))
+    o
+}
+
+/// The evidence section of a result: its own, its base scan's, or one per compared repo.
+priv fn evidence_part(d: V) -> str {
+    let own: V = if d.get("evidence_verdict").truthy() { d.get("evidence_verdict") } else { d.get("base_scan").get("evidence_verdict") }
+    if own.truthy() {
+        return evidence_card(own)
+    }
+    let out: str = ""
+    for r in d.get("repos").list() {
+        let v: V = r.get("evidence_verdict")
+        if v.get("call").truthy() {
+            out.push("<article class=\"atom\"><strong>${esv(r.get("platform"))}:${esv(r.get("repoId"))}</strong><p>${esv(v.get("why"))}</p></article>")
+        }
+    }
+    if out.is_empty() { "" } else { sheet("Evidence check", out) }
+}
+
+/// `stamp` is the local time as the reader's locale writes it.
+pub fn report_html(kind: str, title: str, d: V, stamp: str) -> str {
+    let page: str = match kind {
+        "deep_dive" => deep_dive_body(d),
+        "blueprint_scene" => blueprint_body(d),
+        "compare_repos" => compare_body(d),
+        "evaluate_for_goal" => goal_body(d),
+        "analyze_product" => product_body(d),
+        _ => scan_body(d),
+    }
+    page.push(evidence_part(d))
+    let raw: str = "<details class=\"card\"><summary>Raw structured JSON</summary><pre>${esc(json_pretty(d.json()))}</pre></details>"
+    """
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${esc(title)}</title>
+<style>
+:root{color-scheme:dark;--bg:#070b12;--panel:#0d1420;--panel2:#111b2a;--text:#eef5ff;--muted:#8fa0b8;--line:#243247;--blue:#6ea8ff;--cyan:#22d3ee;--green:#36d399;--amber:#fbbf24;--red:#fb7185}*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at top left,#14213c 0,#070b12 36rem),var(--bg);color:var(--text);font:15px/1.55 Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}.wrap{max-width:1120px;margin:0 auto;padding:34px 20px 56px}.top{display:flex;justify-content:space-between;gap:18px;align-items:center;margin-bottom:20px}.brand{font-weight:800;letter-spacing:.08em;text-transform:uppercase;color:var(--cyan)}.stamp{color:var(--muted);font-size:13px}.hero-card,.card{border:1px solid var(--line);background:linear-gradient(180deg,rgba(17,27,42,.94),rgba(10,16,26,.94));box-shadow:0 24px 80px rgba(0,0,0,.35);border-radius:26px;padding:24px;margin:16px 0}.hero-card{display:flex;justify-content:space-between;gap:22px;align-items:stretch}.eyebrow{margin:0 0 8px;color:var(--cyan);font-weight:800;letter-spacing:.12em;text-transform:uppercase;font-size:12px}h1{font-size:clamp(34px,5vw,64px);line-height:.95;margin:0 0 14px}h2{font-size:18px;margin:0 0 14px}.lede{font-size:18px;color:#dbeafe;max-width:760px}.meta,.muted,.stamp,small{color:var(--muted)}.verdict{min-width:210px;border:1px solid var(--line);border-radius:22px;background:#07111f;padding:18px;display:flex;flex-direction:column;justify-content:center}.verdict span{color:var(--cyan);font-weight:800}.verdict strong{font-size:58px;line-height:1}.verdict.strong strong{color:var(--green)}.verdict.solid strong{color:var(--blue)}.verdict.care strong{color:var(--amber)}.verdict.risky strong{color:var(--red)}.grid{display:grid;gap:16px}.grid.two{grid-template-columns:repeat(2,minmax(0,1fr))}.chip{display:inline-flex;border:1px solid #21466c;background:#0a2540;color:#b9e6ff;border-radius:999px;padding:6px 10px;margin:4px;font-weight:700;font-size:12px}ul{padding-left:20px;margin:0}li+li{margin-top:8px}.risk,.atom,.rank,.matrix{border:1px solid #26364b;background:var(--panel2);border-radius:18px;padding:14px;margin:10px 0}.risk strong{color:var(--amber)}.rank{display:flex;gap:14px;align-items:flex-start}.rank-num{font-size:24px;font-weight:900;color:var(--cyan);min-width:48px}.matrix h3{margin:0 0 8px}.warn{color:var(--amber);font-weight:800}.blueprint{width:100%;min-height:520px;border-radius:18px;background:#08111f;border:1px solid var(--line)}.blueprint line{stroke:#3b82f6;stroke-width:2;opacity:.7}.blueprint rect{fill:#0f2033;stroke:#31537a;stroke-width:1.5}.blueprint text{fill:#f8fbff;font-weight:800;font-size:13px}.blueprint text.sub{fill:#93a4bc;font-weight:600;font-size:11px}summary{cursor:pointer;font-weight:800}pre{white-space:pre-wrap;overflow:auto;background:#050912;border:1px solid var(--line);border-radius:16px;padding:16px;color:#cbd5e1}@media(max-width:800px){.hero-card,.grid.two{grid-template-columns:1fr;display:grid}.verdict{min-width:0}}
+</style>
+</head>
+<body><main class="wrap"><div class="top"><div class="brand">RepoLens</div><div class="stamp">MCP local report · ${esc(stamp)}</div></div>${page}${raw}</main></body></html>
+"""
+}

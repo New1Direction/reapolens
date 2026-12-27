@@ -1,0 +1,419 @@
+namespace app
+
+/// An idea with one plain brick that the user has to fill in.
+priv fn idea(id: str, round: str, at: u64) -> workshop.Made {
+    let f: workshop.Flow = workshop.Flow { name: "Idea $id", bricks: [], next: 1 }
+    let _ = f.add(workshop.plain_brick("text") ?? workshop.plain_bricks()[0].clone(), 0)
+    workshop.Made { id: id.clone(), round: round.clone(), at, who: "You", does: "Does it", flow: f, stood: [1u64], came: "5 characters", text: "hello" }
+}
+
+priv fn trial(id: str) -> Step { Step { id: id.clone(), tool: "show_idea", what: "Idea $id" } }
+
+test "ideas are only asked for on a click, one round at a time" {
+    let s: State = opened()
+    hear(mut s, .Made { all: [], asked: false })
+    assert s.making.is_none() && sent(mut s) == []
+    update(mut s, .Make(.Stop))
+    assert sent(mut s) == []
+    s.wish = "  for my inbox "
+    update(mut s, .Make(.Go))
+    assert s.outbox[0] is .Make { wish } && wish == "for my inbox"
+    update(mut s, .Make(.Go))
+    assert sent(mut s) == ["make"]
+}
+
+test "without Claude Code there's no round" {
+    let s: State = opened()
+    s.ai = .None
+    update(mut s, .Make(.Go))
+    assert s.making.is_none() && sent(mut s) == []
+}
+
+test "ideas come onto the page as they work, and the old ones make room" {
+    let s: State = opened()
+    hear(mut s, .Made { all: [idea("1", "7", 100)], asked: false })
+    assert s.ideas.len() == 1
+    update(mut s, .Make(.Go))
+    let _ = sent(mut s)
+    assert s.ideas.is_empty()
+    hear(mut s, .Making { heard: .Doing { step: trial("a") } })
+    let now: str = if s.making is .Some(m) { m.words() } else { "" }
+    assert now == "Trying “Idea a”"
+    // One that didn't work brings nothing.
+    hear(mut s, .Making { heard: .Done { id: "a", bad: true, text: "brick 2 broke" } })
+    assert sent(mut s) == []
+    hear(mut s, .Making { heard: .Doing { step: trial("b") } })
+    hear(mut s, .Making { heard: .Done { id: "b", bad: false, text: "{\"name\":\"Idea b\",\"shown\":true}" } })
+    assert sent(mut s) == ["read-made"]
+    // The disk still has the one from before, too.
+    hear(mut s, .Made { all: [idea("1", "7", 100), idea("2", "8", s.now)], asked: true })
+    assert s.ideas.len() == 1 && s.ideas[0].id == "2"
+    hear(mut s, .MakeOver { why: "" })
+    assert s.making.is_none() && s.make_failed.is_empty() && s.waiting == 0
+}
+
+test "the end of a round doesn't call ideas broken that are still on their way" {
+    let s: State = opened()
+    update(mut s, .Make(.Go))
+    hear(mut s, .Making { heard: .Doing { step: trial("b") } })
+    hear(mut s, .Making { heard: .Done { id: "b", bad: false, text: "{\"name\":\"Idea b\",\"shown\":true}" } })
+    hear(mut s, .MakeOver { why: "" })
+    assert s.make_failed.is_empty()
+}
+
+test "an idea that was picked but not built is shown as one, and isn't called a failure" {
+    let s: State = opened()
+    update(mut s, .Make(.Go))
+    let _ = sent(mut s)
+    // It's there as soon as it's picked, while the building goes on.
+    hear(mut s, .Making { heard: .Doing { step: Step { id: "c4", tool: "choose", what: "1" } } })
+    hear(mut s, .Making { heard: .Done { id: "c4", bad: false, text: "" } })
+    assert sent(mut s) == ["read-made"]
+    let m: workshop.Made = workshop.unbuilt(workshop.Pitch { name: "Roll home", does: "Shows the way back", who: "Someone in a wheelchair", parts: ["a/b#cut"] }, "${s.now}", 2, "")
+    hear(mut s, .Made { all: [m.clone()], asked: true })
+    assert s.ideas.len() == 1 && s.ideas[0].only_idea() && idea_words(m, true).contains("whether it exists already")
+    hear(mut s, .MakeOver { why: "" })
+    assert s.make_failed.is_empty() && idea_words(m, false) == "Nothing is built yet."
+    // It can be built by itself. The others stay on the page meanwhile.
+    update(mut s, .Make(.Build { id: m.id.clone() }))
+    assert sent(mut s) == ["build-idea"] && s.ideas.len() == 1 && s.making.is_some()
+    s.now += 100
+    hear(mut s, .Made { all: [m.clone(), idea("2", "8", s.now)], asked: true })
+    assert s.ideas.len() == 2
+    hear(mut s, .MakeOver { why: "" })
+    assert s.making.is_none() && s.make_failed.is_empty() && sent(mut s) == ["ring", "read-made"]
+    assert idea_words(workshop.Made { missing: "a map with heights", ..m.clone() }, false) == "Nothing is built. In the way: a map with heights"
+}
+
+test "a round without a result says so, and brings the last ideas back" {
+    let s: State = opened()
+    hear(mut s, .Made { all: [idea("1", "7", 100)], asked: false })
+    update(mut s, .Make(.Go))
+    let _ = sent(mut s)
+    hear(mut s, .Making { heard: .Doing { step: trial("a") } })
+    hear(mut s, .Making { heard: .Done { id: "a", bad: false, text: "{\"name\":\"Idea a\",\"shown\":false}" } })
+    hear(mut s, .MakeOver { why: "" })
+    assert s.make_failed.contains("Claude tried 1") && sent(mut s) == ["read-made"]
+    hear(mut s, .Made { all: [idea("1", "7", 100)], asked: true })
+    assert s.ideas.len() == 1
+    // A reason is said as it is, and a stop needs none.
+    update(mut s, .Make(.Go))
+    hear(mut s, .MakeOver { why: "Claude isn't signed in." })
+    assert s.make_failed == "Claude isn't signed in."
+    update(mut s, .Make(.Go))
+    update(mut s, .Make(.Stop))
+    hear(mut s, .MakeOver { why: "" })
+    assert s.make_failed.is_empty()
+}
+
+test "using an idea keeps it as a build and shows what's left to fill in" {
+    let s: State = opened()
+    hear(mut s, .Made { all: [idea("1", "7", 100)], asked: false })
+    update(mut s, .Make(.Use { id: "9" }))
+    assert s.table.flow.bricks.is_empty() && sent(mut s) == []
+    update(mut s, .Make(.Use { id: "1" }))
+    assert s.page == .Build && s.table.flow.name == "Idea 1" && s.table.flow.bricks.len() == 1
+    let plug: bool = s.table.focus is .Plug { .. }
+    assert plug && sent(mut s).contains("keep-build")
+    // It isn't run before the user says so.
+    assert !s.table.running
+}
+
+test "a card says how far an idea was tried" {
+    let m: workshop.Made = idea("1", "7", 100)
+    assert ran_words(m) == "It ran on an example. Whether it's right wasn't tested. You paste a text."
+    assert ran_words(workshop.Made { stood: [], ..m.clone() }) == "It ran, and gave 5 characters. Whether it's right wasn't tested."
+}
+
+test "a repo's mark goes by its language, and by its parts once it's on the shelf" {
+    let s: State = opened()
+    assert s.fit(workshop.Repo { name: "x/y", language: "Python" }) == ("Python, fits builds", true)
+    assert s.fit(workshop.Repo { name: "x/y", language: "Rust" }) == ("Rust, not for builds", false)
+    assert s.fit(workshop.Repo { name: "x/y" }) == ("", false)
+    assert s.fit(workshop.Repo { name: "A/One", language: "C++" }) == ("2 parts on your shelf", false)
+    for i in 0..s.parts.len() { if s.parts[i].name == "read" { s.parts[i].fared = .Some(workshop.Fared.Works) } }
+    assert s.fit(workshop.Repo { name: "a/one", language: "C++" }) == ("1 part runs", true)
+}
+
+test "an idea that stays on starts with the next click" {
+    let s: State = opened()
+    let f: workshop.Flow = workshop.Flow { name: "Watch", bricks: [], next: 1 }
+    let _ = f.add(workshop.plain_brick("every") ?? workshop.plain_bricks()[0].clone(), 0)
+    let _ = f.add(workshop.plain_brick("screen") ?? workshop.plain_bricks()[0].clone(), 1)
+    f.bricks[1].holes[0].from = 1
+    hear(mut s, .Made { all: [workshop.Made { flow: f, ..idea("1", "7", 100) }], asked: false })
+    update(mut s, .Make(.Use { id: "1" }))
+    let _ = sent(mut s)
+    for m in s.table.flow.gaps() { update(mut s, .Craft(.Type { id: m.0, hole: m.1, text: "10 minutes" })) }
+    let _ = sent(mut s)
+    update(mut s, .Craft(.Run))
+    assert sent(mut s).contains("start")
+}
+
+priv fn tested(id: str, held: u64, all: u64) -> workshop.Made {
+    let m: workshop.Made = idea(id, "7", 100)
+    let t = workshop.HardTest { of: "x", again: .Some(true) }
+    for i in 0..all { t.cases.push(workshop.Case { name: "case $i", sort: "usual", put: "{}", checks: [], ran: true, held: i < held, why: if i < held { "" } else { "it's wrong" } }) }
+    m.tested = .Some(t)
+    m
+}
+
+test "a hard test runs on a click, one at a time, and nothing else for Claude starts next to it" {
+    let s: State = opened()
+    hear(mut s, .Made { all: [idea("1", "7", 100), idea("2", "7", 100)], asked: false })
+    update(mut s, .Make(.Test { id: "1", fix: false }))
+    assert sent(mut s) == ["test-hard"]
+    update(mut s, .Make(.Test { id: "2", fix: false }))
+    update(mut s, .Make(.Go))
+    assert sent(mut s) == [] && s.making.is_none()
+    hear(mut s, .Testing { words: "Test 3 of 20, 2 held" })
+    assert (if s.testing is .Some(t) { t.words } else { "" }) == "Test 3 of 20, 2 held"
+    // The same button stops it, once, and a stopped one isn't called broken.
+    update(mut s, .Make(.Test { id: "1", fix: false }))
+    update(mut s, .Make(.Test { id: "1", fix: false }))
+    assert sent(mut s) == ["stop-make"]
+    hear(mut s, .TestOver { id: "1", why: "x", fixed: false })
+    assert s.testing.is_none() && s.test_failed.is_empty() && sent(mut s) == [] && s.waiting == 0
+    // One that came to nothing says why, on its own card.
+    update(mut s, .Make(.Test { id: "2", fix: false }))
+    hear(mut s, .TestOver { id: "2", why: "Claude stopped answering", fixed: false })
+    assert s.test_bad == "2" && s.test_failed == "Claude stopped answering" && sent(mut s) == ["test-hard"]
+    update(mut s, .Make(.Test { id: "2", fix: false }))
+    assert s.test_failed.is_empty()
+    hear(mut s, .TestOver { id: "2", why: "", fixed: false })
+    assert sent(mut s) == ["test-hard", "read-made"]
+}
+
+test "the card says how much is proven, and never more" {
+    assert ran_words(tested("1", 20, 20)) == "Held 20 of 20 hard tests. Twice, with the same result."
+    assert ran_words(tested("1", 16, 20)) == "Held 16 of 20 hard tests. Don't rely on it yet."
+    assert ran_words(idea("1", "7", 100)).contains("Whether it's right wasn't tested")
+}
+
+test "what the user thinks shows at once, and the same again takes it back" {
+    let s: State = opened()
+    hear(mut s, .Judged { all: [("1", "save")] })
+    update(mut s, .Make(.Judge { id: "1", kind: "useless" }))
+    assert s.verdict("1") == "useless" && s.verdict("2").is_empty() && sent(mut s) == ["judge"]
+    update(mut s, .Make(.Judge { id: "1", kind: "useless" }))
+    assert s.verdict("1").is_empty() && sent(mut s) == ["judge"] && s.waiting == 0
+}
+
+test "how to look goes along with the press, and projects of one's own only show when there are some" {
+    let s: State = opened()
+    let some: bool = false
+    for x in s.all { some = some || x.teardown.repo.starts_with("local/") }
+    assert s.modes().contains(.Personal) == some && !s.modes().contains(.Local)
+    update(mut s, .Make(.Look { mode: .Wild }))
+    update(mut s, .Make(.Go))
+    assert s.outbox[0] is .Make { mode, .. } && mode == .Wild
+}
+
+test "when nothing is good enough, the closest one and its reason are named" {
+    let p = workshop.Pitch { name: "Dull", does: "x", who: "y", out: "It exists." }
+    let r = repolen.Court { mode: .Fast, funnel: workshop.Funnel {}, picked: 60, pitches: [p] }
+    assert none_good(r) == "The only idea didn't get past the critics: “Dull”. It exists."
+    assert none_good(repolen.Court { pitches: [], ..r.clone() }).starts_with("Nothing worth making")
+}
+
+test "what fell can be repaired, and how that went is said without calling it an error" {
+    let s: State = opened()
+    hear(mut s, .Made { all: [tested("1", 16, 20)], asked: false })
+    update(mut s, .Make(.Test { id: "1", fix: true }))
+    assert sent(mut s) == ["test-hard"] && (if s.testing is .Some(t) { t.words } else { "" }) == "Finding out what's wrong"
+    hear(mut s, .TestOver { id: "1", why: "It held 16 of 20 tests before, and 19 now.", fixed: true })
+    // The new version is read from the disk, and the words stay on its card.
+    assert sent(mut s) == ["read-made"] && s.test_fixed && s.test_bad == "1" && s.test_failed.contains("19 now")
+    update(mut s, .Make(.Test { id: "1", fix: true }))
+    update(mut s, .Make(.Test { id: "1", fix: true }))
+    hear(mut s, .TestOver { id: "1", why: "", fixed: false })
+    assert !s.test_fixed && s.test_failed.is_empty()
+}
+
+test "who has the problem is looked for on a click, once at a time, and a failure is said on its card" {
+    let s: State = opened()
+    hear(mut s, .Made { all: [idea("1", "7", 100), idea("2", "7", 100)], asked: false })
+    assert sent(mut s) == []
+    update(mut s, .Make(.Who { id: "1" }))
+    update(mut s, .Make(.Who { id: "2" }))
+    assert sent(mut s) == ["who"] && s.asking == "1"
+    hear(mut s, .Asked { id: "1", why: "GitHub could not be reached" })
+    assert s.asking.is_empty() && s.ask_bad == "1" && s.ask_failed == "GitHub could not be reached" && sent(mut s) == []
+    update(mut s, .Make(.Who { id: "1" }))
+    hear(mut s, .Asked { id: "1", why: "" })
+    assert sent(mut s) == ["who", "read-made"] && s.ask_bad.is_empty()
+}
+
+test "a round says how long it takes and what it used" {
+    let m = Making { since: 1000 }
+    assert m.meter(1000) == "0:00" && m.meter(1065) == "1:05" && m.meter(990) == "0:00"
+    m.spent = 52
+    assert m.meter(1754) == "12:34 · 52k tokens"
+    let s: State = State { ai: .Some(.Claude), now: 100, making: .Some(Making { since: 40, steps: [Step { id: "c4", tool: "choose", what: "3" }] }) }
+    hear(mut s, .Making { heard: .Done { id: "c4", bad: false, text: "52" } })
+    assert s.making is .Some(n) && n.spent == 52 && n.steps[0].ended
+}
+
+test "looking for real problems takes the typed words along, goes one at a time, and shows whether each need is met" {
+    let s: State = opened()
+    update(mut s, .Craft(.Wish { text: " csv files " }))
+    update(mut s, .Make(.Find))
+    assert s.outbox[0] is .Problems { topic } && topic == "csv files"
+    assert (if s.making is .Some(m) { m.words() } else { "" }) == "Looking for what people ask for"
+    // A second press changes nothing while it's on.
+    update(mut s, .Make(.Find))
+    update(mut s, .Make(.Go))
+    assert sent(mut s) == ["problems"]
+    hear(mut s, .Making { heard: .Doing { step: Step { id: "p1", tool: "places", what: "GitHub" } } })
+    assert (if s.making is .Some(m) { m.words() } else { "" }) == "Asking GitHub"
+    // Nothing found: no word about ideas that nobody asked it for.
+    hear(mut s, .MakeOver { why: "" })
+    assert s.making.is_none() && !s.make_failed.contains("worth making")
+    // What went wrong with the test of a build is said on its card, and the build's own job is still going.
+    s.waiting = 1
+    s.making = .Some(Making { since: 1, only: "9" })
+    hear(mut s, .TestOver { id: "9", why: "Claude stopped answering", fixed: false })
+    assert s.waiting == 1 && s.making.is_some() && s.test_bad == "9" && s.test_failed == "Claude stopped answering"
+    hear(mut s, .MakeOver { why: "" })
+    assert s.making.is_none() && s.test_bad == "9"
+    let who = workshop.Question { id: "sr-1", site: "Software Recommendations", title: "Sort", words: "x", url: "https://example.org/1", day: 20800 }
+    let p = workshop.Pitch { name: "Sorter", does: "x", who: "y", ask: .Some(who), wants: [workshop.Wish { what: "a", said: "b" }] }
+    let m: workshop.Made = workshop.unbuilt(p, "1798280000", 0, "")
+    assert m.asked().is_some() && m.only_idea()
+}
+
+test "a repo can be explained, by itself and by Claude, and only a press asks Claude" {
+    let s: State = opened()
+    let repo: str = s.all[0].teardown.repo.clone()
+    update(mut s, .SeeRoots(repo.clone()))
+    assert s.page == .Roots && sent(mut s) == []
+    update(mut s, .Explain(repo.clone()))
+    assert s.page == .Chat && sent(mut s).contains("talk")
+    let before: u64 = s.hits.len()
+    update(mut s, .OnlySure)
+    assert s.sure_only && s.hits.len() == s.proven()
+    update(mut s, .OnlySure)
+    assert s.hits.len() == before
+}
+
+/// A study in which one thing does all that's needed, or nothing was found.
+priv fn studied(there: bool) -> research.Study {
+    let s = research.Study { id: "x", title: "Counts sheep", at: 1000, reader: "a second reader", claims: [research.Claim { id: "need-1", kind: .Need, says: "counts sheep", standing: .Supported }] }
+    if there {
+        s.rivals.push(research.Rival { id: "a/sheep", name: "sheep", url: "https://github.com/a/sheep", what: "Counts sheep", found: "a comment by ann", listed: true, whole: true, license: "MIT" })
+        s.cells.push(research.Cell { need: "need-1", rival: "a/sheep", fit: .Full, gap: .Nothing, standing: .Verified, second: "full", proofs: [research.Proof { url: "https://github.com/a/sheep/blob/v1/README.md", date: "2026-01-01", said: "It counts sheep", got: 1000, who: "", sort: .Readme }] })
+    }
+    s
+}
+
+test "building starts with looking whether it exists, and only the user's own press goes past the answer" {
+    let s: State = opened()
+    s.ai = .Some(.Claude)
+    s.now = 1000
+    let m: workshop.Made = workshop.unbuilt(workshop.Pitch { name: "Sheep", does: "Counts sheep", who: "A shepherd" }, "900", 0, "")
+    hear(mut s, .Made { all: [m.clone()], asked: false })
+    let _ = sent(mut s)
+    update(mut s, .Make(.Build { id: m.id.clone() }))
+    let by_itself: bool = false
+    for j in s.outbox { if j is .BuildIdea { anyway, .. } { by_itself = !anyway } }
+    assert by_itself && sent(mut s) == ["build-idea"]
+    // It exists. That's an answer and not a failure.
+    hear(mut s, .Studied { all: [(m.id.clone(), studied(true))] })
+    hear(mut s, .MakeOver { why: "" })
+    let _ = sent(mut s)
+    assert s.make_failed.is_empty() && s.study(m.id) is .Some(x) && x.verdict(s.now) == .UseExisting && x.headline(research.decide(x, s.now)) == "sheep already does this"
+    // A newer look takes the place of the old one, and leaves those of others alone.
+    hear(mut s, .Studied { all: [("other", studied(true))] })
+    hear(mut s, .Studied { all: [(m.id.clone(), studied(false))] })
+    assert s.studies.len() == 2 && s.study(m.id) is .Some(y) && y.rivals.is_empty()
+    update(mut s, .Make(.Anyway { id: m.id.clone() }))
+    let said: bool = false
+    for j in s.outbox { if j is .BuildIdea { anyway, .. } { said = anyway } }
+    assert said && s.making.is_some()
+    let _ = sent(mut s)
+    // One thing for Claude at a time, here as well.
+    update(mut s, .Make(.LookUp { id: m.id.clone() }))
+    assert sent(mut s).is_empty()
+}
+
+test "a repair asks the same before it starts, and looking something up builds nothing" {
+    let s: State = opened()
+    s.ai = .Some(.Claude)
+    hear(mut s, .Made { all: [tested("1", 6, 10)], asked: false })
+    let _ = sent(mut s)
+    update(mut s, .Make(.Test { id: "1", fix: true }))
+    let asks: bool = false
+    for j in s.outbox { if j is .TestHard { anyway, .. } { asks = !anyway } }
+    assert asks
+    hear(mut s, .TestOver { id: "1", why: "It wasn't repaired. Use what exists.", fixed: false })
+    let _ = sent(mut s)
+    update(mut s, .Make(.Anyway { id: "1" }))
+    let said: bool = false
+    for j in s.outbox { if j is .TestHard { fix, anyway, .. } { said = fix && anyway } }
+    assert said
+    hear(mut s, .TestOver { id: "1", why: "", fixed: false })
+    let _ = sent(mut s)
+    update(mut s, .Make(.LookUp { id: "1" }))
+    assert sent(mut s) == ["look-up"] && s.making.is_some()
+}
+
+test "problem radar scans once at a time without Claude, picks clusters, and matches local proof bundles" {
+    let s: State = opened()
+    s.ai = .None
+    s.wish = "  apple silicon mps  "
+    update(mut s, .Make(.ScanRadar))
+    update(mut s, .Make(.ScanRadar))
+    assert s.radar_busy && s.waiting == 1
+    assert s.outbox[0] is .Radar { domain } && domain == "apple silicon mps"
+    assert sent(mut s) == ["radar"]
+    let cl = research.RadarCluster {
+        id: "RAD-1",
+        title: "MPS silent CPU fallback",
+        topic_query: "MPS silent CPU fallback",
+        independent_authors: 3,
+        sources: ["hn", "reddit"],
+        evidence_urls: ["https://news.ycombinator.com/item?id=1"],
+        sample_quotes: ["PyTorch MPS silently falls back to CPU"],
+        trend: "rising",
+        memory_status: "fresh",
+    }
+    hear(mut s, .RadarClusters { clusters: [cl], why: "" })
+    assert !s.radar_busy && s.waiting == 0 && s.radar.len() == 1 && s.radar_err.is_empty()
+    // Without Claude, PickRadar fills the wish box cleanly without dispatching Problems.
+    update(mut s, .Make(.PickRadar { topic: "MPS silent CPU fallback" }))
+    assert s.wish == "MPS silent CPU fallback" && sent(mut s) == []
+    // With Claude available, PickRadar kicks off real-problem investigation immediately.
+    s.ai = .Some(.Claude)
+    update(mut s, .Make(.PickRadar { topic: "MPS silent CPU fallback" }))
+    assert s.making.is_some() && sent(mut s) == ["problems"]
+    // Proof bundles match by label/slug, carry verification badges, and toggle memory feedback.
+    let b1 = spec.ProofBundleInfo { label: "mps-watchdog", path: "/tmp/auto-1/mps-watchdog/PROOF_BUNDLE.md", dir: "/tmp/auto-1/mps-watchdog", title: "MPS Watchdog", status: "PASS", lock_intact: true, mutation_killed: 9, mutation_total: 12, mutation_kill_pct: 75 }
+    let b2 = spec.ProofBundleInfo { label: "id-77", path: "/tmp/forged/id-77/PROOF_BUNDLE.md", dir: "/tmp/forged/id-77", title: "Anything", status: "PASS", lock_intact: true }
+    hear(mut s, .Bundles { all: [b1, b2] })
+    assert s.bundle_for("id-77", "Other") == "/tmp/forged/id-77/PROOF_BUNDLE.md"
+    assert s.bundle_for("other", "MPS Watchdog") == "/tmp/auto-1/mps-watchdog/PROOF_BUNDLE.md"
+    assert s.bundle_for("missing", "No Match").is_empty()
+    update(mut s, .Make(.JudgeBundle { id: "mps-watchdog", title: "MPS Watchdog", kind: "save" }))
+    assert s.verdict("bundle:mps-watchdog") == "save" && sent(mut s) == ["judge-bundle"]
+    update(mut s, .Make(.JudgeBundle { id: "mps-watchdog", title: "MPS Watchdog", kind: "save" }))
+    assert s.verdict("bundle:mps-watchdog").is_empty() && sent(mut s) == ["judge-bundle"]
+}
+
+test "in-app workshop dossier, forge, and ship run cleanly one at a time" {
+    let s: State = opened()
+    update(mut s, .Make(.Workshop { topic: "seatbelt sandbox validator" }))
+    update(mut s, .Make(.Workshop { topic: "second topic" }))
+    assert s.workshop_busy && sent(mut s) == ["workshop"]
+    let d = DossierView { id: "wk-1", topic: "seatbelt sandbox validator", verdict: "build", verdict_why: "Gap confirmed", authors: 4, can_forge: true, build_permit: "yes" }
+    hear(mut s, .Workshopped { dossier: .Some(d), why: "" })
+    assert !s.workshop_busy && s.dossier.is_some()
+    update(mut s, .Make(.ForgeDossier { id: "wk-1", anyway: false }))
+    assert s.forge_busy && sent(mut s) == ["forge-spec"]
+    hear(mut s, .Forged { note: "Forged and verified", bad: false })
+    assert !s.forge_busy && !s.forge_bad && sent(mut s) == ["read-made"]
+    update(mut s, .Make(.ShipBundle { dir: "/tmp/b1", label: "b1" }))
+    update(mut s, .Make(.ShipBundle { dir: "/tmp/b2", label: "b2" }))
+    assert s.shipping == "b1" && sent(mut s) == ["ship-bundle"]
+    hear(mut s, .Shipped { dir: "/tmp/shipped/b1", note: "Promoted", bad: false })
+    assert s.shipping.is_empty() && s.ship_dir == "/tmp/shipped/b1" && !s.ship_bad
+}

@@ -1,0 +1,168 @@
+namespace app
+
+// Lines as the real Claude Code 2.1.358 writes them, shortened.
+
+const LINE_INIT: str = "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"6269516a-7bc4-4313-8723-8f7bd4a71065\",\"tools\":[\"mcp__repolen__take_apart\"]}"
+const LINE_START: str = "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}},\"parent_tool_use_id\":null}"
+const LINE_TOOL: str = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"mcp__repolen__take_apart\",\"input\":{\"repo\":\"a/one\"}}]}}"
+
+fn delta(words: str) -> str { "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":${rl.jstr(words)}}}}" }
+
+fn answer(id: str, bad: bool, text: str) -> str { "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"$id\",\"is_error\":$bad,\"content\":[{\"type\":\"text\",\"text\":${rl.jstr(text)}}]}]}}" }
+
+fn after(lines: Vec<str>) -> Chat {
+    let c = Chat { id: "1", turns: [Turn { mine: true, bits: [Bit { words: "hi" }] }] }
+    for l in lines {
+        for h in heard_in(l) { c.add(h) }
+    }
+    c
+}
+
+test "an answer is put together from live words and what was done" {
+    let done: str = answer("toolu_1", false, "{\"repo\":\"a/one\",\"parts\":[{\"id\":\"a/one#x\"},{\"id\":\"a/one#y\"}],\"partsOnShelf\":2}")
+    let c: Chat = after([LINE_INIT, LINE_START, delta("I'll "), delta("look."), LINE_TOOL, done, LINE_START, delta("Two **good** parts."), "{\"type\":\"result\",\"is_error\":false,\"result\":\"Two **good** parts.\"}"])
+    assert c.session == "6269516a-7bc4-4313-8723-8f7bd4a71065"
+    assert c.turns.len() == 2 && !c.turns[1].mine && c.turns[1].trouble == ""
+    let bits: Vec<Bit> = c.turns[1].bits.clone()
+    assert bits.len() == 3 && bits[0].words == "I'll look."
+    let s: Step = bits[1].step ?? Step { id: "", tool: "", what: "" }
+    assert s.tool == "take_apart" && s.ended && !s.bad && s.repo == "a/one" && s.ids == ["a/one#x", "a/one#y"]
+    assert step_words(s) == "Took a/one apart: 2 parts"
+    assert c.turns[1].text() == "I'll look.\n\nTwo **good** parts."
+}
+
+test "words that never streamed are taken from the end, and lines that aren't for us say nothing" {
+    let c: Chat = after(["garbage", "{}", "[1]", "{\"type\":\"system\",\"subtype\":\"status\"}", "{\"type\":\"rate_limit_event\"}", "{\"type\":\"result\",\"is_error\":false,\"result\":\"Hello\"}"])
+    assert c.turns[1].text() == "Hello"
+}
+
+test "what goes wrong is said in plain words" {
+    let c: Chat = after([LINE_TOOL, answer("toolu_1", true, "HTTP 403 for x (GitHub's hourly limit for anonymous use; set GITHUB_TOKEN to raise it)"), "{\"type\":\"result\",\"is_error\":true,\"result\":\"Invalid API key · Please run /login\"}"])
+    let s: Step = c.turns[1].bits[0].step ?? Step { id: "", tool: "", what: "" }
+    assert s.bad && s.said.contains("60 questions an hour")
+    assert step_words(s) == "Taking a/one apart"
+    assert c.turns[1].trouble == "Invalid API key · Please run /login."
+    assert why_not("") == "It stopped without saying why. Try again."
+    // Stopped in the middle: nothing is left turning.
+    let half: Chat = after([LINE_TOOL])
+    half.add(.Over { bad: false, said: "" })
+    let cut: Step = half.turns[1].bits[0].step ?? Step { id: "", tool: "", what: "" }
+    assert cut.ended && cut.bad
+}
+
+test "a chat is the same after it was written down" {
+    let c: Chat = after([LINE_INIT, LINE_TOOL, answer("toolu_1", false, "{\"repo\":\"a/one\",\"parts\":[{\"id\":\"a/one#x\"}],\"partsOnShelf\":1}"), "{\"type\":\"result\",\"result\":\"Good \\\"one\\\"\\n\"}"])
+    c.title = "hi"
+    c.at = 1798128780
+    let back: Chat = chat_from(chat_json(c)) ?? Chat {}
+    assert chat_json(back) == chat_json(c)
+    assert back.turns.len() == 2 && back.session == c.session
+    assert chat_from("{\"id\":\"../../x\",\"turns\":[]}") is .None
+    assert chat_from("not json") is .None
+    let odd: Chat = chat_from("{\"id\":\"5\",\"session\":\"--dangerously-skip-permissions\",\"turns\":[]}") ?? Chat {}
+    assert odd.id == "5" && odd.session == ""
+}
+
+test "an answer that was cut off says so when the chat is opened again" {
+    let c = Chat { id: "1", turns: [Turn { mine: true, bits: [Bit { words: "hi" }] }, Turn { mine: false }] }
+    let back: Chat = chat_from(chat_json(c)) ?? Chat {}
+    assert back.turns[1].trouble == "ReapoLens was closed before the answer came. Send your message again."
+    c.turns[1].stopped = true
+    let stopped: Chat = chat_from(chat_json(c)) ?? Chat {}
+    assert stopped.turns[1].trouble == "" && stopped.turns[1].stopped
+}
+
+test "names that go onto a command line or into a path are checked" {
+    assert session_id("6269516a-7bc4-4313-8723-8f7bd4a71065")
+    for bad in ["", "short", "-resume-everything", "a b c d e f g h", "../../../etc/passwd"] { assert !session_id(bad) }
+    assert chat_id("1798128780")
+    for bad in ["", "12a", "../1", "1/2", "1234567890123456789012345"] { assert !chat_id(bad) }
+}
+
+test "the tools are this same program, told where to look and never told a token" {
+    let v: str = hands_json("/Applications/ReapoLens.app/Contents/MacOS/ReapoLens", "/x/typed.txt", "/x", "/Users/me/ReapoLens Projects", "17")
+    let r = rl.V.of(v).get("mcpServers").get("repolen")
+    assert r.get("args").strs() == ["chat-tools"]
+    assert r.get("env").get("REPOLEN_CHAT_SAID").text() == "/x/typed.txt"
+    assert r.get("env").get("GITHUB_TOKEN").text() == "$${GITHUB_TOKEN:-}"
+}
+
+test "the end of a long chat is what's told again" {
+    let c = Chat { id: "1", turns: [Turn { mine: true, bits: [Bit { words: "old ".repeat(50) }] }, Turn { mine: false, bits: [Bit { words: "new" }] }] }
+    assert story(c, 100) == "You: new"
+    assert story(c, 1000).starts_with("User: old")
+}
+
+test "a tool server never starts a conversation" {
+    for (said, fine) in [("/x/typed.txt", false), ("", true)] {
+        let env: std.sys.EnvMap = std.sys.EnvMap.from([("REPOLEN_CHAT_SAID", said.clone())])?
+        let went: bool = provide { std.sys.Env.Fixed(env) } { (try not_from_a_chat()) is .Ok(_) }
+        assert went == fine
+    }
+}
+
+// ---- The other two programs ----
+
+fn through(tongue: repolen.Tongue, lines: Vec<str>) -> Chat {
+    let c = Chat { id: "1", turns: [Turn { mine: true, bits: [Bit { words: "hi" }] }] }
+    let ear = Ear.of(tongue)
+    for l in lines { for h in ear.hear(l) { c.add(h) } }
+    c
+}
+
+// Lines as the real Codex 0.180.0 writes them, shortened.
+const CODEX_CALL: str = "{\"type\":\"item.started\",\"item\":{\"id\":\"item_2\",\"type\":\"mcp_tool_call\",\"server\":\"repolen\",\"tool\":\"take_apart\",\"arguments\":{\"repo\":\"a/one\"},\"result\":null,\"error\":null,\"status\":\"in_progress\"}}"
+
+test "what Codex says becomes the same kind of answer" {
+    let done: str = "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_2\",\"type\":\"mcp_tool_call\",\"server\":\"repolen\",\"tool\":\"take_apart\",\"arguments\":{\"repo\":\"a/one\"},\"result\":{\"content\":[{\"type\":\"text\",\"text\":${rl.jstr("{\"repo\":\"a/one\",\"parts\":[{\"id\":\"a/one#x\"}],\"partsOnShelf\":1}")}}]},\"error\":null,\"status\":\"completed\"}}"
+    let c: Chat = through(.Codex, [
+        "{\"type\":\"thread.started\",\"thread_id\":\"0199-abcd-1\"}", "{\"type\":\"turn.started\"}",
+        "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_0\",\"type\":\"error\",\"message\":\"a warning\",\"severity\":\"warning\"}}",
+        "{\"type\":\"item.started\",\"item\":{\"id\":\"item_1\",\"type\":\"tool_call\",\"tool\":\"exec\"}}", CODEX_CALL, done,
+        "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_3\",\"type\":\"agent_message\",\"text\":\"One good part.\"}}", "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}",
+    ])
+    assert c.session == "0199-abcd-1"
+    assert c.turns[1].bits.len() == 2 && c.turns[1].text() == "One good part." && c.turns[1].trouble == ""
+    let s: Step = c.turns[1].bits[0].step ?? Step { id: "", tool: "", what: "" }
+    assert s.tool == "take_apart" && s.ended && !s.bad && s.ids == ["a/one#x"]
+}
+
+test "when Codex can't, the last reason counts" {
+    let c: Chat = through(.Codex, ["{\"type\":\"error\",\"message\":\"Reconnecting... 1/5\"}", "{\"type\":\"turn.failed\",\"error\":{\"message\":\"You've hit your usage limit\"}}"])
+    assert c.turns[1].trouble == "You've hit your usage limit."
+    let quiet: Chat = through(.Codex, ["{\"type\":\"error\",\"message\":\"no way through\"}", "{\"type\":\"turn.failed\",\"error\":{}}"])
+    assert quiet.turns[1].trouble == "No way through."
+}
+
+// Lines as the real agy 1.6.3 writes them, shortened.
+fn agy_step(rest: str) -> str { "{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"05e1427f-a6ab\",$rest}}" }
+
+test "what Antigravity says becomes the same kind of answer" {
+    let how: str = "\"step_index\":2,\"step_type\":\"tool\",\"tool_name\":\"call_mcp_tool\",\"tool_info\":{\"name\":\"call_mcp_tool\",\"parameters\":{\"Arguments\":{\"query\":\"queue\"},\"ServerName\":\"repolen\",\"ToolName\":\"find_parts\"}"
+    let c: Chat = through(.Agy, [
+        "{\"event\":\"init\",\"conversation_id\":\"05e1427f-a6ab\",\"init\":{\"tools\":[\"run_command\"]}}", agy_step("\"step_index\":0,\"state\":\"DONE\",\"step_type\":\"user_input\""),
+        agy_step("\"step_index\":1,\"state\":\"DONE\",\"step_type\":\"agent_response\""), agy_step("\"state\":\"ACTIVE\",$how}"), agy_step("\"state\":\"DONE\",$how,\"output\":\"{\\\"parts\\\":[]}\"}"),
+        agy_step("\"step_index\":3,\"state\":\"ACTIVE\",\"step_type\":\"agent_response\",\"text_delta\":\"Nothing \""), agy_step("\"step_index\":3,\"state\":\"DONE\",\"step_type\":\"agent_response\",\"text_delta\":\"there.\""),
+        "{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"Nothing there.\"}}",
+    ])
+    assert c.session == "05e1427f-a6ab"
+    assert c.turns[1].bits.len() == 2 && c.turns[1].text() == "Nothing there."
+    let s: Step = c.turns[1].bits[0].step ?? Step { id: "", tool: "", what: "" }
+    assert s.tool == "find_parts" && s.what == "queue" && s.ended && !s.bad
+}
+
+test "a tool Antigravity wasn't let near counts as gone wrong" {
+    let how: str = "\"step_index\":2,\"step_type\":\"tool\",\"tool_info\":{\"parameters\":{\"Arguments\":{},\"ServerName\":\"repolen\",\"ToolName\":\"find_parts\"}"
+    let c: Chat = through(.Agy, [agy_step("\"state\":\"ACTIVE\",$how}"), agy_step("\"state\":\"ERROR\",$how,\"error\":{\"type\":\"TOOL_ERROR\",\"message\":\"permission check failed\"}}"), "{\"event\":\"result\",\"result\":{\"status\":\"ERROR\",\"error\":\"no quota left\"}}"])
+    let s: Step = c.turns[1].bits[0].step ?? Step { id: "", tool: "", what: "" }
+    assert s.bad && c.turns[1].trouble == "No quota left."
+}
+
+test "whose conversation it is stays with the chat" {
+    let c = Chat { id: "1", turns: [Turn { mine: true, bits: [Bit { words: "hi" }] }] }
+    c.add(.Began { session: "abcdefgh-1", by: "chatgpt" })
+    assert (chat_from(chat_json(c)) ?? Chat {}).by == "chatgpt"
+    // Asked over the web nothing is kept there, so there's nothing to go on from.
+    c.add(.Began { session: "", by: "deepseek" })
+    assert c.session.is_empty() && c.by == "deepseek"
+}

@@ -1,0 +1,598 @@
+namespace workshop
+
+// Where a repo is going. What GitHub measured about it, what the agent thinks comes of it, and a few
+// predictions that can turn out wrong. Whether one came true is never the agent's call: it's settled here,
+// from GitHub's numbers.
+
+const DAYS_30: u64 = 2592000
+
+/// What GitHub knows about how a repo has been doing.
+pub struct Signals {
+    pub repo: Repo,
+    /// When GitHub was asked.
+    pub at: u64,
+    pub past: Past = Past {},
+    /// At most 30 are read.
+    pub releases: u64 = 0,
+    pub last_release: u64 = 0,
+    pub last_tag: str = "",
+    /// At most 100 are read.
+    pub people: u64 = 0,
+    /// The part of all commits that one person made, in percent.
+    pub top: u64 = 0,
+    pub work: Work = Work {},
+    /// What GitHub didn't answer.
+    pub missing: Vec<str> = [],
+}
+
+/// The last hundred commits on the main branch. What bots did there is only counted.
+pub struct Work {
+    /// When a person last wrote code; 0 when none of these commits is by one.
+    pub last: u64 = 0,
+    /// Commits by people in the last 30 days, and in the 30 before.
+    pub month: u64 = 0,
+    pub before: u64 = 0,
+    /// How many people made those of the last 30 days.
+    pub hands: u64 = 0,
+    pub bots: u64 = 0,
+    pub read: u64 = 0,
+    /// When the oldest of them was made.
+    pub reach: u64 = 0,
+    /// Commits by people in each of the last weeks, oldest first: twelve, or as many as the hundred reach back.
+    pub weeks: Vec<u64> = [],
+}
+
+const COMMITS: u64 = 100
+
+/// Whether there are older commits than those that were read.
+priv fn Work.cut(w: Work) -> bool { w.read >= COMMITS }
+
+/// Who made each commit and when, from GitHub's list; "" for a bot.
+priv fn commit_times(v: rl.V) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for c in v.list() {
+        let login: str = c.get("author").get("login").text()
+        let name: str = if login.is_empty() { c.get("commit").get("author").get("name").text() } else { login }
+        let bot: bool = c.get("author").get("type").is("Bot") || name.ends_with("[bot]") || name.is_empty()
+        let at: u64 = seconds(c.get("commit").get("committer").get("date"))
+        if at > 0 { out.push((at, if bot { "" } else { name })) }
+    }
+    out
+}
+
+/// Whether a person made any of these commits.
+pub fn by_people(v: rl.V) -> bool {
+    for c in commit_times(v) { if !c.1.is_empty() { return true } }
+    false
+}
+
+pub fn work_from(v: rl.V, now: u64) -> Work {
+    let w = Work {}
+    let who: Vec<str> = []
+    let all: Vec<(u64, str)> = commit_times(v)
+    for c in all {
+        w.read += 1
+        if w.reach == 0 || c.0 < w.reach { w.reach = c.0 }
+        if c.1.is_empty() {
+            w.bots += 1
+            continue
+        }
+        w.last = std.num.max(w.last, c.0)
+        if c.0 + DAYS_30 >= now {
+            w.month += 1
+            if !who.contains(c.1) { who.push(c.1.clone()) }
+        } else if c.0 + 2 * DAYS_30 >= now {
+            w.before += 1
+        }
+    }
+    w.hands = who.len()
+    for i in 0..12u64 {
+        let from: u64 = now - (12 - i) * 7 * A_DAY
+        // A week the hundred don't cover would look quieter than it was.
+        if w.cut() && from < w.reach { continue }
+        let n: u64 = 0
+        for c in all { if !c.1.is_empty() && c.0 >= from && c.0 < from + 7 * A_DAY { n += 1 } }
+        w.weeks.push(n)
+    }
+    w
+}
+
+/// Puts the answers together. "" for one that didn't come.
+pub fn signals_from(repo: Repo, now: u64, stars: str, releases: str, people: str, work: str) -> Signals {
+    let s = Signals { repo: repo.clone(), at: now }
+    if work.is_empty() { s.missing.push("commits") } else { s.work = work_from(rl.V.of(work), now) }
+    s.past = Past { stars: repo.stars, born: repo.born, worked: (if work.is_empty() { repo.pushed } else { s.work.last }) + DAYS_30 >= now }
+    if stars.is_empty() { s.missing.push("star history") } else { s.past.stars_from(star_days(rl.V.of(stars)), now) }
+    if releases.is_empty() { s.missing.push("releases") }
+    for t in release_times(rl.V.of(if releases.is_empty() { "[]" } else { releases })) {
+        s.releases += 1
+        if t.0 > s.last_release {
+            s.last_release = t.0
+            s.last_tag = t.1.clone()
+        }
+    }
+    s.past.released = s.last_release > 0 && s.last_release + 3 * DAYS_30 >= now
+    if people.is_empty() { s.missing.push("contributors") }
+    let most: u64 = 0
+    let all: u64 = 0
+    for p in rl.V.of(if people.is_empty() { "[]" } else { people }).list() {
+        if p.get("type").is("Bot") || p.get("login").text().ends_with("[bot]") { continue }
+        let n: u64 = whole(p.get("contributions"))
+        s.people += 1
+        all += n
+        most = std.num.max(most, n)
+    }
+    if all > 0 { s.top = most * 100 / all }
+    s
+}
+
+/// When each release came out, and its name.
+pub fn release_times(v: rl.V) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for r in v.list() {
+        let at: u64 = seconds(r.get("published_at"))
+        if at > 0 { out.push((at, line_of(r.get("tag_name").text(), 40))) }
+    }
+    out
+}
+
+/// Stars without the forks that come with real use. Good libraries go down to about 3 forks per 100 stars.
+pub fn Signals.few_forks(s: Signals) -> bool { s.repo.stars >= 100 && s.repo.forks * 50 < s.repo.stars }
+
+/// The evidence as the agent gets it: what was measured, in words, and what usually comes of it.
+pub fn signals_json(s: Signals, now: u64) -> str {
+    let p: view Past = s.past
+    let o = rl.Obj.new()
+    o.text("repo", s.repo.name)
+    if !s.repo.about.is_empty() { o.text("about", s.repo.about) }
+    if s.repo.archived { o.text("archived", "The owner has closed it: nothing new will come.") }
+    o.text("made", long_ago(s.repo.born, now))
+    let a = rl.Obj.new()
+    a.int("stars", s.repo.stars)
+    if !s.missing.contains("star history") {
+        a.int("starsLast7Days", p.week)
+        a.int("starsLast30Days", p.month)
+        a.int("starsThe30DaysBefore", p.before)
+        a.text("pace", p.mood_words())
+        a.raw("starsByWeek", counts_json(p.weeks))
+        if p.best > 0 { a.text("bestDay", "${grouped(p.best)} stars on ${day_words(p.best_at)}") }
+    }
+    o.raw("attention", a.done())
+    let m = rl.Obj.new()
+    m.int("forks", s.repo.forks)
+    if s.missing.contains("commits") { m.text("lastPush", long_ago(s.repo.pushed, now)) } else { s.work.put(mut m, s.repo.pushed, now) }
+    if !s.missing.contains("releases") {
+        m.text("releases", if s.releases == 0 { "none" } else { "${if s.releases >= 30 { "30 or more" } else { "${s.releases}" }}, the last one ${s.last_tag}, ${long_ago(s.last_release, now)}" })
+    }
+    if s.people > 0 {
+        m.text("people", "${if s.people >= 100 { "100 or more people" } else if s.people == 1 { "1 person" } else { "${s.people} people" }} wrote code; one of them made ${s.top}% of the commits")
+    }
+    if s.few_forks() { m.text("warning", "Fewer than 2 forks per 100 stars. Repos that people use mostly have 5 or more, so look for real users before you trust the stars.") }
+    o.raw("motion", m.done())
+    o.raw("whatUsuallyHappens", p.odds_json(now))
+    if !s.missing.is_empty() { o.text("gitHubDidNotSay", std.text.join(s.missing, ", ")) }
+    o.done()
+}
+
+/// The work on the main branch in words, for the agent.
+priv fn Work.put(w: Work, mut m: rl.Obj, pushed: u64, now: u64) {
+    m.text("lastCodeOnMain", if w.last > 0 { long_ago(w.last, now) } else if w.read == 0 { "there is none yet" } else { "all of the last ${w.read} commits are by bots" })
+    let past_month: bool = !w.cut() || w.reach + DAYS_30 < now
+    m.text("commitsLast30Days", if past_month { "${w.month}" } else { "more than ${w.month}: these ${w.read} go back only ${count(std.num.max((now - w.reach) / A_DAY, 1), "day")}" })
+    if past_month && (!w.cut() || w.reach + 2 * DAYS_30 < now) { m.int("commitsThe30DaysBefore", w.before) }
+    if w.hands > 0 { m.int("peopleWritingCodeLast30Days", w.hands) }
+    if w.weeks.len() > 1 { m.raw("commitsByWeek", counts_json(w.weeks)) }
+    if w.bots > 0 { m.text("bots", "made ${w.bots} of the last ${w.read} commits; they aren't counted here") }
+    if pushed > w.last + DAYS_30 && w.last > 0 { m.text("elsewhere", "The last push was ${long_ago(pushed, now)}, but by a bot or not to the main branch.") }
+}
+
+priv fn counts_json(xs: Vec<u64>) -> str {
+    let out: Vec<str> = []
+    for x in xs { out.push("$x") }
+    rl.json_arr(out)
+}
+
+/// What has to be kept to weigh a prediction later without asking GitHub again.
+pub fn Signals.keep_json(s: Signals) -> str {
+    let o = rl.Obj.new()
+    o.raw("repo", repo_json(s.repo))
+    o.int("at", s.at)
+    o.raw("numbers", counts_json([s.past.month, s.past.before, s.past.week, s.past.best, s.past.best_at, s.releases, s.last_release, s.people, s.top, s.work.last, s.work.month, s.work.before, s.work.hands, s.work.bots, s.work.read, s.work.reach]))
+    o.raw("weeks", counts_json(s.past.weeks))
+    o.raw("commits", counts_json(s.work.weeks))
+    o.text("tag", s.last_tag)
+    o.raw("missing", rl.json_list(s.missing))
+    o.done()
+}
+
+pub fn signals_kept(v: rl.V) -> Option<Signals> {
+    let repo: Repo = repo_from(v.get("repo"))?
+    let n: Vec<u64> = whole_list(v.get("numbers"))
+    let at: u64 = whole(v.get("at"))
+    if n.len() != 16 || at == 0 {
+        return .None
+    }
+    let work = Work { last: n[9], month: n[10], before: n[11], hands: n[12], bots: n[13], read: n[14], reach: n[15], weeks: whole_list(v.get("commits")) }
+    let past = Past { stars: repo.stars, born: repo.born, month: n[0], before: n[1], week: n[2], best: n[3], best_at: n[4], weeks: whole_list(v.get("weeks")), worked: work.last + DAYS_30 >= at, released: n[6] > 0 && n[6] + 3 * DAYS_30 >= at }
+    .Some(Signals { repo, at, past, releases: n[5], last_release: n[6], last_tag: v.get("tag").text(), people: n[7], top: n[8], work, missing: v.get("missing").strs() })
+}
+
+priv fn whole_list(v: rl.V) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in v.list() { out.push(whole(x)) }
+    out
+}
+
+// ---- Predictions ----
+
+@derive(Copy, Eq, Show)
+pub enum Sort { Stars, Worked, Release }
+
+@derive(Copy, Eq, Show)
+pub enum Came { Open, Right, Wrong }
+
+/// One prediction, about something GitHub counts.
+pub struct Claim {
+    pub sort: Sort,
+    /// How many stars it's about.
+    pub stars: u64 = 0,
+    /// The day it's about, in seconds since 1970.
+    pub by: u64,
+    /// It says that this will not happen.
+    pub no: bool = false,
+    /// How sure the forecast was, in percent. Never under 50: then it would say the opposite.
+    pub said: u64,
+    /// How often it goes like that with such repos, in percent; 0 when nobody counted.
+    pub usual: u64 = 0,
+    pub came: Came = .Open,
+    /// What GitHub said at the last check.
+    pub found: str = "",
+}
+
+pub struct Forecast {
+    pub repo: str,
+    pub made: u64,
+    /// Stars when it was made.
+    pub stars: u64 = 0,
+    /// What it's becoming, in a sentence.
+    pub becoming: str = "",
+    /// "real", "mixed" or "hype".
+    pub verdict: str = "",
+    pub because: str = "",
+    /// What could stop it.
+    pub kills: Vec<str> = [],
+    /// What people get stuck on next if it does well.
+    pub stuck: Vec<str> = [],
+    pub do_now: str = "",
+    pub claims: Vec<Claim> = [],
+    /// When it was last checked; 0 for never.
+    pub checked: u64 = 0,
+    /// GitHub no longer shows the repo.
+    pub gone: bool = false,
+}
+
+const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+/// 24 December 2026, in the world's time.
+pub fn day_words(at: u64) -> str {
+    let d: str = date_of(at)
+    let m: u64 = std.num.parse_u64(d[5..7]) ?? 1
+    "${std.num.parse_u64(d[8..10]) ?? 1} ${MONTHS[std.num.clamp(m, 1, 12) - 1]} ${d[0..4]}"
+}
+
+/// What it says, as a sentence without a full stop.
+pub fn Claim.words(c: Claim) -> str {
+    let day: str = day_words(c.by)
+    match c.sort {
+        .Stars => if c.no { "Still under ${grouped(c.stars)} stars on $day" } else { "${grouped(c.stars)} stars or more by $day" },
+        .Worked => if c.no { "No new code in the month before $day" } else { "New code in the month before $day" },
+        .Release => if c.no { "No new release until $day" } else { "A new release by $day" },
+    }
+}
+
+priv fn sort_named(s: str) -> Option<Sort> {
+    match s {
+        "stars" => .Some(.Stars),
+        "worked_on" => .Some(.Worked),
+        "release" => .Some(.Release),
+        _ => .None,
+    }
+}
+
+priv fn Sort.label(s: Sort) -> str { match s { .Stars => "stars", .Worked => "worked_on", .Release => "release" } }
+
+/// The shortest and the longest look ahead, in days.
+const SOONEST: u64 = 7
+const FARTHEST: u64 = 550
+
+/// A prediction as the agent put it: something that happens, and the chance of it. Less likely than not
+/// is a prediction that it won't.
+pub fn claim_from(v: rl.V, s: Signals, now: u64) -> Claim fails { rl.Thrown } {
+    let what: str = v.get("what").text()
+    let .Some(sort) = sort_named(what) else { fail rl.Thrown { msg: "what has to be stars, worked_on or release, not \"${rl.one_line(what, 40)}\"" } }
+    let days: u64 = whole(v.get("inDays"))
+    if days < SOONEST || days > FARTHEST {
+        fail rl.Thrown { msg: "inDays has to be from $SOONEST to $FARTHEST" }
+    }
+    let chance: u64 = whole(v.get("chance"))
+    if chance < 1 || chance > 99 {
+        fail rl.Thrown { msg: "chance is a percentage from 1 to 99; nothing is certain" }
+    }
+    let stars: u64 = if sort == .Stars { whole(v.get("stars")) } else { 0 }
+    if sort == .Stars && stars <= s.repo.stars {
+        fail rl.Thrown { msg: "it already has ${grouped(s.repo.stars)} stars; predict a higher number" }
+    }
+    let usual: u64 = match sort {
+        .Stars => s.past.star_odds(stars - s.repo.stars, days, now) ?? 0,
+        .Worked => s.past.work_odds(days, now) ?? 0,
+        .Release => s.past.release_odds(days, now) ?? 0,
+    }
+    let no: bool = chance < 50
+    Claim { sort, stars, by: now + days * 86400, no, said: if no { 100 - chance } else { chance }, usual: if no && usual > 0 { 100 - usual } else { usual } }
+}
+
+/// A forecast as the agent put it.
+pub fn forecast_said(v: rl.V, s: Signals, now: u64) -> Forecast fails { rl.Thrown } {
+    let f = Forecast {
+        repo: s.repo.name.clone(), made: now, stars: s.repo.stars, becoming: line_of(v.get("becoming").text(), 320), verdict: v.get("verdict").text(),
+        because: line_of(v.get("because").text(), 400), kills: lines_of(v.get("couldStopIt"), 3), stuck: lines_of(v.get("stuckNext"), 3), do_now: line_of(v.get("doNow").text(), 320),
+    }
+    if f.becoming.is_empty() || f.because.is_empty() || f.do_now.is_empty() {
+        fail rl.Thrown { msg: "becoming, because and doNow each need a sentence" }
+    }
+    if f.verdict != "real" && f.verdict != "mixed" && f.verdict != "hype" {
+        fail rl.Thrown { msg: "verdict has to be real, mixed or hype" }
+    }
+    if f.kills.is_empty() {
+        fail rl.Thrown { msg: "couldStopIt needs at least one way this fails" }
+    }
+    for c in v.get("predictions").list() {
+        if f.claims.len() < 4 { f.claims.push(claim_from(c, s, now)?) }
+    }
+    if f.claims.is_empty() {
+        fail rl.Thrown { msg: "predictions needs one to four things that can turn out wrong" }
+    }
+    f
+}
+
+priv fn lines_of(v: rl.V, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in v.strs() {
+        let t: str = line_of(x, 280)
+        if !t.is_empty() && out.len() < most { out.push(t) }
+    }
+    out
+}
+
+/// Predictions far from what usually happens, for the agent to think about once more.
+pub fn Forecast.bold(f: Forecast) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in f.claims {
+        let far: u64 = if c.said > c.usual { c.said - c.usual } else { c.usual - c.said }
+        if c.usual > 0 && far >= 25 { out.push("\"${c.words()}\": you say ${c.said}%, but it goes like that in ${c.usual} of 100 such repos") }
+    }
+    out
+}
+
+// ---- Settling them ----
+
+/// What GitHub says about a repo on the day somebody checks.
+pub struct Check {
+    pub gone: bool = false,
+    pub stars: u64 = 0,
+    pub pushed: u64 = 0,
+    pub days: Vec<(u64, u64)> = [],
+    /// When its newest releases came out.
+    pub releases: Vec<u64> = [],
+    /// For days that have passed: whether a person put code on the main branch in the 30 days before.
+    pub worked: Vec<(u64, bool)> = [],
+}
+
+/// Whether anything is still open.
+pub fn Forecast.is_open(f: Forecast) -> bool {
+    for c in f.claims { if c.came == .Open { return true } }
+    false
+}
+
+/// The first day an open prediction is about; 0 when all are settled.
+pub fn Forecast.next_day(f: Forecast) -> u64 {
+    let out: u64 = 0
+    for c in f.claims { if c.came == .Open && (out == 0 || c.by < out) { out = c.by } }
+    out
+}
+
+/// Star history is only needed for a day that has passed, and only when it has that many stars now.
+/// Gives how many days back it has to reach.
+pub fn Forecast.wants_history(f: Forecast, stars: u64, now: u64) -> u64 {
+    let out: u64 = 0
+    for c in f.claims {
+        if c.came == .Open && c.sort == .Stars && c.by < now && stars >= c.stars { out = std.num.max(out, (now - c.by) / 86400 + 1) }
+    }
+    out
+}
+
+pub fn Forecast.wants_releases(f: Forecast) -> bool {
+    for c in f.claims { if c.came == .Open && c.sort == .Release { return true } }
+    false
+}
+
+/// The days for which GitHub has to be asked: when nothing was pushed in the month before, that settles it.
+pub fn Forecast.wants_commits(f: Forecast, pushed: u64, now: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in f.claims { if c.came == .Open && c.sort == .Worked && c.by < now && pushed + DAYS_30 >= c.by { out.push(c.by) } }
+    out
+}
+
+/// Settles what can be settled. A prediction about what happens is right as soon as it has happened;
+/// everything else waits for its day.
+pub fn Forecast.settle(mut f: Forecast, k: Check, now: u64) {
+    f.checked = now
+    f.gone = k.gone
+    for i in 0..f.claims.len() {
+        let c: Claim = f.claims[i].clone()
+        if c.came != .Open {
+            continue
+        }
+        let (happened, words) = c.look(f.made, k, now)
+        c.found = words
+        if happened is .Some(yes) { c.came = if yes != c.no { .Right } else { .Wrong } }
+        f.claims[i] = c
+    }
+}
+
+/// Whether it happened, `None` while nobody can know, and what GitHub said.
+priv fn Claim.look(c: Claim, made: u64, k: Check, now: u64) -> (Option<bool>, str) {
+    let over: bool = now > c.by
+    if k.gone {
+        return (if over { .Some(false) } else { .None }, "GitHub no longer shows this repo")
+    }
+    match c.sort {
+        .Stars => {
+            let then: u64 = k.stars
+            if over {
+                for d in k.days { if d.0 > c.by / 86400 { then = if then > d.1 { then - d.1 } else { 0 } } }
+            }
+            let words: str = "${grouped(then)} stars ${if over { "then" } else { "now" }}"
+            (if then >= c.stars { .Some(true) } else if over { .Some(false) } else { .None }, words)
+        },
+        .Release => {
+            let first: u64 = 0
+            for r in k.releases { if r > made && r <= c.by && (first == 0 || r < first) { first = r } }
+            if first > 0 { (.Some(true), "Released on ${day_words(first)}") } else if over { (.Some(false), "No release came") } else { (.None, "No new release yet") }
+        },
+        .Worked => {
+            if !over {
+                return (.None, "Last push ${long_ago(k.pushed, now)}")
+            }
+            if k.pushed + DAYS_30 < c.by {
+                return (.Some(false), "Nothing was pushed after ${day_words(k.pushed)}")
+            }
+            for w in k.worked { if w.0 == c.by { return (.Some(w.1), if w.1 { "Code came in the month before" } else { "No code in the month before" }) } }
+            (.None, "GitHub didn't say when code came in")
+        },
+    }
+}
+
+/// How the forecasts have done.
+@derive(Copy)
+pub struct Record {
+    pub open: u64 = 0,
+    pub settled: u64 = 0,
+    pub right: u64 = 0,
+    /// The chances of the settled ones added up, in percent: how many it thought would come true.
+    pub hoped: u64 = 0,
+    /// Settled ones with counted odds, and how many of those the odds alone would have got right.
+    pub counted: u64 = 0,
+    pub plain: u64 = 0,
+    /// How many of those with counted odds the forecast got right.
+    pub beside: u64 = 0,
+}
+
+pub fn record_of(fs: Vec<Forecast>) -> Record {
+    let t = Record {}
+    for f in fs {
+        for c in f.claims {
+            if c.came == .Open {
+                t.open += 1
+                continue
+            }
+            let right: bool = c.came == .Right
+            t.settled += 1
+            t.hoped += c.said
+            if right { t.right += 1 }
+            if c.usual > 0 {
+                t.counted += 1
+                if right { t.beside += 1 }
+                if right == (c.usual >= 50) { t.plain += 1 }
+            }
+        }
+    }
+    t
+}
+
+/// The record in a sentence, or "" when nothing is settled yet.
+pub fn Record.words(t: Record) -> str {
+    if t.settled == 0 {
+        return ""
+    }
+    let hoped: u64 = (t.hoped + 50) / 100
+    let o: str = "${t.right} of ${count(t.settled, "prediction")} came true"
+    if t.settled >= 5 { o.push("; going by its own chances it should have been $hoped") }
+    if t.counted >= 5 { o.push(". Just going by what usually happens would have got ${t.plain} of ${t.counted} right, against ${t.beside}") }
+    o
+}
+
+// ---- Keeping them ----
+
+pub fn forecast_json(f: Forecast) -> str {
+    let o = rl.Obj.new()
+    o.text("repo", f.repo)
+    o.int("made", f.made)
+    o.int("stars", f.stars)
+    o.text("becoming", f.becoming)
+    o.text("verdict", f.verdict)
+    o.text("because", f.because)
+    o.raw("couldStopIt", rl.json_list(f.kills))
+    o.raw("stuckNext", rl.json_list(f.stuck))
+    o.text("doNow", f.do_now)
+    let rows: Vec<str> = []
+    for c in f.claims {
+        let x = rl.Obj.new()
+        x.text("what", c.sort.label())
+        x.text("says", c.words())
+        if c.sort == .Stars { x.int("stars", c.stars) }
+        x.int("by", c.by)
+        if c.no { x.bool("not", true) }
+        x.int("chance", c.said)
+        if c.usual > 0 { x.int("usual", c.usual) }
+        if c.came != .Open { x.text("came", if c.came == .Right { "true" } else { "wrong" }) }
+        if !c.found.is_empty() { x.text("found", c.found) }
+        rows.push(x.done())
+    }
+    o.raw("predictions", rl.json_arr(rows))
+    if f.checked > 0 { o.int("checked", f.checked) }
+    if f.gone { o.bool("gone", true) }
+    o.done()
+}
+
+pub fn forecast_from(v: rl.V) -> Option<Forecast> {
+    let repo: str = v.get("repo").text()
+    let made: u64 = whole(v.get("made"))
+    if !slug_ok(repo) || made == 0 {
+        return .None
+    }
+    let f = Forecast {
+        repo, made, stars: whole(v.get("stars")), becoming: line_of(v.get("becoming").text(), 320), verdict: line_of(v.get("verdict").text(), 10), because: line_of(v.get("because").text(), 400),
+        kills: lines_of(v.get("couldStopIt"), 3), stuck: lines_of(v.get("stuckNext"), 3), do_now: line_of(v.get("doNow").text(), 320), checked: whole(v.get("checked")), gone: v.get("gone").truthy(),
+    }
+    for x in v.get("predictions").list() {
+        let .Some(sort) = sort_named(x.get("what").text()) else { continue }
+        let by: u64 = whole(x.get("by"))
+        if by == 0 {
+            continue
+        }
+        let came: str = x.get("came").text()
+        f.claims.push(Claim {
+            sort, stars: whole(x.get("stars")), by, no: x.get("not").truthy(), said: std.num.min(whole(x.get("chance")), 99), usual: std.num.min(whole(x.get("usual")), 99),
+            came: if came == "true" { .Right } else if came == "wrong" { .Wrong } else { .Open }, found: line_of(x.get("found").text(), 80),
+        })
+    }
+    .Some(f)
+}
+
+/// The name of the file a forecast is kept in.
+pub fn Forecast.file(f: Forecast) -> str { "${f.made}-${f.repo.replace("/", "__")}.json" }
+
+/// What people will get stuck on next, from the newest forecast of each repo: problems worth building for.
+pub fn stuck_next(fs: Vec<Forecast>, most: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let seen: Vec<str> = []
+    for f in fs {
+        if seen.contains(f.repo) || f.verdict == "hype" {
+            continue
+        }
+        seen.push(f.repo.clone())
+        for x in f.stuck { if out.len() < most { out.push((x.clone(), f.repo.clone())) } }
+    }
+    out
+}

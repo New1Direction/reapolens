@@ -1,0 +1,787 @@
+namespace workshop
+
+// Building: the chosen parts and everything they reach, copied as they are into a new project, with
+// index files cut down to what came along, a first draft of the wiring, and a check that loads it all.
+
+/// A repo opened again, at the commit its parts were taken from.
+pub struct Stock {
+    pub repo: str,
+    pub commit: str,
+    pub license: str,
+    pub yard: Yard,
+    pub sources: Vec<Source>,
+    pub papers: Vec<Source>,
+    pub licenses: Vec<Source>,
+}
+
+pub struct Project {
+    pub files: Vec<Source>,
+    /// Pictures, sounds and the like: which stock, the path there, and the path here.
+    pub assets: Vec<(u64, str, str)>,
+    /// "js", "py" or "" when there is only code to copy.
+    pub kind: str,
+    pub copied: u64,
+}
+
+const VITE: str = "^8.4.6"
+
+/// A path from a stranger's archive that is safe to write below a folder.
+pub fn safe_path(path: str) -> bool {
+    if path.is_empty() || path.len() > 400 || path.contains("\\") || path.contains(":") {
+        return false
+    }
+    for c in path.chars() {
+        // Paths end up inside quotes in the files we write, so a path can't have quotes of its own.
+        if c < 32 || c == 127 || c == 34 || c == 39 || c == 96 {
+            return false
+        }
+    }
+    for bit in path.split("/") {
+        if bit.is_empty() || bit == "." || bit == ".." || std.text.ascii_lower_str(bit) == ".git" {
+            return false
+        }
+    }
+    true
+}
+
+/// `rough-stuff/rough` -> `parts/rough-stuff-rough`.
+pub fn part_folder(repo: str) -> str { "parts/${std.text.join(words_of(repo.replace("/", " ").replace(".", " ")), "-")}" }
+
+/// What one repo adds to the project: only the statements its parts need, or all of the files of a part that isn't cut.
+priv fn haul(s: Stock, picked: Vec<Part>) -> Slice fails { rl.Thrown } {
+    let y: view Yard = s.yard
+    let from: Vec<u64> = []
+    for p in picked {
+        if p.repo != s.repo { continue }
+        let own: Vec<u64> = []
+        for f in p.files { own.push(y.by_path.lookup(f.path) ?? fail rl.Thrown { msg: "${f.path} is no longer in ${s.repo}; take it apart again" }) }
+        if p.cut && !own.is_empty() && y.splits(own[0]) {
+            for x in starts_of(y, own[0], p.gives) { put(mut from, x, NONE) }
+        } else {
+            for x in y.carry(own) { put(mut from, y.cuts.all_of(x), NONE) }
+        }
+    }
+    y.cuts.take(y, from)
+}
+
+priv fn old_style(text: str) -> bool {
+    for l in text.lines() {
+        if l.starts_with("export ") || l.starts_with("import ") || l.starts_with("export*") || l.starts_with("export{") {
+            return false
+        }
+    }
+    text.contains("exports")
+}
+
+priv fn text_of(s: Stock, file: u64) -> str {
+    let path: str = s.yard.files[file].path.clone()
+    for x in s.sources {
+        if x.path == path {
+            return x.text.clone()
+        }
+    }
+    ""
+}
+
+/// The folder a Python package's imports start from.
+priv fn python_root(y: Yard, path: str) -> str {
+    // A folder without an `__init__.py` still belongs to the package around it.
+    let root: str = folder_of(path)
+    let at: str = root.clone()
+    while !at.is_empty() {
+        if y.by_path.contains("$at/__init__.py") { root = folder_of(at) }
+        at = folder_of(at)
+    }
+    // `from ..x import y` only works two folders deep in a package, whether or not anything says it is one.
+    let .Some(i) = y.by_path.lookup(path) else { return root }
+    for m in y.files[i].imports {
+        let dots: u64 = 0
+        while dots < m.spec.len() && m.spec.byte(dots) == 46 { dots += 1 }
+        let need: str = folder_of(path)
+        for _ in 0..dots { need = folder_of(need) }
+        if dots > 0 && need.len() < root.len() { root = need }
+    }
+    root
+}
+
+/// The folder an import that led to file `to` was looked up from.
+priv fn import_root(y: Yard, m: Import, to: u64) -> Option<str> {
+    if m.spec.starts_with(".") || m.spec.is_empty() { return .None }
+    let at: str = stem_of(y.files[to].path)
+    if file_name(at) == "__init__" { at = folder_of(at) }
+    let want: str = m.spec.replace(".", "/")
+    if m.names.contains(file_name(at)) && (folder_of(at) == want || folder_of(at).ends_with("/$want")) { at = folder_of(at) }
+    if at == want { .Some("") } else if at.ends_with("/$want") { .Some(at[0..at.len() - want.len() - 1].clone()) } else { .None }
+}
+
+priv fn dotted(root: str, path: str) -> str {
+    let rel: str = if root.is_empty() { path.clone() } else { path[root.len() + 1..path.len()].clone() }
+    let s: str = stem_of(rel)
+    if s == "__init__" {
+        return ""
+    }
+    let short: str = if s.ends_with("/__init__") { s[0..s.len() - 9].clone() } else { s.clone() }
+    short.replace("/", ".")
+}
+
+/// Where an offer of a part lives: the file, and its place among the file's offers.
+priv fn home_file(s: Stock, p: Part, g: Give) -> Option<u64> {
+    for f in p.files {
+        let i: u64 = s.yard.by_path.lookup(f.path) ?? continue
+        for x in s.yard.files[i].gives {
+            if x.name == g.name && x.slot == g.slot && x.line == g.line {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+priv fn stock_of(stocks: Vec<Stock>, repo: str) -> Option<u64> {
+    for i in 0..stocks.len() {
+        if stocks[i].repo == repo {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// What the parts bring into a project: their files, and what's needed to load them.
+priv struct Brought {
+    files: Vec<Source> = [],
+    assets: Vec<(u64, str, str)> = [],
+    copied: u64 = 0,
+    /// Where everything comes from, for the notice.
+    origin: str = "",
+    packs: Vec<(Pack, str)> = [],
+    clash: Vec<str> = [],
+    types: Vec<str> = [],
+    alias: Vec<(str, str)> = [],
+    py_roots: Vec<str> = [],
+    /// Vite's dev server can't serve modules in Node's old style; its build can.
+    old: bool = false,
+}
+
+priv fn bring(row: Vec<Part>, stocks: Vec<Stock>, kind: str) -> Brought fails { rl.Thrown } {
+    let out = Brought {}
+    let taken: Set<str> = Set.new()
+    out.origin = "# Where the parts come from\n\nEverything below `parts/` was written by others and copied as it was, except files marked \"Cut down by ReapoLens\", which only kept what the parts need. Keep this file and the license files when you pass the project on.\n"
+    for si in 0..stocks.len() {
+        let s: view Stock = stocks[si]
+        let y: view Yard = s.yard
+        let base: str = part_folder(s.repo)
+        let h: Slice = haul(s, row)?
+        let texts: Map<str, u64> = Map.new()
+        for i in 0..s.sources.len() {
+            texts.insert(s.sources[i].path.clone(), i)
+        }
+        let page: str = if s.repo.starts_with("local/") { s.repo.clone() } else { "https://github.com/${s.repo}${if s.commit.is_empty() { "" } else { "/tree/${s.commit}" }}" }
+        out.origin.push("\n## ${s.repo}\n\n- From: $page\n- License: ${if s.license.is_empty() { "none found, ask the author before you share this" } else { s.license.clone() }}\n- Files:\n")
+        for x in h.files {
+            let f: view FileFacts = y.files[x]
+            if !safe_path(f.path) {
+                fail rl.Thrown { msg: "${s.repo} has a file name ReapoLens won't write: ${rl.one_line(f.path, 80)}" }
+            }
+            let at: u64 = texts.lookup(f.path) ?? continue
+            if !taken.insert("$base/${f.path}") {
+                continue
+            }
+            out.files.push(Source { path: "$base/${f.path}", text: y.cuts.text(y, h, x, s.sources[at].text, s.repo) })
+            out.old = out.old || (f.lang == .Js && old_style(s.sources[at].text))
+            out.copied += 1
+            out.origin.push("  - ${f.path}\n")
+            let (packs, _, assets) = y.cuts.bill_of(y, h, x)
+            for a in assets {
+                if safe_path(a) && taken.insert("$base/$a") {
+                    out.assets.push((si, a.clone(), "$base/$a"))
+                    out.origin.push("  - $a\n")
+                }
+            }
+            for k in packs {
+                pack_up(mut out.packs, mut out.clash, Pack { name: k.clone(), version: y.parts_list.version(f.lang, k) }, f.lang, s.repo)
+            }
+            if one_of(extension(f.path), ["ts", "tsx", "mts"]) {
+                let only: Vec<str> = types_only(f)
+                if !only.is_empty() {
+                    out.types.push("  ${rl.jstr("$base/${f.path}")}: ${rl.json_list(only)},\n")
+                }
+            }
+            if f.lang == .Python {
+                let from: Vec<str> = [python_root(y, f.path)]
+                for k in 0..f.imports.len() { for g in y.hits[x][k] { if h.files.contains(g.1) && import_root(y, f.imports[k], g.1) is .Some(r) { from.push(r) } } }
+                for r in from {
+                    let full: str = if r.is_empty() { base.clone() } else { "$base/$r" }
+                    if !out.py_roots.contains(full) { out.py_roots.push(full) }
+                }
+            }
+        }
+        // Names that aren't paths but lead into the repo: `@/x`, or a sister package.
+        for x in h.files {
+            for k in 0..y.files[x].imports.len() {
+                let spec: str = y.files[x].imports[k].spec.clone()
+                if y.files[x].lang != .Js || spec.starts_with(".") || y.hits[x][k].is_empty() {
+                    continue
+                }
+                let to: u64 = y.hits[x][k][0].1
+                let there: bool = false
+                for a in out.alias {
+                    there = there || a.0 == spec
+                }
+                if !there && h.files.contains(to) {
+                    out.alias.push((spec, "$base/${y.files[to].path}"))
+                }
+            }
+        }
+        // Folders Python has to recognize as packages.
+        for x in h.files {
+            let at: str = folder_of(y.files[x].path)
+            while y.files[x].lang == .Python && !at.is_empty() && y.by_path.contains("$at/__init__.py") {
+                if taken.insert("$base/$at/__init__.py") {
+                    out.files.push(Source { path: "$base/$at/__init__.py", text: "# Left empty by ReapoLens: the original in ${s.repo} loads more than came along.\n" })
+                }
+                at = folder_of(at)
+            }
+        }
+        for l in s.licenses {
+            if safe_path(l.path) && taken.insert("$base/${l.path}") {
+                out.files.push(Source { path: "$base/${l.path}", text: l.text.clone() })
+            }
+        }
+        if kind == "js" && taken.insert("$base/package.json") {
+            out.files.push(Source { path: "$base/package.json", text: "{\n  \"private\": true,\n  \"type\": \"${module_type(s, h.files)}\"\n}\n" })
+        }
+    }
+    out.files.push(Source { path: "NOTICE.md", text: out.origin.clone() })
+    out
+}
+
+/// Lays out the whole project. `picked` is in the order it plugs together, `fits` between neighbours.
+pub fn build(name: str, picked: Vec<Part>, bench: Bench, stocks: Vec<Stock>) -> Project fails { rl.Thrown } {
+    let row: Vec<Part> = []
+    for i in bench.order {
+        row.push(picked[i].clone())
+    }
+    let js: u64 = 0
+    let py: u64 = 0
+    let ts: bool = false
+    for p in row {
+        js += if p.lang == .Js { 1 } else { 0 }
+        py += if p.lang == .Python { 1 } else { 0 }
+        ts = ts || (p.lang == .Js && one_of(extension(p.files[0].path), ["ts", "tsx", "mts"]))
+    }
+    let kind: str = if js > 0 && js >= py { "js" } else if py > 0 { "py" } else { "" }
+    let got: Brought = bring(row, stocks, kind)?
+    let out = Project { files: got.files.clone(), assets: got.assets.clone(), kind: kind.clone(), copied: got.copied }
+    let packs: Vec<(Pack, str)> = got.packs.clone()
+    let clash: Vec<str> = got.clash.clone()
+    let types: Vec<str> = got.types.clone()
+    let alias: Vec<(str, str)> = got.alias.clone()
+    let py_roots: Vec<str> = got.py_roots.clone()
+    let old: bool = got.old
+    let page: bool = false
+    let computer: bool = false
+    for p in row {
+        page = page || lives(p) == "page"
+        computer = computer || lives(p) == "computer"
+    }
+    if kind == "js" {
+        let main: str = if ts { "src/main.ts" } else { "src/main.js" }
+        out.files.push(Source { path: main.clone(), text: js_main(row, bench, stocks, ts) })
+        out.files.push(Source { path: "package.json", text: package_json(name, packs, main, !computer || page, old) })
+        out.files.push(Source { path: "check.mjs", text: js_check(row, stocks, types, alias) })
+        if !computer || page {
+            out.files.push(Source { path: "index.html", text: "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>${rl.escape_html(name)}</title>\n</head>\n<body>\n<main id=\"app\"></main>\n<script type=\"module\" src=\"/$main\"></script>\n</body>\n</html>\n" })
+        }
+        if !alias.is_empty() {
+            let rows: str = ""
+            for a in alias {
+                rows.push("      { find: ${rl.jstr(a.0)}, replacement: fileURLToPath(new URL(${rl.jstr("./${a.1}")}, import.meta.url)) },\n")
+            }
+            out.files.push(Source { path: "vite.config.js", text: "import { fileURLToPath } from 'node:url';\n\nexport default {\n  resolve: {\n    alias: [\n$rows    ],\n  },\n};\n" })
+        }
+        if ts {
+            out.files.push(Source { path: "tsconfig.json", text: "{\n  \"compilerOptions\": {\n    \"target\": \"ES2022\",\n    \"module\": \"ESNext\",\n    \"moduleResolution\": \"bundler\",\n    \"lib\": [\"ES2022\", \"DOM\", \"DOM.Iterable\"],\n    \"allowJs\": true,\n    \"noEmit\": true,\n    \"skipLibCheck\": true\n  },\n  \"include\": [\"src\"]\n}\n" })
+        }
+    } else if kind == "py" {
+        out.files.push(Source { path: "main.py", text: py_main(row, bench, stocks, py_roots) })
+        out.files.push(Source { path: "check.py", text: py_check(row, stocks, py_roots) })
+        if !packs.is_empty() {
+            let r: str = ""
+            for p in packs {
+                r.push("${pip_line(p.0)}\n")
+            }
+            out.files.push(Source { path: "requirements.txt", text: r })
+        }
+    }
+    out.files.push(Source { path: "README.md", text: project_readme(name, row, bench, kind, packs, clash, !computer || page) })
+    out
+}
+
+/// Names a TypeScript file offers that are gone once the types are taken out.
+priv fn types_only(f: FileFacts) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in f.gives {
+        let real: bool = false
+        for h in f.gives {
+            real = real || (h.slot == g.slot && h.kind != "type")
+        }
+        if g.kind == "type" && !real && !out.contains(g.slot) {
+            out.push(g.slot.clone())
+        }
+    }
+    out
+}
+
+/// "module" when the copied files use import and export, whatever the project's own package file says.
+priv fn module_type(s: Stock, files: Vec<u64>) -> str {
+    for x in files {
+        if s.yard.files[x].lang == .Js {
+            for l in text_of(s, x).lines() {
+                if l.starts_with("export ") || l.starts_with("import ") {
+                    return "module"
+                }
+            }
+        }
+    }
+    "commonjs"
+}
+
+priv fn pack_up(mut packs: Vec<(Pack, str)>, mut clash: Vec<str>, p: Pack, lang: Lang, repo: str) {
+    if lang != .Js && lang != .Python {
+        return
+    }
+    let plain: str = if p.version.contains(":") { "" } else { p.version.clone() }
+    for q in packs {
+        if q.0.name == p.name {
+            if q.0.version != plain && !plain.is_empty() && !q.0.version.is_empty() {
+                let line: str = "${p.name}: ${q.1} was written for ${q.0.version}, $repo for $plain"
+                if !clash.contains(line) {
+                    clash.push(line)
+                }
+            }
+            return
+        }
+    }
+    packs.push((Pack { name: p.name.clone(), version: plain }, repo.clone()))
+}
+
+/// Only what a version can hold: this goes into a list that pip reads line by line.
+pub fn pip_version(v: str) -> str {
+    if v.is_empty() || !one_of(v[0..1], ["=", ">", "<", "~", "!"]) { return "" }
+    for i in 0..v.len() { if !std.text.is_ascii_alnum(v.byte(i)) && !".,<>=!~*+- ".contains(v[i..std.num.min(i + 1, v.len())]) { return "" } }
+    v.clone()
+}
+
+priv fn package_json(name: str, packs: Vec<(Pack, str)>, main: str, page: bool, old: bool) -> str {
+    let deps: Vec<str> = []
+    for p in packs {
+        deps.push("    ${rl.jstr(p.0.name)}: ${rl.jstr(if p.0.version.is_empty() { "*" } else { p.0.version.clone() })}")
+    }
+    let o: str = "{\n  \"name\": ${rl.jstr(name)},\n  \"private\": true,\n  \"type\": \"module\",\n  \"scripts\": {\n"
+    o.push(if page { "    \"dev\": \"${if old { "vite build && vite preview" } else { "vite" }}\",\n    \"build\": \"vite build\",\n" } else { "    \"build\": \"vite build --ssr $main\",\n    \"start\": \"npm run build && node dist/main.js\",\n" })
+    o.push("    \"check\": \"node --no-warnings check.mjs\",\n    \"test\": \"npm run check\"\n  },\n")
+    if !deps.is_empty() {
+        o.push("  \"dependencies\": {\n${std.text.join(deps, ",\n")}\n  },\n")
+    }
+    o.push("  \"devDependencies\": {\n    \"vite\": \"$VITE\"\n  }\n}\n")
+    o
+}
+
+// ---- The wiring ----
+
+/// A name JavaScript and Python both accept.
+priv fn ident(s: str) -> str {
+    let o: str = ""
+    let up: bool = false
+    for c in s.chars() {
+        let digit: bool = c >= 48 && c <= 57
+        let ok: bool = digit || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36
+        if !ok {
+            up = !o.is_empty()
+            continue
+        }
+        if o.is_empty() && digit {
+            o.push("_")
+        }
+        o.push_char(if up && c >= 97 && c <= 122 { std.text.Char(c - 32) } else { c })
+        up = false
+    }
+    if o.is_empty() { "part" } else { o }
+}
+
+/// The variable a part's own object lives in: `RoughGenerator` -> `roughGenerator`.
+priv fn small(s: str) -> str {
+    let n: str = ident(s)
+    let first: str = n[0..1].clone()
+    let rest: str = n[1..n.len()].clone()
+    let low: str = "${std.text.ascii_lower_str(first)}$rest"
+    if low == n || one_of(low, ["function", "class", "import", "from", "input", "default", "new", "todo", "parts", "run"]) { "my${std.text.ascii_upper_str(first)}$rest" } else { low }
+}
+
+/// What a plug uses, by the name it is imported under.
+priv struct Call {
+    /// Position of the offer in the part.
+    give: u64,
+    name: str,
+    file: u64,
+}
+
+priv struct Wiring {
+    lines: Vec<str>,
+    imports: Vec<str>,
+    names: Set<str>,
+    py: bool,
+}
+
+priv fn Wiring.todo(w: Wiring, what: str) -> str { "todo(${rl.jstr(rl.one_line(what, 90))})" }
+
+/// The arguments for one call, with `value` at `port` and the rest left to fill in.
+priv fn Wiring.args(w: Wiring, takes: Vec<Port>, port: Option<u64>, value: str) -> str {
+    let out: Vec<str> = []
+    for i in 0..takes.len() {
+        if port is .Some(k) && k == i {
+            out.push(value.clone())
+            continue
+        }
+        // What comes after the plug and isn't needed can stay away.
+        let extra: bool = takes[i].free || takes[i].shape == .Settings
+        if extra && (if port is .Some(k) { k < i } else { true }) {
+            break
+        }
+        out.push(w.todo("${takes[i].name}${if takes[i].ty.is_empty() { "" } else { ": ${takes[i].ty}" }}"))
+    }
+    std.text.join(out, ", ")
+}
+
+priv fn waits(ty: str) -> bool { ty.starts_with("Promise") || ty.starts_with("Awaitable") || ty.starts_with("Coroutine") }
+
+/// `x` in an adapter's code, replaced by the real value.
+priv fn adapted(code: str, value: str) -> str {
+    let o: str = ""
+    let word: str = ""
+    for i in 0..code.len() + 1 {
+        let c: u8 = if i < code.len() { code.byte(i) } else { 32 }
+        let part_of: bool = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+        if part_of {
+            word.push_char(std.text.Char(c.to_u32()))
+            continue
+        }
+        o.push(if word == "x" { value.clone() } else { word.clone() })
+        word = ""
+        if i < code.len() {
+            o.push_char(std.text.Char(c.to_u32()))
+        }
+    }
+    o
+}
+
+/// The calls of the whole chain, each part's output going into the next one's input.
+priv fn Wiring.chain(mut w: Wiring, row: Vec<Part>, fits: Vec<Fit>, py: bool, known: |u64, u64| -> str) {
+    let value: str = "value"
+    let into: Option<Plug> = .None
+    let let_: str = if py { "" } else { "const " }
+    let new: str = if py { "" } else { "new " }
+    let end: str = if py { "" } else { ";" }
+    let used: Set<str> = Set.new()
+    for k in 0..row.len() {
+        let p: view Part = row[k]
+        let out: Option<Plug> = if k < fits.len() { fits[k].out.clone() } else { Option<Plug>.None }
+        let kind: FitKind = if k < fits.len() { fits[k].kind } else { .None }
+        w.lines.push("${if py { "#" } else { "//" }} ${k + 1}. ${p.name}${if p.about.is_empty() { "" } else { ": ${rl.one_line(p.about, 110)}" }}")
+        let got: str = ""
+        // The offer that takes the value in.
+        let made: Option<(u64, str)> = .None
+        if into is .Some(t) {
+            let g: view Give = p.gives[t.give]
+            let name: str = known(k, t.give)
+            if g.kind == "class" {
+                let me: str = small(name)
+                while !used.insert(me.clone()) {
+                    me.push("2")
+                }
+                w.lines.push("$let_$me = $new$name(${w.args(g.takes, if t.way.is_empty() { .Some(t.port) } else { Option<u64>.None }, value)})$end")
+                made = .Some((t.give, me.clone()))
+                got = me.clone()
+                if !t.way.is_empty() {
+                    for m in g.ways {
+                        if m.name == t.way {
+                            got = "${if waits(m.gives.ty) { "await " } else { "" }}$me.${m.name}(${w.args(m.takes, .Some(t.port), value)})"
+                        }
+                    }
+                }
+            } else {
+                got = "${if waits(g.gives.ty) { "await " } else { "" }}$name(${w.args(g.takes, .Some(t.port), value)})"
+            }
+            // The same call that takes the value also gives the next one.
+            let same: bool = if out is .Some(o) { o.give == t.give && o.way == t.way && kind != .Callback } else { k + 1 == row.len() }
+            if !same {
+                if got.ends_with(")") {
+                    w.lines.push("$got$end")
+                }
+                got = ""
+            }
+        }
+        if got.is_empty() {
+            if out is .Some(o) {
+                let g: view Give = p.gives[o.give]
+                let name: str = known(k, o.give)
+                if kind == .Callback {
+                    got = name
+                } else if g.kind == "class" {
+                    let me: str = if made is .Some(x) && x.0 == o.give { x.1.clone() } else { small(name) }
+                    if made.is_none() || used.insert(me.clone()) {
+                        let _ = used.insert(me.clone())
+                        w.lines.push("$let_$me = $new$name(${w.args(g.takes, .None, "")})$end")
+                    }
+                    got = me.clone()
+                    for m in g.ways {
+                        if m.name == o.way {
+                            got = if m.field { "$me.${m.name}" } else { "${if waits(m.gives.ty) { "await " } else { "" }}$me.${m.name}(${w.args(m.takes, .None, "")})" }
+                        }
+                    }
+                } else {
+                    got = "${if waits(g.gives.ty) { "await " } else { "" }}$name(${w.args(g.takes, if k == 0 && !g.takes.is_empty() { .Some(0) } else { Option<u64>.None }, value)})"
+                }
+            } else if k < fits.len() {
+                got = w.todo("the piece between ${p.name} and ${row[k + 1].name}")
+            }
+        }
+        if !got.is_empty() {
+            let v: str = "step${k + 1}"
+            w.lines.push("$let_$v = $got$end")
+            value = v
+        }
+        into = .None
+        if k < fits.len() {
+            w.lines.push("${if py { "#" } else { "//" }}    ${fit_text(p, row[k + 1], fits[k])}")
+            into = fits[k].into.clone()
+            if fits[k].kind == .Adapter && out is .Some(a) && fits[k].into is .Some(b) && adapter(a.shape, b.shape) is .Some(d) {
+                value = adapted(if py { d.py } else { d.js }, value)
+            }
+        }
+    }
+    w.lines.push("return $value$end")
+}
+
+/// Names every offer the chain uses, and writes down where it comes from.
+priv fn calls(row: Vec<Part>, fits: Vec<Fit>, stocks: Vec<Stock>, lang: Lang) -> Vec<Vec<Call>> {
+    let out: Vec<Vec<Call>> = []
+    let taken: Set<str> = Set.new()
+    for k in 0..row.len() {
+        let mine: Vec<Call> = []
+        let want: Vec<u64> = []
+        if k < fits.len() && fits[k].out is .Some(o) {
+            want.push(o.give)
+        }
+        if k > 0 && fits[k - 1].into is .Some(i) && !want.contains(i.give) {
+            want.push(i.give)
+        }
+        if want.is_empty() && !row[k].gives.is_empty() && row[k].gives[0].kind != "type" {
+            want.push(0)
+        }
+        for g in want {
+            let s: u64 = stock_of(stocks, row[k].repo) ?? continue
+            if row[k].lang != lang {
+                continue
+            }
+            let file: u64 = home_file(stocks[s], row[k], row[k].gives[g]) ?? continue
+            let name: str = ident(row[k].gives[g].name)
+            while !taken.insert(name.clone()) {
+                name.push("2")
+            }
+            mine.push(Call { give: g, name, file })
+        }
+        out.push(move mine)
+    }
+    out
+}
+
+priv fn call_name(all: Vec<Vec<Call>>, row: Vec<Part>, k: u64, give: u64) -> str {
+    for c in all[k] {
+        if c.give == give {
+            return c.name.clone()
+        }
+    }
+    ident(row[k].gives[give].name)
+}
+
+/// The parts one language can call, and the fits between those that are still neighbours.
+priv fn speaking(row: Vec<Part>, bench: Bench, lang: Lang) -> (Vec<Part>, Vec<Fit>, Vec<str>) {
+    let mine: Vec<Part> = []
+    let others: Vec<str> = []
+    for p in row {
+        if p.lang == lang {
+            mine.push(p.clone())
+        } else {
+            others.push("${p.name} is ${p.lang.label()} code: run it as a program of its own and pass JSON")
+        }
+    }
+    let fits: Vec<Fit> = []
+    if mine.len() == row.len() {
+        fits = bench.fits.clone()
+    } else {
+        for k in 1..std.num.max(mine.len(), 1) {
+            fits.push(fit(mine[k - 1], mine[k]))
+        }
+    }
+    (mine, fits, others)
+}
+
+priv fn js_main(row: Vec<Part>, bench: Bench, stocks: Vec<Stock>, ts: bool) -> str {
+    let sp = speaking(row, bench, .Js)
+    let all: Vec<Vec<Call>> = calls(sp.0, sp.1, stocks, .Js)
+    let o: str = "// First draft of the wiring, by ReapoLens. The plugs were matched by their shapes, not by their meaning:\n// read each step, fill in what says todo, and change what doesn't make sense.\n"
+    let names: Vec<str> = []
+    for k in 0..sp.0.len() {
+        let s: u64 = stock_of(stocks, sp.0[k].repo) ?? continue
+        for c in all[k] {
+            let path: str = "../${part_folder(sp.0[k].repo)}/${stocks[s].yard.files[c.file].path}"
+            let shown: str = if one_of(extension(path), ["ts", "tsx", "mts"]) { stem_of(path) } else { path }
+            let slot: str = sp.0[k].gives[c.give].slot.clone()
+            o.push(if slot == "default" { "import ${c.name} from '$shown';\n" } else if slot == c.name { "import { $slot } from '$shown';\n" } else { "import { $slot as ${c.name} } from '$shown';\n" })
+            names.push(c.name.clone())
+        }
+    }
+    for x in sp.2 {
+        o.push("// $x\n")
+    }
+    let w = Wiring { lines: [], imports: [], names: Set.new(), py: false }
+    w.chain(sp.0, sp.1, false, { k, g => call_name(all, sp.0, k, g) })
+    o.push("\nconst todo = (what${if ts { ": string" } else { "" }})${if ts { ": any" } else { "" }} => {\n  throw new Error(`still to fill in: $${what}`);\n};\n\n")
+    o.push("export const parts = { ${std.text.join(names, ", ")} };\n\nexport async function run(value${if ts { ": any" } else { "" }}) {\n")
+    for l in w.lines {
+        o.push("  $l\n")
+    }
+    o.push("}\n\nconsole.log('parts on the bench:', Object.keys(parts).join(', '));\n")
+    o
+}
+
+priv fn py_main(row: Vec<Part>, bench: Bench, stocks: Vec<Stock>, roots: Vec<str>) -> str {
+    let sp = speaking(row, bench, .Python)
+    let all: Vec<Vec<Call>> = calls(sp.0, sp.1, stocks, .Python)
+    let o: str = "\"\"\"First draft of the wiring, by ReapoLens.\n\nThe plugs were matched by their shapes, not by their meaning: read each step, fill in what says todo,\nand change what doesn't make sense.\n\"\"\"\nimport datetime\nimport json\nimport pathlib\nimport sys\n\nHERE = pathlib.Path(__file__).resolve().parent\nfor folder in ${rl.json_list(roots)}:\n    sys.path.insert(0, str(HERE / folder))\n\n"
+    for k in 0..sp.0.len() {
+        let s: u64 = stock_of(stocks, sp.0[k].repo) ?? continue
+        for c in all[k] {
+            let path: str = stocks[s].yard.files[c.file].path.clone()
+            let slot: str = sp.0[k].gives[c.give].slot.clone()
+            o.push("from ${dotted(python_root(stocks[s].yard, path), path)} import $slot${if slot == c.name { "" } else { " as ${c.name}" }}\n")
+        }
+    }
+    for x in sp.2 {
+        o.push("# $x\n")
+    }
+    let w = Wiring { lines: [], imports: [], names: Set.new(), py: true }
+    w.chain(sp.0, sp.1, true, { k, g => call_name(all, sp.0, k, g) })
+    let wait: bool = false
+    for l in w.lines {
+        wait = wait || l.contains("await ")
+    }
+    o.push("\n\ndef todo(what):\n    raise NotImplementedError(f\"still to fill in: {what}\")\n\n\n${if wait { "async " } else { "" }}def run(value):\n")
+    for l in w.lines {
+        o.push("    $l\n")
+    }
+    o
+}
+
+// ---- The check ----
+
+/// Whether this name was copied: a file that was cut down only has what the parts need.
+priv fn came_along(y: Yard, h: Slice, file: u64, slot: str) -> bool {
+    if y.cuts.whole(y, h, file) { return true }
+    for n in y.cuts.offer(y, file, slot) { if h.kept.contains(n) { return true } }
+    false
+}
+
+/// What each part promises, file by file: `{part, file, page, wants: [[name, kind]]}`.
+priv fn promises(row: Vec<Part>, stocks: Vec<Stock>, lang: Lang) -> str {
+    let out: Vec<str> = []
+    for p in row {
+        let s: u64 = stock_of(stocks, p.repo) ?? continue
+        if p.lang != lang {
+            continue
+        }
+        // Without the haul there's no project either, so nothing is promised.
+        let h: Slice = haul(stocks[s], row) catch { _ => continue }
+        for f in p.files {
+            let i: u64 = stocks[s].yard.by_path.lookup(f.path) ?? continue
+            let wants: Vec<str> = []
+            for g in stocks[s].yard.files[i].gives {
+                if g.kind != "type" && !g.slot.is_empty() && came_along(stocks[s].yard, h, i, g.slot) {
+                    // An overload is written down more than once, but it is one name.
+                    let want: str = "[${rl.jstr(g.slot)},${rl.jstr(g.kind)}]"
+                    if !wants.contains(want) {
+                        wants.push(want)
+                    }
+                }
+            }
+            let o = rl.Obj.new()
+            o.text("part", p.name)
+            o.text("file", "${part_folder(p.repo)}/${f.path}")
+            if lang == .Python {
+                o.text("module", dotted(python_root(stocks[s].yard, f.path), f.path))
+            }
+            o.raw("wants", rl.json_arr(wants))
+            out.push("  ${o.done()}")
+        }
+    }
+    "[\n${std.text.join(out, ",\n")}\n]"
+}
+
+/// The check of a project without parts.
+pub fn empty_js_check() -> str { js_check([], [], [], []) }
+
+priv fn js_check(row: Vec<Part>, stocks: Vec<Stock>, types: Vec<str>, alias: Vec<(str, str)>) -> str {
+    js_script(JS_CHECK, types, alias).replace("@PARTS@", promises(row, stocks, .Js))
+}
+
+/// A script with the loader and the rest filled in.
+priv fn js_script(text: str, types: Vec<str>, alias: Vec<(str, str)>) -> str {
+    let names: Vec<str> = []
+    for a in alias { names.push("${rl.jstr(a.0)}: ${rl.jstr(a.1)}") }
+    let whole_: str = text.replace("@LOADER@\n", JS_LOADER).replace("@TROUBLE@\n", JS_TROUBLE).replace("@KIND@\n", JS_KIND)
+    let one: str = whole_.replace("@TYPES@", std.text.join(types, ""))
+    one.replace("@ALIAS@", if names.is_empty() { "{}" } else { "{ ${std.text.join(names, ", ")} }" })
+}
+
+/// The pieces come without a line break at the end, so the one behind the mark stays.
+priv fn py_script(text: str, roots: Vec<str>) -> str { text.replace("@LOADER@", PY_LOADER).replace("@TROUBLE@", PY_TROUBLE).replace("@KIND@", PY_KIND).replace("@ROOTS@", rl.json_list(roots)) }
+
+priv fn py_check(row: Vec<Part>, stocks: Vec<Stock>, roots: Vec<str>) -> str {
+    let one: str = py_script(PY_CHECK, roots)
+    one.replace("@PARTS@", promises(row, stocks, .Python).replace("'", "\\u0027"))
+}
+
+// ---- The papers ----
+
+priv fn project_readme(name: str, row: Vec<Part>, bench: Bench, kind: str, packs: Vec<(Pack, str)>, clash: Vec<str>, page: bool) -> str {
+    let o: str = "# $name\n\nPut together by ReapoLens from ${count(row.len(), "part")}. The parts are real code from other projects; the wiring between them is a first draft.\n\n## Parts\n\n| | Part | From | License | What it does |\n|---|---|---|---|---|\n"
+    let n: u64 = 0
+    for p in row {
+        n += 1
+        o.push("| $n | ${p.name} | ${p.repo} | ${if p.license.is_empty() { "none found" } else { p.license.clone() }} | ${rl.one_line(p.about, 140).replace("|", "/")} |\n")
+    }
+    if !bench.fits.is_empty() {
+        o.push("\n## How they plug together\n\n")
+        for k in 0..bench.fits.len() {
+            o.push("${k + 1}. ${fit_text(row[k], row[k + 1], bench.fits[k])}\n")
+        }
+    }
+    o.push("\n## Try it\n\n")
+    if kind == "js" {
+        o.push("```sh\nnpm install\nnpm run check   # tries every part, the code in src/ and the tests\nnpm ${if page { "run dev" } else { "start" }}\n```\n\nThe wiring is in `src/main`. Anything marked `todo` is yours to decide.\n")
+    } else if kind == "py" {
+        o.push("```sh\n${if packs.is_empty() { "" } else { "pip install -r requirements.txt\n" }}python3 check.py   # tries every part, main.py, src/ and the tests\n```\n\nThe wiring is in `main.py`. Anything marked `todo` is yours to decide.\n")
+    } else {
+        o.push("The files are copied with their paths, but ReapoLens can't wire this language yet. Add them to your own project by hand.\n")
+    }
+    o.push("\n## Licenses\n\nLicense for the whole: **${bench.license}**. Where every file comes from is in `NOTICE.md`.\n")
+    for x in bench.notes {
+        o.push("\n- $x")
+    }
+    for x in clash {
+        o.push("\n- Two parts want different versions of $x")
+    }
+    o.push("\n")
+    o
+}

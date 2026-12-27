@@ -1,0 +1,185 @@
+namespace rl
+
+// Ports of graph.js (ids, layout and SVG for the Connections tab) and store/egograph.js.
+
+pub fn graph_call(f: str, a: V) -> Option<str> {
+    if f == "nodeIdFor" {
+        return .Some(std.text.show(node_id_for(a.at(0))))
+    }
+    if f == "edgeIdFor" {
+        return .Some(std.text.show(edge_id(a.at(0).show(), a.at(1).show(), a.at(2).show())))
+    }
+    if f == "ideaIdFor" {
+        return .Some(std.text.show(idea_id(a.at(0))))
+    }
+    if f == "egoLayout" {
+        let out: Vec<str> = []
+        for s in ego_layout(a.at(0), a.at(1)) {
+            let o = Obj.new()
+            o.text("id", s.id)
+            o.num("x", s.x)
+            o.num("y", s.y)
+            o.int("ring", s.ring)
+            out.push(o.done())
+        }
+        return .Some(json_arr(out))
+    }
+    if f == "egoGraphSvg" {
+        return .Some(as_text(ego_graph_svg(a.at(0), a.at(1), a.at(2))))
+    }
+    .None
+}
+
+/// djb2 over UTF-16 units with 32-bit wraparound. Saved repos are keyed by it, so it can't change.
+pub fn djb2(s: str) -> u64 {
+    let h: u64 = 5381
+    for ch in s.chars() {
+        let c: u64 = ch.to_u64()
+        if c >= 65536 {
+            h = (h * 33 + 55296 + (c - 65536) / 1024) % 4294967296
+            h = (h * 33 + 56320 + (c - 65536) % 1024) % 4294967296
+        } else {
+            h = (h * 33 + c) % 4294967296
+        }
+    }
+    let abs: u64 = if h >= 2147483648 { 4294967296 - h } else { h }
+    if abs == 0 { 1 } else { abs }
+}
+
+/// A canonical "owner/repo" hashes unchanged; a bare name ignores case, so "Vue" and "vue" merge.
+pub fn node_id_for(v: V) -> u64 {
+    let s: str = js_trim(v.or(""))
+    if s.is_empty() {
+        return 1
+    }
+    djb2(if s.contains("/") { s } else { std.text.lower(s) })
+}
+
+/// Saving the same edge again overwrites it.
+pub fn edge_id(source: str, label: str, target: str) -> u64 { djb2("$source|$label|$target") }
+
+/// An idea's id depends on its source repos, not on their order.
+pub fn idea_id(sources: V) -> u64 {
+    let ids: Vec<str> = sources.strs()
+    ids.sort_by { x, y => std.text.cmp(x, y) }
+    djb2(std.text.join(ids, "+"))
+}
+
+struct Spot {
+    id: str,
+    x: f64,
+    y: f64,
+    ring: u64,
+}
+
+/// `+n.toFixed(1)`
+priv fn tenth(n: f64) -> f64 { std.num.parse_f64(to_fixed(n, 1)) ?? n }
+
+/// The center, then the neighbors evenly spaced on a circle from the top, clockwise.
+priv fn ego_layout(center: V, neighbors: V) -> Vec<Spot> {
+    let out: Vec<Spot> = [Spot { id: center.show(), x: 200.0, y: 150.0, ring: 0 }]
+    let n: f64 = neighbors.len().to_f64()
+    let i: f64 = 0.0
+    for nb in neighbors.list() {
+        let angle: f64 = -1.5707963267948966 + (i * 2.0 * 3.141592653589793 / n)
+        out.push(Spot {
+            id: nb.get("id").show(),
+            x: tenth(200.0 + 110.0 * std.f64.cos(angle)),
+            y: tenth(150.0 + 110.0 * std.f64.sin(angle)),
+            ring: 1,
+        })
+        i += 1.0
+    }
+    out
+}
+
+/// Later duplicates win, as in v3's lookup object.
+priv fn spot_of(spots: Vec<Spot>, id: V) -> Option<(f64, f64)> {
+    let key: str = id.show()
+    let hit: Option<(f64, f64)> = .None
+    for s in spots {
+        if s.id == key {
+            hit = .Some((s.x, s.y))
+        }
+    }
+    hit
+}
+
+pub fn ego_graph_svg(center: V, neighbors: V, edges: V) -> str {
+    if !center.truthy() || neighbors.len() == 0 {
+        return ""
+    }
+    let spots = ego_layout(center.get("id"), neighbors)
+    let svg: str = "<svg class=\"cn-graph\" viewBox=\"0 0 400 300\" preserveAspectRatio=\"xMidYMid meet\" xmlns=\"http://www.w3.org/2000/svg\">"
+    for e in edges.list() {
+        let .Some(p) = spot_of(spots, e.get("source")) else { continue }
+        let .Some(q) = spot_of(spots, e.get("target")) else { continue }
+        let cls: str = match e.get("label").show() {
+            "SYNERGIZES_WITH" => "cn-syn",
+            "COMPARED_TO" => "cn-vs",
+            "COMBINES" => "cn-combines",
+            _ => "cn-alt",
+        }
+        svg.push("<line class=\"cn-edge $cls\" x1=\"${num_str(p.0)}\" y1=\"${num_str(p.1)}\" x2=\"${num_str(q.0)}\" y2=\"${num_str(q.1)}\"/>")
+    }
+    let c: (f64, f64) = spot_of(spots, center.get("id")) ?? (200.0, 150.0)
+    let cx: str = num_str(c.0)
+    let cy: str = num_str(c.1)
+    svg.push("<g class=\"cn-node cn-center\" data-node=\"${escape_html(center.get("id").text())}\"><circle cx=\"$cx\" cy=\"$cy\" r=\"22\"/><text x=\"$cx\" y=\"$cy\" text-anchor=\"middle\" dominant-baseline=\"central\">${escape_html(clip(center.get("name").show(), 14))}</text></g>")
+    for nb in neighbors.list() {
+        let p: (f64, f64) = spot_of(spots, nb.get("id")) ?? (200.0, 150.0)
+        let done: bool = nb.get("analyzed").truthy()
+        let cls: str = if nb.get("kind").is("idea") { "cn-idea" } else if done { "cn-analyzed" } else { "cn-stub" }
+        let x: str = num_str(p.0)
+        svg.push("<g class=\"cn-node $cls\" data-node=\"${escape_html(nb.get("id").text())}\" data-analyzed=\"${if done { "1" } else { "0" }}\" data-kind=\"${escape_html(nb.get("kind").or("repo"))}\"><circle cx=\"$x\" cy=\"${num_str(p.1)}\" r=\"13\"/><text x=\"$x\" y=\"${num_str(p.1 + 25.0)}\" text-anchor=\"middle\">${escape_html(clip(nb.get("name").show(), 12))}</text></g>")
+    }
+    svg.push("</svg>")
+    svg
+}
+
+/// The { center, edges, neighbors } shape the Connections tab draws.
+pub fn build_ego_graph(center_id: V, repo_id: V, edges: V, payloads: V) -> str {
+    let key: str = center_id.show()
+    let ids: Vec<str> = []
+    let lines: Vec<str> = []
+    for e in edges.list() {
+        let source: str = e.get("source").show()
+        let target: str = e.get("target").show()
+        let o = Obj.new()
+        o.text("source", source)
+        o.text("target", target)
+        o.val("label", e.get("label"))
+        lines.push(o.done())
+        for id in [source, target] {
+            if id != key && !ids.contains(id) {
+                ids.push(id.clone())
+            }
+        }
+    }
+    let nodes: Vec<str> = []
+    for id in ids {
+        let p: V = payloads.get(id)
+        let name: str = if p.get("kind").is("idea") {
+            p.get("title").json_or("\"idea\"")
+        } else {
+            p.get("name").json_or(p.get("repoId").json_or(jstr(id)))
+        }
+        let o = Obj.new()
+        o.text("id", id)
+        o.raw("name", name)
+        o.bool("analyzed", p.get("analyzed").truthy())
+        o.raw("repoId", p.get("repoId").json_or("null"))
+        o.raw("kind", p.get("kind").json_or("\"repo\""))
+        o.raw("pitch", p.get("pitch").json_or("\"\""))
+        nodes.push(o.done())
+    }
+    let c = Obj.new()
+    c.text("id", key)
+    c.val("repoId", repo_id)
+    c.text("name", repo_name(repo_id, ""))
+    let o = Obj.new()
+    o.raw("center", c.done())
+    o.raw("edges", json_arr(lines))
+    o.raw("neighbors", json_arr(nodes))
+    o.done()
+}

@@ -1,0 +1,848 @@
+namespace app
+
+// "What can I make?": one press asks Claude for ideas made of parts that already ran. ReapoLens builds and runs each of
+// them, and only the ones that worked get onto the page (see `cli/making_run`). Nothing here starts by itself.
+
+/// Nobody waits longer than this for ideas to be built.
+const MAKE_MINUTES: u64 = 15
+
+/// A hard test that's going on.
+pub struct HardGoing {
+    pub id: str,
+    pub since: u64,
+    pub words: str = "Writing the tests",
+    pub stopping: bool = false,
+}
+
+/// While Claude is at it.
+pub struct Making {
+    pub since: u64,
+    pub steps: Vec<Step> = [],
+    pub stopping: bool = false,
+    /// What Claude read and wrote up to the choice, in thousands of tokens. What the building takes isn't known here.
+    pub spent: u64 = 0,
+    /// The one idea it's about, when it isn't a whole round.
+    pub only: str = "",
+    /// It's looking for problems, not for ideas.
+    pub finding: bool = false,
+}
+
+/// Compact 10-section Invention Workshop dossier surfaced natively inside `ReapoLens.app`.
+pub struct DossierView {
+    pub id: str,
+    pub topic: str,
+    pub verdict: str,
+    pub verdict_why: str,
+    pub authors: u64 = 0,
+    pub rivals: Vec<str> = [],
+    pub assumptions: Vec<str> = [],
+    pub spec_summary: str = "",
+    pub build_permit: str = "",
+    pub can_forge: bool = false,
+}
+
+pub enum Make {
+    /// Ask for ideas. What's in the wish field gives them a direction.
+    Go,
+    /// Look for people who asked for something and didn't get it. What's in the wish field is the topic.
+    Find,
+    Stop,
+    /// Have Claude build this one, which is only an idea so far.
+    Build { id: str },
+    /// Look up whether something like it exists already.
+    LookUp { id: str },
+    /// Build or repair it although the research didn't say that it's worth it.
+    Anyway { id: str },
+    /// Lay this idea out as a build of its own.
+    Use { id: str },
+    /// How the next round looks.
+    Look { mode: workshop.Mode },
+    /// Look on GitHub for people with this problem.
+    Who { id: str },
+    /// Test this idea hard, or stop that.
+    Test { id: str, fix: bool },
+    /// Show why it was picked and what speaks against it, or put that away.
+    Open { id: str },
+    /// Say what you think of it; the same again takes it back.
+    Judge { id: str, kind: str },
+    /// Scan public developer pain feeds via Problem Radar (runs locally without requiring Claude).
+    ScanRadar,
+    /// Pre-fill the wish box from a Radar opportunity cluster and start investigating it.
+    PickRadar { topic: str },
+    /// Record Keep/Reject human feedback directly on a forged Proof Bundle into ReapoLens memory.
+    JudgeBundle { id: str, title: str, kind: str },
+    /// Run the full 10-section Invention Workshop pipeline inside ReapoLens.app.
+    Workshop { topic: str },
+    /// Crystallize spec and forge a locked black-box implementation + Proof Bundle.
+    ForgeDossier { id: str, anyway: bool },
+    /// Promote a verified Proof Bundle into a standalone local git repository.
+    ShipBundle { dir: str, label: str },
+}
+
+/// How many ideas were run so far.
+pub fn Making.tried(m: Making) -> u64 {
+    let n: u64 = 0
+    for x in m.steps { if x.tool == "show_idea" && x.ended && !x.bad { n += 1 } }
+    n
+}
+
+/// Whether any of them worked.
+pub fn Making.brought(m: Making) -> bool {
+    for x in m.steps { if x.tool == "show_idea" && x.works { return true } }
+    false
+}
+
+/// What Claude is doing right now, in a few words.
+/// How long it has taken, and what it used so far.
+pub fn Making.meter(m: Making, now: u64) -> str {
+    let s: u64 = if now > m.since { now - m.since } else { 0 }
+    let rest: u64 = s % 60
+    "${s / 60}:${if rest < 10 { "0" } else { "" }}$rest${if m.spent > 0 { " · ${m.spent}k tokens" } else { "" }}"
+}
+
+pub fn Making.words(m: Making) -> str {
+    if m.stopping { return "Stopping" }
+    if m.steps.is_empty() { return if m.finding { "Looking for what people ask for" } else { "Going through your parts" } }
+    let last: view Step = m.steps[m.steps.len() - 1]
+    if last.ended { return if last.tool == "show_idea" && !last.works { "${step_words(last)}, thinking again" } else { "Thinking" } }
+    step_words(last)
+}
+
+pub fn State.make(mut s: State, m: Make) {
+    match m {
+        .Go => {
+            if s.ai.is_none() || s.making.is_some() || s.rewriting.is_some() || s.testing.is_some() { return }
+            s.make_failed = ""
+            s.ideas = []
+            s.making = .Some(Making { since: s.now })
+            s.open_idea = ""
+            s.send(.Make { wish: s.wish.trim().clone(), mode: s.make_mode })
+        },
+        .Find => {
+            if s.ai.is_none() || s.making.is_some() || s.rewriting.is_some() || s.testing.is_some() { return }
+            s.make_failed = ""
+            s.ideas = []
+            s.making = .Some(Making { since: s.now, finding: true })
+            s.open_idea = ""
+            s.send(.Problems { topic: s.wish.trim().clone() })
+        },
+        .Build { id } => {
+            if s.ai.is_none() || s.making.is_some() || s.rewriting.is_some() || s.testing.is_some() { return }
+            s.make_failed = ""
+            s.making = .Some(Making { since: s.now, only: id.clone() })
+            s.send(.BuildIdea { id: id.clone(), anyway: false })
+        },
+        .LookUp { id } => {
+            if s.ai.is_none() || s.making.is_some() || s.rewriting.is_some() || s.testing.is_some() { return }
+            s.make_failed = ""
+            s.making = .Some(Making { since: s.now, only: id.clone() })
+            s.send(.LookUp { id: id.clone() })
+        },
+        .Anyway { id } => {
+            if s.ai.is_none() || s.making.is_some() || s.rewriting.is_some() || s.testing.is_some() { return }
+            for m in s.ideas {
+                if m.id != id { continue }
+                s.make_failed = ""
+                s.test_bad = ""
+                if m.only_idea() {
+                    s.making = .Some(Making { since: s.now, only: id.clone() })
+                    s.send(.BuildIdea { id: id.clone(), anyway: true })
+                } else {
+                    s.testing = .Some(HardGoing { id: id.clone(), since: s.now, words: "Finding out what's wrong" })
+                    s.send(.TestHard { id: id.clone(), fix: true, anyway: true })
+                }
+                return
+            }
+        },
+        .Look { mode } => s.make_mode = mode,
+        .Open { id } => s.open_idea = if s.open_idea == id { "" } else { id.clone() },
+        .Judge { id, kind } => {
+            // It shows at once; the notes on the disk follow.
+            let all: Vec<(str, str)> = []
+            let had: bool = false
+            for x in s.verdicts { if x.0 == id { had = x.1 == kind } else { all.push(x.clone()) } }
+            if !had { all.push((id.clone(), kind.clone())) }
+            s.verdicts = all
+            s.send(.Judge { id: id.clone(), kind: kind.clone() }, 0)
+        },
+        .ScanRadar => {
+            if s.radar_busy { return }
+            s.radar_busy = true
+            s.radar_err = ""
+            s.send(.Radar { domain: s.wish.trim().clone() })
+        },
+        .PickRadar { topic } => {
+            s.wish = topic.clone()
+            if s.ai.is_some() && s.making.is_none() && s.rewriting.is_none() && s.testing.is_none() {
+                s.make(.Find)
+            }
+        },
+        .JudgeBundle { id, title, kind } => {
+            let key: str = "bundle:$id"
+            let all: Vec<(str, str)> = []
+            let had: bool = false
+            for x in s.verdicts { if x.0 == key { had = x.1 == kind } else { all.push(x.clone()) } }
+            if !had { all.push((key, kind.clone())) }
+            s.verdicts = all
+            s.send(.JudgeBundle { id: id.clone(), title: title.clone(), kind: kind.clone() }, 0)
+        },
+        .Workshop { topic } => {
+            let t: str = if topic.trim().is_empty() { s.wish.trim().clone() } else { topic.trim().clone() }
+            if t.is_empty() || s.workshop_busy || s.forge_busy || s.making.is_some() || s.testing.is_some() || s.rewriting.is_some() { return }
+            s.wish = t.clone()
+            s.workshop_busy = true
+            s.workshop_err = ""
+            s.forge_note = ""
+            s.send(.Workshop { topic: t })
+        },
+        .ForgeDossier { id, anyway } => {
+            if id.is_empty() || s.ai.is_none() || s.forge_busy || s.workshop_busy || s.making.is_some() || s.testing.is_some() || s.rewriting.is_some() { return }
+            s.forge_busy = true
+            s.forge_note = ""
+            s.forge_bad = false
+            s.send(.ForgeSpec { id: id.clone(), anyway })
+        },
+        .ShipBundle { dir, label } => {
+            if dir.is_empty() || !s.shipping.is_empty() { return }
+            s.shipping = label.clone()
+            s.ship_note = ""
+            s.ship_bad = false
+            s.ship_dir = ""
+            s.send(.ShipBundle { dir: dir.clone(), label: label.clone() })
+        },
+        .Who { id } => {
+            if !s.asking.is_empty() { return }
+            s.asking = id.clone()
+            s.ask_bad = ""
+            s.ask_failed = ""
+            s.send(.Who { id: id.clone() })
+        },
+        .Test { id, fix } => {
+            if s.testing is .Some(old) {
+                if old.id != id || old.stopping { return }
+                s.testing = .Some(HardGoing { stopping: true, ..old.clone() })
+                s.send(.StopMake, 0)
+                return
+            }
+            if s.ai.is_none() || s.making.is_some() || s.rewriting.is_some() { return }
+            s.test_bad = ""
+            s.test_failed = ""
+            s.test_fixed = false
+            s.testing = .Some(HardGoing { id: id.clone(), since: s.now, words: if fix { "Finding out what's wrong" } else { "Writing the tests" } })
+            s.send(.TestHard { id: id.clone(), fix, anyway: false })
+        },
+        .Stop => {
+            let .Some(old) = s.making else { return }
+            s.making = .Some(Making { stopping: true, ..old.clone() })
+            s.send(.StopMake, 0)
+        },
+        .Use { id } => {
+            for i in 0..s.ideas.len() {
+                if s.ideas[i].id != id { continue }
+                let f: workshop.Flow = s.ideas[i].flow.clone()
+                s.wish = ""
+                s.page = .Build
+                s.lay_out("", f)
+                s.save_build()
+                // Straight to what's left for the user to fill in.
+                let gaps: Vec<(u64, u64, str)> = s.table.flow.gaps()
+                if !gaps.is_empty() { s.look_at(.Plug { id: gaps[0].0, hole: gaps[0].1 }) }
+                return
+            }
+        },
+    }
+}
+
+pub fn State.made(mut s: State, news: News) {
+    match news {
+        .Making { heard } => {
+            let .Some(old) = s.making else { return }
+            let m: Making = old.clone()
+            match heard {
+                .Doing { step } => m.steps.push(step.clone()),
+                .Done { id, bad, text } => {
+                    if id == "c4" { m.spent = std.num.parse_u64(text) ?? 0 }
+                    for i in 0..m.steps.len() {
+                        if m.steps[i].id != id || m.steps[i].ended { continue }
+                        m.steps[i].settle(bad, text)
+                        if (m.steps[i].tool == "show_idea" && m.steps[i].works) || m.steps[i].tool == "choose" || m.steps[i].tool == "look_up" || m.steps[i].tool == "read_up" { s.send(.ReadMade) }
+                    }
+                },
+                _ => {},
+            }
+            s.making = .Some(m)
+        },
+        .Made { all, asked } => {
+            if asked { s.answered() }
+            // While new ones are on their way, those of the last time stay away.
+            let .Some(m) = s.making else { s.ideas = all.clone(); return }
+            if !m.only.is_empty() { s.ideas = all.clone(); return }
+            let fresh: Vec<workshop.Made> = []
+            for x in all { if x.at >= m.since { fresh.push(x.clone()) } }
+            s.ideas = fresh
+        },
+        .MakeOver { why } => {
+            s.answered()
+            let tried: u64 = if s.making is .Some(m) { m.tried() } else { 0 }
+            // They may still be on their way to the page.
+            let some: bool = if s.making is .Some(m) { m.brought() } else { false }
+            let finding: bool = if s.making is .Some(m) { m.finding } else { false }
+            let stopped: bool = if s.making is .Some(m) { m.stopping } else { false }
+            if s.making is .Some(m) {
+                if !m.only.is_empty() {
+                    // Its card says what's in the way.
+                    s.make_failed = why.clone()
+                    s.making = .None
+                    s.send(.ReadMade)
+                    return
+                }
+            }
+            s.making = .None
+            let only: bool = false
+            for x in s.ideas { only = only || x.only_idea() }
+            s.make_failed = if !why.is_empty() { why.clone() } else if only { "" } else if !some && !stopped { if tried == 0 { if finding { "" } else { "${s.ai_name()} found nothing worth making this time. Say what you're after, and try again." } } else { "${s.ai_name()} tried $tried, and none of them worked. Say what you're after, and try again." } } else { "" }
+            // Without anything new, the ones from before come back.
+            if s.ideas.is_empty() { s.send(.ReadMade) }
+        },
+        .Testing { words } => if s.testing is .Some(t) { s.testing = .Some(HardGoing { words: words.clone(), ..t.clone() }) },
+        .TestOver { id, why, fixed } => {
+            // A test that belongs to a build ends before the build's own job does.
+            if s.testing.is_some() { s.answered() }
+            let stopped: bool = if s.testing is .Some(t) { t.stopping } else { false }
+            s.testing = .None
+            if stopped { return }
+            if why.is_empty() || fixed { s.send(.ReadMade) }
+            if why.is_empty() { return }
+            s.test_fixed = fixed
+            s.test_bad = id.clone()
+            s.test_failed = why.clone()
+        },
+        .Asked { id, why } => {
+            s.answered()
+            s.asking = ""
+            if why.is_empty() { s.send(.ReadMade) } else { s.ask_bad = id.clone(); s.ask_failed = why.clone() }
+        },
+        .Judged { all } => s.verdicts = all.clone(),
+        .Studied { all } => {
+            let kept: Vec<(str, research.Study)> = []
+            for x in s.studies { let again: bool = false; for y in all { again = again || y.0 == x.0 }; if !again { kept.push(x.clone()) } }
+            for y in all { kept.push(y.clone()) }
+            s.studies = kept
+        },
+        .SpecAudited { all } => {
+            let kept: Vec<(str, spec.SpecAudit)> = []
+            for x in s.spec_audits { let again: bool = false; for y in all { again = again || y.0 == x.0 }; if !again { kept.push(x.clone()) } }
+            for y in all { kept.push(y.clone()) }
+            s.spec_audits = kept
+        },
+        .RadarClusters { clusters, why } => {
+            s.answered()
+            s.radar_busy = false
+            s.radar = clusters.clone()
+            s.radar_err = why.clone()
+        },
+        .Bundles { all } => s.bundles = all.clone(),
+        .Workshopped { dossier, why } => {
+            s.answered()
+            s.workshop_busy = false
+            s.workshop_err = why.clone()
+            if dossier.is_some() { s.dossier = dossier.clone() }
+        },
+        .Forged { note, bad } => {
+            s.answered()
+            s.forge_busy = false
+            s.forge_note = note.clone()
+            s.forge_bad = bad
+            if !bad { s.send(.ReadMade) }
+        },
+        .Shipped { dir, note, bad } => {
+            s.answered()
+            s.shipping = ""
+            s.ship_dir = dir.clone()
+            s.ship_note = note.clone()
+            s.ship_bad = bad
+        },
+        _ => {},
+    }
+}
+
+/// The built ones and those that were only picked.
+priv fn every_idea(shelf: str, parts: Vec<workshop.Part>) -> Vec<workshop.Made> needs { std.sys.Fs } {
+    let all: Vec<workshop.Made> = repolen.read_mades(shelf, parts)
+    let rest: Vec<workshop.Made> = repolen.read_unbuilt(shelf, all)
+    for x in rest { all.push(x.clone()) }
+    all
+}
+
+/// The ideas of the last round that brought any.
+pub fn last_round(shelf: str, parts: Vec<workshop.Part>) -> Vec<workshop.Made> needs { std.sys.Fs } {
+    let all: Vec<workshop.Made> = repolen.read_mades(shelf, parts)
+    let out: Vec<workshop.Made> = []
+    let rest: Vec<workshop.Made> = repolen.read_unbuilt(shelf, all)
+    // What was picked and built, then what was only picked. A round that built nothing doesn't take away what works.
+    for x in rest { if all.is_empty() || x.round != all[0].round { out.push(x.clone()) } }
+    let n: u64 = 0
+    for x in all { if x.round == all[0].round && n < workshop.MOST_MADE { n += 1; out.push(x.clone()) } }
+    for x in rest { if !all.is_empty() && x.round == all[0].round { out.push(x.clone()) } }
+    out
+}
+
+/// The ideas of the last round, and what was found about each.
+pub fn tell_made(parts: Vec<workshop.Part>, asked: bool, news: std.sync.Channel<News>) needs { std.sys.Env, std.sys.Fs } {
+    let dir: str = repolen.shelf_dir() ?? ""
+    let all: Vec<workshop.Made> = last_round(dir, parts)
+    let known: Vec<(str, research.Study)> = []
+    let audits: Vec<(str, spec.SpecAudit)> = []
+    for m in all {
+        let oid: str = repolen.idea_of(dir, m)
+        if repolen.read_study(dir, oid) is .Some(x) { known.push((m.id.clone(), x)) }
+        if repolen.read_spec_audit(dir, oid) is .Some(a) { audits.push((m.id.clone(), a)) }
+    }
+    let bundles: Vec<spec.ProofBundleInfo> = repolen.list_proof_bundles(dir)
+    if !known.is_empty() { let _ = news.send(.Studied { all: known }) }
+    if !audits.is_empty() { let _ = news.send(.SpecAudited { all: audits }) }
+    if !bundles.is_empty() { let _ = news.send(.Bundles { all: bundles }) }
+    let _ = news.send(.Made { all, asked })
+}
+
+/// Scans public developer pain feeds via Problem Radar and sends deduplicated, memory-filtered clusters.
+pub fn radar_job(domain: str, news: std.sync.Channel<News>) needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let set: repolen.Settings = repolen.read_settings_cli()
+    let scan: repolen.Scan = repolen.radar_scan(domain, false, false, set)
+    let quiet: str = repolen.quiet_words(scan.quiet)
+    let why: str = if scan.clusters.is_empty() { "Nothing that several people ran into. Try other words, or leave the box empty. $quiet".trim().clone() } else { quiet }
+    let _ = news.send(.RadarClusters { clusters: scan.clusters.clone(), why })
+}
+
+/// Looks up whether these ideas exist already, one after the other. Gives back those that may be built. None when it was
+/// stopped. What goes wrong with one is said on its card, and nothing is built for it.
+priv fn look_first(ai: repolen.Ai, dir: str, ideas: Vec<workshop.Made>, again: bool, jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>) -> Option<Vec<str>> needs { http.Client, http.HostLookup, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let out: Vec<str> = []
+    let set: repolen.Settings = repolen.read_settings()
+    let n: u64 = 0
+    for m in ideas {
+        let known: bool = if repolen.read_study(dir, m.id) is .Some(x) { x.fresh(now_s()) } else { false }
+        if !known && repolen.permit_for(dir, m.id) is .No { .. } {
+            let (at, stopped): (u64, bool) = (0, false)
+            let name: str = m.flow.name.clone()
+            let ended: Option<str> = try {
+                let r: Option<research.Study> = repolen.study_idea(ai, m, set, again, { s =>
+                    let (k, tool): (u64, str) = match s { .Names => (1, "look_up"), .Reading { .. } => (1, "look_up"), .Second => (2, "read_up") }
+                    if k > at { at = k; n += 1; let _ = news.send(.Making { heard: .Doing { step: Step { id: "l$n", tool, what: name.clone() } } }) }
+                    stopped = stopped || told_to_stop(jobs)
+                    !stopped
+                })?
+                if r.is_some() { .Some("") } else { .None }
+            } catch { rl.Thrown { msg } => .Some(msg) }
+            let .Some(bad) = ended else { return .None }
+            let _ = news.send(.Making { heard: .Done { id: "l$n", bad: !bad.is_empty(), text: bad } })
+        }
+        if !(repolen.permit_for(dir, m.id) is .No { .. }) { out.push(m.id.clone()) }
+    }
+    .Some(out)
+}
+
+/// Looks one idea up again, and builds nothing.
+priv fn look_up_one(id: str, jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>) -> str needs { http.Client, http.HostLookup, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    not_from_a_chat()?
+    let ai: repolen.Ai = repolen.the_ai()?
+    let dir: str = repolen.shelf_dir()?
+    let bad: Vec<str> = []
+    for m in every_idea(dir, repolen.all_parts(repolen.read_shelf(dir, mut bad))) {
+        if m.id != id { continue }
+        let q: workshop.Made = m.clone()
+        q.id = repolen.idea_of(dir, m)
+        repolen.forget_study(dir, q.id)
+        let _ = look_first(ai, dir, [q.clone()], true, jobs, news)
+        return if repolen.read_study(dir, q.id).is_none() { "it couldn't be looked up. Check the connection and try again" } else { "" }
+    }
+    fail rl.Thrown { msg: "that idea isn't there any more" }
+}
+
+/// What people ask for in public, from the press to the cards.
+priv fn look_for_problems(topic: str, jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>) -> str needs { http.Client, http.HostLookup, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    not_from_a_chat()?
+    let ai: repolen.Ai = repolen.the_ai()?
+    let dir: str = repolen.shelf_dir()?
+    let bad: Vec<str> = []
+    let parts: Vec<workshop.Part> = repolen.all_parts(repolen.read_shelf(dir, mut bad))
+    let id: str = "${now_s()}"
+    let (stopped, n): (bool, u64) = (false, 0)
+    let last: str = ""
+    let .Some(r) = repolen.find_problems(ai, parts, dir, topic, token(), repolen.own_guard(dir, repolen.user_names()), { s =>
+        let (tool, what): (str, str) = match s { .Asking { site } => ("places", site.clone()), .Choosing { n: k } => ("questions", workshop.count(k, "question")), .Found { n: k } => ("problems", "$k") }
+        if last != "$tool $what" {
+            last = "$tool $what"
+            n += 1
+            let _ = news.send(.Making { heard: .Doing { step: Step { id: "p$n", tool, what } } })
+        }
+        stopped = stopped || told_to_stop(jobs)
+        !stopped
+    })? else { return "" }
+    repolen.keep_round(dir, id, r.court, r.ids)?
+    if !r.court.pitches.is_empty() { return "" }
+    "Read ${workshop.count(r.court.picked, "question")}, and none can be answered by what can be built here. ${if topic.is_empty() { "The next look reads others." } else { "Try another topic, or none." }}"
+}
+
+/// Tests what was just built for somebody against what they wrote. What goes wrong here isn't the build's fault.
+priv fn test_for_asker(id: str, name: str, jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>) needs { http.Client, http.HostLookup, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let dir: str = repolen.shelf_dir() catch { _ => return }
+    let bad: Vec<str> = []
+    for m in repolen.read_mades(dir, repolen.all_parts(repolen.read_shelf(dir, mut bad))) {
+        let .Some(p) = m.pitch else { continue }
+        if m.round != id || p.name != name || p.ask.is_none() || m.tested.is_some() || !m.fed() { continue }
+        let _ = news.send(.Making { heard: .Doing { step: Step { id: "t1", tool: "check_asked", what: "" } } })
+        // It's built either way, so what went wrong with the test is said on its card.
+        let why: str = have_tested(m.id, false, false, jobs, news)?.0 catch { rl.Thrown { msg } => sentence(msg) }
+        if !why.is_empty() { let _ = news.send(.TestOver { id: m.id.clone(), why, fixed: false }) }
+        return
+    }
+}
+
+/// The worker that asks for ideas, one round at a time.
+pub fn make_work(jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>, env: std.sys.EnvMap) needs { http.Client, http.HostLookup, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    provide { Telling(news), std.sys.Env.Fixed(env.clone()) } {
+        // One that was left behind when the app was closed in the middle of a round.
+        repolen.empty_box(repolen.made_box(repolen.shelf_dir() ?? ""))
+        loop {
+            let job: Job = jobs.recv() catch { _ => return }
+            if job is .Stop { return }
+            if job is .Rewrite { .. } { brick_job(job, jobs, news) } else if job is .TestHard { .. } { hard_job(job, jobs, news) } else if job is .Workshop { topic } { workshop_job(topic, news) } else if job is .ForgeSpec { id, anyway } { forge_job(id, anyway, news) } else { make_job(job, jobs, news) }
+        }
+    }
+}
+
+/// One round, from the press to the last idea.
+pub fn make_job(job: Job, jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>) needs { http.Client, http.HostLookup, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let why: str = match job {
+        .Make { wish, mode } => invent(wish, mode, jobs, news) catch { rl.Thrown { msg } => sentence(msg) },
+        .Problems { topic } => look_for_problems(topic, jobs, news) catch { rl.Thrown { msg } => sentence(msg) },
+        .LookUp { id } => look_up_one(id, jobs, news) catch { rl.Thrown { msg } => sentence(msg) },
+        .BuildIdea { id, anyway } => build_one(id, anyway, jobs, news) catch { rl.Thrown { msg } => sentence(msg) },
+        _ => return,
+    }
+    repolen.empty_box(repolen.made_box(repolen.shelf_dir() ?? ""))
+    let _ = news.send(.MakeOver { why })
+}
+
+/// Gives back what went wrong, if anything.
+priv fn invent(wish: str, mode: workshop.Mode, jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>) -> str needs { http.Client, http.HostLookup, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    not_from_a_chat()?
+    let ai: repolen.Ai = repolen.the_ai()?
+    let dir: str = repolen.shelf_dir()?
+    let bad: Vec<str> = []
+    let whole: Vec<repolen.Shelved> = repolen.read_shelf(dir, mut bad)
+    let parts: Vec<workshop.Part> = repolen.shown_parts(repolen.all_parts(whole), mode, dir, token())
+    if workshop.ready_parts(parts) < FEWEST_READY { fail rl.Thrown { msg: "there are too few parts that run. Take a JavaScript or Python repo apart and press “Try the parts” on the Shelf" } }
+    // First the whole shelf without an AI, then what's worth it for whom, then what speaks against it.
+    let id: str = "${now_s()}"
+    let at: u64 = 0
+    let stopped: bool = false
+    let .Some(r) = repolen.run_court(ai, parts, dir, wish, mode, now_s(), workshop.MOST_MADE, { s =>
+        let (n, step): (u64, Step) = match s {
+            .Combining => (1, Step { id: "c1", tool: "combine", what: "" }),
+            .Pitching { picked, made } => (2, Step { id: "c2", tool: "pitch", what: "$picked of ${workshop.grouped(made)}" }),
+            .Judging { pitches } => (3, Step { id: "c3", tool: "judge", what: "${workshop.count(pitches, "idea")}" }),
+            .Finishing { n: k } => (4, Step { id: "c5", tool: "finish", what: "$k" }),
+            .Chosen { n: k } => (5, Step { id: "c4", tool: "choose", what: "$k" }),
+        }
+        if n != at { at = n; let _ = news.send(.Making { heard: .Doing { step } }) }
+        stopped = stopped || told_to_stop(jobs)
+        !stopped
+    }, repolen.repo_abouts(whole))? else { return "" }
+    repolen.keep_round(dir, id, r)?
+    let _ = news.send(.Making { heard: .Done { id: "c4", bad: false, text: "${r.tokens / 1000}" } })
+    if r.chosen.is_empty() { return none_good(r) }
+    // Nothing is built that nobody looked into. What exists already is an answer, too, and its card says so.
+    let ideas: Vec<workshop.Made> = []
+    for m in repolen.read_unbuilt(dir, repolen.read_mades(dir, parts)) { if m.round == id { ideas.push(m.clone()) } }
+    let .Some(may) = look_first(ai, dir, ideas, false, jobs, news) else { return "" }
+    let open: Vec<u64> = []
+    for i in r.chosen { if may.contains("${id}0$i") { open.push(i) } }
+    if open.is_empty() { return "" }
+    build_picked(ai, dir, parts, id, r.pitches, open, wish, mode, jobs, news)?
+}
+
+/// One idea that was picked before, and is only an idea.
+priv fn build_one(id: str, anyway: bool, jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>) -> str needs { http.Client, http.HostLookup, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    not_from_a_chat()?
+    let ai: repolen.Ai = repolen.the_ai()?
+    let dir: str = repolen.shelf_dir()?
+    let bad: Vec<str> = []
+    let all: Vec<workshop.Part> = repolen.all_parts(repolen.read_shelf(dir, mut bad))
+    let found: Option<workshop.Made> = .None
+    for m in repolen.read_unbuilt(dir, repolen.read_mades(dir, all)) { if m.id == id { found = .Some(m.clone()) } }
+    let .Some(m) = found else { fail rl.Thrown { msg: "that idea isn't there any more" } }
+    let mode: workshop.Mode = repolen.round_mode(dir, m.round)
+    let pitches: Vec<workshop.Pitch> = repolen.read_pitches(dir, m.round)
+    let which: Vec<u64> = []
+    for i in 0..pitches.len() { if m.id == "${m.round}0$i" { which.push(i) } }
+    if anyway { repolen.give_leave(dir, m.id, now_s())? } else {
+        let .Some(may) = look_first(ai, dir, [m.clone()], false, jobs, news) else { return "" }
+        if may.is_empty() { return if repolen.read_study(dir, m.id).is_none() { "it couldn't be looked up whether this exists already, so nothing was built" } else { "" } }
+    }
+    // Its round may have used up its tries.
+    repolen.fresh_tries(dir)
+    let why: str = build_picked(ai, dir, repolen.shown_parts(all, mode, dir, token()), m.round, pitches, which, "", mode, jobs, news)?
+    if why.is_empty() && m.pitch is .Some(p) && p.ask.is_some() { test_for_asker(m.round, p.name, jobs, news) }
+    why
+}
+
+priv fn build_picked(ai: repolen.Ai, dir: str, parts: Vec<workshop.Part>, id: str, pitches: Vec<workshop.Pitch>, chosen: Vec<u64>, wish: str, mode: workshop.Mode, jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    let at_first: u64 = now_s()
+    let builds: Vec<str> = []
+    // Builds of the user's own things are only named in a round about those.
+    let own: Vec<str> = []
+    for m in repolen.read_mades(dir, parts) { if m.own { own.push(m.flow.name.clone()) } }
+    for b in repolen.build_names(dir) { if mode == .Personal || (!b.own && !own.contains(b.name)) { builds.push(b.name.clone()) } }
+    let words: str = "${workshop.chosen_words(pitches, chosen)}\n${workshop.inventor_words(parts, wish, builds, repolen.seen_ideas(dir, 30, mode), repolen.ahead_shown(dir, 6, mode), MENU_ROOM)}"
+    let o = Order { rules: workshop.BUILDER, words, round: id.clone(), minutes: MAKE_MINUTES }
+    let end: Heard = ask_once(ai, o, jobs, news)?
+    // What was picked and didn't get built is remembered, so that it doesn't come back as it was.
+    let built: Vec<workshop.Made> = repolen.read_mades(dir, parts)
+    for i in chosen {
+        let p: view workshop.Pitch = pitches[i]
+        let there: bool = false
+        for m in built { if m.round == id && m.pitch is .Some(q) { there = there || q.name == p.name } }
+        for e in repolen.read_events(dir).0 { if e.kind == "broke" && e.name == p.name && e.at >= at_first { there = true } }
+        if !there { let _ = try repolen.note_event(dir, workshop.Event { id: "", at: 0, kind: "broke", name: p.name.clone(), parts: p.parts.clone(), angle: p.angle.clone(), why: repolen.NOT_BUILT, own: repolen.about_own(dir, id, p.parts) }) }
+    }
+    if end is .Over { bad: broke, said } && broke { why_not(said) } else { "" }
+}
+
+/// Whether the user pressed Stop, or the window closes. It's only said once, so whoever asks has to remember it.
+priv fn told_to_stop(jobs: std.sync.Channel<Job>) -> bool { jobs.try_recv() is .Ok(j) && (j is .StopMake || j is .Stop) }
+
+/// Why there's nothing to show, with the one that came closest.
+pub fn none_good(r: repolen.Court) -> str {
+    if r.pitches.is_empty() { return "Nothing worth making turned up in ${workshop.count(r.picked, "combination")}. Say what you're after, or take apart a project of another kind." }
+    let best: u64 = 0
+    for i in 0..r.pitches.len() { if r.pitches[i].side("worth") > r.pitches[best].side("worth") { best = i } }
+    let p: view workshop.Pitch = r.pitches[best]
+    "${if r.pitches.len() == 1 { "The only idea didn't get" } else { "None of the ${r.pitches.len()} ideas got" }} past the critics${if r.pitches.len() == 1 { "" } else { ". The closest" }}: “${p.name}”. ${p.out}"
+}
+
+/// Who wrote on GitHub that they have this problem? Only the few words that are shown go there.
+pub fn who_job(id: str, parts: Vec<workshop.Part>, news: std.sync.Channel<News>) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let why: str = try {
+        let dir: str = repolen.shelf_dir()?
+        let found: Option<workshop.Made> = .None
+        for m in every_idea(dir, parts) { if m.id == id { found = .Some(m.clone()) } }
+        let .Some(m) = found else { fail rl.Thrown { msg: "that idea isn't there any more" } }
+        let _ = repolen.who_has_it(m, repolen.read_settings())?
+        ""
+    } catch { rl.Thrown { msg } => sentence(msg) }
+    let _ = news.send(.Asked { id: id.clone(), why })
+}
+
+/// A hard test, from the press to the end.
+pub fn hard_job(job: Job, jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>) needs { http.Client, http.HostLookup, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let .TestHard { id, fix, anyway } = job else { return }
+    let end: (str, bool) = have_tested(id, fix, anyway, jobs, news) catch { rl.Thrown { msg } => (sentence(msg), false) }
+    let _ = news.send(.TestOver { id: id.clone(), why: end.0.clone(), fixed: end.1 })
+}
+
+priv fn have_tested(id: str, fix: bool, anyway: bool, jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>) -> (str, bool) needs { http.Client, http.HostLookup, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    not_from_a_chat()?
+    let ai: repolen.Ai = repolen.the_ai()?
+    let dir: str = repolen.shelf_dir()?
+    let bad: Vec<str> = []
+    let parts: Vec<workshop.Part> = repolen.all_parts(repolen.read_shelf(dir, mut bad))
+    let found: Option<workshop.Made> = .None
+    for m in repolen.read_mades(dir, parts) { if m.id == id { found = .Some(m.clone()) } }
+    let .Some(m) = found else { fail rl.Thrown { msg: "that idea isn't there any more" } }
+    let said: str = ""
+    let stopped: bool = false
+    if fix {
+        let .Some(old) = m.tested else { fail rl.Thrown { msg: "it has to be tested hard first" } }
+        // A repair is a build as well, so the same is asked before it.
+        let idea: str = repolen.idea_of(dir, m)
+        if anyway { repolen.give_leave(dir, idea, now_s())? } else if repolen.permit_for(dir, idea) is .No { .. } {
+            let known: bool = if repolen.read_study(dir, idea) is .Some(x) { x.fresh(now_s()) } else { false }
+            if !known {
+                let q: workshop.Made = m.clone()
+                q.id = idea.clone()
+                let r: Option<research.Study> = repolen.study_idea(ai, q, repolen.read_settings(), false, { s =>
+                    let now: str = match s { .Names => "Looking whether this exists already", .Reading { .. } => "Looking whether this exists already", .Second => "${ai.name()} reads what there is like it" }
+                    if now != said { said = now; let _ = news.send(.Testing { words: said.clone() }) }
+                    stopped = stopped || told_to_stop(jobs)
+                    !stopped
+                })?
+                let .Some(x) = r else { return ("", false) }
+                let _ = news.send(.Studied { all: [(id.clone(), x)] })
+            }
+            if repolen.permit_for(dir, idea) is .No { why } { return ("It wasn't repaired. $why", false) }
+        }
+        let .Some(r) = repolen.mend(ai, m, old, repolen.read_settings(), repolen.ways(), { s =>
+            let now: str = hard_words(s, ai.name())
+            if now != said { said = now; let _ = news.send(.Testing { words: said.clone() }) }
+            stopped = stopped || told_to_stop(jobs)
+            !stopped
+        })? else { return ("", false) }
+        let (new, exam, how, _) = r
+        if how.kept() {
+            repolen.keep_mended(dir, m, old, new, exam)?
+            let _ = repolen.note_event(dir, workshop.Event { id: "", at: 0, kind: if exam.held() == exam.cases.len() { "held" } else { "fell" }, name: m.flow.name.clone(), made: id.clone(), parts: m.parts(), why: exam.score(), own: m.own })?
+        }
+        return (how.words(), true)
+    }
+    let .Some(t) = repolen.test_hard(ai, m, [], "", repolen.read_settings(), repolen.ways(), { s =>
+        let now: str = hard_words(s, ai.name())
+        if now != said { said = now; let _ = news.send(.Testing { words: said.clone() }) }
+        stopped = stopped || told_to_stop(jobs)
+        !stopped
+    })? else { return ("", false) }
+    repolen.keep_hard(dir, id, t)?
+    let _ = repolen.note_event(dir, workshop.Event { id: "", at: 0, kind: if t.held() == t.cases.len() { "held" } else { "fell" }, name: m.flow.name.clone(), made: id.clone(), parts: m.parts(), why: t.score(), own: m.own })?
+    ("", false)
+}
+
+pub fn hard_words(s: repolen.HardStep, who: str) -> str {
+    match s {
+        .Writing => "$who writes the tests",
+        .Mending => "$who repairs what fell",
+        .Running { done, all, held } => "Test ${std.num.min(done + 1, all)} of $all, $held held",
+        .Weighing { part } => "Does it need $part?",
+        .Again => "Once more, in a fresh folder",
+    }
+}
+
+/// What the user said about each idea.
+pub fn judged(shelf: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let (events, _) = repolen.read_events(shelf)
+    let out: Vec<(str, str)> = []
+    let seen: Set<str> = Set.new()
+    for e in events {
+        if e.made.is_empty() || seen.contains(e.made) { continue }
+        seen.insert(e.made.clone())
+        let v: str = workshop.verdict_on(events, e.made)
+        if !v.is_empty() { out.push((e.made.clone(), v)) }
+    }
+    out
+}
+
+/// Writes down what the user said. The same again takes it back; another one takes its place.
+pub fn judge_job(id: str, kind: str, parts: Vec<workshop.Part>, news: std.sync.Channel<News>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let dir: str = repolen.shelf_dir() ?? return
+    let (events, _) = repolen.read_events(dir)
+    let same: bool = workshop.verdict_on(events, id) == kind
+    for e in events { if e.made == id && workshop.one_of(e.kind, workshop.VERDICTS) { let _ = try repolen.forget_event(dir, e.id) } }
+    if !same {
+        for m in every_idea(dir, parts) {
+            if m.id == id { let _ = try repolen.note_event(dir, workshop.Event { id: "", at: 0, kind: kind.clone(), name: m.flow.name.clone(), made: id.clone(), parts: m.parts(), angle: if m.pitch is .Some(p) { p.angle.clone() } else { "" }, why: m.does.clone(), own: m.own }) }
+        }
+    }
+    let _ = news.send(.Judged { all: judged(dir) })
+}
+
+/// Persists human Keep/Reject feedback on a forged Proof Bundle into ReapoLens memory so future
+/// Problem Radar and `should_reconsider` recalibrate around real human preferences.
+pub fn judge_bundle_job(id: str, title: str, kind: str, news: std.sync.Channel<News>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let dir: str = repolen.shelf_dir() ?? return
+    let key: str = "bundle:$id"
+    let (events, _) = repolen.read_events(dir)
+    let same: bool = workshop.verdict_on(events, key) == kind
+    for e in events { if e.made == key && workshop.one_of(e.kind, workshop.VERDICTS) { let _ = try repolen.forget_event(dir, e.id) } }
+    if !same {
+        let _ = try repolen.note_event(dir, workshop.Event {
+            id: "", at: 0, kind: kind.clone(), name: if title.is_empty() { id.clone() } else { title.clone() },
+            made: key, why: "Human feedback on forged Proof Bundle in ReapoLens.app",
+        })
+    }
+    let _ = news.send(.Judged { all: judged(dir) })
+}
+
+/// Parse `repolen workshop --json` output into a clean native `DossierView`.
+pub fn parse_dossier(json_text: str) -> Option<DossierView> {
+    let v = rl.V.of(rl.json_parse(json_text) ?? return .None)
+    let id: str = v.get("id").text()
+    if id.is_empty() { return .None }
+    let rivals: Vec<str> = []
+    for r in v.get("study").get("solutions").list() {
+        if rivals.len() >= 4 { break }
+        let n: str = r.get("name").text()
+        let w: str = r.get("what").text()
+        if !n.is_empty() { rivals.push(if w.is_empty() { n } else { "$n — ${rl.clip(w, 80)}" }) }
+    }
+    let assumptions: Vec<str> = []
+    for c in v.get("challenge").get("candidates").list() {
+        if assumptions.len() >= 3 { break }
+        let name: str = c.get("name").text()
+        let mech: str = c.get("mechanism").text()
+        if !name.is_empty() { assumptions.push("$name: ${rl.clip(mech, 90)}") }
+    }
+    let sa = v.get("specAudit")
+    let spec_summary: str = "${sa.get("overall").text()} (${workshop.whole(sa.get("traceabilityPct"))}% traced)"
+    let permit: str = v.get("buildPermit").text()
+    .Some(DossierView {
+        id,
+        topic: v.get("topic").text(),
+        verdict: v.get("verdict").text(),
+        verdict_why: rl.one_line(v.get("verdictWhy").text(), 220),
+        authors: workshop.whole(v.get("independentAuthors")),
+        rivals,
+        assumptions,
+        spec_summary,
+        build_permit: permit.clone(),
+        can_forge: permit == "yes",
+    })
+}
+
+/// Runs the 10-section Invention Workshop pipeline on a background worker for `ReapoLens.app`.
+pub fn workshop_job(topic: str, news: std.sync.Channel<News>) needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let set: repolen.Settings = repolen.read_settings_cli()
+    let args: Vec<str> = ["--json"]
+    if repolen.any_ai().is_some() { args.push("--synthesize") }
+    match try repolen.workshop_pipeline_command(args, [topic.clone()], set) {
+        .Ok(out) => {
+            if parse_dossier(out) is .Some(d) {
+                let _ = news.send(.Workshopped { dossier: .Some(d), why: "" })
+            } else {
+                let _ = news.send(.Workshopped { dossier: .None, why: "Could not read workshop dossier output." })
+            }
+        },
+        .Err(e) => { let _ = news.send(.Workshopped { dossier: .None, why: sentence(e.msg) }) },
+    }
+}
+
+/// Crystallizes a studied spec and runs locked black-box `repolen forge --redteam --package` into `~/.repolen/forged/<id>`.
+pub fn forge_job(id: str, anyway: bool, news: std.sync.Channel<News>) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let set: repolen.Settings = repolen.read_settings_cli()
+    let root: str = workshop.folder_of(set.shelf)
+    let out_dir: str = "$root/forged/$id"
+    let _ = try repolen.spec_command(["--crystallize", "--json"], [id.clone()], set)
+    let fargs: Vec<str> = ["--out", out_dir.clone(), "--redteam", "--package", "--json"]
+    if anyway { fargs.push("--anyway") }
+    match try repolen.forge_command(fargs, [id.clone()], set) {
+        .Ok(out) => {
+            let v = rl.V.of(rl.json_parse(out) ?? "{}")
+            let ok: bool = v.get("passed").truthy() && v.get("lockIntact").truthy()
+            let kpct: u64 = workshop.whole(v.get("mutationKillPct"))
+            let cpct: u64 = workshop.whole(v.get("coveragePct"))
+            let bundles: Vec<spec.ProofBundleInfo> = repolen.list_proof_bundles(set.shelf)
+            if !bundles.is_empty() { let _ = news.send(.Bundles { all: bundles }) }
+            let _ = news.send(.Forged {
+                note: if ok { "Forged and verified ($kpct% mutation kill, $cpct% coverage). Proof Bundle added below." } else { "Forge finished with failing locked tests. Open Proof Bundle below for details." },
+                bad: !ok,
+            })
+        },
+        .Err(e) => { let _ = news.send(.Forged { note: sentence(e.msg), bad: true }) },
+    }
+}
+
+/// Runs gated `repolen ship` from a verified Proof Bundle into `~/RepoLenProjects/<slug>` (or `projects_home`).
+pub fn ship_job(dir: str, label: str, news: std.sync.Channel<News>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let set: repolen.Settings = repolen.read_settings_cli()
+    let slug: str = workshop.slug_of(label)
+    let target: str = repolen.free_folder(repolen.projects_home(), if slug.is_empty() { "repolen-invention" } else { slug }) catch { rl.Thrown { msg } => { let _ = news.send(.Shipped { dir: "", note: sentence(msg), bad: true }); return } }
+    match try repolen.ship_command(["--to", target.clone(), "--min-kill", "50", "--json"], [dir.clone()], set) {
+        .Ok(_) => { let _ = news.send(.Shipped { dir: target.clone(), note: "Promoted to standalone git repo at $target.", bad: false }) },
+        .Err(e) => { let _ = news.send(.Shipped { dir: "", note: sentence(e.msg), bad: true }) },
+    }
+}
+
+/// With fewer parts than this there's nothing to put together.
+pub const FEWEST_READY: u64 = 4
+
+/// How much of the first message is the list of bricks: about 270 of them.
+const MENU_ROOM: u64 = 40000

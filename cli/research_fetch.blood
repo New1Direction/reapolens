@@ -1,0 +1,137 @@
+namespace repolen
+
+// Fetches public pages for the research, and keeps them. A page that's kept has its address, its answer and when it was
+// read, so what's claimed later can be traced. Nothing here is asked with the user's name, nothing is posted, and what
+// comes back is only ever read.
+
+pub fn research_dir(shelf: str) -> str { "${workshop.folder_of(shelf)}/research" }
+
+priv fn page_file(shelf: str, url: str) -> str {
+    "${research_dir(shelf)}/pages/${short_hash(url)}.json"
+}
+
+/// A short name for any text: the same for the same text.
+fn short_hash(s: str) -> str { let h = std.hash.Blake3.new(); h.update(std.bytes.of_str(s)); std.enc.hex_32(h.finish())[0..40].clone() }
+
+/// Pages are thrown away after this long, in seconds, and larger ones aren't kept at all.
+const KEEP_PAGES: u64 = 30 * 86400
+const BIGGEST_KEPT: u64 = 1500000
+const PAGE_CAP: u64 = 4000000
+const FETCH_MS: u64 = 20000
+
+struct Kept { url: str, got: u64, status: u64, body: str }
+
+fn kept_page(shelf: str, url: str) -> Option<Kept> needs { std.sys.Fs } {
+    let v = rl.V.of(rl.json_parse(std.sys.Fs.read_text(page_file(shelf, url)) ?? return .None) ?? return .None)
+    // The address has to be the same one, not only the name of the file.
+    if v.get("url").text() != url || workshop.whole(v.get("got")) == 0 { return .None }
+    .Some(Kept { url: url.clone(), got: workshop.whole(v.get("got")), status: workshop.whole(v.get("status")), body: v.get("body").text() })
+}
+
+priv fn keep_page(shelf: str, k: Kept, most: u64) needs { std.sys.Fs } {
+    if k.body.len() > most { return }
+    let o = rl.Obj.new()
+    o.text("url", k.url)
+    o.int("got", k.got)
+    o.int("status", k.status)
+    o.text("body", k.body)
+    let _ = try write_whole(page_file(shelf, k.url), o.done())
+}
+
+/// Throws away what's too old to be used.
+pub fn sweep_pages(shelf: str, now: u64) needs { std.sys.Fs } {
+    let dir: str = "${research_dir(shelf)}/pages"
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if !e.name.ends_with(".json") { continue }
+        let v = rl.V.of(rl.json_parse(std.sys.Fs.read_text("$dir/${e.name}") ?? "{}") ?? "{}")
+        if workshop.whole(v.get("got")) + KEEP_PAGES < now { let _ = try std.sys.Fs.remove("$dir/${e.name}") }
+    }
+}
+
+/// Which place a limit is for. GitHub counts searches apart from the rest.
+fn desk(url: str) -> str {
+    let host: str = url.replace("https://", "").split("/")[0].clone()
+    if url.contains("api.github.com/search/") { "$host/search" } else { host }
+}
+
+priv fn limits_path(shelf: str) -> str { "${research_dir(shelf)}/limits.json" }
+
+/// Until when a place wants no more questions, 0 when it takes them.
+fn closed_until(shelf: str, where_: str) -> u64 needs { std.sys.Fs } { workshop.whole(rl.V.of(rl.json_parse(std.sys.Fs.read_text(limits_path(shelf)) ?? "{}") ?? "{}").get(where_)) }
+
+priv fn close_until(shelf: str, where_: str, until: u64, now: u64) needs { std.sys.Fs } {
+    let old = rl.V.of(rl.json_parse(std.sys.Fs.read_text(limits_path(shelf)) ?? "{}") ?? "{}")
+    let o = rl.Obj.new()
+    for k in old.keys() { if k != where_ && workshop.whole(old.get(k)) > now { o.int(k, workshop.whole(old.get(k))) } }
+    o.int(where_, until)
+    let _ = try write_whole(limits_path(shelf), o.done())
+}
+
+/// One page: from what's kept while that's as good as new, else from outside. When outside doesn't answer, an older copy
+/// is better than nothing, and it's said that it's old. A place that wants no more questions isn't asked again until it
+/// said it would.
+pub fn research_page(f: research.Fetch, shelf: str, token: str, again: bool, most: u64 = BIGGEST_KEPT) -> research.Fetched needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs } {
+    let now: u64 = now_secs()
+    let old: Option<Kept> = kept_page(shelf, f.url)
+    if old is .Some(k) { if !again && k.got <= now + 60 && now < k.got + f.kind.keeps() { return told_page(k, .Kept, "") } }
+    let place: str = desk(f.url)
+    let until: u64 = closed_until(shelf, place)
+    if until > now { return fall_back(old, now, .Limited, "${f.place} wants no more questions for ${workshop.count((until - now + 59) / 60, "minute")}") }
+    if f.kind == .Page {
+        let p: Page = try { read_page(rl.V.of(rl.jstr(f.url)))? } catch { e => {
+            // Gone, or no address for everybody: that's an answer.
+            if e.msg.ends_with("HTTP 404") || e.msg.ends_with("HTTP 410") || e.msg == rl.public_only() {
+                if e.msg != rl.public_only() { keep_page(shelf, Kept { url: f.url.clone(), got: now, status: 404, body: "" }, most) }
+                return research.Fetched { came: .Empty, at: now, note: e.msg.clone() }
+            }
+            return fall_back(old, now, .Silent, e.msg.clone())
+        } }
+        let k = Kept { url: f.url.clone(), got: now, status: 200, body: "${p.title}\n${p.text}" }
+        keep_page(shelf, k, most)
+        return told_page(k, .Fresh, "")
+    }
+    // The user's key goes to GitHub's own address and nowhere else. Files of public repos need none.
+    // X oEmbed is strictly allowlisted to publish.twitter.com/oembed or publish.x.com/oembed with zero credentials.
+    if f.place == "X" && !(f.url.starts_with("https://publish.twitter.com/oembed?") || f.url.starts_with("https://publish.x.com/oembed?")) {
+        return research.Fetched { came: .Silent, at: now, note: "refused non-oEmbed X URL" }
+    }
+    let key: str = if f.url.starts_with("https://api.github.com/") { token.clone() } else { "" }
+    let r: http.ClientResponse = try { answer_of(f.url, key, f.place, FETCH_MS, PAGE_CAP)? } catch { e => return fall_back(old, now, .Silent, e.msg.clone()) }
+    let status: u64 = r.status.to_u64()
+    if status == 429 || (status == 403 && place.starts_with("api.github.com")) || status == 503 {
+        let wait: u64 = r.retry_after_secs() ?? 0
+        let reset: u64 = if r.header("x-ratelimit-reset") is .Some(x) { std.num.parse_u64(x) ?? 0 } else { 0 }
+        let till: u64 = if wait > 0 { now + std.num.min(wait, 86400) } else if reset > now { std.num.min(reset, now + 7200) } else { now + 60 }
+        close_until(shelf, place, till, now)
+        return fall_back(old, now, .Limited, "${f.place} wants no more questions for ${workshop.count((till - now + 59) / 60, "minute")}")
+    }
+    let body: str = std.text.from_utf8_lossy(r.bytes())
+    if status == 404 || status == 410 || status == 451 {
+        // It answered: there's nothing there for everybody.
+        let k = Kept { url: f.url.clone(), got: now, status, body: "" }
+        keep_page(shelf, k, most)
+        return told_page(k, .Empty, "")
+    }
+    if status != 200 { return fall_back(old, now, .Silent, "${f.place} answered HTTP $status") }
+    // Stack Exchange says in the answer when it wants a pause.
+    if f.url.contains("api.stackexchange.com") {
+        let v = rl.V.of(rl.json_parse(body) ?? "{}")
+        let rest: u64 = workshop.whole(v.get("backoff"))
+        if rest > 0 { close_until(shelf, place, now + rest, now) } else if v.get("quota_remaining").json() == "0" { close_until(shelf, place, now + 3600, now) }
+    }
+    let k = Kept { url: f.url.clone(), got: now, status, body }
+    // What isn't open to everybody is never kept next to what is.
+    if f.kind != .Project || !f.url.starts_with("https://api.github.com/repos/") || f.url.contains("/releases") || f.url.contains("/git/") || workshop.sight_in(k.body) == workshop.Sight.Public { keep_page(shelf, k, most) }
+    let more: bool = if r.header("link") is .Some(l) { l.contains("rel=\"next\"") } else { false }
+    let out: research.Fetched = told_page(k, .Fresh, "")
+    out.more = more
+    out
+}
+
+fn told_page(k: Kept, came: research.Came, note: str) -> research.Fetched { research.Fetched { came: if k.body.is_empty() && k.status != 200 { .Empty } else { came }, text: k.body.clone(), at: k.got, note: note.clone() } }
+
+priv fn fall_back(old: Option<Kept>, now: u64, came: research.Came, note: str) -> research.Fetched {
+    // That there was nothing some days ago doesn't say that there's nothing today.
+    if old is .Some(k) { if k.got + KEEP_PAGES > now && k.status == 200 { return told_page(k, .Old, note) } }
+    research.Fetched { came, at: now, note: note.clone() }
+}

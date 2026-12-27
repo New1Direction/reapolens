@@ -1,0 +1,337 @@
+namespace workshop
+
+// The words of a shelf, with the parts that have each. Made once and asked many times: a question looks its words up,
+// so it costs what those words have, however large the shelf is. A part has a number here, its place in the list the
+// catalog was made of. cli/shelf_cache.blood keeps one on disk; `changed` brings it up to date when a few repos changed.
+
+/// Where a word stands in a part, the place that says most first. Those from `AT_WHOLE` on aren't places: the whole name
+/// in one, the job a part most looks like and another one, and what goes in and comes out.
+priv const AT_NAME: u32 = 0
+priv const AT_ABOUT: u32 = 1
+priv const AT_GIVES: u32 = 2
+priv const AT_DOCS: u32 = 3
+priv const AT_WAYS: u32 = 4
+priv const AT_CODE: u32 = 5
+priv const AT_PLACE: u32 = 6
+priv const AT_WHOLE: u32 = 7
+priv const AT_JOB: u32 = 8
+priv const AT_JOBS: u32 = 9
+priv const AT_PLUGS: u32 = 10
+priv const AT_MORE_PLUGS: u32 = 11
+
+/// A word and a place share one number: `part * 16 + place`.
+priv const PLACES: u32 = 16
+const MOST_LISTED: u64 = 200000000
+
+/// Not a part of the new catalog any more.
+pub const GONE: u32 = 4294967295
+
+pub struct Catalog {
+    /// How many parts it knows.
+    pub many: u64,
+    /// Every word, one behind the other, and where each ends.
+    priv letters: Vec<u8> = [],
+    priv ends: Vec<u32> = [],
+    /// Who has each word, and where the list of each ends.
+    priv has: Vec<u32> = [],
+    priv has_ends: Vec<u32> = [],
+    /// The words in the name of each part, and where those of each end.
+    priv names: Vec<u32> = [],
+    priv name_ends: Vec<u32> = [],
+    /// What speaks for a part whatever is asked: a few plain words, little code, and that it runs.
+    priv worth: Vec<f64> = [],
+    /// Where to look for a word. Not written down: it's quickly made.
+    priv table: Vec<u32> = [],
+    priv known: Meanings,
+    priv jobs: Words,
+}
+
+/// Takes parts in, one after the other, and becomes a catalog.
+pub struct Lister {
+    priv ids: Map<str, u32>,
+    priv has: Vec<Vec<u32>>,
+    priv names: Vec<u32>,
+    priv name_ends: Vec<u32>,
+    priv worth: Vec<f64>,
+}
+
+pub fn Lister.new() -> Lister { Lister { ids: Map.new(), has: [], names: [], name_ends: [], worth: [] } }
+
+/// What was heard in a better place already isn't counted again.
+priv fn Lister.note(mut l: Lister, w: str, i: u32, place: u32) -> u32 {
+    let k: u64 = l.ids.ensure_str(w, l.has.len().to_u32())
+    if k == l.has.len() { l.has.push([]) }
+    let n: u64 = l.has[k].len()
+    if n == 0 || l.has[k][n - 1] / PLACES != i { l.has[k].push(i * PLACES + place) }
+    k.to_u32()
+}
+
+/// `sha256`, `h264`, `3d`: what the words of a text lose. As "#sha256".
+priv fn Lister.numbered(mut l: Lister, text: str, i: u32, place: u32) { for w in number_names(text) { let _ = l.note(w, i, place) } }
+
+pub fn Lister.add(mut l: Lister, p: Part) {
+    let i: u32 = std.num.min(l.worth.len(), MOST_LISTED).to_u32()
+    let name: Vec<str> = stems(p.name)
+    for w in name {
+        let k: u32 = l.note(w, i, AT_NAME)
+        l.names.push(k)
+    }
+    l.name_ends.push(l.names.len().to_u32())
+    for w in stems(p.id[(std.text.find(p.id, "#") ?? 0)..p.id.len()].clone()) { let _ = l.note(w, i, AT_NAME) }
+    // Whoever wrote it again said what it's for in words people search with.
+    let told: str = own_words(p.about)
+    for r in p.bricks { told.push(" ${r.name} ${r.about}") }
+    let about: Vec<str> = stems(told)
+    for w in about { let _ = l.note(w, i, AT_ABOUT) }
+    for g in p.gives { for w in stems(g.name) { let _ = l.note(w, i, AT_GIVES) } }
+    // What its author wrote about each thing it offers, not only about the first.
+    for g in p.gives { for w in stems(g.doc) { let _ = l.note(w, i, AT_DOCS) } }
+    for g in p.gives { for x in g.ways { for w in stems(x.name) { let _ = l.note(w, i, AT_WAYS) } } }
+    for w in p.telling { let _ = l.note(root_again(w), i, AT_CODE) }
+    for w in stems("${p.repo} ${p.field} ${p.files[0].path}") { let _ = l.note(w, i, AT_PLACE) }
+    // These can't be words: a word has only letters.
+    let _ = l.note("=${letters_of(p.name)}", i, AT_WHOLE)
+    l.numbered(p.name, i, AT_NAME)
+    l.numbered(told, i, AT_ABOUT)
+    for g in p.gives { l.numbered(g.name, i, AT_GIVES) }
+    for g in p.gives { l.numbered(g.doc, i, AT_DOCS) }
+    for g in p.gives { for x in g.ways { l.numbered(x.name, i, AT_WAYS) } }
+    for k in 0..p.does.len() { let _ = l.note("+${p.does[k]}", i, if k == 0 { AT_JOB } else { AT_JOBS }) }
+    for k in 0..p.gives.len() {
+        let g: view Give = p.gives[k]
+        // What a class makes is itself; what it does is in its ways.
+        if g.kind != "class" { l.plugs(i, g.takes, g.gives, if k == 0 { AT_PLUGS } else { AT_MORE_PLUGS }) }
+        for x in g.ways { l.plugs(i, x.takes, x.gives, AT_MORE_PLUGS) }
+    }
+    l.worth.push(worth_of(p, name.len() + about.len()))
+}
+
+/// "text goes in, a list comes out", as one word.
+priv fn Lister.plugs(mut l: Lister, i: u32, takes: Vec<Port>, gives: Port, place: u32) {
+    let out: str = gives.shape.label()
+    let _ = l.note("> $out", i, place)
+    for t in takes {
+        let _ = l.note("< ${t.shape.label()}", i, place)
+        let _ = l.note("${t.shape.label()} > $out", i, place)
+    }
+}
+
+priv fn worth_of(p: Part, long: u64) -> f64 {
+    let worth: f64 = 1.0
+    if long > 8 { worth = 1.0 / (1.0 + 0.008 * (long - 8).to_f64()) }
+    if p.runs() { worth = worth * 1.06 }
+    let heavy: u64 = part_lines(p)
+    for c in p.carries { heavy += c.lines }
+    if heavy > 3000 { worth = worth * 0.85 } else if heavy > 800 { worth = worth * 0.92 }
+    if p.gives[0].kind == "class" && p.gives[0].name.ends_with("Error") { worth = worth * 0.5 }
+    worth
+}
+
+pub fn Lister.done(move l: Lister) -> Catalog {
+    let x = Catalog { many: l.worth.len(), known: Meanings.read(), jobs: Words.new() }
+    for w in l.ids.keys_view() {
+        x.letters.push_bytes(w)
+        x.ends.push(x.letters.len().to_u32())
+    }
+    let n: u64 = 0
+    for h in l.has { n += h.len() }
+    x.has.reserve(n)
+    for h in l.has {
+        for v in h { x.has.push(v) }
+        x.has_ends.push(x.has.len().to_u32())
+    }
+    x.names = std.mem.take(mut l.names)
+    x.name_ends = std.mem.take(mut l.name_ends)
+    x.worth = std.mem.take(mut l.worth)
+    x.lay_table()
+    x
+}
+
+/// Everything about these parts that a question can ask for. Keep it and ask it again: making it takes far longer than
+/// asking it.
+pub fn Catalog.of(parts: Vec<Part>) -> Catalog {
+    let l = Lister.new()
+    for p in parts { l.add(p) }
+    Lister.done(move l)
+}
+
+// ---- Looking a word up ----
+
+/// Where the piece number `i` begins, when `ends` says where each ends.
+@inline
+fn from_of(ends: Vec<u32>, i: u64) -> u64 { if i == 0 { 0 } else { ends[i - 1].to_u64() } }
+
+priv fn Catalog.word(x: Catalog, i: u64) -> [u8] from { x } { x.letters.view_of()[from_of(x.ends, i)..x.ends[i].to_u64()] }
+
+/// Who has the word number `i`, and where.
+@inline
+fn Catalog.posts(x: Catalog, i: u64) -> [u32] from { x } { x.has.view_of()[from_of(x.has_ends, i)..x.has_ends[i].to_u64()] }
+
+priv fn Catalog.lay_table(mut x: Catalog) {
+    let size: u64 = 16
+    while size < x.ends.len() * 2 { size = size * 2 }
+    let table: Vec<u32> = Vec.filled(size, 0)
+    for i in 0..x.ends.len() {
+        let at: u64 = std.hash.fnv1a(x.word(i)) % size
+        while table[at] != 0 { at = (at + 1) % size }
+        table[at] = (i + 1).to_u32()
+    }
+    x.table = move table
+}
+
+/// The number of a word, if any part has it.
+fn Catalog.find(x: Catalog, w: [u8]) -> Option<u64> {
+    let size: u64 = x.table.len()
+    if size == 0 { return .None }
+    let at: u64 = std.hash.fnv1a(w) % size
+    while x.table[at] != 0 {
+        let i: u64 = (x.table[at] - 1).to_u64()
+        if std.bytes.eq(x.word(i), w) { return .Some(i) }
+        at = (at + 1) % size
+    }
+    .None
+}
+
+// ---- Keeping it up to date ----
+
+/// The same catalog after some repos changed: part `i` of the old one is now `now[i]`, or `GONE`, and part `i` of
+/// `fresh` is `new[i]`. Together they're `many` parts, each with a number of its own.
+pub fn Catalog.changed(x: Catalog, now: Vec<u32>, fresh: Catalog, new: Vec<u32>, many: u64) -> Catalog {
+    let out = Catalog { many, known: Meanings.read(), jobs: Words.new() }
+    // Which word of `fresh` is which of the old ones, and the other way round.
+    let twin: Vec<u32> = Vec.filled(x.ends.len(), GONE)
+    let lone: Vec<u64> = []
+    for w in 0..fresh.ends.len() { if x.find(fresh.word(w)) is .Some(k) { twin[k] = w.to_u32() } else { lone.push(w) } }
+    let (old_words, new_words): (Vec<u32>, Vec<u32>) = (Vec.filled(x.ends.len(), GONE), Vec.filled(fresh.ends.len(), GONE))
+    out.has.reserve(x.has.len() + fresh.has.len())
+    for k in 0..x.ends.len() {
+        let before: u64 = out.has.len()
+        for v in x.posts(k) {
+            let i: u32 = now[(v / PLACES).to_u64()]
+            if i != GONE { out.has.push(i * PLACES + v % PLACES) }
+        }
+        if twin[k] != GONE { out.take_from(fresh, twin[k].to_u64(), new) }
+        // A word that no part has any more goes, too.
+        if out.has.len() == before { continue }
+        old_words[k] = out.ends.len().to_u32()
+        if twin[k] != GONE { new_words[twin[k].to_u64()] = old_words[k] }
+        out.name_word(x.word(k))
+    }
+    for w in lone {
+        new_words[w] = out.ends.len().to_u32()
+        out.take_from(fresh, w, new)
+        out.name_word(fresh.word(w))
+    }
+    // Names and worth go by part, in the new order.
+    let place: Vec<u32> = Vec.filled(many, GONE)
+    for i in 0..now.len() { if now[i] != GONE { place[now[i].to_u64()] = i.to_u32() } }
+    let brought: Vec<u32> = Vec.filled(many, GONE)
+    for i in 0..new.len() { brought[new[i].to_u64()] = i.to_u32() }
+    out.names.reserve(x.names.len() + fresh.names.len())
+    for i in 0..many {
+        if place[i] != GONE {
+            let k: u64 = place[i].to_u64()
+            for w in x.names.view_of()[from_of(x.name_ends, k)..x.name_ends[k].to_u64()] { out.names.push(old_words[w.to_u64()]) }
+            out.worth.push(x.worth[k])
+        } else if brought[i] != GONE {
+            let k: u64 = brought[i].to_u64()
+            for w in fresh.names.view_of()[from_of(fresh.name_ends, k)..fresh.name_ends[k].to_u64()] { out.names.push(new_words[w.to_u64()]) }
+            out.worth.push(fresh.worth[k])
+        } else {
+            out.worth.push(0.0)
+        }
+        out.name_ends.push(out.names.len().to_u32())
+    }
+    out.lay_table()
+    out
+}
+
+priv fn Catalog.take_from(mut x: Catalog, y: Catalog, w: u64, new: Vec<u32>) {
+    for v in y.posts(w) { x.has.push(new[(v / PLACES).to_u64()] * PLACES + v % PLACES) }
+}
+
+priv fn Catalog.name_word(mut x: Catalog, w: [u8]) {
+    x.letters.push_bytes(w)
+    x.ends.push(x.letters.len().to_u32())
+    x.has_ends.push(x.has.len().to_u32())
+}
+
+// ---- Written down ----
+
+priv fn put_all(mut out: Vec<u8>, xs: Vec<u32>) {
+    out.push_u64_le(xs.len())
+    for v in xs { out.push_u32_le(v) }
+}
+
+/// As bytes. Whoever keeps them adds a checksum: `catalog_from` only looks at whether they make sense.
+pub fn Catalog.bytes(x: Catalog, mut out: Vec<u8>) {
+    out.reserve(x.letters.len() + 4 * (x.ends.len() * 2 + x.has.len() + x.names.len() + x.many) + 8 * x.many + 64)
+    out.push_u64_le(x.many)
+    out.push_u64_le(x.letters.len())
+    out.push_bytes(x.letters)
+    put_all(mut out, x.ends)
+    put_all(mut out, x.has_ends)
+    put_all(mut out, x.has)
+    put_all(mut out, x.name_ends)
+    put_all(mut out, x.names)
+    for v in x.worth { out.push_u64_le(std.f64.to_bits(v)) }
+}
+
+priv fn get_all(mut r: std.bytes.Reader) -> Option<Vec<u32>> {
+    let n: u64 = r.u64_le()?
+    if n > r.remaining() / 4 { return .None }
+    let raw: [u8] = r.take(n * 4)?
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n { out.push(std.bytes.load_u32_le(raw, i * 4)) }
+    .Some(out)
+}
+
+/// Each piece ends where the last one does or later, and the last one at `total`.
+priv fn in_order(ends: Vec<u32>, total: u64) -> bool {
+    let last: u32 = 0
+    for e in ends {
+        if e < last { return false }
+        last = e
+    }
+    last.to_u64() == total
+}
+
+/// What `bytes` wrote, or nothing when it can't have been that.
+pub fn catalog_from(mut r: std.bytes.Reader) -> Option<Catalog> {
+    let many: u64 = r.u64_le()?
+    let n: u64 = r.u64_le()?
+    if many > MOST_LISTED { return .None }
+    let x = Catalog { many, letters: r.take(n)?.to_vec(), known: Meanings.read(), jobs: Words.new() }
+    x.ends = get_all(mut r)?
+    x.has_ends = get_all(mut r)?
+    x.has = get_all(mut r)?
+    x.name_ends = get_all(mut r)?
+    x.names = get_all(mut r)?
+    if x.ends.len() != x.has_ends.len() || x.name_ends.len() != many || !in_order(x.ends, n) || !in_order(x.has_ends, x.has.len()) || !in_order(x.name_ends, x.names.len()) { return .None }
+    let ok: bool = true
+    for v in x.has { ok = ok && (v / PLACES).to_u64() < many && v % PLACES <= AT_MORE_PLUGS }
+    for w in x.names { ok = ok && w.to_u64() < x.ends.len() }
+    if !ok { return .None }
+    let raw: [u8] = r.take(many * 8)?
+    for i in 0..many { x.worth.push(std.f64.from_bits(std.bytes.load_u64_le(raw, i * 8))) }
+    x.lay_table()
+    .Some(x)
+}
+
+/// How much there is in it, for whoever measures: words, and words of parts.
+pub fn Catalog.size(x: Catalog) -> (u64, u64) { (x.ends.len(), x.has.len()) }
+
+/// Changes when parts are listed in another way than before, so that a catalog on disk from another ReapoLens isn't
+/// taken for one of this. It's the catalog of one part with every word that search knows.
+pub fn catalog_mark() -> u64 {
+    let gives = Give { name: "openedFiles", slot: "", kind: "class", sig: "", line: 1, doc: "Applied to files, SHA256.", takes: [], gives: Port.of("", ""), ways: [Way { name: "reading_all", takes: [], gives: Port.of("", "") }] }
+    let p = Part {
+        id: "a/b#HTTPServer2", repo: "a/b", name: "HTTPServer2", lang: .Js, about: "Says so: turns a list into text. $ALIKE $SHORT_FOR $MEANINGS", telling: ["dpop"], does: ["parse", "render"], field: "sound", license: "", gives: [gives],
+        files: [PartFile { path: "src/networks.ts", lines: 900 }], carries: [], packs: [], touches: [], assets: [], tests: [], used_by: 0, removal: "", why: [],
+    }
+    let l = Lister.new()
+    l.add(p)
+    let out: Vec<u8> = []
+    Lister.done(move l).bytes(mut out)
+    std.hash.xxh64(out, 0)
+}

@@ -1,0 +1,109 @@
+namespace decision
+
+test "contributors: bots are ignored and the top human share is computed" {
+    let json = "[{\"login\":\"alice\",\"type\":\"User\",\"contributions\":80},{\"login\":\"dependabot[bot]\",\"type\":\"Bot\",\"contributions\":500},{\"login\":\"bob\",\"type\":\"User\",\"contributions\":20}]"
+    let s = parse_contributors(std.bytes.of_str(json))?
+    assert s.top_share_pct == 80
+    assert s.humans == 2
+}
+
+test "commits: recent activity and distinct human authors" {
+    let json = """
+    [
+      {"commit":{"author":{"name":"Alice","date":"2026-12-20T00:00:00Z"}},"author":{"login":"alice"}},
+      {"commit":{"author":{"name":"Alice","date":"2026-11-01T00:00:00Z"}},"author":{"login":"alice"}},
+      {"commit":{"author":{"name":"renovate[bot]","date":"2026-12-21T00:00:00Z"}},"author":null},
+      {"commit":{"author":{"name":"Bob","date":"2026-03-01T00:00:00Z"}},"author":null},
+      {"commit":{"author":{"name":"Old","date":"2020-01-01T00:00:00Z"}},"author":{"login":"old"}}
+    ]
+    """
+    let s = parse_commits(std.bytes.of_str(json), civil_days(2026, 12, 23))?
+    assert s.recent_commits == 2
+    assert s.recent_authors == 2
+}
+
+test "releases: days since the latest, -1 when there are none" {
+    let today = civil_days(2026, 12, 23)
+    assert parse_latest_release(std.bytes.of_str("[{\"published_at\":\"2026-12-13T00:00:00Z\"}]"), today)? == 10
+    assert parse_latest_release(std.bytes.of_str("[]"), today)? == -1
+}
+
+test "manifest names from package.json, pyproject and Cargo" {
+    assert manifest_name("package.json", "{\"name\":\"colors\",\"version\":\"1.4.0\"}") == "colors"
+    assert manifest_name("package.json", "{\"name\":\"monorepo\",\"private\":true}") == ""
+    assert manifest_name("pyproject.toml", "[build-system]\nname = \"nope\"\n[project]\nname = \"requests\"\n") == "requests"
+    assert manifest_name("Cargo.toml", "[workspace]\nmembers = [\"a\"]\n") == ""
+    assert manifest_name("Cargo.toml", "[package]\nname = \"regex\"\nversion = \"1.0\"\n") == "regex"
+}
+
+test "registry: npm deprecation, PyPI inactive, crates version, repo link" {
+    let npm = parse_registry("npm", "{\"version\":\"2.88.2\",\"deprecated\":\"request has been deprecated\",\"repository\":{\"url\":\"git+https://github.com/request/request.git\"}}", "request/request")?
+    assert npm.deprecated == "request has been deprecated"
+    assert npm.links_repo
+    let py = parse_registry("PyPI", "{\"info\":{\"version\":\"1.0\",\"classifiers\":[\"Development Status :: 7 - Inactive\"]}}", "a/b")?
+    assert py.deprecated.contains("Inactive")
+    assert !py.links_repo
+    let rs = parse_registry("crates.io", "{\"crate\":{\"max_stable_version\":\"1.11.1\",\"repository\":\"https://github.com/rust-lang/regex\"}}", "rust-lang/regex")?
+    assert rs.version == "1.11.1"
+    assert rs.links_repo
+}
+
+test "osv: counts advisories, flags malware and sabotage, skips withdrawn" {
+    let json = """
+    {"vulns":[
+      {"id":"GHSA-aaaa","summary":"Prototype pollution"},
+      {"id":"GHSA-dddd","summary":"Credentials leak via malicious URLs"},
+      {"id":"MAL-2022-1","summary":"Malicious code in colors"},
+      {"id":"GHSA-bbbb","summary":"Infinite loop","details":"The maintainer added protestware"},
+      {"id":"GHSA-cccc","summary":"Oops","withdrawn":"2023-01-01T00:00:00Z"}
+    ]}
+    """
+    let s = parse_osv(std.bytes.of_str(json))?
+    assert s.count == 4
+    assert s.malicious == 2
+    assert parse_osv(std.bytes.of_str("{}"))?.count == 0
+}
+
+test "commits: how far back the list goes, by when they were put in" {
+    let json = """
+    [
+      {"commit":{"author":{"name":"Alice","date":"2020-01-01T00:00:00Z"},"committer":{"name":"GitHub","date":"2026-12-20T00:00:00Z"}},"author":{"login":"alice"}},
+      {"commit":{"author":{"name":"bot[bot]","date":"2026-12-01T00:00:00Z"},"committer":{"name":"GitHub","date":"2026-12-02T00:00:00Z"}},"author":null}
+    ]
+    """
+    let s = parse_commits(std.bytes.of_str(json), civil_days(2026, 12, 23))?
+    assert s.read == 2
+    assert s.back_to == "2026-12-02"
+    assert s.recent_authors == 0
+}
+
+test "manifest names: single quotes, workspaces and packages kept private" {
+    assert manifest_name("pyproject.toml", "[project]\nname = 'pydantic'\n") == "pydantic"
+    assert manifest_name("Cargo.toml", "[package]\nname = \"tests\"\npublish = false\n") == ""
+    assert manifest_name("Cargo.toml", "[package]\nnamespace = \"x\"\nname = \"y\"\n") == "y"
+}
+
+test "registry: dates, withdrawn versions, dependencies and install scripts" {
+    let npm = parse_registry("npm", "{\"version\":\"5.3.0\",\"dependencies\":{\"a\":\"1\",\"b\":\"2\"},\"scripts\":{\"test\":\"x\"},\"_npmOperationalInternal\":{\"tmp\":\"tmp/ex_press_5.3.0_1791550614422_0.04\"}}", "a/b")?
+    assert npm.published == "2026-10-09" && npm.direct_deps == 2 && !npm.install_script
+    let py = parse_registry("PyPI", "{\"info\":{\"version\":\"1.0\",\"yanked\":true,\"requires_dist\":[\"idna\",\"PySocks; extra == \\\"socks\\\"\"]},\"urls\":[{\"upload_time\":\"2026-05-14T19:25:26\"}]}", "a/b")?
+    assert py.yanked && py.direct_deps == 1 && days_since(py.published, civil_days(2026, 5, 15)) == 1
+    let rs = parse_registry("crates.io", "{\"crate\":{\"max_stable_version\":\"0.0.0\"},\"versions\":[{\"num\":\"0.1.0\",\"yanked\":true}]}", "a/b")?
+    assert rs.yanked
+}
+
+test "a repo whose name starts the same is another repo" {
+    assert links_to("\"https://github.com/Acme/Tool.git\"", "acme/tool")
+    assert links_to("github.com/acme/tool-kit and github.com/acme/tool", "acme/tool")
+    assert !links_to("https://github.com/acme/tool-kit", "acme/tool")
+    assert !links_to("https://github.com/acme/tool.js", "acme/tool")
+}
+
+test "osv: what an attacker could do isn't malware in the package" {
+    for text in ["allowing a malicious actor to exfiltrate credentials", "an attacker can execute malicious code in the browser via crafted input", "xss leading to account takeover"] {
+        assert !is_malware_report(text)
+    }
+    assert is_malware_report("three versions published with malicious code")
+    let v = parse_osv(std.bytes.of_str("{\"vulns\":[{\"id\":\"GHSA-x\",\"summary\":\"Oops\",\"database_specific\":{\"cwe_ids\":[\"CWE-506\"]}}]}"))?
+    assert v.malicious == 1
+}

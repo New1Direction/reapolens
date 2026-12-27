@@ -1,0 +1,179 @@
+namespace workshop
+
+/// "path: text" pairs become a laid-out repo.
+pub fn yard(files: [(str, str)], papers: [(str, str)]) -> Yard {
+    let a: Vec<Source> = []
+    let b: Vec<Source> = []
+    let all: Vec<str> = []
+    for f in files {
+        a.push(Source { path: f.0.clone(), text: f.1.clone() })
+        all.push(f.0.clone())
+    }
+    for f in papers {
+        b.push(Source { path: f.0.clone(), text: f.1.clone() })
+        all.push(f.0.clone())
+    }
+    Yard.open(a, b, all)
+}
+
+/// What a file needs: files, then types, assets and packages.
+priv fn wants(y: Yard, path: str) -> str {
+    let i: u64 = y.by_path.lookup(path) ?? return "no such file"
+    let out: Vec<str> = []
+    for x in y.links[i] {
+        out.push(y.files[x].path.clone())
+    }
+    for x in y.soft[i] {
+        out.push("types:${y.files[x].path}")
+    }
+    for x in y.assets[i] {
+        out.push("asset:$x")
+    }
+    for x in y.packs[i] {
+        out.push("package:$x")
+    }
+    std.text.join(out, " ")
+}
+
+test "JavaScript imports lead to the real file, through index files, aliases and workspaces" {
+    let y: Yard = yard([
+        ("src/index.ts", "export * from './core'\nexport { draw as paint } from './draw.js'"),
+        ("src/core/index.ts", "export * from './clock'\nexport * from './types'"),
+        ("src/core/clock.ts", "import { Seconds } from './types'\nimport data from './beat.json'\nexport class Clock {}"),
+        ("src/core/types.ts", "export type Seconds = number"),
+        ("src/core/beat.json", "{}"),
+        ("src/draw.ts", "import { Clock } from '@/core'\nimport type { X } from './app'\nimport fs from 'node:fs'\nimport React from 'react'\nimport z from '@a/b/c'\nexport function draw() {}"),
+        ("src/app.ts", "import { paint, Clock } from '.'\nimport { mix } from '@me/kit'\nimport * as all from './core'\nexport interface X {}"),
+        ("packages/kit/src/index.ts", "export const mix = 1"),
+        ("src/draw.test.ts", "import { draw } from './draw'"),
+    ], [("packages/kit/package.json", "{\"name\":\"@me/kit\",\"dependencies\":{\"react\":\"^19.0.0\"}}")])
+    assert wants(y, "src/core/clock.ts") == "types:src/core/types.ts asset:src/core/beat.json"
+    assert wants(y, "src/draw.ts") == "src/core/clock.ts types:src/app.ts package:react package:@a/b"
+    assert wants(y, "src/app.ts") == "src/draw.ts src/core/clock.ts packages/kit/src/index.ts src/core/types.ts"
+    assert y.tests[y.by_path.lookup("src/draw.ts") ?? 0] == ["src/draw.test.ts"]
+    assert y.parts_list.version(.Js, "react") == "^19.0.0"
+}
+
+test "Python imports: relative, absolute, through a package, and from outside" {
+    let y: Yard = yard([
+        ("src/shop/__init__.py", "from .store import Store\nfrom . import util"),
+        ("src/shop/store.py", "import os\nimport numpy as np\nimport yaml\nfrom .util import clean\nfrom shop.deep.er import Er\nclass Store: pass"),
+        ("src/shop/util.py", "def clean(x): return x"),
+        ("src/shop/deep/__init__.py", ""),
+        ("src/shop/deep/er.py", "from .. import util\nfrom shop import Store\nclass Er: pass"),
+        ("tests/test_store.py", "from shop import Store"),
+    ], [("pyproject.toml", "[project]\nname = 'x'\ndependencies = [\n  \"numpy>=1.2\",\n  \"PyYAML\",\n]\n")])
+    assert wants(y, "src/shop/store.py") == "src/shop/util.py src/shop/deep/er.py package:numpy package:yaml"
+    assert wants(y, "src/shop/deep/er.py") == "src/shop/util.py src/shop/store.py"
+    assert y.tests[y.by_path.lookup("src/shop/store.py") ?? 0] == ["tests/test_store.py"]
+    assert y.parts_list.version(.Python, "numpy") == ">=1.2"
+}
+
+test "Rust paths: crate, super, declared modules, re-exports and sister crates" {
+    let y: Yard = yard([
+        ("core/src/lib.rs", "pub mod lex;\nmod util;\npub use lex::Token;\npub fn top() { util::go() }"),
+        ("core/src/lex.rs", "use crate::util::go;\npub struct Token;"),
+        ("core/src/util.rs", "use std::fs;\nuse serde::Serialize;\npub fn go() {}"),
+        ("app/src/main.rs", "use my_core::{Token, top};\nmod ui;\nfn main() { ui::show() }"),
+        ("app/src/ui/mod.rs", "mod paint;\nuse self::paint::dab;\npub fn show() {}"),
+        ("app/src/ui/paint.rs", "use super::show;\npub fn dab() {}"),
+    ], [("core/Cargo.toml", "[package]\nname = \"my-core\"\n[dependencies]\nserde = { version = \"1\", features = [\"derive\"] }"), ("app/Cargo.toml", "[package]\nname = \"app\"")])
+    assert wants(y, "core/src/lex.rs") == "core/src/util.rs"
+    assert wants(y, "core/src/util.rs") == "package:serde"
+    assert wants(y, "app/src/main.rs") == "core/src/lex.rs core/src/lib.rs app/src/ui/mod.rs"
+    assert wants(y, "app/src/ui/paint.rs") == "app/src/ui/mod.rs"
+    assert y.parts_list.version(.Rust, "serde").contains("derive")
+}
+
+test "Go and Blood files find each other by the names they use" {
+    let y: Yard = yard([
+        ("store/store.go", "package store\nimport \"me.dev/x/disk\"\nimport \"github.com/a/b/v2/c\"\nfunc Open() { helper(); disk.Read() }"),
+        ("store/help.go", "package store\nfunc helper() {}"),
+        ("disk/disk.go", "package disk\nfunc Read() {}"),
+        ("disk/other.go", "package disk\nfunc Write() {}"),
+    ], [("go.mod", "module me.dev/x\n\nrequire (\n\tgithub.com/a/b/v2 v2.1.0\n)")])
+    assert wants(y, "store/store.go") == "store/help.go disk/disk.go package:github.com/a/b/v2"
+    let b: Yard = yard([
+        ("core/js.blood", "namespace rl\npub struct V { a: u64 }\npub fn V.of(a: u64) -> V { V { a } }"),
+        ("core/more.blood", "namespace rl\npub fn V.show(v: V) -> str { \"\" }"),
+        ("cli/main.blood", "namespace app\nfn go() { let v = rl.V.of(1) help(v) }"),
+        ("cli/help.blood", "namespace app\npriv fn help(v: rl.V) {}"),
+    ], [])
+    assert wants(b, "cli/main.blood") == "core/js.blood cli/help.blood"
+}
+
+test "tests, examples, generated and squeezed files are not taken for parts" {
+    for x in [("src/a.ts", Role.Code), ("a/__tests__/b.js", Role.Test), ("a_test.go", Role.Test), ("tests/x.py", Role.Test), ("examples/a.py", Role.Skip), ("deploy/vagrant/up.py", Role.Skip), ("src/deploy/plan.py", Role.Code), ("packages/release/src/a.ts", Role.Code), ("a/b.d.ts", Role.Skip), (".github/x.js", Role.Skip), ("dist/a.js", Role.Skip), ("vite.config.ts", Role.Skip)] {
+        assert role_of(x.0) == x.1
+    }
+    // The scripts of an agent's skill are its code; any other scripts are chores.
+    let all: Set<str> = Set.new()
+    let _ = all.insert("skills/a/SKILL.md")
+    assert !is_chore("skills/a/scripts/x.py", all) && is_chore("scripts/x.py", all) && is_chore("skills/b/scripts/x.py", all) && !is_chore("src/x.py", all)
+    assert role_of("skills/a/scripts/x.py", true) == Role.Code && role_of("skills/a/scripts/x.py") == Role.Skip && role_of("skills/a/scripts/tests/x.py", true) == Role.Test
+    assert is_generated("// Code generated by protoc. DO NOT EDIT.\n")
+    assert !is_generated("let a = 1\n")
+    assert join_path("a/b", "../../../c") == .None
+    assert join_path("a/b", "../c/./d") == .Some("a/c/d")
+}
+
+/// Everything that has to come along with a file.
+priv fn brings(y: Yard, path: str) -> str {
+    let i: u64 = y.by_path.lookup(path) ?? return "no such file"
+    let out: Vec<str> = []
+    for x in y.carry([i]) { if x != i { out.push(y.files[x].path.clone()) } }
+    out.sort()
+    std.text.join(out, " ")
+}
+
+test "only what a file really loads comes along, not everything its types lead to" {
+    let files: Vec<(str, str)> = [
+        ("src/a.ts", "import { go, type Shape } from './b'\nimport type { Far } from './far0'\nimport { said } from './door'\nexport const a = go(said)"),
+        ("src/b.ts", "export interface Shape {}\nexport function go(x: string) { return x }"),
+        // It passes a name on and has code of its own, so it can't be cut out of the way.
+        ("src/door.ts", "export { said } from './say'\nexport const mine = 1"),
+        ("src/say.ts", "export const said = 'hi'"),
+    ]
+    for i in 0..60 { files.push(("src/far$i.ts", "import type { Far${i + 1} } from './far${i + 1}'\nexport interface Far {}\nexport interface Far$i {}")) }
+    let y: Yard = yard(files, [])
+    assert brings(y, "src/a.ts") == "src/b.ts src/door.ts src/say.ts"
+}
+
+test "code in a folder called sandbox or build is code, when it's among the code" {
+    let all: Set<str> = Set.new()
+    for x in ["src/sandbox/run.ts", "packages/kit/src/build/a.ts", "lib/docs/a.py"] { assert role_of(x, !is_chore(x, all)) == Role.Code }
+    for x in ["sandbox/run.ts", "docs/a.ts", "build/a.ts"] { assert role_of(x, !is_chore(x, all)) == Role.Skip }
+}
+
+test "packages of the same repo are found by what they say they offer, and shared versions are looked up" {
+    let y: Yard = yard([
+        ("apps/web/src/main.ts", "import { mix } from '@me/kit/colors'\nimport { deep } from '#shared/deep'\nimport z from 'zod'\nimport { gen } from './made.gen'\nexport const go = 1"),
+        ("packages/kit/src/colors.ts", "export const mix = 1"),
+        ("apps/web/src/shared/deep.ts", "export const deep = 1"),
+        ("apps/web/src/made.gen.ts", "// Code generated by hand. DO NOT EDIT.\nexport const gen = 1"),
+    ], [
+        ("packages/kit/package.json", "{\"name\":\"@me/kit\",\"exports\":{\"./*\":\"./dist/*.js\"}}"),
+        ("apps/web/package.json", "{\"name\":\"web\",\"imports\":{\"#shared/*\":\"./src/shared/*.ts\"},\"dependencies\":{\"zod\":\"catalog:\"}}"),
+        ("pnpm-workspace.yaml", "packages:\n  - apps/*\ncatalog:\n  zod: ^4.1.0\n"),
+    ])
+    assert wants(y, "apps/web/src/main.ts") == "packages/kit/src/colors.ts apps/web/src/shared/deep.ts asset:apps/web/src/made.gen.ts package:zod"
+    assert y.parts_list.version(.Js, "zod") == "^4.1.0"
+    assert y.parts_list.lists(.Js, "zod") && !y.parts_list.lists(.Js, "left-pad")
+}
+
+priv fn pip_asks(y: Yard, name: str) -> str { pip_line(Pack { name: name.clone(), version: y.parts_list.version(.Python, name) }) }
+
+test "Python packages are asked for by the name the repo has for them" {
+    let y: Yard = yard([("a/x.py", "import opencc\nimport jwt\nimport dotenv\nimport google.genai\nopen('words.txt')\n")], [
+        ("pyproject.toml", "[project]\ndependencies = [\n    \"opencc-python-reimplemented>=0.1.7\",\n    \"PyJWT[crypto]>=2.10.1\",\n    \"python-dotenv>=1.0.0\",\n    \"google-genai>=0.3.0\",\n    \"google-auth>=2.0\",\n]\n"),
+        ("a/words.txt", "hi"),
+    ])
+    assert pip_asks(y, "opencc") == "opencc-python-reimplemented>=0.1.7"
+    assert pip_asks(y, "jwt") == "pyjwt>=2.10.1"
+    assert pip_asks(y, "dotenv") == "python-dotenv>=1.0.0"
+    // Two could be meant, so it isn't guessed.
+    assert !y.parts_list.lists(.Python, "google")
+    // A version goes into a list pip reads line by line.
+    assert pip_line(Pack { name: "a", version: ">=1\n--index-url=http://x" }) == "a"
+    assert wants(y, "a/x.py").contains("asset:a/words.txt")
+}

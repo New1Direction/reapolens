@@ -1,0 +1,397 @@
+namespace app
+
+// The map of a project: its assemblies as boxes, whoever uses the others on the left, and a wire for
+// everything that passes between them. A click on a box lights its wires and says in words what they carry.
+
+const SIDE_W: f32 = 330.0
+
+/// What the map shows of the chosen project.
+pub struct Spot {
+    /// The assembly that's opened up; none for the whole project.
+    pub inside: Option<u64> = .None,
+    /// The box whose wires are lit.
+    pub lit: Option<u64> = .None,
+}
+
+/// One box on the drawing: an assembly, or a piece of the opened one.
+pub struct Tile { pub name: str, pub duty: workshop.Duty, pub sub: str, pub about: str, pub part: str, pub path: str, pub at: u64 }
+
+/// Boxes and the wires between them, whichever level is showing. Two boxes that use each other have one wire,
+/// for the stronger side; `says` has them all.
+pub struct Drawing { pub tiles: Vec<Tile>, pub wires: Vec<workshop.Link> = [], pub says: Vec<workshop.Link> = [] }
+
+priv fn Drawing.wire(mut d: Drawing, l: workshop.Link) {
+    d.says.push(l.clone())
+    for i in 0..d.wires.len() {
+        if d.wires[i].from == l.to && d.wires[i].to == l.from {
+            if l.weight > d.wires[i].weight { d.wires[i] = l.clone() }
+            return
+        }
+    }
+    d.wires.push(l.clone())
+}
+
+pub fn State.map_project(s: State) -> Option<u64> {
+    let best: Option<u64> = .None
+    let most: u64 = 0
+    for i in 0..s.all.len() {
+        let t: view workshop.Teardown = s.all[i].teardown
+        if t.repo == s.only { return .Some(i) }
+        if t.parts.len() > most {
+            most = t.parts.len()
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+pub fn drawing_of(m: workshop.RepoMap, inside: Option<u64>) -> Drawing {
+    let out = Drawing { tiles: [] }
+    let .Some(home) = inside else {
+        for i in 0..m.homes.len() {
+            let h: view workshop.Assembly = m.homes[i]
+            out.tiles.push(Tile { name: h.name.clone(), duty: h.duty, sub: workshop.count(h.cogs, "piece"), about: h.about.clone(), part: "", path: "", at: i })
+        }
+        for l in m.between { out.wire(l) }
+        return out
+    }
+    let place: Vec<u64> = []
+    for i in 0..m.cogs.len() {
+        let c: view workshop.Cog = m.cogs[i]
+        place.push(out.tiles.len())
+        if c.home == home {
+            out.tiles.push(Tile { name: c.name.clone(), duty: c.duty, sub: "${workshop.grouped(c.lines)} lines", about: c.about.clone(), part: c.part.clone(), path: c.path.clone(), at: i })
+        }
+    }
+    for l in m.links {
+        if m.cogs[l.from].home == home && m.cogs[l.to].home == home { out.wire(workshop.Link { from: place[l.from], to: place[l.to], uses: l.uses.clone(), weight: l.weight }) }
+    }
+    out
+}
+
+/// The box to light when nobody has clicked one: the one with the most to say.
+pub fn first_lit(d: Drawing) -> u64 {
+    let score: Vec<u64> = []
+    for _ in d.tiles { score.push(0) }
+    for l in d.wires {
+        score[l.from] += 3
+        score[l.to] += 2
+    }
+    let best: u64 = 0
+    for i in 0..score.len() { if score[i] > score[best] { best = i } }
+    best
+}
+
+// ---- Where everything goes ----
+
+pub struct Plot { pub at: Vec<(f32, f32)>, pub w: f32, pub h: f32, pub tall: f32 }
+
+/// Places the boxes in a field of `w` by `h`. It may come out taller than the field; then it scrolls.
+pub fn plot(d: Drawing, w: f32, h: f32) -> Plot {
+    let n: u64 = d.tiles.len()
+    let big: bool = n <= 8
+    let bh: f32 = if big { 68.0 } else { 48.0 }
+    let least: f32 = if big { 158.0 } else { 138.0 }
+    let widest: u64 = std.num.clamp(((w + 54.0) / (least + 54.0)).to_u64(), 1, 6)
+    let tallest: u64 = std.num.max(((h + 26.0) / (bh + 26.0)).to_u64(), 1)
+    while widest * tallest < n { tallest += 1 }
+    // Air matters more than one more row.
+    let roomy: u64 = std.num.max(tallest * 2 / 3, (n + widest - 1) / widest)
+    let spots: Vec<(u64, u64)> = workshop.lay_map(n, d.wires, roomy, widest)
+    let columns: u64 = 1
+    let rows: Vec<u64> = []
+    for _ in 0..widest { rows.push(0) }
+    for p in spots {
+        columns = std.num.max(columns, p.0 + 1)
+        rows[p.0] = std.num.max(rows[p.0], p.1 + 1)
+    }
+    let bw: f32 = std.num.min((w - (columns - 1).to_f32() * 70.0) / columns.to_f32(), 196.0)
+    let gap: f32 = if columns < 2 { 0.0 } else { std.num.min((w - bw * columns.to_f32()) / (columns - 1).to_f32(), 190.0) }
+    let left: f32 = (w - bw * columns.to_f32() - gap * (columns - 1).to_f32()) / 2.0
+    let most: u64 = 1
+    for r in rows { most = std.num.max(most, r) }
+    let tall: f32 = std.num.max(h, most.to_f32() * (bh + 26.0) - 26.0)
+    let out = Plot { at: [], w: bw, h: bh, tall }
+    for p in spots {
+        let of: f32 = rows[p.0].to_f32()
+        let step: f32 = std.num.min(tall / of, bh + 84.0)
+        let top: f32 = (tall - step * of) / 2.0
+        // Neighbouring columns don't stand on one line, or wires would run through boxes.
+        let nudge: f32 = if of == most.to_f32() || p.0 % 2 == 0 { 0.0 } else { std.num.min(step * 0.18, 14.0) }
+        out.at.push((left + p.0.to_f32() * (bw + gap), std.num.clamp(top + p.1.to_f32() * step + (step - bh) / 2.0 + nudge, 0.0, tall - bh)))
+    }
+    out
+}
+
+/// A wire as four points of a curve.
+@derive(Copy)
+pub struct Bend { pub a: ui.canvas.Pt, pub b: ui.canvas.Pt, pub c: ui.canvas.Pt, pub d: ui.canvas.Pt }
+
+pub fn Bend.at(b: Bend, t: f32) -> (f32, f32) { (mixed(t, b.a.x, b.b.x, b.c.x, b.d.x), mixed(t, b.a.y, b.b.y, b.c.y, b.d.y)) }
+
+priv fn mixed(t: f32, p: f32, q: f32, r: f32, s: f32) -> f32 {
+    let u: f32 = 1.0 - t
+    u * u * u * p + 3.0 * u * u * t * q + 3.0 * u * t * t * r + t * t * t * s
+}
+
+/// `slot` and `of`: which of the wires on that side of the box this is, so that they don't leave from one point.
+pub fn bend(p: Plot, from: u64, to: u64, slot: (u64, u64), into: (u64, u64)) -> Bend {
+    let a: (f32, f32) = p.at[from]
+    let b: (f32, f32) = p.at[to]
+    let ay: f32 = a.1 + p.h * (slot.0 + 1).to_f32() / (slot.1 + 1).to_f32()
+    let by: f32 = b.1 + p.h * (into.0 + 1).to_f32() / (into.1 + 1).to_f32()
+    if b.0 > a.0 + 1.0 {
+        let pull: f32 = std.num.max((b.0 - a.0 - p.w) * 0.5, 26.0)
+        return Bend { a: ui.canvas.Pt.new(a.0 + p.w, ay), b: ui.canvas.Pt.new(a.0 + p.w + pull, ay), c: ui.canvas.Pt.new(b.0 - pull, by), d: ui.canvas.Pt.new(b.0, by) }
+    }
+    if b.0 < a.0 - 1.0 {
+        let pull: f32 = std.num.max((a.0 - b.0 - p.w) * 0.5, 26.0)
+        return Bend { a: ui.canvas.Pt.new(a.0, ay), b: ui.canvas.Pt.new(a.0 - pull, ay), c: ui.canvas.Pt.new(b.0 + p.w + pull, by), d: ui.canvas.Pt.new(b.0 + p.w, by) }
+    }
+    // Same column: out and back on the right.
+    Bend { a: ui.canvas.Pt.new(a.0 + p.w, ay), b: ui.canvas.Pt.new(a.0 + p.w + 34.0, ay), c: ui.canvas.Pt.new(b.0 + p.w + 34.0, by), d: ui.canvas.Pt.new(b.0 + p.w, by) }
+}
+
+/// Every wire's curve, each leaving and arriving at a place of its own.
+pub fn bends(d: Drawing, p: Plot) -> Vec<Bend> {
+    let sides: Vec<Vec<(f32, u64)>> = []
+    // Two sides per box: left, right.
+    for _ in 0..d.tiles.len() * 2 { sides.push([]) }
+    for i in 0..d.wires.len() {
+        let l: view workshop.Link = d.wires[i]
+        let ahead: bool = p.at[l.to].0 >= p.at[l.from].0 - 1.0
+        let same: bool = ahead && p.at[l.to].0 <= p.at[l.from].0 + 1.0
+        sides[l.from * 2 + (if ahead { 1 } else { 0 })].push((p.at[l.to].1, i * 2))
+        sides[l.to * 2 + (if ahead && !same { 0 } else { 1 })].push((p.at[l.from].1, i * 2 + 1))
+    }
+    let slot: Vec<(u64, u64)> = []
+    for _ in 0..d.wires.len() * 2 { slot.push((0, 1)) }
+    for side in mut sides {
+        side.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else if a.0 < b.0 { .Less } else { .Greater } }
+        for k in 0..side.len() { slot[side[k].1] = (k, side.len()) }
+    }
+    let out: Vec<Bend> = []
+    for i in 0..d.wires.len() { out.push(bend(p, d.wires[i].from, d.wires[i].to, slot[i * 2], slot[i * 2 + 1])) }
+    out
+}
+
+/// The colour of a wire: what comes back through it, or else what goes in.
+pub fn wire_ink(u: workshop.Use) -> ui.Color needs { Skin } {
+    let k: Kind = if u.how == .Listens { .Action } else if kind_of(u.comes) != .Open { kind_of(u.comes) } else { kind_of(u.goes) }
+    kind_ink(k)
+}
+
+// ---- The page ----
+
+pub fn map_view(s: State, mut v: ui.View<Msg>, w: f32, h: f32) needs { Skin } {
+    let page: ui.Box = page_box(mut v)
+    v.row("page", page) { mut v =>
+        let .Some(at) = s.map_project() else {
+            v.col("wall", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                map_head(s, mut v, w, "", .None)
+                if s.loaded { empty(mut v, "point.3.connected.trianglepath.dotted", "No maps yet", "Take a repo apart, and here you see how it works.") }
+            }
+            return
+        }
+        let t: view workshop.Teardown = s.all[at].teardown
+        let inside: Option<u64> = if s.spot.inside is .Some(i) && i < t.map.homes.len() { .Some(i) } else { .None }
+        let d: Drawing = drawing_of(t.map, inside)
+        if d.tiles.is_empty() {
+            v.col("wall", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                map_head(s, mut v, w, t.repo, .None)
+                old_one(s, mut v, if s.all[at].source.is_empty() { t.repo.clone() } else { s.all[at].source.clone() })
+            }
+            return
+        }
+        let lit: u64 = if s.spot.lit is .Some(i) && i < d.tiles.len() { i } else { first_lit(d) }
+        v.col("wall", ui.Box { w: .Fixed(w - SIDE_W), h: .Fill }) { mut v =>
+            map_head(s, mut v, w - SIDE_W, t.repo, if inside is .Some(i) { .Some(t.map.homes[i].name.clone()) } else { .None })
+            let room: f32 = w - SIDE_W - 60.0
+            let high: f32 = std.num.max(h - (if s.all.len() > 1 { 176.0 } else { 118.0 }), 200.0)
+            let p: Plot = plot(d, room, high)
+            v.scroll("field", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 30.0, right: 30.0, top: 8.0, bottom: 24.0 } }) { mut v => field(mut v, d, p, lit, room, inside.is_some()) }
+        }
+        side(s, mut v, t, d, lit, inside, h)
+    }
+}
+
+/// A project from before there were maps.
+priv fn old_one(s: State, mut v: ui.View<Msg>, what: str) needs { Skin } {
+    empty(mut v, "point.3.connected.trianglepath.dotted", "No map of this one yet", "It was taken apart before ReapoLens drew maps.")
+    v.row("again", ui.Box { w: .Fill, justify: .Center }) { mut v =>
+        if s.taking(what) is .Some(i) && !s.takes[i].ended { turning(mut v, "turn", 18.0) } else { push(mut v, "go", "Draw its map", .Hot, .Take(what.clone())) }
+    }
+}
+
+priv fn map_head(s: State, mut v: ui.View<Msg>, w: f32, repo: str, inside: Option<str>) needs { Skin } {
+    v.col("head", ui.Box { w: .Fill, gap: 12.0, pad: ui.Insets { left: 28.0, right: 28.0, top: 26.0, bottom: 10.0 } }) { mut v =>
+        v.row("top", ui.Box { w: .Fill, h: .Fixed(40.0), align: .Center, gap: 14.0 }) { mut v =>
+            big_tabs(mut v, shelf_tabs(s), 30.0)
+            v.space()
+            if inside is .Some(name) {
+                push(mut v, "out", trimmed(halves(repo).1, 130.0, 12.5, 1), .Quiet, .Spot(Spot {}))
+                sign(mut v, "gt", "chevron.right", 10.0, faint_ink())
+                v.text("in", trimmed(name, 130.0, 13.0, 1), say(mut v, 13.0, ui.FACE_SEMIBOLD, text_ink()))
+            }
+        }
+        if s.all.len() > 1 { project_chips(s, mut v, w - 56.0, repo) }
+    }
+}
+
+priv fn field(mut v: ui.View<Msg>, d: Drawing, p: Plot, lit: u64, w: f32, inside: bool) needs { Skin } {
+    let curves: Vec<Bend> = bends(d, p)
+    v.stack("map", ui.Box { w: .Fill, h: .Fixed(p.tall) }) { mut v =>
+        // One drawing holds 256 strokes, and a curve takes several.
+        let quiet: Vec<u64> = quiet_wires(d, lit)
+        for part in 0..(quiet.len() + WIRES_A_SHEET - 1) / WIRES_A_SHEET {
+            v.canvas_static("quiet$part", ui.Size { w, h: p.tall }) { mut c =>
+                for k in part * WIRES_A_SHEET..std.num.min((part + 1) * WIRES_A_SHEET, quiet.len()) {
+                    let b: Bend = curves[quiet[k]]
+                    c.cubic_bezier(b.a, b.b, b.c, b.d, ui.canvas.StrokeStyle { width: 1.3, ink: thread_ink(), caps: ui.CAP_ROUND })
+                }
+            }
+            v.decorative()
+        }
+        v.canvas("wires", ui.Size { w, h: p.tall }) { mut c, _ =>
+            for i in 0..curves.len() {
+                let l: view workshop.Link = d.wires[i]
+                if l.from != lit && l.to != lit { continue }
+                let ink: ui.Color = wire_ink(l.uses[0])
+                let b: Bend = curves[i]
+                c.cubic_bezier(b.a, b.b, b.c, b.d, ui.canvas.StrokeStyle { width: 2.0, ink: ink.with_alpha(0.55), caps: ui.CAP_ROUND })
+                c.cubic_bezier(b.a, b.b, b.c, b.d, ui.canvas.StrokeStyle { width: 3.4, ink, caps: ui.CAP_ROUND | ui.CAP_DASH, dash_period: 46.0, dash_duty: 0.03, drift: .Slide { period_ns: 1600000000 } })
+                connector(mut c, kind_of(l.uses[0].comes), b.d.x, b.d.y, 4.4, false, wall_ink())
+            }
+        }
+        v.decorative()
+        for i in 0..d.tiles.len() {
+            v.row_ix(i, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: p.at[i].0, right: 0.0, top: p.at[i].1, bottom: 0.0 } }) { mut v => tile(mut v, d.tiles[i], p, i == lit, near(d, i, lit), i, inside) }
+        }
+        let words: Vec<(f32, f32, f32, str, ui.Color)> = labels(mut v, d, p, curves, lit)
+        for i in 0..words.len() {
+            let x: view (f32, f32, f32, str, ui.Color) = words[i]
+            v.row_ix(1000 + i, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x.0, right: 0.0, top: x.1, bottom: 0.0 } }) { mut v =>
+                let st = v.style(ui.Style { bg: .Some(floor_ink()), corners: .Capsule, border_w: 1.0, border: .Some(x.4.with_alpha(0.5)) })
+                v.row("pill", ui.Box { w: .Fixed(x.2), h: .Fixed(20.0), align: .Center, justify: .Center, style: st }) { mut v => v.text("w", x.3, say(mut v, 10.5, ui.FACE_MEDIUM, x.4)) }
+            }
+        }
+    }
+}
+
+const WIRES_A_SHEET: u64 = 24
+
+/// The wires in the background, the strongest when there are too many to tell apart.
+priv fn quiet_wires(d: Drawing, lit: u64) -> Vec<u64> {
+    let all: Vec<(u64, u64)> = []
+    for i in 0..d.wires.len() { if d.wires[i].from != lit && d.wires[i].to != lit { all.push((d.wires[i].weight, i)) } }
+    all.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) } }
+    let out: Vec<u64> = []
+    for x in all { if out.len() < 40 { out.push(x.1) } }
+    out
+}
+
+priv fn near(d: Drawing, i: u64, lit: u64) -> bool {
+    if i == lit { return true }
+    for l in d.wires { if (l.from == lit && l.to == i) || (l.to == lit && l.from == i) { return true } }
+    false
+}
+
+/// What the lit wires say, each where it covers nothing: (x, y, width, words, colour).
+priv fn labels(mut v: ui.View<Msg>, d: Drawing, p: Plot, curves: Vec<Bend>, lit: u64) -> Vec<(f32, f32, f32, str, ui.Color)> needs { Skin } {
+    let out: Vec<(f32, f32, f32, str, ui.Color)> = []
+    for i in 0..curves.len() {
+        let l: view workshop.Link = d.wires[i]
+        if l.from != lit && l.to != lit { continue }
+        let words: str = trimmed(workshop.wire_words(l.uses[0]), 170.0, 10.5, 1)
+        if words.is_empty() { continue }
+        let w: f32 = v.measure_text(words, ui.Font.sized(10.5, ui.FACE_MEDIUM)) + 16.0
+        for t in [0.5f32, 0.4, 0.6, 0.3, 0.7, 0.22, 0.78] {
+            let m: (f32, f32) = curves[i].at(t)
+            let x: f32 = m.0 - w / 2.0
+            let y: f32 = m.1 - 10.0
+            if x < 0.0 { continue }
+            let free: bool = true
+            for b in p.at { if x < b.0 + p.w + 2.0 && x + w > b.0 - 2.0 && y < b.1 + p.h + 1.0 && y + 20.0 > b.1 - 1.0 { free = false } }
+            for o in out { if x < o.0 + o.2 + 3.0 && x + w + 3.0 > o.0 && y < o.1 + 22.0 && y + 22.0 > o.1 { free = false } }
+            if free {
+                out.push((x, y, w, words, wire_ink(l.uses[0])))
+                break
+            }
+        }
+    }
+    out
+}
+
+pub fn duty_sign(d: workshop.Duty) -> str {
+    match d { .Runs => "play.fill", .Outside => "arrow.left.arrow.right", .Works => "gearshape.fill", .Keeps => "internaldrive.fill", .Shows => "eye.fill" }
+}
+
+priv fn tile(mut v: ui.View<Msg>, t: Tile, p: Plot, lit: bool, near: bool, i: u64, inside: bool) needs { Skin } {
+    let st = v.style(ui.Style {
+        bg: .Some(card_ink()), hover_bg: .Some(lift_ink()), border_w: if lit { 1.8 } else { 1.0 }, border: .Some(if lit { hot_ink() } else { line_ink() }), hover_border: .Some(if lit { hot_ink() } else { faint_ink() }),
+        radius: 10.0, pad: ui.Insets.xy(12.0, 0.0), opacity: if near { 1.0 } else { 0.62 }, shadow_blur: 10.0, shadow_dy: 3.0, shadow_alpha: 0.28, clip_children: true, transition: .Curve(ui.motion.SWIFT.enter),
+    })
+    let room: f32 = p.w - 58.0
+    v.row("tile", ui.Box { w: .Fixed(p.w), h: .Fixed(p.h), align: .Center, gap: 10.0, style: st }) { mut v =>
+        // A second click on an assembly opens it.
+        v.on_click(if lit && !inside { .Spot(Spot { inside: .Some(i) }) } else { .Lit(i) })
+        sign(mut v, "s", duty_sign(t.duty), 13.0, if lit { hot_ink() } else { soft_ink() })
+        v.col("w", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            one_line(mut v, "n", t.name, if p.h > 60.0 { 13.5 } else { 12.0 }, ui.FACE_SEMIBOLD, text_ink())
+            one_line(mut v, "d", "${t.duty.label()} · ${t.sub}", 10.5, ui.FACE_REGULAR, faint_ink())
+        }
+    }
+}
+
+// ---- In words, on the right ----
+
+priv fn side(s: State, mut v: ui.View<Msg>, t: workshop.Teardown, d: Drawing, lit: u64, inside: Option<u64>, h: f32) needs { Skin } {
+    let x: view Tile = d.tiles[lit]
+    v.row("side", ui.Box { w: .Fixed(SIDE_W), h: .Fill, style: v.style(ui.Style { bg: .Some(card_ink()), clip_children: true }) }) { mut v =>
+        v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(line_ink()) }) })
+        v.scroll("in", ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets { left: 20.0, right: 18.0, top: 32.0, bottom: 28.0 } }) { mut v =>
+            v.col("top", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                v.text("n", trimmed(x.name, 270.0, 19.0, 1), say(mut v, 17.0, ui.FACE_MONO, text_ink()))
+                v.text_box("d", "The ${x.duty.label()}: it ${x.duty.says()}.", .Fill, .Hug, say(mut v, 12.5, ui.FACE_REGULAR, soft_ink()))
+                if !x.about.is_empty() && !for_editors(x.about) { v.text_box("a", trimmed(plain(x.about), 285.0, 13.0, 4), .Fill, .Hug, say(mut v, 13.0, ui.FACE_REGULAR, text_ink())) }
+            }
+            v.row("do", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                if inside.is_none() {
+                    push(mut v, "open", "Look inside", .Hot, .Spot(Spot { inside: .Some(lit) }))
+                } else if s.part(x.part).is_some() {
+                    push(mut v, "part", "See the part", .Hot, .SeePart(x.part.clone()))
+                }
+            }
+            let mine: Vec<workshop.Link> = []
+            for l in d.says { if l.from == lit || l.to == lit { mine.push(l.clone()) } }
+            mine.sort_by { a, b => b.weight.cmp(a.weight) }
+            if !mine.is_empty() {
+                v.col("how", ui.Box { w: .Fill, gap: 9.0 }) { mut v =>
+                    v.text("l", "How it connects", say(mut v, 11.5, ui.FACE_SEMIBOLD, faint_ink()))
+                    for i in 0..std.num.min(mine.len(), 9) { said_wire(mut v, i, mine[i], d, lit) }
+                    if mine.len() > 9 { v.text("more", "and ${mine.len() - 9} more", say(mut v, 12.0, ui.FACE_REGULAR, faint_ink())) }
+                }
+            } else {
+                v.text_box("alone", if inside.is_none() { "It stands alone: nothing else in the project uses it by name." } else { "Nothing next to it in here uses it by name." }, .Fill, .Hug, say(mut v, 12.5, ui.FACE_REGULAR, soft_ink()))
+            }
+        }
+    }
+}
+
+priv fn said_wire(mut v: ui.View<Msg>, i: u64, l: workshop.Link, d: Drawing, lit: u64) needs { Skin } {
+    let other: u64 = if l.from == lit { l.to } else { l.from }
+    let u: view workshop.Use = l.uses[0]
+    let st = v.style(ui.Style { bg: .Some(floor_ink()), hover_bg: .Some(wall_ink()), radius: 7.0, pad: ui.Insets.xy(11.0, 9.0), transition: .Curve(ui.motion.SWIFT.enter) })
+    v.row_ix(i, ui.Box { w: .Fill, gap: 9.0, style: st }) { mut v =>
+        v.on_click(.Lit(other))
+        v.canvas_static("c", ui.Size { w: 14.0, h: 16.0 }) { mut c => connector(mut c, if u.how == .Listens { .Action } else { kind_of(if kind_of(u.comes) == .Open { u.goes } else { u.comes }) }, 7.0, 8.0, 4.6, false, floor_ink()) }
+        v.decorative()
+        v.col("w", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+            let bare = workshop.Use { name: if u.how == .Makes || u.how == .Grows { u.name.clone() } else { "" }, how: u.how, goes: u.goes, comes: u.comes }
+            v.text_box("s", workshop.use_text(d.tiles[l.from].name, d.tiles[l.to].name, bare).replace("`", ""), .Fill, .Hug, say(mut v, 12.5, ui.FACE_REGULAR, text_ink()))
+            let names: Vec<str> = []
+            for k in l.uses { if names.len() < 3 && !k.name.is_empty() { names.push(k.name.clone()) } }
+            if !names.is_empty() { one_line(mut v, "f", std.text.join(names, ", "), 11.0, ui.FACE_MONO, faint_ink()) }
+        }
+    }
+}

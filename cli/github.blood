@@ -1,0 +1,68 @@
+namespace repolen
+
+pub const USER_AGENT: str = "repolen/0.3"
+
+/// Why reading a repository from GitHub failed.
+@derive(std.Eq, std.Show)
+pub enum FetchError {
+    NotFound { slug: str },
+    RateLimited,
+    Status { code: u16 },
+    Network { url: str },
+    BadData,
+}
+
+/// Reads repository metadata from the GitHub REST API. `token` may be "".
+pub fn fetch_facts(t: decision.Target, token: str) -> decision.RepoFacts needs { http.Client } fails { FetchError } {
+    let json: str = fetch_repo_json(t, token)?
+    try { decision.parse_facts(std.bytes.of_str(json))? } catch { std.json.Bad { .. } => fail .BadData }
+}
+
+/// The raw `GET /repos/{owner}/{repo}` body, following renames (301s).
+pub fn fetch_repo_json(t: decision.Target, token: str) -> str needs { http.Client } fails { FetchError } {
+    let url = "https://api.github.com/repos/${t.owner}/${t.name}"
+    let resp = send(github_get(url, token, "application/vnd.github+json")?)?
+    if resp.status == 404 {
+        fail .NotFound { slug: t.slug() }
+    }
+    check_status(resp.status)?
+    std.text.from_utf8_slice(resp.bytes()) ?? ""
+}
+
+/// Reads the README as raw text, or "" when the repo has none.
+pub fn fetch_readme(t: decision.Target, token: str) -> str needs { http.Client } fails { FetchError } {
+    let url = "https://api.github.com/repos/${t.owner}/${t.name}/readme"
+    let req = github_get(url, token, "application/vnd.github.raw")?.with_max_response_bytes(1048576)
+    let resp = send(req)?
+    if resp.status == 404 {
+        return ""
+    }
+    check_status(resp.status)?
+    std.text.from_utf8_slice(resp.bytes()) ?? ""
+}
+
+priv fn check_status(code: u16) fails { FetchError } {
+    if code == 403 || code == 429 {
+        fail .RateLimited
+    }
+    if code != 200 {
+        fail .Status { code }
+    }
+}
+
+pub fn github_get(url: str, token: str, accept: str) -> http.ClientRequest fails { FetchError } {
+    try {
+        let req = http.ClientRequest.get(url)
+            .with_header("Accept", accept)?
+            .with_header("User-Agent", USER_AGENT)?
+            .with_header("X-GitHub-Api-Version", "2022-11-28")?
+        if token.is_empty() { req } else { req.with_bearer(token)? }
+    } catch {
+        _ => fail .Network { url: url.clone() },
+    }
+}
+
+pub fn send(req: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { FetchError } {
+    let url: str = req.url.clone()
+    try { http.execute_with_redirects(req, http.RedirectConfig { strip_sensitive_cross_origin: true, allow_https_downgrade: false })? } catch { _ => fail .Network { url } }
+}

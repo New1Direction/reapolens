@@ -1,0 +1,203 @@
+namespace decision
+
+// The decision model, shared by the CLI, the MCP server and the extension. Pure: no `needs`, so
+// untrusted repo content can't reach the network, the disk or any key from here.
+//
+// The base rates and most weights are set by hand. Those for activity, people and releases were
+// moved a little by a fit to what became of 1,200 repos (eval/outcomes/fit.py). They rank repos
+// well enough to be useful (see `repolen eval`), but the numbers are risk scores from 0 to 100,
+// not measured probabilities, and must never be shown as "a 60% chance".
+//
+// 1. Each hazard (a way a dependency hurts you) starts from a base rate, in log-odds.
+// 2. Each piece of evidence adds a log-odds weight to one hazard (naive-Bayes style).
+// 3. The overall risk is 1 - product of (1 - hazard risk).
+// 4. The call is the action with the lowest expected loss under the user's risk profile,
+//    so thresholds follow from what mistakes cost, not from magic numbers.
+// 5. Value of information: unknown evidence that could flip the call becomes a "check".
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Hazard {
+    Abandonment,
+    Security,
+    Legal,
+    Immaturity,
+    /// The author or the ecosystem says a better option exists.
+    Obsolescence,
+}
+
+/// One piece of evidence and how much it moves one hazard (log-odds; + is worse).
+@derive(std.Eq, std.Show)
+pub struct Factor {
+    pub hazard: Hazard,
+    pub weight: f64,
+    pub text: str,
+    /// A short fixed name, so that weights can be compared across repos.
+    pub id: str = "",
+}
+
+/// Evidence we could not get, and the weight it would add if it turned out badly.
+@derive(std.Eq, std.Show)
+pub struct Unknown {
+    pub hazard: Hazard,
+    pub weight_if_bad: f64,
+    pub check: str,
+}
+
+/// What each kind of mistake costs. `use_if_bad`: adopting something that hurts you.
+/// `caution_fixed`: the extra review a caution verdict asks for. `avoid_if_good`: passing up
+/// something that would have been fine.
+@derive(Copy, std.Eq, std.Show)
+pub struct Profile {
+    pub use_if_bad: f64,
+    pub caution_fixed: f64,
+    pub caution_if_bad: f64,
+    pub avoid_if_good: f64,
+    /// How much each hazard would actually hurt in this situation (0 = not at all, 1 = fully).
+    pub abandonment: f64,
+    pub security: f64,
+    pub legal: f64,
+    pub immaturity: f64,
+    pub obsolescence: f64,
+}
+
+/// Shipping to users: a bad dependency is expensive and every hazard counts in full.
+/// Use below a risk of 25, avoid above 50.
+pub fn Profile.production() -> Profile {
+    Profile {
+        use_if_bad: 3.0,
+        caution_fixed: 0.5,
+        caution_if_bad: 1.0,
+        avoid_if_good: 2.0,
+        abandonment: 1.0,
+        security: 1.0,
+        legal: 1.0,
+        immaturity: 1.0,
+        obsolescence: 1.0,
+    }
+}
+
+/// Hacking on a prototype: a bad dependency is cheap to rip out, and rough edges or a stale
+/// project barely matter. Malware still matters in full.
+pub fn Profile.prototype() -> Profile {
+    Profile {
+        use_if_bad: 1.5,
+        caution_fixed: 0.5,
+        caution_if_bad: 0.5,
+        avoid_if_good: 2.0,
+        abandonment: 0.4,
+        security: 1.0,
+        legal: 0.5,
+        immaturity: 0.25,
+        obsolescence: 0.3,
+    }
+}
+
+pub fn Profile.severity(prof: Profile, h: Hazard) -> f64 {
+    match h {
+        .Abandonment => prof.abandonment,
+        .Security => prof.security,
+        .Legal => prof.legal,
+        .Immaturity => prof.immaturity,
+        .Obsolescence => prof.obsolescence,
+    }
+}
+
+pub fn Hazard.label(h: Hazard) -> str {
+    match h {
+        .Abandonment => "Abandonment",
+        .Security => "Security",
+        .Legal => "Legal",
+        .Immaturity => "Immaturity",
+        .Obsolescence => "Obsolescence",
+    }
+}
+
+/// Starting point in log-odds, before evidence. Hand-set, not measured.
+pub fn Hazard.prior(h: Hazard) -> f64 {
+    match h {
+        .Abandonment => -1.75,
+        .Security => -3.5,
+        .Legal => -3.5,
+        .Immaturity => -2.2,
+        .Obsolescence => -2.5,
+    }
+}
+
+pub fn all_hazards() -> Vec<Hazard> {
+    [.Abandonment, .Security, .Legal, .Immaturity, .Obsolescence]
+}
+
+pub fn sigmoid(x: f64) -> f64 {
+    1.0 / (1.0 + std.f64.exp(0.0 - x))
+}
+
+/// One hazard's risk (0 to 1) after the evidence.
+pub fn hazard_p(h: Hazard, factors: Vec<Factor>) -> f64 {
+    let z: f64 = h.prior()
+    for f in factors {
+        if f.hazard == h {
+            z += f.weight
+        }
+    }
+    sigmoid(z)
+}
+
+/// The risk that at least one hazard bites (0 to 1).
+pub fn p_bad(factors: Vec<Factor>) -> f64 {
+    p_hurt(factors, Profile.production())
+}
+
+/// The same, with each hazard scaled by how much it would hurt under the profile.
+pub fn p_hurt(factors: Vec<Factor>, prof: Profile) -> f64 {
+    let ok: f64 = 1.0
+    for h in all_hazards() {
+        ok = ok * (1.0 - prof.severity(h) * hazard_p(h, factors))
+    }
+    1.0 - ok
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Losses {
+    pub use_it: f64,
+    pub caution: f64,
+    pub avoid: f64,
+}
+
+pub fn expected_losses(p: f64, prof: Profile) -> Losses {
+    Losses {
+        use_it: prof.use_if_bad * p,
+        caution: prof.caution_fixed + prof.caution_if_bad * p,
+        avoid: prof.avoid_if_good * (1.0 - p),
+    }
+}
+
+/// The action with the lowest expected loss (ties go to the more careful action).
+pub fn choose(p: f64, prof: Profile) -> Call {
+    let l = expected_losses(p, prof)
+    if l.avoid <= l.caution && l.avoid <= l.use_it {
+        .Avoid
+    } else if l.caution <= l.use_it {
+        .Caution
+    } else {
+        .Use
+    }
+}
+
+/// Unknowns that would flip the call if they came back bad.
+pub fn worth_checking(factors: Vec<Factor>, unknowns: Vec<Unknown>, prof: Profile) -> Vec<str> {
+    let now: Call = choose(p_hurt(factors, prof), prof)
+    let out: Vec<str> = []
+    for u in unknowns {
+        let what_if: Vec<Factor> = factors.clone()
+        what_if.push(Factor { hazard: u.hazard, weight: u.weight_if_bad, text: "" })
+        let then: Call = choose(p_hurt(what_if, prof), prof)
+        if then != now {
+            out.push("${u.check} (could change the call to ${then.label()})")
+        }
+    }
+    out
+}
+
+pub fn pct(p: f64) -> i64 {
+    std.f64.floor(p * 100.0 + 0.5).to_i64()
+}

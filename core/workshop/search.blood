@@ -1,0 +1,670 @@
+namespace workshop
+
+// Finding a part by what it should do. Rare words count for more than common ones, the way it's called for more than
+// what's written about it, and what has less than two thirds of a question isn't an answer: it only comes closest. The
+// numbers below were set on 107 questions with known answers, and checked on others (docs/WORKSHOP.md).
+
+/// Words people use for the same thing in code and out of it. One line, one meaning.
+const ALIKE: str = """
+address url uri link href origin endpoint host
+secret token password credential key apikey redact mask
+remove strip delete drop prune discard clear trim erase redact
+merge combine dedupe duplicate dedup coalesce union join concat
+image picture thumbnail photo img icon bitmap png jpeg
+send post webhook notify notification publish push deliver dispatch emit
+get fetch pull download retrieve request receive
+sound audio voice speech wav tts pcm speak say
+ago relative elapsed since age
+duration elapsed seconds milliseconds interval
+version semver release
+check validate verify valid assert ensure test
+safe unsafe guard allowed trusted secure sanitize
+block deny forbid prevent stop restrict sandbox confine isolate
+folder directory dir
+retry retries backoff attempt
+sort rank order arrange
+match score rank fuzzy similar
+search find query lookup locate seek
+config settings options preferences configuration
+quote escape shell
+limit capacity budget max maximum quota cap bounded lru
+shorten shrink clip truncate trim crop cut ellipsis abbreviate
+split tokenize chunk segment break partition divide
+word token term
+write save store encode persist dump
+read load parse open decode
+compare equal same diff difference delta
+convert transform render translate
+size dimension width height scale length
+keep cache store remember retain
+error failure fail exception crash panic
+start launch run spawn execute boot wake
+stop cancel abort kill terminate halt end quit
+make create build generate new produce construct
+change edit update modify mutate patch replace swap substitute
+undo redo revert rollback history
+move drag shift translate pan
+snap grid align round quantize
+show display draw render print present paint
+hide mask conceal hidden invisible
+count number total sum tally
+distance far apart between length gap
+position location place coordinate gps geo latitude longitude point
+path route track trail waypoint
+colour color palette hue theme shade
+model mesh geometry triangle polygon vertex
+simplify reduce decimate compress shrink smaller fewer
+compress pack zip gzip squeeze encode quantize
+hash checksum digest fingerprint sha md5
+json schema structured
+metadata info header properties attributes
+remote ssh server machine computer host
+network socket lan wifi tcp udp
+controller gamepad joystick stick input
+deadzone threshold tolerance ignore skip
+terminal console tty shell pty
+command program process exec cli
+line row
+parallel concurrent concurrency simultaneous semaphore throttle
+priority urgent important
+job task work
+certificate cert tls ssl https
+big large huge long tall
+detect guess infer estimate recognize identify notice
+video clip frame footage movie
+list array items collection
+table map dictionary dict object record
+text string characters str
+date time day clock calendar timestamp
+random seed noise shuffle
+user person account member profile
+permission access allow grant right
+group bucket category cluster class
+filter select pick choose where
+feed rss atom news
+message chat mail email
+page web site html document
+price money cost currency payment
+connect pair join link attach
+"""
+
+/// What code cuts short, and a few more. Apart from the others, because those also decide how a repo is taken apart.
+const SHORT_FOR: str = """
+message msg
+button btn
+buffer buf
+context ctx
+number num
+length len
+index idx
+source src origin
+destination dst dest target
+response resp reply answer
+database db
+calculate calc compute
+initialize init setup prepare
+document doc
+temporary temp tmp scratch
+repository repo
+parameter param argument arg setting
+environment env
+authentication auth login signin
+average avg mean
+package pkg
+library lib
+device dev
+transfer transmit transmission send receive
+fast quick faster speed performance optimize
+broken corrupt damaged invalid malformed
+fix repair correct heal
+last final latest recent newest
+old oldest stale expired outdated
+empty blank missing
+phone mobile handset
+"""
+
+/// Words that carry no meaning of their own.
+const EMPTY_WORDS: str = " a about after again all also an and another any are as at be because been before being below both but by can could did do does doing done down during each else every few for from further get gets go had has have having he her here him his how i if in into is it its itself just let like many me more most much my need needs nor not of off on once one only or other our out over own part parts piece per same she should show so some someone something such tell than that the their them then there these they thing things this those through to too turn turns turned two under until up us use used uses using very want was way we were what when where which while who whose why will with within without work works would you your happened today "
+
+/// Whether a word carries no meaning of its own.
+fn is_empty_word(w: str) -> bool { EMPTY_WORDS.contains(" $w ") }
+
+/// What a word may end in and still be the same word.
+const WORD_ENDS: [str; 24] = ["s", "es", "d", "ed", "r", "er", "or", "ing", "ion", "ation", "ment", "able", "al", "ly", "y", "ize", "izer", "ity", "ive", "ness", "e", "n", "t", "ful"]
+
+/// A word without its ending, so "merging", "merged" and "merges" are one.
+pub fn word_root(w: str) -> str {
+    if w.len() < 4 || !std.text.is_ascii_alpha(w.byte(w.len() - 1)) { return w.clone() }
+    let s: str = w.clone()
+    if s.ends_with("ies") && s.len() > 4 {
+        s = "${s[0..s.len() - 3]}y"
+    } else if s.ends_with("s") && !s.ends_with("ss") && !s.ends_with("us") && !s.ends_with("is") && !s.ends_with("ws") {
+        s = s[0..s.len() - 1].clone()
+    }
+    for end in ["ing", "ed", "er"] {
+        if !s.ends_with(end) || s.len() < end.len() + 3 { continue }
+        s = s[0..s.len() - end.len()].clone()
+        let n: u64 = s.len()
+        if n > 3 && s.byte(n - 1) == s.byte(n - 2) && s.byte(n - 1) != 108 && s.byte(n - 1) != 115 { s = s[0..s.floor_char_boundary(n - 1)].clone() }
+        break
+    }
+    if s.len() > 3 && s.ends_with("e") { s = s[0..s.len() - 1].clone() }
+    s
+}
+
+/// A root that `word_root` left with half an ending: "simplifier" and "simplified" are "simplify", too.
+fn root_again(r: str) -> str { if r.len() > 4 && r.ends_with("i") { "${r[0..r.len() - 1]}y" } else { r.clone() } }
+
+/// The words of a text as search knows them.
+fn stems(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in words_of(text) { out.push(root_again(word_root(w))) }
+    out
+}
+
+/// Words that mean the same in any project: what people search for, and the verbs of code.
+pub fn everyday_words() -> Set<str> {
+    let out: Set<str> = Set.new()
+    for r in ALIKE.lines() { for w in words_of(r) { let _ = out.insert(word_root(w)) } }
+    for r in VERBS.lines() { let _ = out.insert(word_root(r[0..std.text.find(r, ":") ?? 0].clone())) }
+    for w in ["is", "has", "to", "with", "of", "by", "file", "path", "name", "value", "key", "id", "data", "type", "state", "event", "stream", "markdown", "html", "css", "sql", "xml", "tree", "node", "parser", "client", "handler", "async"] { let _ = out.insert(word_root(w)) }
+    out
+}
+
+/// What's written about a part without what ReapoLens itself put there: ": turns a list into text".
+priv fn own_words(about: str) -> str {
+    for w in [": turns ", ": takes ", ": gives "] {
+        let at: u64 = std.text.find(about, w) ?? continue
+        let end: u64 = about.find_from(". ", at) ?? about.len()
+        return "${about[0..at]} ${about[end..about.len()]}"
+    }
+    about.clone()
+}
+
+/// `valid` and `validation`, `merg` and `merger`; not `read` and `ready`, or `mode` and `model`.
+fn same_word(a: str, b: str) -> bool {
+    if a.byte(0) != b.byte(0) { return false }
+    if a == b { return true }
+    if a.len() < b.len() { longer_by_an_ending(a, b) } else { longer_by_an_ending(b, a) }
+}
+
+priv fn longer_by_an_ending(short: str, long: str) -> bool {
+    short.len() > 3 && long.len() < short.len() + 6 && long.starts_with(short) && short != "read" && short != "mode" && one_of(long[short.len()..long.len()].clone(), WORD_ENDS)
+}
+
+/// How much it says that a word stands in the name of a part, in what's written about it, in what it offers, in what's
+/// written about that, in what that can do, in its code, or in where it lives.
+const IN_NAME: f64 = 1.0
+const IN_ABOUT: f64 = 0.85
+const IN_GIVES: f64 = 0.8
+const IN_DOCS: f64 = 0.6
+const IN_WAYS: f64 = 0.55
+const IN_CODE: f64 = 0.5
+const IN_PLACE: f64 = 0.4
+/// The same by the place it has in a catalog.
+const SAYS: [f64; 7] = [IN_NAME, IN_ABOUT, IN_GIVES, IN_DOCS, IN_WAYS, IN_CODE, IN_PLACE]
+
+/// A word that means the same counts for less than the word itself, and a whole phrase for nearly as much.
+const ALIKE_WORD: f64 = 0.4
+const ALIKE_PHRASE: f64 = 0.95
+const ALIKE_TERM: f64 = 0.8
+
+/// What it tells when the right thing goes in and comes out.
+const PLUGS: f64 = 3.0
+
+/// What a word tells that nothing on the shelf has: something is missing, but nobody knows how much.
+const UNHEARD: f64 = 2.5
+const RAREST: f64 = 9.0
+/// And one that every part has.
+const COMMONEST: f64 = 0.35
+
+/// How much of a question a part has to have before it's called an answer, and before it's worth showing at all.
+const ENOUGH: f64 = 0.65
+const A_LITTLE: f64 = 0.18
+
+/// How far behind the best one of the first five may be.
+const TAIL: f64 = 2.5
+
+/// What a part gets on top when it's called exactly what's asked: more than anything else can have.
+const EXACT: f64 = 3.0
+
+/// Only its letters and digits, in small letters: `LowPassFilter2p` and "low-pass filter 2p" are one name.
+priv fn letters_of(s: str) -> str {
+    let out: str = ""
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) { out.push_char(std.text.Char(c.to_u32())) }
+    }
+    std.text.ascii_lower_str(out)
+}
+
+/// The names with numbers in a text: "#sha256" for `sha256sum`, "#h264" for `decodeH264`, "#3d" for "3D model".
+fn number_names(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) {
+            i += 1
+            continue
+        }
+        let (a, b): (u64, u64) = (i, i)
+        while b < text.len() && std.text.is_ascii_digit(text.byte(b)) { b += 1 }
+        i = b
+        // The word right before it, up to its capital, or else the one letter right behind it.
+        while a > 0 && std.text.is_ascii_lower(text.byte(a - 1)) { a -= 1 }
+        while a > 0 && std.text.is_ascii_upper(text.byte(a - 1)) { a -= 1 }
+        let digits: u64 = b
+        while digits > a && std.text.is_ascii_digit(text.byte(digits - 1)) { digits -= 1 }
+        if digits == a && b < text.len() && std.text.is_ascii_alpha(text.byte(b)) && (b + 1 == text.len() || !std.text.is_ascii_lower(text.byte(b + 1))) { b += 1 }
+        if b - a < 2 || b - a > 12 || (digits == a && b == i) { continue }
+        let w: str = "#${std.text.ascii_lower_str(text[a..b].clone())}"
+        if !out.contains(w) { out.push(move w) }
+    }
+    out
+}
+
+/// What people call what goes in and comes out.
+const SHAPE_WORDS: [(Shape, str); 14] = [
+    (.Text, " text string str words sentence "), (.Bytes, " bytes byte binary "), (.Number, " number integer int float "), (.Flag, " boolean bool yes "), (.List, " list array "),
+    (.Table, " table dictionary dict map object record "), (.Function, " function callback "), (.Stream, " stream "), (.Image, " image picture photo "), (.Sound, " sound audio "),
+    (.Time, " date time "), (.Address, " path address url "), (.Settings, " settings options "), (.Nothing, " nothing "),
+]
+
+priv fn shape_said(w: str) -> Option<Shape> {
+    for s in SHAPE_WORDS { if s.1.contains(" $w ") || (w.len() > 4 && w.ends_with("s") && s.1.contains(" ${w[0..w.len() - 1]} ")) { return .Some(s.0) } }
+    .None
+}
+
+/// "Text in, list out", "takes a list and returns a number", "text -> list": what should go in and come out, as the
+/// catalog writes it, and what else is asked. "" when the question isn't put that way: "find text in a picture" isn't.
+fn plugs_asked(asked: str) -> (str, str) {
+    let ws: Vec<str> = []
+    for w in words_of(asked.replace("->", " into ").replace("=>", " into ").replace("→", " into ")) { if !" a an the some ".contains(" $w ") { ws.push(w.clone()) } }
+    let n: u64 = ws.len()
+    // "Turn text into a list" and nothing else.
+    if n > 2 && n < 5 && (ws[n - 2] == "into" || ws[n - 2] == "to") && (n == 3 || " turn turns convert converts ".contains(" ${ws[0]} ")) {
+        if shape_said(ws[n - 3]) is .Some(x) && shape_said(ws[n - 1]) is .Some(y) { return ("${x.label()} > ${y.label()}", "") }
+    }
+    let (takes, gives): (str, str) = ("", "")
+    let used: Vec<bool> = Vec.filled(n + 1, false)
+    let returns: bool = false
+    for i in 0..n {
+        let s: str = (shape_said(ws[i]) ?? continue).label()
+        let before: str = if i > 0 { ws[i - 1].clone() } else { "-" }
+        let after: str = if i + 1 < n { ws[i + 1].clone() } else { "-" }
+        let (goes_in, comes_out): (bool, bool) = (" takes accepts given ".contains(" $before "), " gives returns returning outputs ".contains(" $before "))
+        if takes.is_empty() && (goes_in || after == "in") { takes = s } else if gives.is_empty() && (comes_out || after == "out") {
+            gives = s
+            returns = before.starts_with("return")
+        } else { continue }
+        used[i] = true
+        if goes_in || comes_out { used[i - 1] = true } else { used[i + 1] = true }
+    }
+    if gives.is_empty() || (takes.is_empty() && !returns) { return ("", asked.clone()) }
+    let rest: Vec<str> = []
+    for i in 0..n { if !used[i] { rest.push(ws[i].clone()) } }
+    (if takes.is_empty() { "> $gives" } else { "$takes > $gives" }, std.text.join(rest, " "))
+}
+
+/// The words of a question that say something, without their endings.
+priv fn asked_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in words_of(text) {
+        if w.len() < 2 || EMPTY_WORDS.contains(" $w ") { continue }
+        let s: str = root_again(word_root(w))
+        if !out.contains(s) { out.push(move s) }
+    }
+    out
+}
+
+/// Neighbours in a question as one word, and which of its words they are.
+fn joined_words(asked: str, want: Vec<str>) -> Vec<(str, u64, u64)> {
+    let out: Vec<(str, u64, u64)> = []
+    let ws: Vec<str> = words_of(asked)
+    for i in 1..ws.len() {
+        let (a, b): (u64, u64) = (want.index_of(root_again(word_root(ws[i - 1]))) ?? continue, want.index_of(root_again(word_root(ws[i]))) ?? continue)
+        if a != b { out.push((root_again(word_root("${ws[i - 1]}${ws[i]}")), a, b)) }
+    }
+    out
+}
+
+/// Lists of words and phrases that mean the same.
+struct Meanings { alike: Vec<Vec<str>>, things: Vec<Vec<Vec<str>>> }
+
+fn Meanings.read() -> Meanings {
+    let m = Meanings { alike: [], things: [] }
+    for r in "$ALIKE\n$SHORT_FOR".lines() { if !r.is_empty() { m.alike.push(stems(r)) } }
+    for r in MEANINGS.lines() {
+        if r.is_empty() { continue }
+        let ways: Vec<Vec<str>> = []
+        for w in r.split(",") { ways.push(stems(w)) }
+        m.things.push(move ways)
+    }
+    m
+}
+
+/// Every word that means the same as this one, as roots.
+fn Meanings.for_word(m: Meanings, root: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in m.alike { if row.contains(root) { for w in row { if w != root && !out.contains(w) { out.push(w.clone()) } } } }
+    out
+}
+
+/// The longest of these phrases that the question has, in whatever order.
+priv fn said_as(ways: Vec<Vec<str>>, said: Vec<str>) -> Vec<str> {
+    let best: Vec<str> = []
+    for w in ways {
+        if w.len() <= best.len() { continue }
+        let all: bool = true
+        for s in w {
+            let there: bool = false
+            for t in said { there = there || same_word(s, t) }
+            all = all && there
+        }
+        if all { best = w.clone() }
+    }
+    best
+}
+
+/// A part and how much of the question it has: 1 is about all of it.
+priv struct Hit { at: u64, score: f64, fits: bool }
+
+/// Parts that do what `asked` says, best first; or, when none does, the ones that come closest.
+pub fn search(parts: Vec<Part>, asked: str, max: u64) -> Vec<u64> { look_up(parts, asked, max).0 }
+
+/// The parts that answer to `asked`, best first, and whether they really do. When they don't, these are only the few
+/// that come closest, and saying so is better than passing them off as an answer.
+pub fn look_up(parts: Vec<Part>, asked: str, max: u64) -> (Vec<u64>, bool) { look_up_any(parts, [asked.clone()], max) }
+
+/// A question and what else it could be called, for whoever knows more words for it. Three more are plenty.
+pub fn wordings(asked: str, also: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if !asked.trim().is_empty() { out.push(asked.trim().clone()) }
+    for a in also { if out.len() < 4 && !a.trim().is_empty() && !out.contains(a.trim()) { out.push(rl.one_line(a, 120)) } }
+    out
+}
+
+/// The same question in several wordings: "turn off my computer", "shut down", "power". A part that answers to more than
+/// one of them is the likelier answer.
+pub fn look_up_any(parts: Vec<Part>, asked: Vec<str>, max: u64) -> (Vec<u64>, bool) {
+    if parts.is_empty() || asked.is_empty() { return ([], false) }
+    Catalog.of(parts).look_up_any(asked, max)
+}
+
+/// `look_up` for whoever keeps the catalog.
+pub fn Catalog.look_up(x: Catalog, asked: str, max: u64) -> (Vec<u64>, bool) { x.look_up_any([asked.clone()], max) }
+
+/// `look_up_any` for whoever keeps the catalog.
+pub fn Catalog.look_up_any(x: Catalog, asked: Vec<str>, max: u64) -> (Vec<u64>, bool) {
+    if x.many == 0 { return ([], false) }
+    let h = Ears { ids: Map.new(), rows: [], lanes: [] }
+    let (best, sum): (Vec<f64>, Vec<f64>) = (Vec.filled(x.many, 0.0), Vec.filled(x.many, 0.0))
+    let (sure, wordings, top): (bool, u64, f64) = (false, 0, 0.0)
+    let any: Vec<u64> = []
+    for a in asked {
+        let hits: Vec<Hit> = x.hits(mut h, a)
+        if !hits.is_empty() { wordings += 1 }
+        for f in hits {
+            if best[f.at] == 0.0 && f.score > 0.0 { any.push(f.at) }
+            best[f.at] = std.num.max(best[f.at], f.score)
+            sum[f.at] += f.score
+            sure = sure || f.fits
+        }
+    }
+    for i in any {
+        best[i] = best[i] + 0.6 * (sum[i] - best[i])
+        top = std.num.max(top, best[i])
+    }
+    // The tail that only half fits is noise next to a good answer. The first five may fit a little less, unless one is
+    // called exactly that.
+    let found: Vec<(f64, u64)> = []
+    for i in any { if best[i] * (if top < EXACT { TAIL } else { 2.0 }) >= top { found.push((best[i], i)) } }
+    found.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else if a.0 > b.0 { std.Ordering.Less } else { std.Ordering.Greater } }
+    while found.len() > 5 && found[found.len() - 1].0 * 2.0 < top { found.truncate(found.len() - 1) }
+    let room: u64 = if sure { max } else { std.num.min(max, if wordings > 1 { 12 } else { 6 }) }
+    let out: Vec<u64> = []
+    for f in found { if out.len() < room { out.push(f.1) } }
+    (out, sure)
+}
+
+/// How much some parts have of one thing. Parts that aren't in it have nothing.
+priv struct Row { at: Vec<u32>, has: Vec<f64> }
+
+/// What was looked up so far, and room to work in: a lane has a number for every part, all 0 between uses.
+priv struct Ears { ids: Map<str, u64>, rows: Vec<Row>, lanes: Vec<Vec<f64>> }
+
+priv fn Ears.make_room(mut h: Ears, x: Catalog, lanes: u64) { while h.lanes.len() < lanes { h.lanes.push(Vec.filled(x.many, 0.0)) } }
+
+/// The words of the shelf that are `s` with another ending, or without its own: what `same_word` says yes to.
+priv fn Catalog.kin(x: Catalog, s: str) -> Vec<(u64, f64)> {
+    let out: Vec<(u64, f64)> = []
+    if x.find(s) is .Some(k) { out.push((k, 1.0)) }
+    for end in WORD_ENDS {
+        if longer_by_an_ending(s, "$s$end") && x.find("$s$end") is .Some(k) { out.push((k, 0.95)) }
+        if s.len() > end.len() + 3 && s.ends_with(end) {
+            let short: str = s[0..s.len() - end.len()]
+            if longer_by_an_ending(short, s) && x.find(short) is .Some(k) { out.push((k, 0.95)) }
+        }
+    }
+    out
+}
+
+/// Where the row of `s` is.
+priv fn Ears.listen(mut h: Ears, x: Catalog, s: str) -> u64 {
+    if h.ids.lookup(s) is .Some(k) { return k }
+    let row = Row { at: [], has: [] }
+    let kin: Vec<(u64, f64)> = x.kin(s)
+    h.make_room(x, 1)
+    for k in kin {
+        for v in x.posts(k.0) {
+            let place: u32 = v % PLACES
+            if place > AT_PLACE { continue }
+            let i: u64 = (v / PLACES).to_u64()
+            let says: f64 = SAYS[place.to_u64()] * k.1
+            if h.lanes[0][i] == 0.0 { row.at.push(i.to_u32()) }
+            h.lanes[0][i] = std.num.max(h.lanes[0][i], says)
+        }
+    }
+    row.has = h.take_lane(row.at)
+    h.rows.push(move row)
+    h.ids.insert(s.clone(), h.rows.len() - 1)
+    h.rows.len() - 1
+}
+
+/// What the first lane has for these parts. It's all 0 again after.
+priv fn Ears.take_lane(mut h: Ears, at: Vec<u32>) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(at.len())
+    for i in at {
+        out.push(h.lanes[0][i.to_u64()])
+        h.lanes[0][i.to_u64()] = 0.0
+    }
+    out
+}
+
+/// How much every part has of one thing, whichever way it says it. A phrase only counts where all of its words are.
+priv fn Ears.thing(mut h: Ears, x: Catalog, ways: Vec<Vec<str>>) -> Row {
+    let out = Row { at: [], has: [] }
+    // Before anything is in the first lane: looking a word up needs it.
+    for w in ways { for s in w { let _ = h.listen(x, s) } }
+    for w in ways {
+        let at: Vec<u64> = []
+        for s in w { at.push(h.listen(x, s)) }
+        if at.is_empty() { continue }
+        h.make_room(x, at.len() + 1)
+        // Only parts with the rarest of its words can have all of them.
+        let few: u64 = at[0]
+        for k in at { if h.rows[k].at.len() < h.rows[few].at.len() { few = k } }
+        if h.rows[few].at.is_empty() { continue }
+        for j in 0..at.len() {
+            let r: view Row = h.rows[at[j]]
+            for n in 0..r.at.len() { h.lanes[j + 1][r.at[n].to_u64()] = r.has[n] }
+        }
+        for i in h.rows[few].at {
+            let (sum, least): (f64, f64) = (0.0, 1.0)
+            for j in 0..at.len() {
+                let v: f64 = h.lanes[j + 1][i.to_u64()]
+                sum += v
+                least = std.num.min(least, v)
+            }
+            if least == 0.0 { continue }
+            if h.lanes[0][i.to_u64()] == 0.0 { out.at.push(i) }
+            h.lanes[0][i.to_u64()] = std.num.max(h.lanes[0][i.to_u64()], (sum / at.len().to_f64() + least) / 2.0)
+        }
+        for j in 0..at.len() { for i in h.rows[at[j]].at { h.lanes[j + 1][i.to_u64()] = 0.0 } }
+    }
+    out.has = h.take_lane(out.at)
+    out
+}
+
+/// What a word tells that `n` of `many` parts have: little when many do.
+priv fn rarity(n: u64, many: u64) -> f64 {
+    if n == 0 { return UNHEARD }
+    std.num.clamp((1.0 + (many.to_f64() - n.to_f64() + 0.5) / (n.to_f64() + 0.5)).ln(), COMMONEST, RAREST)
+}
+
+/// How much every part has of each word of a question.
+priv struct Scores {
+    /// A lane for each word of the question.
+    of: Vec<Vec<f64>>,
+    /// The parts that have something, each once.
+    any: Vec<u32>,
+    seen: Vec<bool>,
+}
+
+priv fn Scores.raise(mut m: Scores, k: u64, i: u32, v: f64) {
+    if v <= 0.0 { return }
+    m.see(i)
+    m.of[k][i.to_u64()] = std.num.max(m.of[k][i.to_u64()], v)
+}
+
+priv fn Scores.see(mut m: Scores, i: u32) {
+    if m.seen[i.to_u64()] { return }
+    m.seen[i.to_u64()] = true
+    m.any.push(i)
+}
+
+/// Every part that has something of one wording of the question.
+priv fn Catalog.hits(x: Catalog, mut h: Ears, question: str) -> Vec<Hit> {
+    let (plugs, asked) = plugs_asked(question)
+    let want: Vec<str> = asked_words(asked)
+    let numbers: Vec<str> = number_names(asked)
+    // "h264" is all there is to go by.
+    if want.is_empty() && plugs.is_empty() { want = std.mem.take(mut numbers) }
+    if want.is_empty() && plugs.is_empty() { return [] }
+    let said: Vec<str> = stems(asked)
+    let m = Scores { of: [], any: [], seen: Vec.filled(x.many, false) }
+    let tells: Vec<f64> = []
+    let heard: Vec<bool> = []
+    // How much it says about a part that its name has a certain word: one that's asked for, or another word for that.
+    let in_name: Vec<f64> = Vec.filled(x.ends.len(), 0.0)
+    let all: f64 = 0.0
+    for k in 0..want.len() {
+        let s: str = want[k].clone()
+        m.of.push(Vec.filled(x.many, 0.0))
+        let row: u64 = h.listen(x, s)
+        for n in 0..h.rows[row].at.len() { m.raise(k, h.rows[row].at[n], h.rows[row].has[n]) }
+        let some: bool = !h.rows[row].at.is_empty()
+        let t: f64 = rarity(h.rows[row].at.len(), x.many)
+        // The other words for what's asked. A part called by one of them is about that, too.
+        for g in x.known.alike {
+            if !g.contains(s) { continue }
+            for o in g {
+                if o == s { continue }
+                if x.find(o) is .Some(w) { in_name[w] = std.num.max(in_name[w], 0.5) }
+                let j: u64 = h.listen(x, o)
+                for n in 0..h.rows[j].at.len() { m.raise(k, h.rows[j].at[n], h.rows[j].has[n] * ALIKE_WORD) }
+                some = some || !h.rows[j].at.is_empty()
+            }
+        }
+        let jobs = Votes.new()
+        // The jobs are listed by whole words.
+        for w in words_of(asked) { if root_again(word_root(w)) == s { jobs.hear(x.jobs.job_table(), w, 1) } }
+        for j in jobs.top(2, 1) {
+            let w: u64 = x.find("+$j") ?? continue
+            for v in x.posts(w) { m.raise(k, v / PLACES, if v % PLACES == AT_JOB { 0.3 } else { 0.2 }) }
+            some = true
+        }
+        heard.push(some)
+        tells.push(t)
+        all += t
+    }
+    // Things the question names in other words than the code does.
+    let more: Vec<f64> = Vec.filled(x.many, 0.0)
+    for ways in x.known.things {
+        let by: Vec<str> = said_as(ways, said)
+        if by.is_empty() { continue }
+        let row: Row = h.thing(x, ways)
+        let t: f64 = rarity(row.at.len(), x.many)
+        for w in ways { for s in w { if x.find(s) is .Some(i) { in_name[i] = std.num.max(in_name[i], 0.85) } } }
+        let sure: bool = by.len() > 1 || want.len() == 1
+        for k in 0..want.len() {
+            let mine: bool = false
+            for s in by { mine = mine || same_word(s, want[k]) }
+            if !mine { continue }
+            for n in 0..row.at.len() { m.raise(k, row.at[n], row.has[n] * (if sure { ALIKE_PHRASE } else { ALIKE_TERM })) }
+            heard[k] = heard[k] || !row.at.is_empty()
+        }
+        for n in 0..row.at.len() { more[row.at[n].to_u64()] = std.num.max(more[row.at[n].to_u64()], row.has[n] * t * (if by.len() > 1 { 0.6 } else { 0.45 })) }
+    }
+    for w in numbers {
+        let row: u64 = h.listen(x, w)
+        let t: f64 = rarity(h.rows[row].at.len(), x.many)
+        for n in 0..h.rows[row].at.len() {
+            m.see(h.rows[row].at[n])
+            more[h.rows[row].at[n].to_u64()] += h.rows[row].has[n] * t * 0.6
+        }
+    }
+    if !plugs.is_empty() {
+        // What goes in and comes out is a word of the question like any other.
+        m.of.push(Vec.filled(x.many, 0.0))
+        if x.find(plugs) is .Some(w) { for v in x.posts(w) { m.raise(want.len(), v / PLACES, if v % PLACES == AT_PLUGS { 1.0 } else { 0.7 }) } }
+        tells.push(PLUGS)
+        all += PLUGS
+        heard.push(true)
+    }
+    // "file name" is `filename`, and `timezone` is "time zone".
+    for p in joined_words(asked, want) {
+        let j: u64 = h.listen(x, p.0)
+        for w in [p.1, p.2] {
+            for n in 0..h.rows[j].at.len() { m.raise(w, h.rows[j].at[n], h.rows[j].has[n] * ALIKE_PHRASE) }
+            heard[w] = heard[w] || !h.rows[j].at.is_empty()
+        }
+    }
+    let lacking: bool = heard.contains(false)
+    for s in want { for k in x.kin(s) { in_name[k.0] = 1.0 } }
+    // Called exactly that, however it's written.
+    let whole: str = letters_of(question)
+    let same: Set<u32> = Set.new()
+    if whole.len() > 2 && x.find("=$whole") is .Some(w) {
+        for v in x.posts(w) {
+            m.see(v / PLACES)
+            let _ = same.insert(v / PLACES)
+        }
+    }
+    let out: Vec<Hit> = []
+    for i in m.any {
+        let at: u64 = i.to_u64()
+        let (sum, hits, best): (f64, u64, f64) = (0.0, 0, 0.0)
+        for k in 0..tells.len() {
+            sum += m.of[k][at] * tells[k]
+            if m.of[k][at] >= 0.4 {
+                hits += 1
+                best = std.num.max(best, tells[k])
+            }
+        }
+        let exact: bool = !same.is_empty() && same.contains(i)
+        if sum <= 0.0 && !exact { continue }
+        let has: f64 = sum / all
+        // A single shared word of a longer question is a coincidence, unless hardly anything has it.
+        let fits: bool = exact || tells.len() == 1 || (!lacking && hits > 1 && has >= ENOUGH)
+        if !fits && !(has >= A_LITTLE && (hits > 1 || best >= 2.1)) { continue }
+        // How much of its name is about what's asked.
+        let about: f64 = 0.0
+        let (a, b): (u64, u64) = (from_of(x.name_ends, at), x.name_ends[at].to_u64())
+        for w in x.names.view_of()[a..b] { about += in_name[w.to_u64()] }
+        let of_name: f64 = about / std.num.max(b - a, 1).to_f64()
+        let score: f64 = (sum + more[at]) / all * (0.3 + 0.7 * has) * (0.7 + 0.7 * of_name) * x.worth[at]
+        out.push(Hit { at, score: if exact { score + EXACT } else { score }, fits })
+    }
+    out
+}

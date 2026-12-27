@@ -1,0 +1,76 @@
+namespace repolen
+
+priv fn use_tool(json: str, rules: ChatRules, tool: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let r = try {
+        match tool {
+            "read" => read_project(rl.V.of(json), rules)?,
+            "write" => write_file(rl.V.of(json), rules)?,
+            _ => test_project(rl.V.of(json), rules)?,
+        }
+    }
+    match r {
+        .Ok(s) => s,
+        .Err(e) => "NO: ${e.msg}",
+    }
+}
+
+test "a project is named whole, with or without its dashes" {
+    for ok in ["finish golden-hour", "Finish the Golden Hour project", "golden-hour: go on", "\"golden-hour\""] { assert names_project(ok, "golden-hour") }
+    for no in ["finish golden-hour-2", "my-golden-hour", "goldenhour", "golden", ""] { assert !names_project(no, "golden-hour") }
+}
+
+test "a project is finished in its own code, tried in a cage, and the user's changes survive" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let home: str = "${std.sys.Fs.resolve("/tmp") ?? ""}/repolen-finish-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let dir: str = "$home/sum-up"
+        let _ = try std.sys.Fs.make_dir_all("$dir/src")
+        let _ = try std.sys.Fs.make_dir_all("$dir/parts")
+        let start: str = "const todo = (w) => { throw new Error(w); };\nexport const total = (xs) => todo('add them up');\n"
+        let _ = try std.sys.write_text("$dir/src/main.js", start)
+        let _ = try std.sys.write_text("$dir/package.json", "{\"type\":\"module\"}")
+        let _ = try std.sys.write_text("$dir/check.mjs", workshop.empty_js_check())
+        let _ = try std.sys.write_text("$home/secret.txt", "mine")
+        let _ = try keep_notes(dir, "js", "chat-1", [workshop.Source { path: "src/main.js", text: start }])
+        let rules = ChatRules { said: "hello", home: "/Users/me", projects: home.clone(), chat: "chat-1", ways: ways() }
+
+        // Another chat has to be told the name first.
+        let other = ChatRules { said: "hello", home: "/Users/me", projects: home.clone(), chat: "chat-2", ways: ways() }
+        assert use_tool("{\"project\":\"sum-up\"}", other, "read").starts_with("NO: ")
+        other.said = "go on with sum up please"
+        assert !use_tool("{\"project\":\"sum-up\"}", other, "read").starts_with("NO: ")
+        for no in ["..", "", ".", "nothing", "sum-up/..", ".repolen"] { assert use_tool("{\"project\":${rl.jstr(no)}}", rules, "read").starts_with("NO: ") }
+
+        let first: str = use_tool("{\"project\":\"sum-up\"}", rules, "test")
+        assert first.contains("\"works\":false") && first.contains("src/main.js:2 still says todo") && first.contains("no tests yet")
+
+        for no in ["package.json", "check.mjs", "../secret.txt", "parts/x.js", ".repolen/project.json"] {
+            assert use_tool("{\"project\":\"sum-up\",\"file\":${rl.jstr(no)},\"text\":\"x\"}", rules, "write").starts_with("NO: ")
+        }
+        assert use_tool("{\"project\":\"sum-up\",\"file\":\"../secret.txt\"}", rules, "read").starts_with("NO: ")
+
+        // A link out of the project leads nowhere.
+        let _ = try std.sys.Fs.symlink("$home/secret.txt", "$dir/src/link.js")
+        assert use_tool("{\"project\":\"sum-up\",\"file\":\"src/link.js\"}", rules, "read").starts_with("NO: ")
+        assert use_tool("{\"project\":\"sum-up\",\"file\":\"src/link.js\",\"text\":\"x\"}", rules, "write").starts_with("NO: ")
+        assert (std.sys.Fs.read_text("$home/secret.txt") ?? "") == "mine"
+        let _ = try std.sys.Fs.remove("$dir/src/link.js")
+
+        assert !use_tool("{\"project\":\"sum-up\",\"file\":\"src/main.js\",\"old\":\"todo('add them up')\",\"new\":\"xs.reduce((a, b) => a + b, 1)\"}", rules, "write").starts_with("NO: ")
+        assert !use_tool("{\"project\":\"sum-up\",\"file\":\"tests/sum.test.js\",\"text\":\"import test from 'node:test';\\nimport assert from 'node:assert/strict';\\nimport { total } from '../src/main.js';\\ntest('adds up', () => assert.equal(total([1, 2]), 3));\\n\"}", rules, "write").starts_with("NO: ")
+        let wrong: str = use_tool("{\"project\":\"sum-up\"}", rules, "test")
+        assert wrong.contains("\"works\":false") && wrong.contains("its one test fails") && wrong.contains("4 !== 3")
+
+        // The user changes the file: it has to be read again, and theirs is kept.
+        let theirs: str = "// mine\nexport const total = (xs) => xs.reduce((a, b) => a + b, 1);\n"
+        let _ = try std.sys.write_text("$dir/src/main.js", theirs)
+        let fix: str = "{\"project\":\"sum-up\",\"file\":\"src/main.js\",\"old\":\"b, 1)\",\"new\":\"b, 0)\"}"
+        assert use_tool(fix, rules, "write").contains("the user changed src/main.js")
+        assert use_tool("{\"project\":\"sum-up\",\"file\":\"src/main.js\"}", rules, "read").contains("// mine")
+        assert !use_tool(fix, rules, "write").starts_with("NO: ")
+        assert (std.sys.Fs.read_text("$dir/.repolen/yours/src/main.js") ?? "") == theirs
+
+        let done: str = use_tool("{\"project\":\"sum-up\"}", rules, "test")
+        assert done.contains("\"works\":true") && done.contains("its one test passes")
+    }
+}

@@ -1,0 +1,322 @@
+namespace repolen
+
+// `repolen build`: opens the parts' repos again, writes the new project, and can test it in a cage.
+
+/// The project a build made, and what the check said about it.
+pub struct Built {
+    pub dir: str,
+    pub files: u64,
+    /// "js", "py" or "": which check it has.
+    pub kind: str,
+    /// The check's own words; "" when it wasn't asked for.
+    pub proof: str,
+    /// Whether the check found something that doesn't load.
+    pub broken: bool,
+}
+
+/// A project goes into a folder that's new or empty.
+priv fn free_place(out: str) needs { std.sys.Fs } fails { rl.Thrown } {
+    if (std.sys.Fs.exists(out) ?? false) {
+        let there: Vec<std.sys.DirEntry> = std.sys.Fs.list(out) catch { _ => fail thrown("$out is in the way; choose another place with --out") }
+        if !there.is_empty() {
+            fail thrown("$out already has something in it; choose another place with --out")
+        }
+    }
+}
+
+/// The repos of the picked parts, opened again at the commit they were taken from, with their pictures and the like.
+priv fn open_stocks(shelf: Vec<Shelved>, picked: Vec<workshop.Part>, token: str, box: str = "") -> (Vec<workshop.Stock>, Vec<Vec<(str, Vec<u8>)>>) needs { http.Client, std.sys.Fs } fails { rl.Thrown } {
+    let stocks: Vec<workshop.Stock> = []
+    let extras: Vec<Vec<(str, Vec<u8>)>> = []
+    for s in shelf {
+        let assets: Vec<str> = []
+        let needed: bool = false
+        for p in picked {
+            if p.repo == s.teardown.repo {
+                needed = true
+                for a in p.assets {
+                    assets.push(a.clone())
+                }
+            }
+        }
+        if !needed {
+            continue
+        }
+        if s.source.is_empty() && !in_box(s.teardown.repo, s.teardown.commit, box) && few_stock(s.teardown, picked, assets, token) is .Some(few) {
+            extras.push(few.1.clone())
+            stocks.push(few.0.clone())
+            continue
+        }
+        let o: Opened = if s.source.is_empty() { open_boxed(s.teardown.repo, s.teardown.commit, token, assets, box)? } else { open_place(.Folder { path: s.source.clone() }, s.teardown.commit, token, assets)? }
+        extras.push(o.extra.clone())
+        stocks.push(stock_from(o, s.teardown.repo))
+    }
+    (stocks, extras)
+}
+
+priv fn stock_from(o: Opened, repo: str) -> workshop.Stock {
+    workshop.Stock { repo: repo.clone(), commit: o.commit.clone(), license: o.license.clone(), yard: lay_out(o), sources: o.sources.clone(), papers: o.papers.clone(), licenses: o.licenses.clone() }
+}
+
+/// The picked parts of a repo from nothing but their own files. The shelf knows what each part is made of, so it shows
+/// whether they came out the same as when the whole repo was there; if not, there's none.
+priv fn few_stock(t: workshop.Teardown, picked: Vec<workshop.Part>, assets: Vec<str>, token: str) -> Option<(workshop.Stock, Vec<(str, Vec<u8>)>)> needs { http.Client } {
+    let files: Vec<str> = []
+    for p in picked {
+        if p.repo != t.repo { continue }
+        for f in p.files { workshop.add_once(mut files, f.path) }
+        for f in p.carries { workshop.add_once(mut files, f.path) }
+    }
+    let .Some(o) = open_few(t.repo, t.commit, t.license, token, files, assets) else { return .None }
+    let s: workshop.Stock = stock_from(o, t.repo)
+    for p in picked { if p.repo == t.repo && !workshop.same_part(workshop.refreshed(s, p), p) { return .None } }
+    .Some((s, o.extra.clone()))
+}
+
+/// Writes a project's files and gives back how many there are.
+priv fn write_plan(full: str, plan: workshop.Project, extras: Vec<Vec<(str, Vec<u8>)>>) -> u64 needs { std.sys.Fs } fails { rl.Thrown } {
+    for f in plan.files {
+        write_below(full, f.path, std.bytes.of_str(f.text))?
+    }
+    let n: u64 = plan.files.len()
+    for a in plan.assets {
+        for e in extras[a.0] {
+            if e.0 == a.1 {
+                write_below(full, a.2, e.1)?
+                n += 1
+            }
+        }
+    }
+    n
+}
+
+/// Builds a project from parts on the shelf into `out`, which must be new or empty.
+pub fn build_project(shelf: Vec<Shelved>, picked: Vec<workshop.Part>, keep_order: bool, name: str, out: str, token: str, chat: str = "") -> Built needs { http.Client, std.sys.Fs } fails { rl.Thrown } {
+    free_place(out)?
+    let (stocks, extras) = open_stocks(shelf, picked, token)?
+    let bench: workshop.Bench = workshop.lay_bench(picked, [], keep_order)
+    let plan: workshop.Project = workshop.build(name, picked, bench, stocks)?
+    let full: str = make_folder(out)?
+    let n: u64 = write_plan(full, plan, extras)?
+    keep_notes(full, plan.kind, chat, plan.files)?
+    Built { dir: full, files: n, kind: plan.kind.clone(), proof: "", broken: false }
+}
+
+priv fn make_folder(out: str) -> str needs { std.sys.Fs } fails { rl.Thrown } {
+    try {
+        std.sys.Fs.make_dir_all(out)?
+        std.sys.Fs.resolve(out)?
+    } catch {
+        e => fail thrown("could not make the folder $out: ${e.kind.message()}"),
+    }
+}
+
+/// Every path was checked by the core; this checks again, right before writing.
+priv fn write_below(dir: str, path: str, bytes: [u8]) needs { std.sys.Fs } fails { rl.Thrown } {
+    if !workshop.safe_path(path) {
+        fail thrown("won't write to ${rl.one_line(path, 80)}")
+    }
+    let up: str = workshop.folder_of(path)
+    try {
+        if !up.is_empty() {
+            std.sys.Fs.make_dir_all("$dir/$up")?
+        }
+        // Without waiting for the disk after each file: a part can bring hundreds.
+        let fd = std.sys.Fs.open("$dir/$path", .Truncate)?
+        let wrote = try std.sys.Fs.write_all(fd, bytes)
+        std.sys.Fs.close(move fd)?
+        wrote?
+    } catch {
+        e => fail thrown("could not write $dir/$path: ${e.kind.message()}"),
+    }
+}
+
+// ---- The cage ----
+
+/// The check stops itself after 40 seconds; this is for when it can't.
+const CHECK_SECONDS: u64 = 45
+
+/// A project may print this much before it's stopped.
+const LOUDEST: u64 = 1000000
+
+/// Where programs are looked for: the search path and the user's home folder.
+pub struct Ways { pub path: str, pub home: str }
+
+pub fn ways() -> Ways needs { std.sys.Env } { Ways { path: std.sys.Env.var("PATH") ?? "", home: std.sys.Env.var("HOME") ?? "" } }
+
+/// What came of trying a project.
+pub struct Proof {
+    /// Everything, a line for each thing that was tried.
+    pub said: str,
+    /// Something in it is broken. A draft with nothing broken doesn't work yet either.
+    pub broken: bool,
+    pub works: bool,
+    /// The outcome in a few words.
+    pub line: str,
+    pub rows: Vec<str>,
+    pub left: Vec<str>,
+    pub printed: str,
+    /// Some of its code only runs in a web page, which nobody opened.
+    pub page: bool,
+}
+
+priv fn not_tried(said: str) -> Proof { Proof { said: said.clone(), broken: false, works: false, line: "not tested", rows: [], left: [said.clone()], printed: "", page: false } }
+
+/// Tries every part, the project's own code and its tests with macOS's sandbox: no network, nothing
+/// written, no other program started, and nobody's files readable but the project's own.
+pub fn prove_project(dir: str, kind: str, by: Ways) -> Proof needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    if kind.is_empty() {
+        return not_tried("There is no check for this language yet, so nothing was tested.")
+    }
+    if std.os.target() != .MacOs {
+        return not_tried("The safe test run only works on a Mac so far. Nothing was tested; run ${if kind == "js" { "node --no-warnings check.mjs" } else { "python3 check.py" }} yourself if you trust the parts.")
+    }
+    let tool: str = find_program(if kind == "js" { "node" } else { "python3" }, by) ?? fail thrown("the project is ready in $dir, but ${if kind == "js" { "Node" } else { "Python" }} isn't installed, so it wasn't tested")
+    let home: str = workshop.folder_of(workshop.folder_of(tool))
+    let mark: str = "m${sum_of("$dir ${std.sys.Process.pid()} ${std.time.wall_ns()}")}"
+    let args: Vec<str> = ["-i", "PATH=/usr/bin:/bin", "HOME=/var/empty", "LANG=en_US.UTF-8", "/usr/bin/sandbox-exec", "-p", cage(dir, home, by.home)?, tool]
+    let rest: Vec<str> = if kind == "js" { ["--no-warnings", "--max-old-space-size=600", "$dir/check.mjs", "--for=$mark"] } else { ["-I", "-B", "$dir/check.py", "--for=$mark"] }
+    for a in rest {
+        args.push(a.clone())
+    }
+    let r: Ran = run_short("/usr/bin/env", args, dir, CHECK_SECONDS)?
+    let c: workshop.Checked = workshop.read_check(r.out, mark)
+    if !c.ended && !r.err.trim().is_empty() {
+        c.printed.push(rl.one_line(r.err, 600))
+    }
+    let left: Vec<str> = if r.loud { ["it printed without end, so it was stopped"] } else { workshop.whats_left(kind, c, own_files(dir, kind)) }
+    let rows: Vec<str> = []
+    // What's broken comes first, in case there isn't room for everything.
+    for how in ["x", "?", "+"] {
+        for t in c.rows {
+            if t.how == how && rows.len() < 60 {
+                rows.push("${t.how} ${if t.kind == "test" { "test: " } else { "" }}${t.name}${if t.why.is_empty() || t.how == "+" { "" } else { ": ${t.why}" }}")
+            }
+        }
+    }
+    let broken: bool = !c.ended || c.count("part", "x") + c.count("own", "x") + c.count("test", "x") > 0
+    let line: str = workshop.check_line(c, left)
+    let said: str = workshop.check_text(c, left)
+    let page: bool = workshop.only_in_a_page(c)
+    Proof { said, broken: broken && !c.old, works: left.is_empty(), line, rows, left, printed: c.printed.clone(), page }
+}
+
+/// `late`: it was still at it when its time was up.
+priv struct Ran { out: str, err: str, loud: bool, late: bool = false }
+
+/// Runs a program that mustn't take long or print much, and gives back what it said.
+priv fn run_short(program: str, args: Vec<str>, dir: str, seconds: u64) -> Ran needs { std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    let child = on_leash(program, args, dir) catch { e => fail thrown("could not start the check: ${e.kind.message()}") }
+    let since: u64 = (std.time.wall_ns() / 1000000000).to_u64()
+    let out = std.bytes.Bytes.new()
+    let errs = std.bytes.Bytes.new()
+    let loud: bool = false
+    let late: bool = false
+    loop {
+        let _ = try child.read_stderr_within(mut errs, 1000000)
+        match try child.read_stdout_within(mut out, 100000000) {
+            .Ok(n) => if n == 0 { break },
+            .Err(e) => if e.kind != .TimedOut { break },
+        }
+        loud = out.len() > LOUDEST || errs.len() > LOUDEST
+        late = (std.time.wall_ns() / 1000000000).to_u64() > since + seconds
+        if loud || late {
+            break
+        }
+    }
+    let _ = try child.read_stderr_within(mut errs, 100000000)
+    child.abort()
+    Ran { out: std.text.from_utf8_lossy(out.view_of()), err: std.text.from_utf8_lossy(errs.view_of()), loud, late }
+}
+
+/// The rules, in the sandbox's own language. Later rules win.
+priv fn cage(dir: str, tool_home: str, user_home: str) -> str fails { rl.Thrown } {
+    let o: str = "(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (literal \"/dev/null\"))(deny process-fork)(deny signal (target others))(deny appleevent-send)(deny mach-lookup)(deny file-read-data"
+    for p in ["/Users", "/Volumes", "/private/tmp", "/private/var/folders", "/private/var/root", "/Library/Keychains", if user_home.starts_with("/") { user_home.clone() } else { "/Users" }] {
+        o.push(" (subpath ${quoted(p)?})")
+    }
+    o.push(")(allow file-read-data (subpath ${quoted(dir)?})")
+    // A Node or Python inside the home folder has to be able to read itself, and nothing around it.
+    for own in ["bin", "lib"] {
+        o.push(" (subpath ${quoted("$tool_home/$own")?})")
+    }
+    o.push(")")
+    o
+}
+
+priv fn quoted(path: str) -> str fails { rl.Thrown } {
+    for c in path.chars() {
+        if c < 32 || c == 34 || c == 92 {
+            fail thrown("can't test a project in a folder with that name: ${rl.one_line(path, 80)}")
+        }
+    }
+    "\"$path\""
+}
+
+/// The real file behind a program's name. An app started from the Finder gets almost no PATH, so the
+/// usual places are tried after it.
+pub fn find_program(name: str, by: Ways) -> Option<str> needs { std.sys.Fs } {
+    let places: Vec<str> = []
+    for at in by.path.split(":") {
+        places.push(at.clone())
+    }
+    let home: str = by.home.clone()
+    if home.starts_with("/") {
+        places.push("$home/.volta/bin")
+        if name == "node" {
+            let had: Vec<str> = []
+            for e in std.sys.Fs.list("$home/.nvm/versions/node") ?? [] {
+                had.push(e.name.clone())
+            }
+            if newest_node(had) is .Some(v) {
+                places.push("$home/.nvm/versions/node/$v/bin")
+            }
+        }
+    }
+    places.push("/opt/homebrew/bin")
+    places.push("/usr/local/bin")
+    places.push("/usr/bin")
+    for at in places {
+        if !at.starts_with("/") { continue }
+        // A link that leads nowhere is no program: nvm leaves those behind.
+        let real: str = std.sys.Fs.resolve("$at/$name") ?? ""
+        if !real.is_empty() && (std.sys.Fs.exists(real) ?? false) { return .Some(real) }
+    }
+    .None
+}
+
+/// The newest of nvm's folders, which are called v22.1.0 and so on.
+pub fn newest_node(names: Vec<str>) -> Option<str> {
+    let best: Option<str> = .None
+    let top: u64 = 0
+    for n in names {
+        if !n.starts_with("v") {
+            continue
+        }
+        let worth: u64 = 0
+        let k: u64 = 0
+        let number: str = n[1..n.len()].clone()
+        for b in number.split(".") {
+            if k < 3 {
+                worth = worth * 100000 + std.num.min(std.text.parse_u64(b) ?? 0, 99999)
+                k += 1
+            }
+        }
+        if k == 3 && worth > top {
+            top = worth
+            best = .Some(n.clone())
+        }
+    }
+    best
+}
+
+pub fn built_text(b: Built) -> str {
+    let o: str = "\n  Your project is in ${b.dir} (${workshop.count(b.files, "file")}). Start with README.md.\n"
+    if b.proof.is_empty() {
+        o.push("  Not tested yet: add --prove to try it in a sandbox.\n")
+    } else {
+        o.push("\n${b.proof}\n")
+    }
+    o.push("\n")
+    o
+}

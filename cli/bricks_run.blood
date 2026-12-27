@@ -1,0 +1,446 @@
+namespace repolen
+
+// Running a build of bricks: its parts are copied into a folder of ReapoLens's own, the bricks become code there,
+// and that code runs in the sandbox, which tells what came out of every brick. The same files, somewhere else,
+// are the project the user can keep.
+
+/// A run stops itself after 90 seconds; this is for when it can't.
+const RUN_SECONDS: u64 = 95
+
+/// A build with its files in place.
+pub struct Ready {
+    pub dir: str,
+    pub kit: workshop.Kit,
+    /// Packages its parts need that aren't there yet.
+    pub missing: Vec<str> = [],
+}
+
+/// The parts of a build, as they are on the shelf.
+pub fn flow_parts(f: workshop.Flow, parts: Vec<workshop.Part>) -> Vec<workshop.Part> fails { rl.Thrown } {
+    let out: Vec<workshop.Part> = []
+    for id in f.parts() {
+        let at: u64 = workshop.part_named(parts, id) ?? fail thrown("$id isn't on the shelf. Take ${id[0..std.text.find(id, "#") ?? id.len()].clone()} apart first")
+        out.push(parts[at].clone())
+    }
+    out
+}
+
+priv fn parts_key(picked: Vec<workshop.Part>, shelf: Vec<Shelved>, py: bool, sides: Vec<str>) -> str {
+    let o: str = if py { "py" } else { "js" }
+    for x in sides { o.push("+$x") }
+    for p in picked {
+        o.push("\n${p.id}${if p.cut { " cut ${workshop.part_lines(p)} ${workshop.carried_lines(p)}" } else { "" }}")
+        for s in shelf { if s.teardown.repo == p.repo { o.push(" ${s.teardown.commit} ${s.teardown.files} ${s.teardown.lines} ${s.teardown.day}") } }
+    }
+    sum_of(o)
+}
+
+/// Puts everything a build needs into its folder below `root`. The parts are fetched once and then stay.
+pub fn ready_flow(f: workshop.Flow, shelf: Vec<Shelved>, root: str, token: str, box: str = "") -> Ready needs { http.Client, std.sys.Fs } fails { rl.Thrown } {
+    let gaps: Vec<(u64, u64, str)> = f.gaps()
+    if !gaps.is_empty() { fail thrown(gaps[0].2) }
+    let picked: Vec<workshop.Part> = flow_parts(f, all_parts(shelf))?
+    let py: bool = f.lang() == .Some(.Python)
+    let dir: str = "$root/${parts_key(picked, shelf, py, f.sides())}"
+    let had: str = std.sys.Fs.read_text("$dir/kit.json") ?? ""
+    let kit = workshop.Kit { py, license: "yours: there's nobody else's code in it" }
+    if had.is_empty() {
+        make_folder(dir)?
+        if !picked.is_empty() {
+            let (stocks, extras) = open_stocks(shelf, picked, token, box)?
+            let (plan, k) = workshop.flow_kits(picked, stocks, if py { .Python } else { .Js })?
+            let _ = write_plan(dir, plan, extras)?
+            kit = k
+        }
+        try { std.sys.write_text("$dir/kit.json", workshop.kit_json(kit))? } catch { e => fail thrown("could not write in $dir: ${e.kind.message()}") }
+    } else {
+        kit = workshop.kit_from(rl.V.of(rl.json_parse(had) ?? "{}"))
+    }
+    let full: str = std.sys.Fs.resolve(dir) ?? dir
+    for x in workshop.flow_files(f, kit)? { write_below(full, x.path, std.bytes.of_str(x.text))? }
+    let missing: Vec<str> = lacking(kit, full)
+    for k in kit.sides { for x in lacking(k, full) { missing.push(x.clone()) } }
+    Ready { dir: full, kit, missing }
+}
+
+/// The packages of a kit that aren't in the folder yet.
+priv fn lacking(k: workshop.Kit, dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for p in k.packs { if !(std.sys.Fs.exists(if k.py { "$dir/packs" } else { "$dir/node_modules/${p.0.name}" }) ?? false) { out.push(p.0.name.clone()) } }
+    out
+}
+
+/// Files the build reads by itself: only what's typed into a File brick, or into one that watches a file.
+pub fn flow_reads(f: workshop.Flow) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in f.bricks { if b.kind == .Plain && (b.ref == "file" || b.ref == "changed") && b.holes[0].from == 0 { out.push(b.holes[0].value.trim().clone()) } }
+    out
+}
+
+/// Whether the build looks at which coding agents are at work on this Mac.
+pub fn sees_agents(f: workshop.Flow) -> bool {
+    for b in f.bricks { if b.kind == .Plain && b.ref == "agents" { return true } }
+    false
+}
+
+/// How a build runs: once, or on and on until it's stopped. One that stays on gets a door of its own by its place:
+/// 4810 and that, or ten or twenty more when another program has it.
+pub struct How {
+    pub stay: bool = false,
+    pub place: u64 = 1,
+    /// The user has said yes to the internet.
+    pub online: bool = false,
+    /// What was pasted into it. It's handed over in memory, so it's in no file.
+    pub pasted: str = "",
+}
+
+/// What a build that stays on may do besides: open its door, and read how Claude Code's sessions are doing, but not
+/// the keys that lie next to those notes.
+priv fn stay_rules(f: workshop.Flow, how: How, user_home: str) -> str fails { rl.Thrown } {
+    let o: str = ""
+    if how.stay {
+        for k in 0..3 {
+            let door: str = "${if f.shared() { "*" } else { "localhost" }}:${4810 + how.place + k * 10}"
+            o.push("(allow network-bind network-inbound (local tcp \"$door\"))")
+        }
+    }
+    if sees_agents(f) && user_home.starts_with("/") {
+        let dir: str = "$user_home/.claude/sessions"
+        let _ = quoted(dir)?
+        let safe: str = ""
+        for c in dir.chars() {
+            if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 47 || c == 95 || c == 45 || c >= 128) { safe.push("\\") }
+            safe.push_char(c)
+        }
+        o.push("(allow file-read-data (literal ${quoted(dir)?}) (regex #\"^$safe/[0-9]+\\.json$$\"))")
+    }
+    o
+}
+
+/// The rules of a run. Online, the code can open web addresses, but not talk to this computer itself.
+priv fn run_cage(dir: str, tool_home: str, user_home: str, online: bool, reads: Vec<str>) -> str fails { rl.Thrown } {
+    let o: str = cage(dir, tool_home, user_home)?
+    if online {
+        o.push("(allow network-outbound (remote tcp \"*:443\") (remote tcp \"*:80\") (literal \"/private/var/run/mDNSResponder\"))(deny network-outbound (remote ip \"localhost:*\"))")
+    }
+    for r in reads {
+        if r.starts_with("/") { o.push("(allow file-read-data (literal ${quoted(r)?}))") }
+    }
+    o
+}
+
+/// A build while it runs.
+pub linear struct Running {
+    child: std.sys.IoChild,
+    dir: str,
+    mark: str,
+    out: std.bytes.Bytes,
+    errs: std.bytes.Bytes,
+    /// How far its words were read.
+    read: u64,
+    since: u64,
+    /// It has no end of its own.
+    stay: bool,
+}
+
+pub fn start_flow(r: Ready, f: workshop.Flow, how: How, by: Ways) -> Running needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    if std.os.target() != .MacOs { fail thrown("builds only run on a Mac so far") }
+    let py: bool = r.kit.py
+    let tool: str = tool_for(py, by)?
+    let home: str = workshop.folder_of(workshop.folder_of(tool))
+    let mark: str = "m${sum_of("${r.dir} ${std.sys.Process.pid()} ${std.time.wall_ns()}")}"
+    let rules: str = "${run_cage(r.dir, home, by.home, how.online, flow_reads(f))?}${stay_rules(f, how, by.home)?}"
+    let args: Vec<str> = ["-i", "PATH=/usr/bin:/bin", "HOME=/var/empty", "LANG=en_US.UTF-8"]
+    if sees_agents(f) { args.push("CLAUDE_CONFIG_DIR=${by.home}/.claude") }
+    // Its bricks in other languages, each program in a sandbox of its own. They have no files or doors to open.
+    let sides: Vec<Vec<str>> = []
+    let pipes: Vec<str> = []
+    for side in f.sides() {
+        let its: SideTool = if side == "python" {
+            let python: str = tool_for(true, by)?
+            SideTool { home: workshop.folder_of(workshop.folder_of(python)), words: [python, "-I", "-B", "${r.dir}/python_side.py"] }
+        } else {
+            if make_ready(side, r.dir, by)? is .Some(why) { fail thrown("one of the ${workshop.side_words(side)} parts can't be compiled for this build: $why") }
+            side_tool(side, r.dir, by)?
+        }
+        let words: Vec<str> = ["/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "HOME=/var/empty", "LANG=en_US.UTF-8", "/usr/bin/sandbox-exec", "-p", "${run_cage(r.dir, its.home, by.home, how.online, [])?}${its.rules}"]
+        for x in its.words { words.push(x.clone()) }
+        sides.push(words)
+        let at: u64 = side_door(sides.len())
+        pipes.push("$side:$at:${at + 1}")
+    }
+    if !pipes.is_empty() { args.push("SIDES=${std.text.join(pipes, ",")}") }
+    for a in ["/usr/bin/sandbox-exec", "-p", rules, tool] { args.push(a.clone()) }
+    let rest: Vec<str> = if py { ["-I", "-B", "${r.dir}/run.py", "--for=$mark"] } else { ["--no-warnings", "--max-old-space-size=600", "${r.dir}/run.mjs", "--for=$mark"] }
+    for a in rest { args.push(a.clone()) }
+    args.push(if how.stay { "--port=${4810 + how.place}" } else { "--once" })
+    let child = on_leash_beside("/usr/bin/env", args, sides, r.dir, if f.loose() { how.pasted } else { "" }) catch { e => fail thrown("could not start the build: ${e.kind.message()}") }
+    // One that ends before it has read all of it says so itself.
+    if f.loose() && !how.pasted.is_empty() { let _ = try child.write_all(std.bytes.of_str(how.pasted)) }
+    Running { child, dir: r.dir.clone(), mark, out: std.bytes.Bytes.new(), errs: std.bytes.Bytes.new(), read: 0, since: (std.time.wall_ns() / 1000000000).to_u64(), stay: how.stay }
+}
+
+priv fn tool_for(py: bool, by: Ways) -> str needs { std.sys.Fs } fails { rl.Thrown } {
+    find_program(if py { "python3" } else { "node" }, by) ?? fail thrown("${if py { "Python" } else { "Node" }} isn't installed on this Mac, and this build needs it to run")
+}
+
+/// Makes the part of the address that other devices have to know, for a build that's shown on the Wi-Fi. The build
+/// can't write it down itself, and would have a new one at every start.
+pub fn keep_code(dir: str) needs { std.sys.Fs, std.sys.Random } fails { rl.Thrown } {
+    if (std.sys.Fs.read_text("$dir/.code") ?? "").trim().len() >= 8 { return }
+    let raw: Vec<u8> = std.sys.Random.bytes(5) catch { _ => fail thrown("could not make a secret address for your Wi-Fi") }
+    let code = std.bytes.Bytes.new()
+    for b in raw { code.push_hex(b.to_u64(), 2, .Lower) }
+    try { std.sys.write_text("$dir/.code", std.text.from_utf8_lossy(code.view_of()))? } catch { e => fail thrown("could not write in $dir: ${e.kind.message()}") }
+}
+
+/// What it said since the last time; waits a moment when that's nothing. The last thing is always a `done`.
+pub fn Running.more(mut r: Running) -> Vec<workshop.Told> needs { std.sys.Process, std.sys.Clock } {
+    let said: Vec<workshop.Told> = []
+    let _ = try r.child.read_stderr_within(mut r.errs, 1000000)
+    let over: bool = false
+    match try r.child.read_stdout_within(mut r.out, if r.stay { 250000000 } else { 60000000 }) {
+        .Ok(n) => over = n == 0,
+        .Err(e) => over = e.kind != .TimedOut,
+    }
+    // Whole lines only; the rest is still on its way.
+    for i in r.read..r.out.len() {
+        if r.out.view_of()[i] != 10 { continue }
+        if workshop.hear_told(std.text.from_utf8_lossy(r.out.view_of()[r.read..i]), r.mark) is .Some(t) {
+            said.push(t.clone())
+            if t.done { return said }
+        }
+        r.read = i + 1
+    }
+    // One that stays on may talk all day: what was read is thrown away.
+    if r.stay && r.read > 200000 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(r.out.view_of()[r.read..r.out.len()])
+        r.out = move rest
+        r.read = 0
+    }
+    if r.stay && r.errs.len() > LOUDEST { r.errs = std.bytes.Bytes.new() }
+    let why: str = ""
+    if r.out.len() > LOUDEST * 4 || r.errs.len() > LOUDEST {
+        why = "it printed without end, so it was stopped"
+    } else if !r.stay && (std.time.wall_ns() / 1000000000).to_u64() > r.since + RUN_SECONDS {
+        why = "it took longer than a minute and a half, so it was stopped"
+    } else if over {
+        let _ = try r.child.read_stderr_within(mut r.errs, 50000000)
+        why = rl.one_line(std.text.from_utf8_lossy(r.errs.view_of()).replace("${r.dir}/", ""), 400)
+        if why.is_empty() { why = "it was cut short: something in it never ends, or ends the whole program" }
+    }
+    if !why.is_empty() { said.push(workshop.Told { done: true, how: "x", why }) }
+    said
+}
+
+pub fn Running.stop(move r: Running) needs { std.sys.Process, std.sys.Clock } {
+    let Running { child, .. } = r
+    child.abort()
+}
+
+/// npm's program: the one that came with this Node, or another one on this Mac. Some Nodes come without it.
+priv fn npm_near(home: str, by: Ways) -> Option<str> needs { std.sys.Fs } {
+    let own: str = "$home/lib/node_modules/npm/bin/npm-cli.js"
+    if (std.sys.Fs.exists(own) ?? false) { return .Some(own) }
+    let other: str = find_program("npm", by) ?? ""
+    if other.ends_with("/npm-cli.js") { .Some(other) } else { .None }
+}
+
+/// Runs pip in the sandbox. Newer ones ask the keychain which certificates are good, which is closed in there, so pip is
+/// told to go by the list it brings along. Older ones do that anyway and don't know the word for it.
+priv fn run_pip(before: Vec<str>, dir: str, list: str, seconds: u64) -> Ran needs { std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    let args: Vec<str> = before.clone()
+    for a in ["-m", "pip", "install", "--quiet", "--only-binary=:all:", "--cache-dir", "$dir/.tmp/pip", "--disable-pip-version-check", "--no-input", "--no-warn-conflicts", "--target", "$dir/packs", "-r", list.clone()] { args.push(a.clone()) }
+    let new: Vec<str> = args.clone()
+    new.push("--use-deprecated=legacy-certs")
+    let ran: Ran = run_short("/usr/bin/env", new, dir, seconds)?
+    if ran.err.contains("legacy-certs") && ran.err.contains("invalid choice") { return run_short("/usr/bin/env", args, dir, seconds)? }
+    ran
+}
+
+/// Fetches the packages a build's parts need, without running anything that comes with them.
+pub fn fetch_packs(r: Ready, by: Ways) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    let all: Vec<workshop.Kit> = [r.kit.clone()]
+    for k in r.kit.sides { all.push(k.clone()) }
+    for k in all { if !lacking(k, r.dir).is_empty() { fetch_for(r, k, by)? } }
+}
+
+priv fn fetch_for(r: Ready, kit: workshop.Kit, by: Ways) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    let py: bool = kit.py
+    let tool: str = find_program(if py { "python3" } else { "node" }, by) ?? fail thrown("${if py { "Python" } else { "Node" }} isn't installed on this Mac")
+    let home: str = workshop.folder_of(workshop.folder_of(tool))
+    let npm: str = if py { "" } else { npm_near(home, by) ?? fail thrown("npm isn't installed on this Mac, and the packages come through it") }
+    let _ = make_folder("${r.dir}/.tmp")?
+    let rules: str = run_cage(r.dir, home, by.home, true, [])?
+    rules.push("(allow file-write* (subpath ${quoted(r.dir)?}))")
+    if !npm.is_empty() { rules.push("(allow file-read-data (subpath ${quoted(workshop.folder_of(workshop.folder_of(npm)))?}))") }
+    let args: Vec<str> = ["-i", "PATH=/usr/bin:/bin", "HOME=${r.dir}/.tmp", "TMPDIR=${r.dir}/.tmp", "LANG=en_US.UTF-8", "/usr/bin/sandbox-exec", "-p", rules, tool]
+    let rest: Vec<str> = if py { [] } else {
+        [npm, "install", "--ignore-scripts", "--no-audit", "--no-fund", "--no-update-notifier", "--omit=dev", "--loglevel=error", "--cache=${r.dir}/.tmp/npm", "--prefix=${r.dir}"]
+    }
+    for a in rest { args.push(a.clone()) }
+    let ran: Ran = if py { run_pip(args, r.dir, "${r.dir}/requirements.txt", 180)? } else { run_short("/usr/bin/env", args, r.dir, 180)? }
+    let still: Vec<str> = lacking(kit, r.dir)
+    if !still.is_empty() { fail thrown("could not get ${std.text.join(still, ", ")}: ${rl.one_line(if ran.err.trim().is_empty() { ran.out } else { ran.err }, 300)}") }
+}
+
+/// Writes a build into a folder of the user's own, as a project they can keep.
+pub fn keep_flow(f: workshop.Flow, shelf: Vec<Shelved>, out: str, token: str, chat: str) -> Built needs { http.Client, std.sys.Fs } fails { rl.Thrown } {
+    let picked: Vec<workshop.Part> = flow_parts(f, all_parts(shelf))?
+    let py: bool = f.lang() == .Some(.Python)
+    let gaps: Vec<(u64, u64, str)> = f.gaps()
+    if !gaps.is_empty() { fail thrown(gaps[0].2) }
+    for x in f.sides() { if x != "python" { fail thrown("a build with ${if x == "native" { "C or C++" } else { workshop.side_words(x) }} in it can only run in ReapoLens so far, not be kept as a project") } }
+    free_place(out)?
+    let (stocks, extras) = open_stocks(shelf, picked, token)?
+    let (plan, kit) = workshop.flow_kits(picked, stocks, if py { .Python } else { .Js })?
+    for x in workshop.flow_files(f, kit)? { plan.files.push(x.clone()) }
+    let full: str = make_folder(out)?
+    let n: u64 = write_plan(full, plan, extras)?
+    keep_notes(full, plan.kind, chat, plan.files)?
+    Built { dir: full, files: n, kind: plan.kind.clone(), proof: "", broken: false }
+}
+
+// ---- Builds that were kept ----
+
+/// One of the user's builds.
+pub struct BuildName {
+    pub id: str,
+    pub name: str,
+    pub bricks: u64,
+    pub at: u64,
+    /// It has something in it from a folder on this Mac.
+    pub own: bool = false,
+}
+
+/// Builds live next to the shelf, one file each, and so do the folders they run in.
+pub fn builds_dir(shelf: str) -> str { "${workshop.folder_of(shelf)}/builds" }
+
+pub fn runs_dir(shelf: str) -> str { "${workshop.folder_of(shelf)}/runs" }
+
+/// Our own names are digits, so a name can never be a path.
+pub fn build_id(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < 48 || s.byte(i) > 57 { return false } }
+    !s.is_empty() && s.len() <= 24
+}
+
+pub fn keep_build(shelf: str, id: str, f: workshop.Flow, at: u64) needs { std.sys.Fs } fails { rl.Thrown } {
+    if !build_id(id) || shelf.is_empty() { fail thrown("can't keep a build under that name") }
+    let o = rl.Obj.new()
+    o.int("at", at)
+    o.raw("build", workshop.flow_json(f))
+    try {
+        std.sys.Fs.make_dir_all(builds_dir(shelf))?
+        std.sys.Fs.write_atomic("${builds_dir(shelf)}/$id.json", std.bytes.of_str("${o.done()}\n"))?
+    } catch { e => fail thrown("could not keep the build: ${e.kind.message()}") }
+}
+
+/// A build as it was left. None when it isn't there or can't be read.
+pub fn read_build(shelf: str, id: str, parts: Vec<workshop.Part>) -> Option<workshop.Flow> needs { std.sys.Fs } {
+    if !build_id(id) { return .None }
+    let text: str = std.sys.Fs.read_text("${builds_dir(shelf)}/$id.json") ?? return .None
+    let v = rl.V.of(rl.json_parse(text) ?? "{}")
+    let f: workshop.Flow = workshop.flow_from(v.get("build"), parts) ?? return .None
+    if f.bricks.is_empty() { .None } else { .Some(f) }
+}
+
+/// The user's builds, the one they touched last first.
+pub fn build_names(shelf: str) -> Vec<BuildName> needs { std.sys.Fs } {
+    let out: Vec<BuildName> = []
+    for e in std.sys.Fs.list(builds_dir(shelf)) ?? [] {
+        if !e.name.ends_with(".json") { continue }
+        let id: str = e.name[0..e.name.len() - 5].clone()
+        if !build_id(id) { continue }
+        let v = rl.V.of(rl.json_parse(std.sys.Fs.read_text("${builds_dir(shelf)}/${e.name}") ?? "{}") ?? "{}")
+        let rows: Vec<rl.V> = v.get("build").get("bricks").list()
+        if rows.is_empty() { continue }
+        let names: Vec<str> = []
+        let own: bool = false
+        for r in rows {
+            if names.len() < 3 { names.push(rl.one_line(r.get("name").text(), 60)) }
+            for k in ["brick", "from", "repo"] { own = own || r.get(k).text().starts_with("local/") }
+        }
+        let title: str = rl.one_line(v.get("build").get("name").text(), 80)
+        out.push(BuildName { id, name: if title.is_empty() { std.text.join(names, ", ") } else { title }, bricks: rows.len(), at: v.get("at").num0().to_u64(), own })
+    }
+    out.sort_by { a, b => if a.at == b.at { b.id.cmp(a.id) } else { b.at.cmp(a.at) } }
+    out
+}
+
+pub fn drop_build(shelf: str, id: str) needs { std.sys.Fs } {
+    if build_id(id) { let _ = try std.sys.Fs.remove("${builds_dir(shelf)}/$id.json") }
+}
+
+/// A build with `~` in its files written out.
+pub fn with_home(f: workshop.Flow, home: str) -> workshop.Flow {
+    let out: workshop.Flow = f.clone()
+    for i in 0..out.bricks.len() {
+        if out.bricks[i].kind == .Plain && (out.bricks[i].ref == "file" || out.bricks[i].ref == "changed") { out.bricks[i].holes[0].value = at_home(out.bricks[i].holes[0].value.trim(), home) }
+    }
+    out
+}
+
+/// `repolen run build.json`: reads a build that was written down and runs it.
+pub fn run_command(path: str, dir: str, token: str, online: bool, packs: bool, parts: bool, out: str, with: str = "") -> str needs { http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { rl.Thrown } {
+    let bad: Vec<str> = []
+    let shelf: Vec<Shelved> = read_shelf(dir, mut bad)
+    let text: str = std.sys.Fs.read_text(path) catch { _ => fail thrown("could not read $path") }
+    let json: str = rl.json_parse(text) catch { _ => fail thrown("$path isn't a build: it has to be JSON") }
+    let shared: bool = workshop.is_parcel(rl.V.of(json))
+    let read: workshop.Flow = if shared { read_shared(path, all_parts(shelf))? } else { workshop.flow_from(rl.V.of(json), all_parts(shelf))? }
+    let lacks: Vec<(str, str, Vec<str>)> = read.lacks(all_parts(shelf))
+    if shared && !lacks.is_empty() {
+        let names: Vec<str> = []
+        for l in lacks { names.push(l.0.clone()) }
+        if !parts { fail thrown("its parts come from ${std.text.join(names, ", ")}. Add --parts to take ${if names.len() == 1 { "that" } else { "those" }} apart first") }
+        get_parts(lacks, shelf, dir, token)?
+        shelf = read_shelf(dir, mut bad)
+        read = read_shared(path, all_parts(shelf))?
+    }
+    let f: workshop.Flow = with_home(read, ways().home)
+    if !out.is_empty() {
+        let b: Built = keep_flow(f, shelf, out, token, "")?
+        return "\n  Your project is in ${b.dir}. Start with README.md.\n\n"
+    }
+    // A text that's to be pasted comes from a file here. It goes in through memory, so it's in no copy.
+    let put_in: str = ""
+    if !with.is_empty() {
+        if f.wants_text().is_none() { fail thrown("this build has no empty text to fill, so --with isn't for it") }
+        put_in = std.sys.Fs.read_text(with) catch { _ => fail thrown("could not read $with") }
+        if put_in.trim().is_empty() { fail thrown("$with is empty") }
+        f.loosen()
+    }
+    if f.wants_text() is .Some(_) && with.is_empty() { fail thrown("this build works on a text of yours. Give it one: --with notes.txt") }
+    if f.online() && !online { fail thrown("this build goes on the internet. If you're fine with that, add --online") }
+    let r: Ready = ready_flow(f, shelf, runs_dir(dir), token)?
+    if !r.missing.is_empty() {
+        if !packs { fail thrown("its parts need ${workshop.count(r.missing.len(), "package")} (${std.text.join(r.missing, ", ")}). Add --packages to get them") }
+        fetch_packs(r, ways())?
+    }
+    std.sys.Stdio.eprintln("")
+    if f.shared() { keep_code(r.dir)? }
+    let run: Running = start_flow(r, f, How { stay: f.stays(), online: f.online(), pasted: put_in }, ways())?
+    if f.stays() { std.sys.Stdio.eprintln("  On. Stop it with Ctrl-C.") }
+    let on: bool = true
+    let broke: str = ""
+    while on {
+        for t in run.more() {
+            if t.how == "x" { broke = if t.done || t.at == 0 || t.at > f.bricks.len() { "it stopped before the end" } else { "it stopped at ${t.at}. ${f.bricks[t.at - 1].name}" } }
+            if t.done {
+                on = false
+                if !t.how.is_empty() { std.sys.Stdio.eprintln("  ${t.how} ${t.why}") }
+            } else if t.on {
+                for x in [("Its page", t.doors.page.clone()), ("On your Wi-Fi", t.doors.near.clone()), ("Its address", t.doors.call.clone())] { if !x.1.is_empty() { std.sys.Stdio.eprintln("  ${x.0}: ${x.1}") } }
+            } else if t.round > 1 {
+                std.sys.Stdio.eprintln("")
+            } else if !t.how.is_empty() && t.at > 0 && t.at <= f.bricks.len() {
+                std.sys.Stdio.eprintln("  ${t.how} ${t.at}. ${f.bricks[t.at - 1].name}: ${if t.how == "+" { "${workshop.told_text(t)}   ${rl.one_line(t.short, 100)}" } else { t.why }}")
+            }
+        }
+    }
+    run.stop()
+    // One that stays on gets its next chance by itself, and ends when it's told to.
+    if !broke.is_empty() && !f.stays() { fail thrown(broke) }
+    "\n"
+}

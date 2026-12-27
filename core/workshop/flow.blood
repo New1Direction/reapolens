@@ -1,0 +1,973 @@
+namespace workshop
+
+// A build out of bricks, like Lego. One brick is one thing a part can do: it has plugs for what goes in and
+// gives one thing back. Bricks sit in a row, and a plug is filled with something typed in or with what an
+// earlier brick gave. Since nothing can take from a later brick, a build can't tie itself in a knot.
+
+/// How a brick's result gets into another one's plug.
+@derive(Copy, std.Eq, std.Show)
+pub enum Bridge {
+    /// As it is.
+    Straight,
+    /// A list, handed over one item at a time.
+    Each,
+    /// Turned into the shape that's wanted.
+    Convert,
+    /// Not its result: the brick itself, for a plug that takes a function.
+    Itself,
+}
+
+const BRIDGES: [(Bridge, str); 4] = [(.Straight, "straight"), (.Each, "each"), (.Convert, "convert"), (.Itself, "itself")]
+
+pub fn Bridge.label(b: Bridge) -> str {
+    for x in BRIDGES { if x.0 == b { return x.1.clone() } }
+    "straight"
+}
+
+/// One plug of a brick, and what's in it.
+pub struct Hole {
+    pub port: Port,
+    /// Typed in. Only counts when nothing is plugged in.
+    pub value: str = "",
+    /// The brick it takes from; 0 when none.
+    pub from: u64 = 0,
+    pub how: Bridge = .Straight,
+    /// Its text comes from outside at every run, and is never written down.
+    pub loose: bool = false,
+}
+
+pub fn Hole.open(h: Hole) -> bool { h.from == 0 && h.value.is_empty() && !h.loose }
+
+/// Whether the build can't run while this is open.
+pub fn Hole.needed(h: Hole) -> bool { h.open() && !h.port.free && h.port.shape != .Function && h.port.shape != .Settings }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum BrickKind {
+    /// Something a part from a repo can do.
+    Part,
+    /// An everyday step of ReapoLens's own.
+    Plain,
+    /// A small piece written for this build.
+    Own,
+}
+
+pub struct Brick {
+    pub id: u64 = 0,
+    pub kind: BrickKind,
+    /// The part's id, the plain step's key, or the own piece's name.
+    pub ref: str,
+    /// The offer of the part, and the method on it.
+    pub slot: str = "",
+    pub way: str = "",
+    /// function, class, method, field or value.
+    pub what: str = "function",
+    pub name: str,
+    pub about: str = "",
+    pub repo: str = "",
+    /// The version its part came from, for a build somebody shared; "" when the part is on the shelf.
+    pub commit: str = "",
+    pub license: str = "",
+    /// None for what works in any language.
+    pub lang: Option<Lang> = .None,
+    pub code: str = "",
+    pub holes: Vec<Hole> = [],
+    pub gives: Port,
+    /// Where it runs when that's not here: "a web page" or "Bun".
+    pub only: str = "",
+    /// It fetches something from the internet.
+    pub online: bool = false,
+    pub packs: Vec<str> = [],
+    /// What really came out of it the last time.
+    pub real: Shape = .Unknown,
+    /// "runs" when it was called with example input and gave something back, else how its part did; "" when nobody tried.
+    pub tried: str = "",
+    /// For a piece that's a part written again: the part, its main file, and what its license wants to go along.
+    pub from: str = "",
+    pub source: str = "",
+    pub paper: str = "",
+}
+
+/// The part a brick is from or does the work of; "" for the everyday steps and what was only written for a build.
+pub fn Brick.origin(b: Brick) -> str { if b.kind == .Part { b.ref.clone() } else { b.from.clone() } }
+
+/// Room for this many bricks in one build.
+pub const MOST_BRICKS: u64 = 40
+
+pub struct Flow {
+    pub name: str = "",
+    pub bricks: Vec<Brick> = [],
+    pub next: u64 = 1,
+}
+
+// ---- Bricks ----
+
+priv fn holes_of(ports: Vec<Port>) -> Vec<Hole> {
+    let out: Vec<Hole> = []
+    for p in ports { out.push(Hole { port: p.clone() }) }
+    out
+}
+
+/// Where a part's code runs when Node or Python can't run it.
+priv fn only_in(p: Part) -> str {
+    if p.lang != .Js { return "" }
+    if p.touches.contains("Bun") { return "Bun" }
+    let page: bool = lives(p) == "page"
+    for f in p.files { page = page || one_of(extension(f.path), ["tsx", "jsx", "vue", "svelte"]) }
+    for f in p.carries { page = page || one_of(extension(f.path), ["tsx", "jsx", "vue", "svelte"]) }
+    if page { "a web page" } else { "" }
+}
+
+/// How one way of using a part did when it was tried.
+priv fn tried_brick(p: Part, slot: str, way: str) -> str {
+    let .Some(f) = p.fared else { return "" }
+    if p.proven.contains((slot.clone(), way.clone())) { "runs" } else if f == .Works { "" } else { fared_words(p) }
+}
+
+/// How much it takes to use something: what only the project itself has weighs most.
+priv fn asks_for(holes: Vec<Hole>) -> u64 {
+    let n: u64 = 0
+    for h in holes { if h.needed() { n += if h.port.shape == .Own { 10 } else { 1 } } }
+    n
+}
+
+/// Whether calling this gives one of the class.
+priv fn makes_one(g: Give, w: Way) -> bool { w.direct && head_of(unwrapped(w.gives.ty.replace("'", "").replace("\"", ""))) == g.name }
+
+/// The easiest way to use something, and what that takes: a function itself, and for a class the maker that asks for
+/// the least. The name is empty when it's called as it is.
+pub fn way_in(g: Give) -> (str, Vec<Port>) {
+    let best: (str, Vec<Port>) = ("", g.takes.clone())
+    if g.kind != "class" { return best }
+    let least: u64 = asks_for(holes_of(g.takes))
+    for w in g.ways {
+        if !makes_one(g, w) { continue }
+        let n: u64 = asks_for(holes_of(w.takes))
+        if n < least {
+            least = n
+            best = (w.name.clone(), w.takes.clone())
+        }
+    }
+    best
+}
+
+/// The same as a line: "text (text), through Code.encode".
+pub fn way_in_text(g: Give) -> str {
+    let (name, takes): (str, Vec<Port>) = way_in(g)
+    if name.is_empty() { ports_text(takes) } else { "${ports_text(takes)}, through ${g.name}.$name" }
+}
+
+/// A class that can only be made by its own makers.
+pub fn only_itself(g: Give) -> bool { g.kind == "class" && g.takes.len() == 1 && g.takes[0].ty == ONLY_ITSELF }
+
+/// Everything a part can do in a build, as bricks; the main thing first.
+pub fn bricks_of(p: Part) -> Vec<Brick> {
+    if runs_in_builds(p.lang) { return part_bricks(p) }
+    let out: Vec<Brick> = []
+    // Of what's compiled only what can be called is offered, also when it gave nothing back: that's how something is set.
+    if can_run(p) { for b in part_bricks(if p.lang.is_c() { native_view(p) } else { p.clone() }) { if b.tried == "runs" || p.silent.contains((b.slot.clone(), b.way.clone())) { out.push(b.clone()) } } }
+    // Everything else only has bricks once somebody wrote it again.
+    for r in p.bricks { out.push(r.brick()) }
+    out
+}
+
+/// What a compiled part would offer if it ran here. Only for builds that name it already: nothing suggests these.
+priv fn untried_bricks(p: Part) -> Vec<Brick> { part_bricks(if p.lang.is_c() { native_view(p) } else { p.clone() }) }
+
+priv fn part_bricks(p: Part) -> Vec<Brick> {
+    let out: Vec<Brick> = []
+    let packs: Vec<str> = []
+    for k in p.packs { packs.push(k.name.clone()) }
+    let only: str = only_in(p)
+    for g in p.gives {
+        if g.kind == "type" || g.slot.is_empty() { continue }
+        let b = Brick {
+            kind: .Part, ref: p.id.clone(), slot: g.slot.clone(), what: g.kind.clone(), name: g.name.clone(), about: if g.doc.is_empty() { p.about.clone() } else { g.doc.clone() },
+            repo: p.repo.clone(), license: p.license.clone(), lang: .Some(p.lang), holes: holes_of(g.takes), gives: g.gives.clone(), only: only.clone(), online: p.touches.contains("network"), packs: packs.clone(),
+        }
+        if g.kind == "class" { b.gives = Port { name: "", ty: g.name.clone(), shape: .Own, guess: false } }
+        b.tried = tried_brick(p, g.slot, "")
+        let bare: bool = true
+        for h in b.holes { bare = bare && !h.needed() }
+        // A class that's hard to make by hand, and has a maker that asks for less: that's the way in.
+        let hard: u64 = asks_for(b.holes)
+        let makers: Vec<Brick> = []
+        let rest: Vec<Brick> = []
+        for w in g.ways {
+            if !w.direct { continue }
+            let made = Brick { way: w.name.clone(), what: "direct", name: "${g.name}.${w.name}", holes: holes_of(w.takes), gives: w.gives.clone(), tried: tried_brick(p, g.slot, w.name), ..b.clone() }
+            if makes_one(g, w) && asks_for(made.holes) < hard { makers.push(made) } else { rest.push(made) }
+        }
+        for m in makers { out.push(m.clone()) }
+        if !only_itself(g) { out.push(b.clone()) }
+        for m in rest { out.push(m.clone()) }
+        for w in g.ways {
+            if w.direct { continue }
+            let me = Port { name: small(g.name), ty: g.name.clone(), shape: .Own, guess: false, free: bare }
+            let holes: Vec<Hole> = [Hole { port: me }]
+            for h in holes_of(w.takes) { holes.push(h.clone()) }
+            out.push(Brick { way: w.name.clone(), what: if w.field { "field" } else { "method" }, name: "${g.name}.${w.name}", holes, gives: w.gives.clone(), tried: tried_brick(p, g.slot, w.name), ..b.clone() })
+        }
+    }
+    out
+}
+
+/// The everyday steps between parts. Few on purpose: anything more is a part's job, or a small piece of its own.
+/// `takes` has the plugs as `name:shape`, with `?` for what can be left out and `=` for what it is then.
+const STEPS: [(str, str, str, str, Shape, bool); 15] = [
+    ("agents", "Coding agents", "Which Claude Code sessions are working, waiting for you or done. Goes off when that changes.", "", .List, false),
+    ("every", "Every so often", "Goes off again and again, and gives the time.", "minutes:number?=15", .Time, false),
+    ("changed", "File changes", "Goes off when a file is saved, and gives what's in it.", "file:address", .Text, false),
+    ("asked", "Web request", "Goes off when a program opens the build's address, and gives what it sent. The last brick's result is the answer.", "", .Table, false),
+    ("text", "Text", "Something you type in, to use in more than one place.", "text:text", .Text, false),
+    ("web-page", "Web page", "Reads a page from the internet.", "address:address,only the words:yes/no?=no", .Text, true),
+    ("web-data", "Web data", "Reads data (JSON) from the internet.", "address:address", .Table, true),
+    ("file", "File", "Reads a file from this computer.", "file:address", .Text, false),
+    ("pick", "Pick", "Takes one thing out of data, such as items.0.title.", "from:unknown,what:text", .Unknown, false),
+    ("keep", "Keep", "Keeps the items of a list that have these words in them.", "list:list,words:text", .List, false),
+    ("sort", "Sort", "Puts a list in order.", "list:list,by:text?,biggest first:yes/no?=no", .List, false),
+    ("first", "First few", "Keeps the first items of a list.", "list:list,how many:number?=10", .List, false),
+    ("join", "Join", "Makes one text out of a list.", "list:list,between:text?=a new line", .Text, false),
+    ("fill", "Fill in", "Puts results into a text. Write {a}, {b} and {c} where they go.", "text:text,a:unknown?,b:unknown?,c:unknown?", .Text, false),
+    ("screen", "Screen", "Shows it on a page that keeps itself up to date.", "show:unknown,title:text?,on my Wi-Fi:yes/no?=no", .Unknown, false),
+]
+
+/// A brick that sets the build off. It stands at the top, and what goes into it is typed.
+pub fn Brick.starts(b: Brick) -> bool { b.kind == .Plain && one_of(b.ref, ["agents", "every", "changed", "asked"]) }
+
+/// Whether the build stays on once it's started, instead of running once.
+pub fn Flow.stays(f: Flow) -> bool {
+    for b in f.bricks { if b.starts() || (b.kind == .Plain && b.ref == "screen") { return true } }
+    false
+}
+
+/// Plugs written as `name:shape`, `name:shape?` or `name:shape?=what it is when left out`.
+pub fn ports_said(s: str) -> Vec<Port> {
+    let out: Vec<Port> = []
+    for bit in s.split(",") {
+        let t: str = bit.trim().clone()
+        if t.is_empty() { continue }
+        let base: str = ""
+        let e: u64 = std.text.find(t, "=") ?? t.len()
+        if e < t.len() {
+            base = t[e + 1..t.len()].clone()
+            t = t[0..e].clone()
+        }
+        let free: bool = t.ends_with("?") || !base.is_empty()
+        if t.ends_with("?") { t = t[0..t.len() - 1].clone() }
+        let c: u64 = std.text.find(t, ":") ?? t.len()
+        let shape: Shape = if c < t.len() { shape_named(t[c + 1..t.len()].trim()) } else { .Unknown }
+        out.push(Port { name: t[0..c].trim().clone(), ty: "", shape, guess: false, free, base })
+    }
+    out
+}
+
+pub fn plain_bricks() -> Vec<Brick> {
+    let out: Vec<Brick> = []
+    for p in STEPS {
+        out.push(Brick { kind: .Plain, ref: p.0.clone(), name: p.1.clone(), about: p.2.clone(), holes: holes_of(ports_said(p.3)), gives: Port { name: "", ty: "", shape: p.4, guess: false }, online: p.5 })
+    }
+    out
+}
+
+pub fn plain_brick(key: str) -> Option<Brick> {
+    for b in plain_bricks() { if b.ref == key { return .Some(b.clone()) } }
+    .None
+}
+
+/// A piece written for this build. JavaScript has to `export default` a function, Python has to `def` one by its name.
+pub fn own_brick(name: str, about: str, lang: Lang, takes: Vec<Port>, gives: Shape, code: str) -> Brick fails { rl.Thrown } {
+    if name.trim().is_empty() { fail rl.Thrown { msg: "a piece of its own needs a name" } }
+    if code.len() > 40000 { fail rl.Thrown { msg: "that's too much code for one brick" } }
+    match lang {
+        .Js => if !code.contains("export default") { fail rl.Thrown { msg: "the code of “$name” has to `export default` one function" } },
+        .Python => if !code.contains("def ${ident(name)}(") { fail rl.Thrown { msg: "the code of “$name” has to `def ${ident(name)}(…)`" } },
+        _ => fail rl.Thrown { msg: "a piece of its own has to be JavaScript or Python" },
+    }
+    if loads_from_afar("x.js", code) { fail rl.Thrown { msg: "the code of “$name” may not load code from the internet" } }
+    Brick { kind: .Own, ref: ident(name), name: name.clone(), about: about.clone(), lang: .Some(lang), code: code.clone(), holes: holes_of(takes), gives: Port { name: "", ty: "", shape: gives, guess: false } }
+}
+
+// ---- The build ----
+
+pub fn Flow.at(f: Flow, id: u64) -> Option<u64> {
+    for i in 0..f.bricks.len() { if f.bricks[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The language the build itself is written in: JavaScript when one of its bricks is, else Python when one of them is.
+/// Bricks in other languages run next to it. None when it could be either.
+pub fn Flow.lang(f: Flow) -> Option<Lang> {
+    let out: Option<Lang> = .None
+    for b in f.bricks {
+        if b.lang == .Some(Lang.Js) { return b.lang }
+        // What has to be compiled always runs next to something, and that's JavaScript.
+        if b.lang is .Some(l) && l.compiled() { return .Some(Lang.Js) }
+        if b.lang == .Some(Lang.Python) { out = b.lang }
+    }
+    out
+}
+
+/// The languages that run next to the one the build is written in.
+pub fn Flow.sides(f: Flow) -> Vec<str> {
+    let out: Vec<str> = []
+    let host: Lang = f.lang() ?? .Js
+    for b in f.bricks {
+        let .Some(l) = b.lang else { continue }
+        let side: str = side_name(l)
+        if l != host && !side.is_empty() { add_once(mut out, side) }
+    }
+    out
+}
+
+/// What a brick gives, as far as is known: a list when it runs once for each item.
+pub fn out_shape(b: Brick) -> Shape {
+    if b.real != .Unknown { return b.real }
+    for h in b.holes { if h.from != 0 && h.how == .Each { return .List } }
+    b.gives.shape
+}
+
+/// Whether a brick is only handed over as a function, and never runs by itself.
+pub fn Flow.handed(f: Flow, id: u64) -> bool {
+    let handed: bool = false
+    for b in f.bricks {
+        for h in b.holes {
+            if h.from == id {
+                if h.how != .Itself { return false }
+                handed = true
+            }
+        }
+    }
+    handed
+}
+
+/// Whether something takes what this brick gives.
+pub fn Flow.taken(f: Flow, id: u64) -> bool {
+    for b in f.bricks { for h in b.holes { if h.from == id { return true } } }
+    false
+}
+
+/// The ways a brick's result can go into a plug, the likeliest first.
+pub fn bridges(from: Brick, into: Hole) -> Vec<Bridge> {
+    let a: Shape = out_shape(from)
+    let b: Shape = into.port.shape
+    let empty: bool = true
+    for h in from.holes { empty = empty && h.open() }
+    if b == .Function {
+        if a == .Function { return [.Straight] }
+        return if empty && one_of(from.what, ["function"]) && from.kind != .Plain { [.Itself] } else { [] }
+    }
+    let many: bool = a == .List || a == .Stream
+    // `const uint8_t *` in C takes a row of numbers as it is.
+    if many && b == .Bytes && pointed(into.port.ty) == .Some(Shape.Bytes) { return [.Straight, .Each] }
+    if many && !one_of(b.label(), ["list", "stream", "unknown", "settings"]) {
+        return if adapter(a, b).is_some() { [.Each, .Convert, .Straight] } else { [.Each, .Straight] }
+    }
+    if many { return [.Straight, .Each] }
+    if a != b && adapter(a, b).is_some() { return [.Convert, .Straight] }
+    [.Straight]
+}
+
+/// How well what `from` gives goes into a plug; 0 when it doesn't.
+pub fn snug(a: Shape, aty: str, b: Shape, bty: str, same: bool) -> u64 {
+    match b {
+        .Nothing | .Settings => 0,
+        .Unknown => 22,
+        .Function => if a == .Function { 60 } else { 0 },
+        .Own => if a == .Own && same && head_of(aty) == head_of(bty) { 95 } else { 0 },
+        .Number | .Flag => if a == b { 45 } else if adapter(a, b).is_some() { 18 } else { 0 },
+        .Text => if a == b { 58 } else if adapter(a, b).is_some() { 40 } else { 0 },
+        .List | .Table => if a == b { if aty == bty && !aty.is_empty() { 88 } else { 74 } } else if adapter(a, b).is_some() { 38 } else if a == .Unknown { 20 } else { 0 },
+        _ => if a == b { 88 } else if adapter(a, b).is_some() { 40 } else { 0 },
+    }
+}
+
+/// How well one brick's result goes into a plug of another.
+pub fn brick_points(from: Brick, to: Brick, hole: u64) -> u64 {
+    let p: view Port = to.holes[hole].port
+    let a: Shape = out_shape(from)
+    if a == .Nothing { return 0 }
+    let s: u64 = snug(a, from.gives.ty, p.shape, p.ty, from.repo == to.repo)
+    if s == 0 && (a == .List || a == .Stream) && !one_of(p.shape.label(), ["settings", "nothing", "function", "own type"]) { s = 44 }
+    let off: u64 = std.num.min(hole * 5, 20) + (if p.guess { 8 } else { 0 }) + (if from.gives.guess { 4 } else { 0 }) + (if p.free { 14 } else { 0 })
+    if s == 0 { 0 } else if s > off { s - off } else { 1 }
+}
+
+/// The plug of `to` that takes best what `from` gives. Only open ones count, and one that has to be filled comes
+/// before one that can be left out.
+pub fn best_hole(from: Brick, to: Brick) -> Option<u64> {
+    let best: Option<u64> = .None
+    let most: u64 = 0
+    for i in 0..to.holes.len() {
+        let s: u64 = if to.holes[i].open() { brick_points(from, to, i) } else { 0 }
+        if s > 0 && to.holes[i].needed() { s += 1000 }
+        if s > most {
+            most = s
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+/// How many bricks at the top set the build off.
+priv fn Flow.starters(f: Flow) -> u64 {
+    for i in 0..f.bricks.len() { if !f.bricks[i].starts() { return i } }
+    f.bricks.len()
+}
+
+/// Puts a brick into the row at `at` and gives it its number. One that sets the build off goes to the top.
+pub fn Flow.add(mut f: Flow, b: Brick, at: u64) -> u64 {
+    let x: Brick = b.clone()
+    x.id = f.next
+    f.next += 1
+    let id: u64 = x.id
+    let row: Vec<Brick> = []
+    let spot: u64 = if b.starts() { f.starters() } else { std.num.max(std.num.min(at, f.bricks.len()), f.starters()) }
+    for i in 0..f.bricks.len() + 1 {
+        if i == spot { row.push(x.clone()) }
+        if i < f.bricks.len() { row.push(f.bricks[i].clone()) }
+    }
+    f.bricks = move row
+    id
+}
+
+/// Adds a brick behind another one and plugs that one in where it fits best.
+pub fn Flow.snap(mut f: Flow, b: Brick, after: u64) -> u64 {
+    let at: u64 = f.at(after) ?? { return f.add(b, f.bricks.len()) }
+    let id: u64 = f.add(b, at + 1)
+    let mine: u64 = f.at(id) ?? return id
+    if b.starts() {
+        // It came in on top, so what's below may take from it.
+        for i in mine + 1..f.bricks.len() {
+            if best_hole(f.bricks[mine], f.bricks[i]) is .Some(h) {
+                if !f.bricks[i].holes[h].port.free { f.plug(f.bricks[i].id, h, id) }
+                return id
+            }
+        }
+    } else if best_hole(f.bricks[mine - 1], f.bricks[mine]) is .Some(h) {
+        f.plug(id, h, f.bricks[mine - 1].id)
+    }
+    id
+}
+
+/// Adds a brick in front of another one and plugs it into that plug.
+pub fn Flow.feed(mut f: Flow, b: Brick, into: u64, hole: u64) -> u64 {
+    let at: u64 = f.at(into) ?? { return f.add(b, f.bricks.len()) }
+    let id: u64 = f.add(b, at)
+    f.plug(into, hole, id)
+    id
+}
+
+/// Plugs the result of an earlier brick in. Nothing happens when that one comes later.
+pub fn Flow.plug(mut f: Flow, id: u64, hole: u64, from: u64) {
+    let to: u64 = f.at(id) ?? return
+    let src: u64 = f.at(from) ?? return
+    if src >= to || hole >= f.bricks[to].holes.len() || f.bricks[to].starts() { return }
+    let how: Vec<Bridge> = bridges(f.bricks[src], f.bricks[to].holes[hole])
+    f.bricks[to].holes[hole].from = from
+    f.bricks[to].holes[hole].value = ""
+    f.bricks[to].holes[hole].how = if how.is_empty() { .Straight } else { how[0] }
+    f.bricks[to].real = .Unknown
+}
+
+pub fn Flow.type_in(mut f: Flow, id: u64, hole: u64, value: str) {
+    let to: u64 = f.at(id) ?? return
+    if hole >= f.bricks[to].holes.len() { return }
+    f.bricks[to].holes[hole].from = 0
+    f.bricks[to].holes[hole].value = value.clone()
+    f.bricks[to].holes[hole].how = .Straight
+    f.bricks[to].holes[hole].loose = false
+}
+
+/// The Text brick that something can be pasted into: the first one with nothing in it yet, or with what was pasted before.
+pub fn Flow.wants_text(f: Flow) -> Option<u64> {
+    for b in f.bricks { if b.kind == .Plain && b.ref == "text" && (b.holes[0].loose || b.holes[0].open()) { return .Some(b.id) } }
+    .None
+}
+
+/// Takes that brick's text from outside at the next run.
+pub fn Flow.loosen(mut f: Flow) {
+    let id: u64 = f.wants_text() ?? return
+    f.type_in(id, 0, "")
+    if f.at(id) is .Some(at) { f.bricks[at].holes[0].loose = true }
+}
+
+/// Whether some of its text comes from outside.
+pub fn Flow.loose(f: Flow) -> bool {
+    for b in f.bricks { for h in b.holes { if h.loose { return true } } }
+    false
+}
+
+/// The next way to hand the same thing over.
+pub fn Flow.turn(mut f: Flow, id: u64, hole: u64) {
+    let to: u64 = f.at(id) ?? return
+    if hole >= f.bricks[to].holes.len() { return }
+    let src: u64 = f.at(f.bricks[to].holes[hole].from) ?? return
+    let ways: Vec<Bridge> = bridges(f.bricks[src], f.bricks[to].holes[hole])
+    for i in 0..ways.len() {
+        if ways[i] == f.bricks[to].holes[hole].how {
+            f.bricks[to].holes[hole].how = ways[(i + 1) % ways.len()]
+            f.bricks[to].real = .Unknown
+            return
+        }
+    }
+}
+
+/// Takes a brick away. What took from it takes from the brick it took from itself, when that fits.
+pub fn Flow.remove(mut f: Flow, id: u64) {
+    let at: u64 = f.at(id) ?? return
+    let up: u64 = 0
+    for h in f.bricks[at].holes { if up == 0 && h.from != 0 && h.how != .Itself { up = h.from } }
+    let row: Vec<Brick> = []
+    for b in f.bricks { if b.id != id { row.push(b.clone()) } }
+    f.bricks = move row
+    for i in 0..f.bricks.len() {
+        for k in 0..f.bricks[i].holes.len() {
+            if f.bricks[i].holes[k].from != id { continue }
+            f.bricks[i].holes[k].from = 0
+            f.bricks[i].holes[k].how = .Straight
+            if f.at(up) is .Some(u) && brick_points(f.bricks[u], f.bricks[i], k) >= 15 { f.plug(f.bricks[i].id, k, up) }
+        }
+    }
+}
+
+/// Puts another brick in this one's place. What was plugged in stays, where the new one has room for it.
+pub fn Flow.swap(mut f: Flow, id: u64, b: Brick) {
+    let at: u64 = f.at(id) ?? return
+    let old: Vec<Hole> = f.bricks[at].holes.clone()
+    let x: Brick = b.clone()
+    x.id = id
+    f.bricks[at] = x
+    for h in old {
+        if h.open() { continue }
+        if hole_named(f.bricks[at], h.port.name) is .Some(k) {
+            if h.from != 0 { f.plug(id, k, h.from) } else { f.type_in(id, k, h.value) }
+        } else if f.at(h.from) is .Some(u) && best_hole(f.bricks[u], f.bricks[at]) is .Some(k) {
+            f.plug(id, k, h.from)
+        }
+    }
+    for i in at + 1..f.bricks.len() {
+        for k in 0..f.bricks[i].holes.len() {
+            if f.bricks[i].holes[k].from != id { continue }
+            if bridges(f.bricks[at], f.bricks[i].holes[k]).is_empty() { f.type_in(f.bricks[i].id, k, "") } else { f.plug(f.bricks[i].id, k, id) }
+        }
+    }
+}
+
+/// Its name, or what it's made of.
+pub fn flow_title(f: Flow) -> str {
+    if !f.name.trim().is_empty() { return f.name.trim().clone() }
+    let names: Vec<str> = []
+    for b in f.bricks { if names.len() < 3 { names.push(b.name.clone()) } }
+    if names.is_empty() { "A new build" } else { "${std.text.join(names, ", ")}${if f.bricks.len() > 3 { " …" } else { "" }}" }
+}
+
+/// The first plug of this brick that has to be filled.
+pub fn Flow.first_open(f: Flow, id: u64) -> Option<u64> {
+    let at: u64 = f.at(id) ?? return .None
+    if f.handed(id) { return .None }
+    for i in 0..f.bricks[at].holes.len() { if f.bricks[at].holes[i].needed() { return .Some(i) } }
+    .None
+}
+
+/// Keeps what really came out of a brick, so that the next one is plugged in the right way.
+pub fn Flow.learn(mut f: Flow, id: u64, real: Shape) {
+    let at: u64 = f.at(id) ?? return
+    f.bricks[at].real = real
+    for i in at + 1..f.bricks.len() {
+        for k in 0..f.bricks[i].holes.len() {
+            if f.bricks[i].holes[k].from != id { continue }
+            let ways: Vec<Bridge> = bridges(f.bricks[at], f.bricks[i].holes[k])
+            let fine: bool = false
+            for w in ways { fine = fine || w == f.bricks[i].holes[k].how }
+            if !fine && !ways.is_empty() { f.bricks[i].holes[k].how = ways[0] }
+        }
+    }
+}
+
+/// Everything that keeps it from running: (the brick, the plug, what to say).
+pub fn Flow.gaps(f: Flow) -> Vec<(u64, u64, str)> {
+    let out: Vec<(u64, u64, str)> = []
+    let screens: u64 = 0
+    for b in f.bricks {
+        if b.kind == .Plain && b.ref == "screen" {
+            screens += 1
+            if screens == 2 { out.push((b.id, 0, "A build has one Screen, and this is the second")) }
+        }
+        if f.handed(b.id) { continue }
+        if !b.only.is_empty() { out.push((b.id, 0, "${b.name} only runs in ${b.only}, so this build can't try it")) }
+        if b.lang is .Some(l) && !runs_in_builds(l) && !l.compiled() { out.push((b.id, 0, "${b.name} is ${l.label()}. Only $WHAT_RUNS bricks can run")) }
+        for i in 0..b.holes.len() {
+            let h: view Hole = b.holes[i]
+            if h.needed() {
+                out.push((b.id, i, "${b.name} needs ${wanted(h.port)}"))
+            } else if h.from == 0 && !h.value.is_empty() && misfit(h.port, h.value) {
+                out.push((b.id, i, "`${h.port.name}` of ${b.name} has to be ${a_shape(h.port.shape)}"))
+            }
+        }
+    }
+    out
+}
+
+pub fn wanted(p: Port) -> str { if p.shape == .Unknown { "`${p.name}`" } else if p.name == port_words(p) { "its `${p.name}`" } else { "`${p.name}`, ${port_words(p)}" } }
+
+/// "a list", "a Session": what a plug takes, inside a sentence.
+pub fn port_words(p: Port) -> str { if p.shape == .Own && !p.ty.is_empty() && p.ty.len() < 60 { "a ${p.ty}" } else { a_shape(p.shape) } }
+
+/// What was typed can't be read as what's wanted.
+pub fn misfit(p: Port, value: str) -> bool {
+    match p.shape {
+        .Number => {
+            let _ = std.num.parse_f64(value.trim()) catch { _ => return true }
+            false
+        },
+        .Flag => !one_of(std.text.ascii_lower_str(value.trim()), ["yes", "no", "true", "false"]),
+        _ => false,
+    }
+}
+
+/// The choices a type names, such as `'fast' | 'slow'`.
+pub fn choices(ty: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !ty.contains("|") { return out }
+    for bit in ty.split("|") {
+        let t: str = bit.trim().clone()
+        if t.len() < 3 || !(t.starts_with("'") && t.ends_with("'") || t.starts_with("\"") && t.ends_with("\"")) { return [] }
+        out.push(t[1..t.len() - 1].clone())
+    }
+    out
+}
+
+/// Whether the build goes onto the internet when it runs.
+pub fn Flow.online(f: Flow) -> bool {
+    for b in f.bricks { if b.online { return true } }
+    false
+}
+
+/// The parts it's made of, each once.
+pub fn Flow.parts(f: Flow) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in f.bricks { if b.kind == .Part { add_once(mut out, b.ref) } }
+    out
+}
+
+/// The parts whose work is in it, those that were written again among them.
+pub fn Flow.origins(f: Flow) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in f.bricks { if !b.origin().is_empty() { add_once(mut out, b.origin()) } }
+    out
+}
+
+// ---- What fits ----
+
+/// A brick that could come next, the plug that takes it, and how well it fits.
+pub struct Choice { pub brick: Brick, pub hole: Option<u64>, pub score: u64 }
+
+/// How much is still to be done before a brick can run, and how easily it does.
+priv fn bother(b: Brick, but: Option<u64>) -> u64 {
+    let s: u64 = std.num.min(b.packs.len() * 5, 15) + (if b.about.is_empty() { 4 } else { 0 })
+    for i in 0..b.holes.len() {
+        if but == .Some(i) || !b.holes[i].needed() { continue }
+        s += if one_of(b.holes[i].port.shape.label(), ["text", "number", "yes/no", "address", "list", "time"]) { 3 } else { 14 }
+    }
+    s
+}
+
+/// What makes one brick a better offer than another that fits as well: it gives something to go on with, and it does its
+/// work without touching anything.
+priv fn promise(p: Part, b: Brick) -> u64 {
+    let s: u64 = match b.gives.shape {
+        .Text | .List | .Table => 12, .Number | .Address | .Time | .Stream => 8, .Settings | .Bytes => 4, .Flag => 2, _ => 0,
+    }
+    if p.touches.is_empty() { s += 6 }
+    if p.removal == "easy" { s += 4 }
+    if b.what != "class" { s += 6 }
+    // It was tried, so there's no guessing.
+    if !b.from.is_empty() { s += 22 }
+    if p.fared is .Some(f) { s += if f == .Works { if p.proven.contains((b.slot.clone(), b.way.clone())) { 22 } else { 12 } } else if f == .Quiet { 4 } else { 0 } }
+    // Seen doing what its author says it does, or seen not doing it.
+    match sure_of(p) { .Proven => s += 10, .Wrong => s = s / 3, _ => {} }
+    s
+}
+
+/// A part that was tried and didn't load. It isn't offered unless someone asks for it.
+priv fn let_down(p: Part) -> bool { if p.fared is .Some(f) { f == .Broken || f == .Place } else { false } }
+
+/// Something that only says what went wrong is no brick to build with.
+priv fn for_trouble(name: str) -> bool { name.ends_with("Error") || name.ends_with("Exception") || name.ends_with("Warning") }
+
+/// The best ones, with the repos taking turns: seven parts of one repo are a poor choice.
+priv fn mixed(all: Vec<Choice>, max: u64) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    let used: Vec<u64> = []
+    while out.len() < max && out.len() < all.len() {
+        let best: Option<u64> = .None
+        let most: u64 = 0
+        for i in 0..all.len() {
+            if used.contains(i) { continue }
+            let same: u64 = 0
+            for x in out { if x.brick.repo == all[i].brick.repo { same += 7 } }
+            let s: u64 = if all[i].score > same { all[i].score - same } else { 1 }
+            if s > most { most = s; best = .Some(i) }
+        }
+        let .Some(i) = best else { return out }
+        used.push(i)
+        out.push(all[i].clone())
+    }
+    out
+}
+
+/// Bricks that go behind `after` (or that start a build, when there is none), or into `hole` of the brick `into`.
+/// With `asked`, the ones that answer to those words, whether they fit or not.
+pub fn next_bricks(f: Flow, parts: Vec<Part>, after: Option<u64>, into: Option<(u64, u64)>, asked: str, max: u64, also: Vec<str> = []) -> Vec<Choice> {
+    let lang: Option<Lang> = f.lang()
+    let out: Vec<Choice> = []
+    let src: Option<u64> = if after is .Some(id) { f.at(id) } else { Option<u64>.None }
+    let to: Option<u64> = if into is .Some(x) { f.at(x.0) } else { Option<u64>.None }
+    let want: Vec<str> = words_of(asked)
+    let which: Vec<u64> = []
+    if want.is_empty() { for i in 0..parts.len() { which.push(i) } } else { which = look_up_any(parts, wordings(asked, also), 40).0 }
+    for rank in 0..which.len() {
+        let p: view Part = parts[which[rank]]
+        if (!can_run(p) && p.bricks.is_empty()) || (want.is_empty() && let_down(p)) { continue }
+        let mine: Vec<Choice> = []
+        let bricks: Vec<Brick> = bricks_of(p)
+        for k in 0..std.num.min(bricks.len(), 24) {
+            let b: view Brick = bricks[k]
+            if b.what == "value" || (want.is_empty() && (!b.only.is_empty() || for_trouble(b.name))) { continue }
+            let hole: Option<u64> = .None
+            let s: u64 = 0
+            if to is .Some(t) && into is .Some(x) {
+                s = if bridges(b, f.bricks[t].holes[x.1]).is_empty() { 0 } else if f.bricks[t].holes[x.1].port.shape == .Function { 30 } else { brick_points(b, f.bricks[t], x.1) }
+            } else if src is .Some(a) {
+                hole = best_hole(f.bricks[a], b)
+                if hole is .Some(h) { s = brick_points(f.bricks[a], b, h) }
+            } else {
+                s = 60
+            }
+            if s == 0 && want.is_empty() { continue }
+            // The same language as the rest is a bit less to go wrong.
+            let off: u64 = bother(b, hole) + std.num.min(k * 3, 18) + (if lang is .Some(l) && b.lang is .Some(m) && l != m { 3 } else { 0 })
+            s = if s + promise(p, b) > off { s + promise(p, b) - off } else { 1 }
+            for w in want { if std.text.ascii_lower_str(b.name).contains(w) { s += 40 } }
+            if !want.is_empty() { s += 60 - rank }
+            mine.push(Choice { brick: bricks[k].clone(), hole, score: s })
+        }
+        mine.sort_by { a, b => b.score.cmp(a.score) }
+        for k in 0..std.num.min(mine.len(), if want.is_empty() { 1 } else { 3 }) { if mine[k].score >= 12 || !want.is_empty() { out.push(mine[k].clone()) } }
+    }
+    out.sort_by { a, b => if a.score == b.score { a.brick.name.cmp(b.brick.name) } else { b.score.cmp(a.score) } }
+    if want.is_empty() { return mixed(out, max) }
+    while out.len() > max { let _ = out.pop() ?? return out }
+    out
+}
+
+/// A light for the desk: it shows which coding agents are at work, and which wait for a yes.
+pub fn desk_light() -> Flow {
+    let f = Flow { name: "Desk light" }
+    let a: u64 = f.snap(plain_brick("agents") ?? return f, 0)
+    let b: u64 = f.snap(plain_brick("screen") ?? return f, a)
+    f.type_in(b, 1, "Agents")
+    f
+}
+
+/// The everyday steps that make sense at the same place.
+pub fn next_plain(f: Flow, after: Option<u64>, into: Option<(u64, u64)>) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    let shown: bool = false
+    for b in f.bricks { shown = shown || (b.kind == .Plain && b.ref == "screen") }
+    for b in plain_bricks() {
+        // One page is all a build has.
+        if shown && b.ref == "screen" { continue }
+        if into is .Some(x) && f.at(x.0) is .Some(t) {
+            if b.ref != "screen" && !f.bricks[t].starts() && x.1 < f.bricks[t].holes.len() && f.bricks[t].holes[x.1].port.shape != .Function && brick_points(b, f.bricks[t], x.1) > 0 { out.push(Choice { brick: b.clone(), hole: .None, score: 1 }) }
+        } else if after is .Some(id) && f.at(id) is .Some(a) {
+            if b.starts() || one_of(b.ref, ["text", "file"]) { continue }
+            if best_hole(f.bricks[a], b) is .Some(h) { out.push(Choice { brick: b.clone(), hole: .Some(h), score: 1 }) }
+        } else if b.starts() || one_of(b.ref, ["text", "web-page", "web-data", "file"]) {
+            out.push(Choice { brick: b.clone(), hole: .None, score: 1 })
+        }
+    }
+    out
+}
+
+// ---- Written down ----
+
+pub fn flow_json(f: Flow) -> str {
+    let rows: Vec<str> = []
+    for b in f.bricks {
+        let o = rl.Obj.new()
+        o.int("id", b.id)
+        o.text(match b.kind { .Part => "brick", .Plain => "plain", .Own => "own" }, b.ref)
+        if b.kind == .Part { o.text("use", if b.way.is_empty() { b.slot.clone() } else { "${b.slot}.${b.way}" }) }
+        o.text("name", b.name)
+        if b.kind != .Plain {
+            o.text("about", b.about)
+            if b.lang is .Some(l) { o.text("language", l.label()) }
+            let takes: Vec<str> = []
+            for h in b.holes { takes.push(port_json(h.port)) }
+            o.raw("takes", rl.json_arr(takes))
+            o.raw("gives", port_json(b.gives))
+        }
+        if b.kind == .Part {
+            o.text("repo", b.repo)
+            if !b.commit.is_empty() { o.text("commit", b.commit) }
+            o.text("license", b.license)
+            o.text("what", b.what)
+            if !b.only.is_empty() { o.text("onlyIn", b.only) }
+            if b.online { o.bool("online", true) }
+            if !b.packs.is_empty() { o.raw("packages", rl.json_list(b.packs)) }
+            if !b.tried.is_empty() { o.text("tried", b.tried) }
+        }
+        if b.kind == .Own { o.text("code", b.code) }
+        if b.kind == .Own && !b.from.is_empty() {
+            for x in [("from", b.from.clone()), ("repo", b.repo.clone()), ("commit", b.commit.clone()), ("license", b.license.clone()), ("file", b.source.clone()), ("paper", b.paper.clone())] { if !x.1.is_empty() { o.text(x.0, x.1) } }
+        }
+        if b.real != .Unknown { o.text("gave", b.real.label()) }
+        let filled = rl.Obj.new()
+        for h in b.holes {
+            if h.from != 0 {
+                filled.raw(h.port.name, "{\"from\":${h.from},\"how\":${rl.jstr(h.how.label())}}")
+            } else if !h.value.is_empty() {
+                filled.text(h.port.name, h.value)
+            }
+        }
+        o.raw("in", filled.done())
+        rows.push(o.done())
+    }
+    let o = rl.Obj.new()
+    o.text("name", f.name)
+    o.raw("bricks", rl.json_arr(rows))
+    o.done()
+}
+
+/// Reads a build that was written down, by ReapoLens or by an agent. Parts are looked up on the shelf; one that isn't
+/// there any more keeps what was written about it. Fails with words that say what to change.
+pub fn flow_from(v: rl.V, parts: Vec<Part>) -> Flow fails { rl.Thrown } {
+    let f = Flow { name: rl.one_line(v.get("name").text(), 80) }
+    let rows: Vec<rl.V> = v.get("bricks").list()
+    if rows.len() > MOST_BRICKS { fail rl.Thrown { msg: "a build has room for $MOST_BRICKS bricks" } }
+    for i in 0..rows.len() {
+        let r: rl.V = rows[i].clone()
+        let id: u64 = if r.get("id").num() is .Some(n) && n >= 1.0 { n.to_u64() } else { i + 1 }
+        if f.at(id).is_some() { fail rl.Thrown { msg: "two bricks have the number $id" } }
+        let b: Brick = one_brick(r, parts, f.lang())?
+        b.id = id
+        let ins: rl.V = r.get("in")
+        for k in ins.keys() {
+            let h: u64 = hole_named(b, k) ?? fail rl.Thrown { msg: "brick $id (${b.name}) has no plug “${rl.one_line(k, 60)}”. It has: ${hole_names(b)}" }
+            let x: rl.V = ins.get(k)
+            if x.is_obj() && !x.get("from").undef() {
+                if b.starts() { fail rl.Thrown { msg: "brick $id (${b.name}) sets the build off, so nothing can be plugged into it: give “${rl.one_line(k, 60)}” a value" } }
+                let from: u64 = (x.get("from").num() ?? 0.0).to_u64()
+                let src: u64 = f.at(from) ?? fail rl.Thrown { msg: "brick $id (${b.name}) takes from brick $from, which has to come before it" }
+                let ways: Vec<Bridge> = bridges(f.bricks[src], b.holes[h])
+                b.holes[h].from = from
+                b.holes[h].how = if ways.is_empty() { .Straight } else { ways[0] }
+                for w in BRIDGES { if w.1 == x.get("how").text() { b.holes[h].how = w.0 } }
+            } else if !x.nullish() {
+                b.holes[h].value = if x.is_str() { x.text() } else { x.json() }
+            }
+        }
+        f.next = std.num.max(f.next, id + 1)
+        f.bricks.push(b)
+    }
+    f
+}
+
+pub fn hole_named(b: Brick, name: str) -> Option<u64> {
+    for i in 0..b.holes.len() { if b.holes[i].port.name == name { return .Some(i) } }
+    .None
+}
+
+pub fn hole_names(b: Brick) -> str {
+    let names: Vec<str> = []
+    for h in b.holes { names.push("${h.port.name}${if h.port.free { "?" } else { "" }} (${h.port.shape.label()})") }
+    if names.is_empty() { "none" } else { std.text.join(names, ", ") }
+}
+
+priv fn one_brick(r: rl.V, parts: Vec<Part>, lang: Option<Lang>) -> Brick fails { rl.Thrown } {
+    let real: Shape = shape_named(r.get("gave").text())
+    if r.get("plain").is_str() {
+        let b: Brick = plain_brick(r.get("plain").text()) ?? fail rl.Thrown { msg: "there is no plain brick “${rl.one_line(r.get("plain").text(), 60)}”" }
+        b.real = real
+        return b
+    }
+    let takes: Vec<Port> = []
+    if r.get("takes").is_str() {
+        takes = ports_said(r.get("takes").text())
+    } else {
+        for t in r.get("takes").list() { if t.is_str() { for p in ports_said(t.text()) { takes.push(p.clone()) } } else { takes.push(port_from(t)) } }
+    }
+    let gives: Port = if r.get("gives").is_str() { Port { name: "", ty: "", shape: shape_named(r.get("gives").text()), guess: false } } else { port_from(r.get("gives")) }
+    let said: str = r.get("language").text()
+    // A build can have both, so when it isn't said, the code itself tells.
+    let written: str = r.get("code").text()
+    let own_lang: Lang = if said == "Python" { .Python } else if !said.is_empty() || written.contains("export default") { .Js } else if written.contains("def ") { .Python } else if lang is .Some(l) { l } else { .Js }
+    if r.get("own").is_str() {
+        let b: Brick = own_brick(r.get("name").or(r.get("own").text()), rl.one_line(r.get("about").text(), 240), own_lang, takes, gives.shape, r.get("code").text())?
+        b.real = real
+        b.from = rl.one_line(r.get("from").text(), 200)
+        if !b.from.is_empty() {
+            b.repo = rl.one_line(r.get("repo").text(), 140)
+            b.commit = rl.one_line(r.get("commit").text(), 64)
+            b.license = rl.one_line(r.get("license").text(), 80)
+            b.source = rl.one_line(r.get("file").text(), 300)
+            b.paper = r.get("paper").text()
+        }
+        // One that's on the shelf is known by its code, whatever else is said about it. Only that makes it one that ran.
+        for p in parts {
+            for x in p.bricks {
+                if x.code.trim() != b.code.trim() { continue }
+                let known: Brick = x.brick()
+                b.from = known.from
+                b.repo = known.repo
+                b.commit = known.commit
+                b.license = known.license
+                b.source = known.source
+                b.paper = known.paper
+                b.tried = "runs"
+            }
+        }
+        return b
+    }
+    let id: str = r.get("brick").text()
+    let use_: str = r.get("use").text()
+    if part_for(parts, id, use_[0..std.text.find(use_, ".") ?? use_.len()]) is .Some(at) {
+        let all: Vec<Brick> = bricks_of(parts[at])
+        // A saved build names a compiled part that ran where it was made. Whether it does here shows when it runs.
+        let new_here: bool = all.is_empty() && r.get("what").is_str() && parts[at].lang.compiled() && parts[at].fared.is_none()
+        if new_here { all = untried_bricks(parts[at]) }
+        // The same job can be there in both languages. The build's own comes first.
+        if !can_run(parts[at]) && !new_here {
+            for pass in [true, false] {
+                for b in all {
+                    if pass && b.lang != .Some(own_lang) { continue }
+                    let out: Brick = b.clone()
+                    out.real = real
+                    return out
+                }
+            }
+            if !r.get("what").is_str() { fail rl.Thrown { msg: "${parts[at].id} is ${parts[at].lang.label()}, which builds can't run. It has to be made a brick first" } }
+        }
+        for b in all {
+            if (use_.is_empty() && b.what != "value") || use_ == (if b.way.is_empty() { b.slot.clone() } else { "${b.slot}.${b.way}" }) || use_ == b.name {
+                let out: Brick = b.clone()
+                out.real = real
+                return out
+            }
+        }
+        // An older copy of the build can still say what it was.
+        if !r.get("what").is_str() {
+            let names: Vec<str> = []
+            for b in all { if names.len() < 20 { names.push(b.name.clone()) } }
+            fail rl.Thrown { msg: "${parts[at].id} has no “${rl.one_line(use_, 80)}”. It has: ${std.text.join(names, ", ")}" }
+        }
+    } else if !r.get("what").is_str() {
+        fail rl.Thrown { msg: "there is no part “${rl.one_line(id, 100)}” on the shelf" }
+    }
+    let dot: u64 = std.text.find(use_, ".") ?? use_.len()
+    Brick {
+        kind: .Part, ref: id, slot: use_[0..dot].clone(), way: if dot < use_.len() { use_[dot + 1..use_.len()].clone() } else { "" }, what: r.get("what").text(), name: r.get("name").text(), about: r.get("about").text(),
+        repo: r.get("repo").text(), commit: r.get("commit").text(), license: r.get("license").text(), lang: .Some(if said.is_empty() { own_lang } else { lang_named(said) }), holes: holes_of(takes), gives, only: r.get("onlyIn").text(), online: r.get("online").truthy(), packs: r.get("packages").strs(), real,
+    }
+}

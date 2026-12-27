@@ -1,0 +1,156 @@
+namespace app
+
+// What the user can set, and what ReapoLens is connected with. Everything counts at once and is kept in one small file.
+
+/// One thing on the Settings page.
+pub enum Setting {
+    Look(repolen.Theme),
+    Size(u64),
+    Sound,
+    /// The page the app opens with.
+    Opens(str),
+    GitHub,
+    /// This AI answers from now on.
+    UseAi(repolen.Brain),
+    /// Take the key for it from the clipboard. What was there comes back as `KeyPasted`.
+    PasteKey(repolen.Brain),
+    KeyPasted(repolen.Brain, str),
+    DropKey(repolen.Brain),
+    /// Give Claude Code ReapoLens's tools.
+    AddTools,
+    /// Show the start guide, or put it away.
+    Guide(bool),
+    /// Copy what has to be typed in the Terminal to sign in.
+    CopySignIn(str),
+}
+
+pub fn page_named(name: str) -> Page { match name { "discover" => .Discover, "shelf" => .Shelf, "build" => .Build, _ => .Chat } }
+
+/// Whether everything is drawn dark on light.
+pub fn State.light(s: State) -> bool { match s.prefs.look { .Dark => false, .Light => true, .Auto => !s.mac_dark } }
+
+/// The start guide is for an empty shelf, until it's put away, and for whoever asks for it.
+pub fn State.guided(s: State) -> bool { s.guide || (s.loaded && !s.prefs.greeted && (s.parts.is_empty() || s.starting)) }
+
+/// The name of the AI that answers, to begin a sentence with.
+pub fn State.ai_name(s: State) -> str { if s.ai is .Some(b) { b.name() } else { "An AI" } }
+
+/// This one answers from now on, or nobody.
+priv fn State.answer_with(mut s: State, ai: Option<repolen.Brain>) {
+    s.ai = ai
+    s.bill = if ai is .Some(b) { repolen.bill_of(b, s.links is .Some(l) && !l.key(b).is_empty()) } else { "" }
+}
+
+pub fn State.settle(mut s: State, x: Setting) {
+    match x {
+        .Look(l) => {
+            s.prefs.look = l
+            if l == .Auto { s.send(.AskMac) }
+        },
+        .Size(n) => s.prefs.size = n,
+        .Sound => {
+            s.prefs.sound = !s.prefs.sound
+            // So that it's clear what was turned on.
+            if s.prefs.sound { s.send(.Ring, 0) }
+        },
+        .Opens(p) => s.prefs.opens = p.clone(),
+        .GitHub => s.prefs.github = !s.prefs.github,
+        .UseAi(b) => { s.prefs.ai = b.word(); s.answer_with(.Some(b)) },
+        .PasteKey(b) => {
+            s.key_failed = ""
+            if s.keying.is_none() { s.clip = .WantKey { brain: b } }
+            return
+        },
+        .KeyPasted(b, key) => {
+            if s.keying.is_some() { return }
+            if repolen.like_a_key(key) { s.keying = .Some(b); s.send(.KeepKey { brain: b, key: key.clone() }) } else { s.key_failed = "Copy your ${b.maker()} key first, then press “Paste key”. It starts with sk-." }
+            return
+        },
+        .DropKey(b) => {
+            s.key_failed = ""
+            if s.keying.is_none() { s.keying = .Some(b); s.send(.DropKey { brain: b }) }
+            return
+        },
+        .AddTools => {
+            if !s.linking { s.linking = true; s.link_failed = ""; s.send(.AddTools) }
+            return
+        },
+        .Guide(on) => {
+            s.guide = on
+            if on { s.page = .Chat; s.look_at_links() } else { s.prefs.greeted = true }
+            if on && !s.chat.turns.is_empty() { update(mut s, .NewChat) }
+        },
+        .CopySignIn(words) => {
+            s.clip = .Give { text: words.clone() }
+            s.signing = words.clone()
+            return
+        },
+    }
+    s.send(.KeepPrefs { prefs: s.prefs.clone() }, 0)
+}
+
+/// Looks again at what's there and signed in. It's a look at this Mac, not a question to anybody.
+pub fn State.look_at_links(mut s: State) {
+    if s.checking_links { return }
+    s.checking_links = true
+    s.send(.CheckLinks)
+}
+
+/// The window came to the front, or went back. Whoever signed in somewhere else in between sees it here at once.
+pub fn State.focus(mut s: State, on: bool) {
+    let came: bool = on && !s.in_front
+    s.in_front = on
+    if !came || !s.loaded { return }
+    if s.prefs.look == .Auto { s.send(.AskMac) }
+    if s.page == .Settings || (s.page == .Chat && s.guided()) { s.look_at_links() }
+}
+
+pub fn State.linked(mut s: State, news: News) {
+    match news {
+        .Links { links } => {
+            s.answered()
+            s.checking_links = false
+            for b in repolen.BRAINS { if links.ready(b) && !b.sign_in().is_empty() && s.signing == b.sign_in() { s.signing = "" } }
+            if links.gh_in && s.signing.starts_with("gh") { s.signing = "" }
+            s.links = .Some(links.clone())
+            s.answer_with(links.who(s.prefs.ai))
+            // The first one that's connected is the one that answers, until the user says otherwise.
+            if s.prefs.ai.is_empty() && s.ai is .Some(b) && links.ready(b) { s.prefs.ai = b.word(); s.send(.KeepPrefs { prefs: s.prefs.clone() }, 0) }
+        },
+        .ToolsAdded { why } => {
+            s.answered()
+            s.linking = false
+            s.link_failed = why.clone()
+            s.look_at_links()
+        },
+        .KeyKept { brain, why } => {
+            s.answered()
+            s.keying = .None
+            s.key_failed = why.clone()
+            s.look_at_links()
+        },
+        .MacLook { dark } => { s.answered(); s.mac_dark = dark },
+        _ => {},
+    }
+}
+
+/// How long something has to take before its end is worth a chime.
+const LONG: u64 = 5
+
+/// Something ended that the user may have waited for. Not when they stopped it themselves.
+priv fn State.is_over(s: State, news: News) -> bool {
+    match news {
+        .Heard { heard, .. } => heard is .Over { .. } && !s.hushed,
+        .TriesOver { .. } => !s.try_stop,
+        .MakeOver { .. } => if s.making is .Some(m) { !m.stopping } else { false },
+        // One that belongs to a build ends before the build does, and that one chimes.
+        .TestOver { .. } => if s.testing is .Some(t) { !t.stopping && s.making.is_none() } else { false },
+        .BrickOver { .. } => if s.rewriting is .Some(r) { !r.stopping } else { false },
+        .Took { .. } | .TakeFailed { .. } | .Proved { .. } | .RadarClusters { .. } | .Workshopped { .. } | .Forged { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn State.chime(mut s: State, news: News) {
+    if s.prefs.sound && s.began > 0 && s.now >= s.began + LONG && s.is_over(news) { s.send(.Ring, 0) }
+}

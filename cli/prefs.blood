@@ -1,0 +1,192 @@
+namespace repolen
+
+// What the user set up: how the app looks and sounds, and whether ReapoLens may use their GitHub login. One small
+// file next to the shelf. A missing or broken one means the usual, and so does every answer it doesn't know.
+
+@derive(Copy, Eq)
+pub enum Theme { Dark, Light, Auto }
+
+/// How big the words can be, in percent.
+pub const SIZES: [u64; 3] = [100, 112, 125]
+
+/// The pages the app can open with.
+pub const OPENS: [str; 4] = ["chat", "discover", "shelf", "build"]
+
+@derive(Eq)
+pub struct Prefs {
+    pub look: Theme = .Dark,
+    pub size: u64 = 100,
+    /// A chime when something the user waited for is done.
+    pub sound: bool = true,
+    pub opens: str = "chat",
+    /// Whether GitHub is asked with the login of its own program, `gh`.
+    pub github: bool = true,
+    /// The start guide was put away.
+    pub greeted: bool = false,
+    /// Which AI answers, or "" as long as nobody chose (see `the_ai`).
+    pub ai: str = "",
+}
+
+pub fn prefs_path(shelf: str) -> str { "${workshop.folder_of(shelf)}/settings.json" }
+
+pub fn prefs_from(text: str) -> Prefs {
+    let v = rl.V.of(rl.json_parse(text) ?? "{}")
+    let p = Prefs {}
+    p.look = match v.get("look").text() { "light" => .Light, "auto" => .Auto, _ => .Dark }
+    let size: u64 = whole_of(v.get("size"))
+    for n in SIZES { if n == size { p.size = n } }
+    let opens: str = v.get("opens").text()
+    for n in OPENS { if n == opens { p.opens = n.clone() } }
+    // These are on until somebody says no in so many words.
+    p.sound = v.get("sound").show() != "false"
+    p.github = v.get("github").show() != "false"
+    p.greeted = v.get("greeted").show() == "true"
+    if brain_named(v.get("ai").text()) is .Some(b) { p.ai = b.word() }
+    p
+}
+
+pub fn prefs_text(p: Prefs) -> str {
+    let o = rl.Obj.new()
+    o.text("look", match p.look { .Dark => "dark", .Light => "light", .Auto => "auto" })
+    o.int("size", p.size)
+    o.bool("sound", p.sound)
+    o.text("opens", p.opens)
+    o.bool("github", p.github)
+    o.bool("greeted", p.greeted)
+    if !p.ai.is_empty() { o.text("ai", p.ai) }
+    "${o.done()}\n"
+}
+
+pub fn read_prefs() -> Prefs needs { std.sys.Env, std.sys.Fs } {
+    let shelf: str = shelf_dir() ?? ""
+    if shelf.is_empty() { return Prefs {} }
+    prefs_from(std.sys.Fs.read_text(prefs_path(shelf)) ?? "{}")
+}
+
+pub fn keep_prefs(p: Prefs) needs { std.sys.Env, std.sys.Fs } fails { rl.Thrown } { write_whole(prefs_path(shelf_dir()?), prefs_text(p))? }
+
+// ---- What ReapoLens is connected with ----
+
+/// What's there and signed in. Found out on this Mac alone: nobody is asked for it. No key is ever in here.
+pub struct Links {
+    /// Where Claude Code is, or "".
+    pub claude: str = "",
+    pub claude_in: bool = false,
+    /// "max", "pro" and so on, when Claude Code says so.
+    pub plan: str = "",
+    /// Codex, for a ChatGPT plan.
+    pub codex: str = "",
+    pub codex_in: bool = false,
+    /// Antigravity's `agy`, for a Google plan.
+    pub agy: str = "",
+    pub agy_in: bool = false,
+    /// The last four letters of the user's own keys.
+    pub gpt_key: str = "",
+    pub deep_key: str = "",
+    /// Where GitHub's own program is, or "".
+    pub gh: str = "",
+    pub gh_in: bool = false,
+    pub gh_name: str = "",
+    /// GITHUB_TOKEN is set, and goes before the login.
+    pub own_key: bool = false,
+    /// Claude Code knows ReapoLens's tools.
+    pub tools: bool = false,
+    /// The folder with everything ReapoLens keeps.
+    pub home: str = "",
+}
+
+/// Whether this AI can be asked.
+pub fn Links.ready(l: Links, b: Brain) -> bool { match b { .Claude => l.claude_in, .ChatGpt => l.codex_in || !l.gpt_key.is_empty(), .Gemini => l.agy_in, .DeepSeek => !l.deep_key.is_empty() } }
+
+/// Where its program is, or "".
+pub fn Links.program(l: Links, b: Brain) -> str { match b { .Claude => l.claude.clone(), .ChatGpt => l.codex.clone(), .Gemini => l.agy.clone(), .DeepSeek => "" } }
+
+/// How the user's own key for it ends, or "".
+pub fn Links.key(l: Links, b: Brain) -> str { match b { .ChatGpt => l.gpt_key.clone(), .DeepSeek => l.deep_key.clone(), _ => "" } }
+
+/// Who answers now: the chosen one if it can, else the first that's signed in when nobody was chosen. Claude Code
+/// only has to be there: it has more ways to sign in than it tells.
+pub fn Links.who(l: Links, chosen: str) -> Option<Brain> {
+    if brain_named(chosen) is .Some(b) { return if l.ready(b) || (b == .Claude && !l.claude.is_empty()) { .Some(b) } else { .None } }
+    for b in BRAINS { if l.ready(b) { return .Some(b) } }
+    if l.claude.is_empty() { .None } else { .Some(.Claude) }
+}
+
+/// An app that's started from the Dock knows hardly any folders with programs, so the usual ones are tried too.
+pub fn find_gh() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let dirs: Vec<str> = []
+    for d in (std.sys.Env.var("PATH") ?? "").split(":") { if d.starts_with("/") { dirs.push(d.clone()) } }
+    let home: str = std.sys.Env.var("HOME") ?? ""
+    for d in ["/opt/homebrew/bin", "/usr/local/bin", "$home/.local/bin"] { if d.starts_with("/") { dirs.push(d.clone()) } }
+    for d in dirs { if std.sys.Fs.exists("$d/gh") ?? false { return .Some("$d/gh") } }
+    .None
+}
+
+/// What a program says, or None when it isn't there or says no.
+fn answer_from(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let o = std.sys.Process.run(cmd) catch { _ => return .None }
+    if o.status is .Code { code: 0 } { .Some((std.bytes.to_str(o.stdout) ?? "").trim().clone()) } else { .None }
+}
+
+/// Whether a program says yes. It gets the way to its helpers, and no stray keys: those would count as signed in.
+priv fn says_yes(program: str, args: Vec<str>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let stray: Vec<str> = []
+    for k in STRAY_KEYS { stray.push(k.clone()) }
+    cmd.env = .Some(env_with(std.sys.Env.snapshot(), way_to(program), stray, []))
+    let o = std.sys.Process.run(cmd) catch { _ => return false }
+    o.status is .Code { code: 0 }
+}
+
+/// The login of GitHub's own program, or "".
+pub fn gh_login() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(gh) = find_gh() else { return "" }
+    answer_from(gh, ["auth", "token"]) ?? ""
+}
+
+/// Whether these settings of Claude Code have ReapoLens's tools for every folder.
+pub fn has_tools(settings: str) -> bool { rl.V.of(rl.json_parse(settings) ?? "{}").get("mcpServers").get("repolen").is_obj() }
+
+/// Whether Claude Code is signed in, and with which plan, from its own answer.
+pub fn claude_says(text: str) -> (bool, str) {
+    let v = rl.V.of(rl.json_parse(text) ?? "{}")
+    (v.get("loggedIn").show() == "true", v.get("subscriptionType").text())
+}
+
+pub fn look_at_links() -> Links needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let l = Links { claude: find_claude() ?? "", gh: find_gh() ?? "", home: workshop.folder_of(shelf_dir() ?? "") }
+    if !l.claude.is_empty() {
+        let (inside, plan) = claude_says(answer_from(l.claude, ["auth", "status", "--json"]) ?? "{}")
+        l.claude_in = inside
+        l.plan = plan
+        let dir: str = std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") ?? std.sys.Env.var("HOME") ?? ""
+        l.tools = has_tools(std.sys.Fs.read_text("$dir/.claude.json") ?? "{}")
+    }
+    l.codex = find_codex() ?? ""
+    l.codex_in = !l.codex.is_empty() && says_yes(l.codex, ["login", "status"])
+    l.agy = find_agy() ?? ""
+    // It has no way to ask. What's in the file is nobody's business; that it's there says enough.
+    l.agy_in = !l.agy.is_empty() && (std.sys.Fs.exists("${std.sys.Env.var("HOME") ?? ""}/.gemini/antigravity-cli/antigravity-oauth-token") ?? false)
+    l.gpt_key = key_end(key_of(.ChatGpt))
+    l.deep_key = key_end(key_of(.DeepSeek))
+    l.own_key = std.sys.Env.var_non_empty("GITHUB_TOKEN").is_some()
+    if !l.gh.is_empty() {
+        l.gh_in = !gh_login().is_empty()
+        if l.gh_in { l.gh_name = answer_from(l.gh, ["config", "get", "-h", "github.com", "user"]) ?? "" }
+    }
+    l
+}
+
+/// Tells Claude Code about ReapoLens's tools, for every folder. `me` is the program that has them.
+pub fn add_tools(claude: str, me: str) needs { std.sys.Process } fails { rl.Thrown } {
+    if answer_from(claude, ["mcp", "add", "--scope", "user", "repolen", "--", me.clone(), "mcp"]).is_none() { fail thrown("Claude Code didn't take it. Is ReapoLens connected already?") }
+}
+
+/// Whether the Mac is dark now.
+pub fn mac_is_dark() -> bool needs { std.sys.Process } { (answer_from("/usr/bin/defaults", ["read", "-g", "AppleInterfaceStyle"]) ?? "") == "Dark" }
+
+/// A soft chime from the Mac's own sounds.
+pub fn ring() needs { std.sys.Process } { let _ = start_with("/usr/bin/afplay", ["-v", "0.35", "/System/Library/Sounds/Glass.aiff"]) }

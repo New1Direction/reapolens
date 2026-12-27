@@ -1,0 +1,358 @@
+namespace repolen
+
+// `repolen eval`: scores ReapoLens's own verdicts against a labeled set of repos.
+// GitHub responses are frozen in eval/snapshots/ so runs are reproducible and offline;
+// `--refresh` refetches them and moves the snapshot date to today.
+//
+// `repolen eval --outcomes` scores them against eval/outcomes instead: about 1,200 repos labeled by
+// what happened to them. Its test part stays out of sight without `--test`, so that nothing gets
+// tuned on it.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct EvalCase {
+    pub slug: str,
+    pub expect: str,
+    pub why: str,
+}
+
+@derive(std.Json)
+pub struct EvalSet {
+    pub cases: Vec<EvalCase>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Outcome {
+    pub slug: str,
+    pub expect: decision.Call,
+    pub got: decision.Call,
+    pub risk: i64,
+    pub why: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct EvalReport {
+    pub total: u64,
+    pub correct: u64,
+    pub cost: u64,
+    pub max_cost: u64,
+    pub errors: Vec<str>,
+}
+
+pub fn parse_call(s: str) -> Option<decision.Call> {
+    let l: str = std.text.ascii_lower_str(s.trim())
+    if l == "use" {
+        .Some(.Use)
+    } else if l == "caution" {
+        .Some(.Caution)
+    } else if l == "avoid" {
+        .Some(.Avoid)
+    } else {
+        .None
+    }
+}
+
+/// How bad a wrong call is. Telling someone to use a repo they should avoid is the worst miss.
+pub fn miss_cost(expect: decision.Call, got: decision.Call) -> u64 {
+    match expect {
+        .Avoid => match got {
+            .Avoid => 0,
+            .Caution => 1,
+            .Use => 3,
+        },
+        .Caution => match got {
+            .Caution => 0,
+            .Avoid => 1,
+            .Use => 2,
+        },
+        .Use => match got {
+            .Use => 0,
+            .Caution => 1,
+            .Avoid => 2,
+        },
+    }
+}
+
+/// The worst possible cost for one case with this expected call.
+pub fn worst_cost(expect: decision.Call) -> u64 {
+    match expect {
+        .Avoid => 3,
+        .Caution => 2,
+        .Use => 2,
+    }
+}
+
+pub fn summarize(outcomes: Vec<Outcome>, move errors: Vec<str>) -> EvalReport {
+    let correct: u64 = 0
+    let cost: u64 = 0
+    let max_cost: u64 = 0
+    for o in outcomes {
+        if o.expect == o.got {
+            correct += 1
+        }
+        cost += miss_cost(o.expect, o.got)
+        max_cost += worst_cost(o.expect)
+    }
+    EvalReport { total: outcomes.len(), correct, cost, max_cost, errors }
+}
+
+pub fn render_eval(outcomes: Vec<Outcome>, r: EvalReport, snapshot_day: i64) -> str {
+    let o: str = "\n  ReapoLens eval  ·  ${r.total} labeled repos  ·  snapshot day $snapshot_day\n  ${rule()}\n"
+    let pct: u64 = if r.total == 0 { 0 } else { r.correct * 100 / r.total }
+    o.push("  ACCURACY  ${r.correct}/${r.total} ($pct%)\n")
+    o.push("  MISS COST ${r.cost} of ${r.max_cost} possible (lower is better)\n\n")
+    o.push("  Confusion (rows = expected, columns = ReapoLens's call)\n")
+    o.push("               use  caution  avoid\n")
+    o.push(confusion_row(outcomes, .Use))
+    o.push(confusion_row(outcomes, .Caution))
+    o.push(confusion_row(outcomes, .Avoid))
+    o.push("\n  Misses, worst first\n")
+    let any: bool = false
+    for cost in [3u64, 2, 1] {
+        for x in outcomes {
+            if miss_cost(x.expect, x.got) == cost {
+                any = true
+                o.push("    [$cost] ${x.slug}: expected ${short(x.expect)}, got ${short(x.got)} (risk ${x.risk}). ${x.why}\n")
+            }
+        }
+    }
+    if !any {
+        o.push("    none\n")
+    }
+    if !r.errors.is_empty() {
+        o.push("\n  Could not score\n")
+        for e in r.errors {
+            o.push("    $e\n")
+        }
+    }
+    o.push("\n")
+    o
+}
+
+priv fn confusion_row(outcomes: Vec<Outcome>, expect: decision.Call) -> str {
+    let u: u64 = 0
+    let c: u64 = 0
+    let a: u64 = 0
+    for x in outcomes {
+        if x.expect == expect {
+            match x.got {
+                .Use => u += 1,
+                .Caution => c += 1,
+                .Avoid => a += 1,
+            }
+        }
+    }
+    "    ${pad(short(expect), 8)}  ${pad("$u", 5)}  ${pad("$c", 7)}  $a\n"
+}
+
+priv fn pad(s: str, width: u64) -> str {
+    let out: str = " ".repeat(if s.len() < width { width - s.len() } else { 0 })
+    out.push(s)
+    out
+}
+
+priv fn short(c: decision.Call) -> str {
+    match c {
+        .Use => "use",
+        .Caution => "caution",
+        .Avoid => "avoid",
+    }
+}
+
+pub fn snapshot_base(dir: str, t: decision.Target) -> str {
+    "$dir/snapshots/${t.owner}__${t.name}"
+}
+
+/// What a verdict reads from a README: its length and the lines near its top that mention a status.
+/// The READMEs themselves belong to other people, so the repository keeps only this.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ReadmeNote {
+    pub bytes: u64,
+    pub status: str,
+}
+
+pub fn note_of(readme: str) -> ReadmeNote {
+    ReadmeNote { bytes: readme.len(), status: decision.status_lines(readme) }
+}
+
+/// A text that gets the same verdict as the README the note was taken from.
+pub fn stand_in(n: ReadmeNote) -> str { decision.readme_like(n.bytes, n.status) }
+
+/// The README of a saved case: the text if this computer has it, else its stand-in.
+priv fn saved_readme(base: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    if std.sys.Fs.exists("$base.readme.md") ?? false {
+        let text: str = std.sys.Fs.read_text("$base.readme.md")?
+        std.sys.write_text("$base.readme.json", "${std.json.encode(note_of(text))}\n")?
+        return text
+    }
+    stand_in(std.json.decode<ReadmeNote>(std.sys.Fs.read_text("$base.readme.json")?)?)
+}
+
+/// What to do with the outcome set.
+@derive(std.Eq, std.Show)
+pub struct OutcomeAsk {
+    /// `--read <in> <out>`: one step of collecting evidence, for eval/outcomes/collect.py.
+    pub read: Option<(str, str)>,
+    /// `--factors <out>`: what was found on each repo, for fitting weights.
+    pub factors: Option<str>,
+    /// `--test`: the part that is only looked at once everything is decided.
+    pub last: bool,
+    pub wanted: bool,
+}
+
+pub fn parse_outcome_ask(args: Vec<str>) -> OutcomeAsk {
+    let ask = OutcomeAsk { read: .None, factors: .None, last: args.contains("--test"), wanted: args.contains("--outcomes") }
+    for i in 0..args.len() {
+        if args[i] == "--read" && i + 2 < args.len() {
+            ask.read = .Some((args[i + 1].clone(), args[i + 2].clone()))
+        }
+        if args[i] == "--factors" && i + 1 < args.len() {
+            ask.factors = .Some(args[i + 1].clone())
+        }
+    }
+    ask
+}
+
+/// Reads eval/outcomes and prints how the verdicts did, one table per profile.
+priv fn run_outcomes(dir: str, ask: OutcomeAsk) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if ask.read is .Some((from, to)) {
+        let out: str = ""
+        for line in (std.sys.Fs.read_text(from) ?? "").lines() {
+            if !line.is_empty() {
+                out.push("${decision.collect_step(line)}\n")
+            }
+        }
+        return if (try std.sys.write_text(to, out)) is .Ok(_) { 0 } else { 2 }
+    }
+    let set: decision.OutcomeSet = try { std.json.decode<decision.OutcomeSet>(std.sys.Fs.read_text("$dir/outcomes/cases.json")?)? } catch {
+        _ => {
+            std.sys.Stdio.eprintln("repolen: could not read $dir/outcomes/cases.json")
+            return 2
+        },
+    }
+    let saved: Vec<decision.SavedCase> = []
+    let broken: u64 = 0
+    for line in (std.sys.Fs.read_text("$dir/outcomes/evidence.jsonl") ?? "").lines() {
+        if line.is_empty() {
+            continue
+        }
+        match try std.json.decode<decision.SavedCase>(line) {
+            .Ok(s) => saved.push(s),
+            .Err(_) => broken += 1,
+        }
+    }
+    let splits: Vec<str> = if ask.last { ["test"] } else { ["train", "validation"] }
+    if ask.factors is .Some(to) {
+        return if (try std.sys.write_text(to, decision.factor_lines(set.cases, saved, splits))) is .Ok(_) { 0 } else { 2 }
+    }
+    let o: str = "\n  ReapoLens eval by outcomes  ·  ${set.cases.len()} repos, read on ${set.today}\n  ${rule()}\n"
+    o.push("  Bad: archived by its owner, deprecated or withdrawn in its registry, or malware. Good: still\n")
+    o.push("  releasing, with many depending on it. \"Caution\" counts as a miss on both.\n\n  Production\n")
+    o.push(decision.render_outcomes(set.cases, saved, decision.Profile.production(), splits))
+    o.push("\n  Prototype (only malware is labeled \"avoid\": an archived repo may do for a throwaway)\n")
+    o.push(decision.render_outcomes(set.cases, saved, decision.Profile.prototype(), splits, true))
+    for sp in splits {
+        o.push("\n${decision.render_levels(set.cases, saved, decision.Profile.production(), sp, .Hidden)}")
+        o.push("\n${decision.render_levels(set.cases, saved, decision.Profile.production(), sp, .Before)}")
+    }
+    if broken > 0 {
+        o.push("\n  $broken lines of evidence could not be read\n")
+    }
+    if !ask.last {
+        o.push("\n  The test part is only shown with --test.\n")
+    }
+    try { std.sys.Stdio.write_out("$o\n")? } catch { std.sys.IoError { .. } => return 1 }
+    if broken > 0 { 1 } else { 0 }
+}
+
+/// Runs the eval. Returns the exit status: 0 when every case scored, 1 otherwise.
+pub fn run_eval(dir: str, refresh: bool, today: i64) -> u8 needs { http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let ask: OutcomeAsk = parse_outcome_ask(std.os.args())
+    if ask.wanted {
+        return run_outcomes(dir, ask)
+    }
+    let token: str = std.sys.Env.var("GITHUB_TOKEN") ?? ""
+    let set: EvalSet = try { std.json.decode<EvalSet>(std.sys.Fs.read_text("$dir/cases.json")?)? } catch {
+        _ => {
+            std.sys.Stdio.eprintln("repolen: could not read $dir/cases.json")
+            return 2
+        },
+    }
+    let day_path: str = "$dir/snapshots/DAY"
+    let day: i64 = if refresh { today } else { read_day(day_path) ?? today }
+    try {
+        std.sys.Fs.make_dir_all("$dir/snapshots")?
+        std.sys.write_text(day_path, "$day\n")?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("repolen: could not write $dir/snapshots")
+            return 2
+        },
+    }
+    let outcomes: Vec<Outcome> = []
+    let errors: Vec<str> = []
+    for c in set.cases {
+        let .Some(expect) = parse_call(c.expect) else {
+            errors.push("${c.slug}: unknown label \"${c.expect}\"")
+            continue
+        }
+        let t: decision.Target = try { decision.parse_target(c.slug)? } catch {
+            decision.UnsupportedTarget { .. } => {
+                errors.push("${c.slug}: not a GitHub slug")
+                continue
+            },
+        }
+        let base: str = snapshot_base(dir, t)
+        let have: bool = !refresh && (std.sys.Fs.exists("$base.evidence.json") ?? false) && ((std.sys.Fs.exists("$base.readme.json") ?? false) || (std.sys.Fs.exists("$base.readme.md") ?? false))
+        if !have {
+            std.sys.Stdio.eprintln("repolen: gathering ${c.slug} ...")
+            let json: str = try { fetch_repo_json(t, token)? } catch {
+                e => {
+                    errors.push("${c.slug}: ${describe_fetch(e)}")
+                    continue
+                },
+            }
+            let readme: str = fetch_readme(t, token) ?? ""
+            let ev: decision.Evidence = gather(t, token, day, json)
+            try {
+                std.sys.write_text("$base.evidence.json", std.json.encode(ev))?
+                std.sys.write_text("$base.readme.md", readme)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    errors.push("${c.slug}: could not save snapshot")
+                    continue
+                },
+            }
+        }
+        let readme: str = try { saved_readme(base)? } catch {
+            _ => {
+                errors.push("${c.slug}: saved README note is unreadable; rerun with --refresh")
+                continue
+            },
+        }
+        let ev: decision.Evidence = try { std.json.decode<decision.Evidence>(std.sys.Fs.read_text("$base.evidence.json")?)? } catch {
+            _ => {
+                errors.push("${c.slug}: snapshot is unreadable; rerun with --refresh")
+                continue
+            },
+        }
+        let facts: decision.RepoFacts = try { decision.parse_facts(std.bytes.of_str(ev.repo_json))? } catch {
+            std.json.Bad { .. } => {
+                errors.push("${c.slug}: snapshot is not valid JSON")
+                continue
+            },
+        }
+        let a: decision.Assessment = decision.decide(facts, readme, ev, decision.Profile.production())
+        outcomes.push(Outcome { slug: c.slug.clone(), expect, got: a.call, risk: a.risk, why: c.why.clone() })
+    }
+    let failed: bool = !errors.is_empty()
+    let report: EvalReport = summarize(outcomes, move errors)
+    let out: str = render_eval(outcomes, report, day)
+    try { std.sys.Stdio.write_out(out)? } catch { std.sys.IoError { .. } => return 1 }
+    if failed { 1 } else { 0 }
+}
+
+priv fn read_day(path: str) -> Option<i64> needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text(path) ?? ""
+    let n: i64 = std.num.parse_i64(text.trim()) ?? -1
+    if n > 0 { .Some(n) } else { .None }
+}

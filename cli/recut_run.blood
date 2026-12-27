@@ -1,0 +1,60 @@
+namespace repolen
+
+// `repolen recut`: cuts the projects on the shelf again. ReapoLens gets better at taking things apart, and this brings
+// that to what's there already. Each project stays at the version it has, with its verdict, and what the user's builds
+// are made of stays on the shelf.
+
+/// What a new cut may not lose: what the user's builds take from a repo, and every part that ran when it was tried.
+priv fn in_use(dir: str, repo: str, parts: Vec<workshop.Part>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for p in parts { if p.repo == repo && p.runs() { out.push(workshop.name_of_cut(p)) } }
+    // What was written again stays on the shelf, too.
+    for p in parts {
+        if p.repo == repo && !p.bricks.is_empty() && !out.contains(workshop.name_of_cut(p)) { out.push(workshop.name_of_cut(p)) }
+        if p.repo == repo && !p.bricks.is_empty() && !p.gives.is_empty() && !out.contains(p.gives[0].slot) { out.push(p.gives[0].slot.clone()) }
+    }
+    for b in build_names(dir) {
+        let .Some(f) = read_build(dir, b.id, parts) else { continue }
+        for x in f.bricks {
+            if x.ref.starts_with("$repo#") && !x.slot.is_empty() && !out.contains(x.slot) { out.push(x.slot.clone()) }
+            for p in parts { if p.id == x.ref && !p.cut && !out.contains(p.files[0].path) { out.push(p.files[0].path.clone()) } }
+        }
+    }
+    out
+}
+
+pub fn recut(s: Shelved, all: Vec<workshop.Part>, dir: str, token: str) -> workshop.Teardown needs { http.Client, std.sys.Fs } fails { rl.Thrown } {
+    let old: view workshop.Teardown = s.teardown
+    let place: Place = place_of(if s.source.is_empty() { old.repo.clone() } else { s.source.clone() })?
+    let opened: Opened = open_place(place, if s.source.is_empty() { old.commit.clone() } else { "" }, token, [])?
+    let t: workshop.Teardown = take_apart(opened, lay_out(opened), if old.found.is_empty() { MOST_PARTS } else { DAILY_PARTS }, in_use(dir, old.repo, all))?
+    t.verdict = old.verdict.clone()
+    t.verdict_why = old.verdict_why.clone()
+    t.found = old.found.clone()
+    t.day = old.day
+    put_on_shelf(dir, t, s.source)?
+    drop_old_tries(dir, t.repo)
+    t
+}
+
+pub fn recut_command(only: str, dir: str, token: str) -> str needs { http.Client, std.sys.Fs, std.sys.Stdio } fails { rl.Thrown } {
+    let bad: Vec<str> = []
+    let shelf: Vec<Shelved> = read_shelf(dir, mut bad)
+    let all: Vec<workshop.Part> = all_parts(shelf)
+    let o: str = "\n"
+    let any: bool = false
+    for s in shelf {
+        if !only.is_empty() && s.teardown.repo != only { continue }
+        any = true
+        std.sys.Stdio.eprintln("repolen: cutting ${s.teardown.repo} again ...")
+        // One that can't be opened now stays as it was.
+        let got = try { recut(s, all, dir, token)? }
+        match got {
+            .Ok(t) => o.push("  ${t.repo}: ${workshop.count(s.teardown.parts.len(), "part")} before, ${t.parts.len()} now\n"),
+            .Err(e) => o.push("  ${s.teardown.repo}: left as it was. ${e.msg}\n"),
+        }
+    }
+    if !any { fail thrown(if only.is_empty() { "the shelf is empty" } else { "$only isn't on the shelf; take it apart first" }) }
+    o.push("\n  Next: repolen try, to see which ones work.\n")
+    o
+}

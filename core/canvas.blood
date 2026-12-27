@@ -1,0 +1,851 @@
+namespace rl
+
+// Ports of the interactive canvas: scene.js, repair-graph.js, canvas-layout.js, canvas-export.js,
+// blueprint-adapter.js, library-scene.js, stack-scene.js and tour.js, plus the geometry of
+// canvas-engine.js and coachmark.js. The caller passes the current time, as ISO text.
+
+pub fn canvas_call(module: str, f: str, a: V) -> Option<str> fails { Thrown } {
+    let raw: V = a.at(0)
+    match "$module.$f" {
+        "scene.hashId" => .Some(std.text.show(djb2(raw.show()))),
+        "scene.createScene" => {
+            let scope: V = raw.get("scope")
+            let title: V = raw.get("title")
+            .Some(new_scene(scope, raw.get("repoId"), title, a.at(1).text(), "[]", "[]", "null", .None))
+        },
+        "scene.withNodePos" => .Some(with_node_pos(raw, a)),
+        "scene.validateScene" => .Some(validate_scene(raw)),
+        "repair-graph.repairGraph" => {
+            let g = repair_graph(raw.get("nodes"), raw.get("edges"), a.at(1).get("strict").truthy())?
+            let o = Obj.new()
+            o.raw("nodes", g.nodes)
+            o.raw("edges", g.edges)
+            o.raw("issues", g.issues)
+            .Some(o.done())
+        },
+        "canvas-layout.layoutBlueprint" => .Some(layout_blueprint(raw, a.at(1))),
+        "canvas-layout.layoutCorkboard" => .Some(layout_corkboard(raw, a.at(1))),
+        "canvas-layout.layoutStack" => .Some(layout_stack(raw, a.at(1))),
+        "canvas-export.toCanvasSvg" => .Some(as_text(canvas_svg(raw))),
+        "canvas-export.toExcalidraw" => .Some(as_text(json_pretty(excalidraw(raw)))),
+        "blueprint-adapter.buildBlueprintScene" => .Some(blueprint_scene(raw, a.at(1).text())?),
+        "library-scene.buildLibraryScene" => .Some(library_scene(raw, a.at(1).text())),
+        "stack-scene.buildStackScene" => .Some(stack_scene(raw, a.at(1), a.at(2).text())),
+        "tour.buildTour" => .Some(build_tour(raw, a.at(1).get("roots"))),
+        "canvas-engine.edgePaths" => {
+            let out: Vec<str> = []
+            for pair in raw.list() {
+                out.push(edge_bezier(pair.at(0), pair.at(1)))
+            }
+            .Some(json_list(out))
+        },
+        "canvas-engine.nodeClasses" => {
+            let out: Vec<str> = []
+            for n in raw.list() {
+                out.push(canvas_node_class(n))
+            }
+            .Some(json_list(out))
+        },
+        "coachmark.placeCard" => .Some(place_card(raw, a.at(1), a.at(2))),
+        _ => .None,
+    }
+}
+
+/// An empty scene around `nodes` and `edges`. The id comes from the scope and the repo.
+priv fn new_scene(scope: V, repo_id: V, title: V, now: str, nodes: str, edges: str, scan_at: str, order: Option<str>) -> str {
+    let id: str = if scope.is("corkboard") {
+        "library"
+    } else {
+        let h: u64 = djb2(if repo_id.truthy() { repo_id.show() } else if title.undef() { "" } else { title.show() })
+        if scope.is("stack") { "stack:$h" } else { "repo:$h" }
+    }
+    let src = Obj.new()
+    src.text("lens", "deepDive")
+    src.text("generatedAt", now)
+    src.raw("scanAt", scan_at)
+    if order is .Some(ids) {
+        src.raw("order", ids)
+    }
+    let o = Obj.new()
+    o.text("id", id)
+    o.val("scope", scope)
+    o.raw("repoId", repo_id.json())
+    o.raw("title", if title.undef() { "\"\"" } else { title.json() })
+    o.raw("nodes", nodes)
+    o.raw("edges", edges)
+    o.raw("annotations", "[]")
+    o.raw("camera", "{\"x\":0,\"y\":0,\"zoom\":1}")
+    o.raw("tour", "null")
+    o.raw("source", src.done())
+    o.text("createdAt", now)
+    o.text("updatedAt", now)
+    o.done()
+}
+
+/// A copy of the scene with one node moved.
+priv fn with_node_pos(scene: V, a: V) -> str {
+    let id: str = a.at(1).json()
+    let nodes: Vec<str> = []
+    for n in scene.get("nodes").list() {
+        nodes.push(if n.get("id").json() == id {
+            with_fields(n, [("x", a.at(2).json()), ("y", a.at(3).json())])
+        } else {
+            n.json()
+        })
+    }
+    with_fields(scene, [("nodes", json_arr(nodes)), ("updatedAt", jstr(a.at(4).text()))])
+}
+
+priv fn validate_scene(scene: V) -> str {
+    let errors: Vec<str> = []
+    if !scene.is_obj() && !scene.is_list() {
+        errors.push("not an object")
+    }
+    let ids: Map<str, bool> = Map.new()
+    for n in scene.get("nodes").list() {
+        let _ = ids.put(n.get("id").json(), true)
+    }
+    for e in scene.get("edges").list() {
+        if !ids.contains(e.get("from").json()) || !ids.contains(e.get("to").json()) {
+            errors.push("edge ${e.get("id").show()} references unknown node")
+        }
+    }
+    "{\"ok\":${jbool(errors.is_empty())},\"errors\":${json_list(errors)}}"
+}
+
+// ---- repair-graph.js ----
+
+struct Graph {
+    nodes: str,
+    edges: str,
+    issues: str,
+}
+
+priv fn coerce_kind(v: V) -> str {
+    let k: str = std.text.lower(js_trim(v.or("")))
+    match k {
+        "subsystem" => k,
+        "module" => k,
+        "concept" => k,
+        "entrypoint" => k,
+        "data" => k,
+        "service" => "subsystem",
+        "package" => "subsystem",
+        "pkg" => "subsystem",
+        "mod" => "subsystem",
+        "config" => "data",
+        "table" => "data",
+        "schema" => "data",
+        "endpoint" => "data",
+        "entry" => "entrypoint",
+        "main" => "entrypoint",
+        "idea" => "concept",
+        _ => "module",
+    }
+}
+
+priv fn coerce_rel(v: V) -> str {
+    let r: str = dash_spaces(std.text.lower(js_trim(v.or(""))))
+    match r {
+        "enables" => r,
+        "triggers" => r,
+        "derives-from" => r,
+        "calls" => "triggers",
+        "invokes" => "triggers",
+        "publishes" => "triggers",
+        "extends" => "derives-from",
+        "inherits" => "derives-from",
+        "implements" => "derives-from",
+        _ => "depends-on",
+    }
+}
+
+/// `s.replace(/\s+/g, '-')`
+priv fn dash_spaces(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let gap: bool = false
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if is_js_space(d.c) {
+            if !gap {
+                out.push("-")
+            }
+            gap = true
+        } else {
+            out.push(s[i..i + d.len])
+            gap = false
+        }
+        i += d.len
+    }
+    out
+}
+
+/// The first of the named fields that isn't null or missing.
+priv fn first_field(v: V, names: Vec<str>) -> V {
+    for n in names {
+        if !v.get(n).nullish() {
+            return v.get(n)
+        }
+    }
+    V { c: .None }
+}
+
+/// `Number.isFinite(+v) ? +v : 0`: no text from a scene can reach an SVG attribute.
+priv fn coord(v: V) -> f64 {
+    let n: f64 = v.num0()
+    if n != n || n > 1.7976931348623157e308 || n < -1.7976931348623157e308 { 0.0 } else { n }
+}
+
+/// Turns a model's messy nodes and edges into a valid graph, noting what it changed.
+priv fn repair_graph(raw_nodes: V, raw_edges: V, strict: bool) -> Graph fails { Thrown } {
+    let issues: Vec<str> = []
+    let ids: Map<str, bool> = Map.new()
+    let nodes: Vec<str> = []
+    for n in raw_nodes.list() {
+        let id: str = n.get("id").text()
+        if id.is_empty() {
+            issues.push(graph_issue("dropped", "missing-id", "node without id"))
+            if strict {
+                fail Thrown { msg: "repairGraph strict: missing-id — node without id" }
+            }
+            continue
+        }
+        if ids.contains(id) {
+            issues.push(graph_issue("auto-corrected", "dedupe", "duplicate node id $id"))
+            continue
+        }
+        let _ = ids.put(id.clone(), true)
+        let kind: str = coerce_kind(n.get("kind"))
+        if n.get("kind").truthy() && kind != std.text.lower(n.get("kind").show()) {
+            issues.push(graph_issue("auto-corrected", "kind-alias", "kind \"${n.get("kind").show()}\" → $kind"))
+        }
+        let label: V = first_field(n, ["name", "label"])
+        let ref = Obj.new()
+        ref.raw("purpose", n.get("purpose").json())
+        ref.raw("files", n.get("files").json_list())
+        let o = Obj.new()
+        o.text("id", id)
+        o.text("label", if label.undef() { id.clone() } else { label.show() })
+        o.text("kind", kind)
+        o.raw("layer", if n.get("layer").nullish() { "null" } else { jstr(n.get("layer").show()) })
+        o.num("x", coord(n.get("x")))
+        o.num("y", coord(n.get("y")))
+        o.bool("pinned", n.get("pinned").truthy())
+        o.raw("ref", ref.done())
+        nodes.push(o.done())
+    }
+    let edges: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    for e in raw_edges.list() {
+        let from: str = if e.truthy() { first_field(e, ["from", "source"]).text() } else { e.text() }
+        let to: str = if e.truthy() { first_field(e, ["to", "target"]).text() } else { e.text() }
+        if !ids.contains(from) || !ids.contains(to) {
+            let why: str = "edge $from→$to has a missing endpoint"
+            issues.push(graph_issue("dropped", "dangling-edge", why))
+            if strict {
+                fail Thrown { msg: "repairGraph strict: dangling-edge — $why" }
+            }
+            continue
+        }
+        let rel: str = coerce_rel(first_field(e, ["rel", "relation", "type"]))
+        let key: str = "$from|$rel|$to"
+        if seen.contains(key) {
+            continue
+        }
+        let o = Obj.new()
+        o.text("id", "e${djb2(key)}")
+        o.text("from", from)
+        o.text("to", to)
+        o.text("rel", rel)
+        o.raw("note", e.get("note").json())
+        o.bool("userDrawn", e.get("userDrawn").truthy())
+        edges.push(o.done())
+        let _ = seen.put(key, true)
+    }
+    Graph { nodes: json_arr(nodes), edges: json_arr(edges), issues: json_arr(issues) }
+}
+
+priv fn graph_issue(level: str, code: str, message: str) -> str {
+    "{\"level\":${jstr(level)},\"code\":${jstr(code)},\"message\":${jstr(message)}}"
+}
+
+// ---- canvas-layout.js ----
+
+const CARD_W: f64 = 150.0
+const CARD_H: f64 = 64.0
+const GAP_X: f64 = 60.0
+const GAP_Y: f64 = 44.0
+const ORIGIN: f64 = 40.0
+
+/// Node ids to slots; every node with the same id shares one.
+struct Slots {
+    of: Map<str, u64>,
+    ids: Vec<u64>,
+    names: Vec<str>,
+}
+
+priv fn slots_of(nodes: Vec<V>) -> Slots {
+    let of: Map<str, u64> = Map.new()
+    let ids: Vec<u64> = []
+    let names: Vec<str> = []
+    for n in nodes {
+        let id: str = n.get("id").show()
+        let slot: u64 = of.lookup(id) ?? names.len()
+        if slot == names.len() {
+            names.push(id.clone())
+            let _ = of.put(id, slot)
+        }
+        ids.push(slot)
+    }
+    Slots { of, ids, names }
+}
+
+/// The edges whose two ends are nodes, as slots.
+priv fn links_of(s: Slots, edges: V) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for e in edges.list() {
+        let .Some(from) = s.of.lookup(e.get("from").show()) else { continue }
+        let .Some(to) = s.of.lookup(e.get("to").show()) else { continue }
+        out.push((from, to))
+    }
+    out
+}
+
+/// The nodes at their new places. Pinned ones stay.
+priv fn placed(nodes: Vec<V>, slots: Vec<u64>, pos: Vec<(f64, f64)>) -> str {
+    let out: Vec<str> = []
+    for i in 0..nodes.len() {
+        let n: V = nodes[i]
+        let p: (f64, f64) = pos[slots[i]]
+        out.push(if n.get("pinned").truthy() { n.json() } else { with_fields(n, [("x", jnum(p.0)), ("y", jnum(p.1))]) })
+    }
+    json_arr(out)
+}
+
+priv fn blank_places(n: u64) -> Vec<(f64, f64)> {
+    let pos: Vec<(f64, f64)> = []
+    for _ in 0..n {
+        pos.push((0.0, 0.0))
+    }
+    pos
+}
+
+/// Left to right by longest path from a root. The pass count is bounded, so cycles end too.
+priv fn layout_blueprint(raw_nodes: V, edges: V) -> str {
+    let nodes: Vec<V> = raw_nodes.list()
+    let s = slots_of(nodes)
+    let links: Vec<(u64, u64)> = links_of(s, edges)
+    let depth: Vec<u64> = []
+    for _ in s.names {
+        depth.push(0)
+    }
+    for _ in nodes {
+        let changed: bool = false
+        for l in links {
+            if depth[l.1] < depth[l.0] + 1 {
+                depth[l.1] = depth[l.0] + 1
+                changed = true
+            }
+        }
+        if !changed {
+            break
+        }
+    }
+    let filled: Map<u64, u64> = Map.new()
+    let pos: Vec<(f64, f64)> = blank_places(s.names.len())
+    for slot in s.ids {
+        let d: u64 = depth[slot]
+        let row: u64 = filled.lookup(d) ?? 0
+        let _ = filled.put(d, row + 1)
+        pos[slot] = (40.0 + d.to_f64() * 220.0, 40.0 + row.to_f64() * 110.0)
+    }
+    placed(nodes, s.ids, pos)
+}
+
+priv fn find_root(mut parent: Vec<u64>, x: u64) -> u64 {
+    let i: u64 = x
+    while parent[i] != i {
+        parent[i] = parent[parent[i]]
+        i = parent[i]
+    }
+    i
+}
+
+/// A grid ordered by connected group, so related repos start side by side.
+priv fn layout_corkboard(raw_nodes: V, edges: V) -> str {
+    let nodes: Vec<V> = raw_nodes.list()
+    let s = slots_of(nodes)
+    let parent: Vec<u64> = []
+    for i in 0..s.names.len() {
+        parent.push(i)
+    }
+    for l in links_of(s, edges) {
+        let from: u64 = find_root(mut parent, l.0)
+        let to: u64 = find_root(mut parent, l.1)
+        parent[from] = to
+    }
+    let order: Vec<(str, str, u64)> = []
+    for slot in s.ids {
+        let root: u64 = find_root(mut parent, slot)
+        order.push((s.names[root].clone(), s.names[slot].clone(), slot))
+    }
+    order.sort_by { x, y =>
+        let c: Ordering = std.text.cmp(x.0, y.0)
+        if c == .Equal { std.text.cmp(x.1, y.1) } else { c }
+    }
+    let cols: u64 = 1
+    while cols * cols < order.len() {
+        cols += 1
+    }
+    let pos: Vec<(f64, f64)> = blank_places(s.names.len())
+    for i in 0..order.len() {
+        pos[order[i].2] = grid_place(i % cols, i / cols)
+    }
+    placed(nodes, s.ids, pos)
+}
+
+priv fn grid_place(col: u64, row: u64) -> (f64, f64) {
+    (ORIGIN + col.to_f64() * (CARD_W + GAP_X), ORIGIN + row.to_f64() * (CARD_H + GAP_Y))
+}
+
+/// Repos in adoption order, with the gap cards in a row below.
+priv fn layout_stack(raw_nodes: V, order: V) -> str {
+    let nodes: Vec<V> = raw_nodes.list()
+    let s = slots_of(nodes)
+    let rank: Map<str, u64> = Map.new()
+    let next: u64 = 0
+    for id in order.list() {
+        let _ = rank.put(id.show(), next)
+        next += 1
+    }
+    let repos: Vec<(u64, u64)> = []
+    let pos: Vec<(f64, f64)> = blank_places(s.names.len())
+    let gaps: u64 = 0
+    for i in 0..nodes.len() {
+        if !nodes[i].get("kind").is("gap") {
+            repos.push((rank.lookup(s.names[s.ids[i]]) ?? 999, s.ids[i]))
+        }
+    }
+    repos.sort_by { x, y => if x.0 == y.0 { std.text.cmp(s.names[x.1], s.names[y.1]) } else { x.0.cmp(y.0) } }
+    for i in 0..repos.len() {
+        pos[repos[i].1] = grid_place(i, 0)
+    }
+    for i in 0..nodes.len() {
+        if nodes[i].get("kind").is("gap") {
+            pos[s.ids[i]] = grid_place(gaps, 2)
+            gaps += 1
+        }
+    }
+    placed(nodes, s.ids, pos)
+}
+
+// ---- canvas-engine.js and coachmark.js geometry ----
+
+const BOX_W: f64 = 132.0
+const BOX_H: f64 = 44.0
+
+/// The card's drawn width: the engine records `_w` when a label widens it.
+priv fn card_w(n: V) -> f64 {
+    let w: f64 = coord(n.get("_w"))
+    if w == 0.0 { BOX_W } else { w }
+}
+
+/// From the right edge of one card to the left edge of the other.
+priv fn bezier(x1: f64, y1: f64, x2: f64, y2: f64) -> str {
+    let mx: str = num_str((x1 + x2) / 2.0)
+    let from: str = num_str(y1)
+    let to: str = num_str(y2)
+    "M${num_str(x1)},$from C$mx,$from $mx,$to ${num_str(x2)},$to"
+}
+
+priv fn edge_bezier(a: V, b: V) -> str {
+    bezier(coord(a.get("x")) + card_w(a), coord(a.get("y")) + BOX_H / 2.0, coord(b.get("x")), coord(b.get("y")) + BOX_H / 2.0)
+}
+
+priv fn canvas_node_class(n: V) -> str {
+    let c: str = "rl-node rl-kind-${n.get("kind").show()}"
+    let ref: V = n.get("ref")
+    if ref.get("root").truthy() {
+        c.push(" is-root")
+    }
+    if ref.get("fit").truthy() {
+        c.push(" rl-fit-${ref.get("fit").show()}")
+    }
+    if n.get("layer").truthy() {
+        c.push(" rl-layer-${n.get("layer").show()}")
+    }
+    c
+}
+
+/// Below the target if it fits, else above; centered, and kept inside the window.
+priv fn place_card(rect: V, card: V, vp: V) -> str {
+    let w: f64 = card.get("w").num0()
+    let h: f64 = card.get("h").num0()
+    let vw: f64 = vp.get("w").num0()
+    let vh: f64 = vp.get("h").num0()
+    let o = Obj.new()
+    if !rect.truthy() {
+        o.text("side", "center")
+        o.num("left", (vw - w) / 2.0)
+        o.num("top", (vh - h) / 2.0)
+        return o.done()
+    }
+    let below: f64 = rect.get("y").num0() + rect.get("height").num0() + 12.0
+    let above: f64 = rect.get("y").num0() - 12.0 - h
+    let under: bool = below + h <= vh || above < 0.0
+    let left: f64 = rect.get("x").num0() + rect.get("width").num0() / 2.0 - w / 2.0
+    o.text("side", if under { "below" } else { "above" })
+    o.num("left", std.num.max(8.0, std.num.min(left, vw - w - 8.0)))
+    o.num("top", std.num.max(8.0, std.num.min(if under { below } else { above }, vh - h - 8.0)))
+    o.done()
+}
+
+// ---- canvas-export.js ----
+
+/// Nodes by id; a later duplicate wins.
+priv fn nodes_by_id(nodes: Vec<V>) -> Map<str, V> {
+    let out: Map<str, V> = Map.new()
+    for n in nodes {
+        let _ = out.put(n.get("id").show(), n.clone())
+    }
+    out
+}
+
+/// A standalone SVG of the scene.
+priv fn canvas_svg(scene: V) -> str {
+    let nodes: Vec<V> = scene.get("nodes").list()
+    let min_x: f64 = 0.0
+    let min_y: f64 = 0.0
+    let max_x: f64 = 200.0
+    let max_y: f64 = 200.0
+    let cards: str = ""
+    for n in nodes {
+        let x: f64 = coord(n.get("x"))
+        let y: f64 = coord(n.get("y"))
+        let w: f64 = card_w(n)
+        min_x = std.num.min(min_x, x)
+        min_y = std.num.min(min_y, y)
+        max_x = std.num.max(max_x, x + w)
+        max_y = std.num.max(max_y, y + BOX_H)
+        cards.push("<g class=\"ce-node ce-kind-${escape_html(n.get("kind").text())}\"><rect x=\"${num_str(x)}\" y=\"${num_str(y)}\" width=\"${num_str(w)}\" height=\"44\" rx=\"8\"/><text x=\"${num_str(x + w / 2.0)}\" y=\"${num_str(y + 22.0)}\" text-anchor=\"middle\" dominant-baseline=\"central\">${escape_html(n.get("label").text())}</text></g>")
+    }
+    let lines: str = ""
+    let edges: Vec<V> = scene.get("edges").list()
+    if !edges.is_empty() {
+        let pos = nodes_by_id(nodes)
+        for e in edges {
+            let .Some(p) = pos.lookup(e.get("from").show()) else { continue }
+            let .Some(q) = pos.lookup(e.get("to").show()) else { continue }
+            lines.push("<path class=\"ce-edge ce-${escape_html(e.get("rel").text())}\" d=\"${edge_bezier(p, q)}\" fill=\"none\"/>")
+        }
+    }
+    let notes: str = ""
+    for n in scene.get("annotations").list() {
+        let x: f64 = coord(n.get("x"))
+        let y: f64 = coord(n.get("y"))
+        notes.push("<g class=\"ce-note ce-${escape_html(n.get("tone").text())}\"><rect x=\"${num_str(x)}\" y=\"${num_str(y)}\" width=\"150\" height=\"48\" rx=\"4\"/><text x=\"${num_str(x + 8.0)}\" y=\"${num_str(y + 20.0)}\">${escape_html(n.get("text").text())}</text></g>")
+    }
+    let left: f64 = min_x - 20.0
+    let top: f64 = min_y - 20.0
+    "<svg class=\"canvas-export\" viewBox=\"${num_str(left)} ${num_str(top)} ${num_str(max_x + 20.0 - left)} ${num_str(max_y + 60.0 - top)}\" xmlns=\"http://www.w3.org/2000/svg\">$lines$cards$notes</svg>"
+}
+
+/// One Excalidraw element: the shared fields, then `tail`'s own.
+priv fn excal(id: str, x: f64, y: f64, w: f64, h: f64, stroke: str, fill: str, bound: str, tail: str) -> str {
+    let o = Obj.new()
+    o.text("id", id)
+    o.num("x", x)
+    o.num("y", y)
+    o.num("width", w)
+    o.num("height", h)
+    o.raw("angle", "0")
+    o.text("strokeColor", stroke)
+    o.text("backgroundColor", fill)
+    let style: str = """
+"fillStyle":"solid","strokeWidth":1,"strokeStyle":"solid","roughness":1,"opacity":100,"groupIds":[],"frameId":null,"roundness":{"type":3}
+"""
+    let state: str = "\"version\":1,\"isDeleted\":false,\"boundElements\":$bound,\"updated\":1,\"link\":null,\"locked\":false"
+    let head: str = o.done()
+    "${head[0..head.len() - 1]},$style,\"seed\":${djb2(id)},\"versionNonce\":${djb2("n$id")},$state,$tail}"
+}
+
+priv fn excal_text(text: V, size: str, align: str, valign: str, container: str) -> str {
+    let t: str = jstr(text.show())
+    "\"type\":\"text\",\"text\":$t,\"fontSize\":$size,\"fontFamily\":1,\"textAlign\":\"$align\",\"verticalAlign\":\"$valign\",$container\"originalText\":$t,\"lineHeight\":1.25"
+}
+
+const INK: str = "#1e1a14"
+
+/// The scene as an Excalidraw document.
+priv fn excalidraw(scene: V) -> str {
+    let out: Vec<str> = []
+    let nodes: Vec<V> = scene.get("nodes").list()
+    for n in nodes {
+        let id: str = n.get("id").show()
+        let x: f64 = coord(n.get("x"))
+        let y: f64 = coord(n.get("y"))
+        let w: f64 = card_w(n)
+        let fill: str = if n.get("kind").is("subsystem") { "#c2691c" } else { "#fffdf6" }
+        out.push(excal("rect-$id", x, y, w, 44.0, INK, fill, "[{\"type\":\"text\",\"id\":${jstr("txt-$id")}}]", "\"type\":\"rectangle\""))
+        out.push(excal("txt-$id", x + 8.0, y + 14.0, w - 16.0, 20.0, INK, "transparent", "[]", excal_text(n.get("label"), "16", "center", "middle", "\"containerId\":${jstr("rect-$id")},")))
+    }
+    let pos = nodes_by_id(nodes)
+    for e in scene.get("edges").list() {
+        let from: str = e.get("from").show()
+        let to: str = e.get("to").show()
+        let .Some(p) = pos.lookup(from) else { continue }
+        let .Some(q) = pos.lookup(to) else { continue }
+        let x: f64 = coord(p.get("x")) + card_w(p)
+        let y: f64 = coord(p.get("y")) + 22.0
+        let w: f64 = coord(q.get("x")) - x
+        let h: f64 = coord(q.get("y")) + 22.0 - y
+        let stroke: str = if e.get("rel").is("triggers") { "#3b6ea5" } else if e.get("rel").is("enables") { "#2f7d34" } else { INK }
+        let ends: str = "\"startBinding\":{\"elementId\":${jstr("rect-$from")},\"focus\":0,\"gap\":4},\"endBinding\":{\"elementId\":${jstr("rect-$to")},\"focus\":0,\"gap\":4}"
+        out.push(excal("arrow-${e.get("id").show()}", x, y, w, h, stroke, "transparent", "[]", "\"type\":\"arrow\",\"points\":[[0,0],[${jnum(w)},${jnum(h)}]],$ends"))
+    }
+    for n in scene.get("annotations").list() {
+        let stroke: str = if n.get("tone").is("warn") { "#8a480f" } else { INK }
+        out.push(excal("note-${n.get("id").show()}", coord(n.get("x")), coord(n.get("y")), 150.0, 40.0, stroke, "transparent", "[]", excal_text(n.get("text"), "14", "left", "top", "")))
+    }
+    "{\"type\":\"excalidraw\",\"version\":2,\"source\":\"https://github.com/RepoLens\",\"elements\":${json_arr(out)},\"appState\":{\"gridSize\":null,\"viewBackgroundColor\":\"#fbf6ea\"},\"files\":{}}"
+}
+
+// ---- scene builders ----
+
+/// Deep Dive's parts and their lineage, laid out. `layers` lists each part's layer in order, or
+/// is missing to use the part's kind.
+pub fn blueprint_scene(a: V, now: str) -> str fails { Thrown } {
+    let atoms: Vec<V> = a.get("deepDive").get("atoms").list()
+    let lineage: V = a.get("deepDive").get("lineage")
+    let given: Vec<V> = a.get("layers").list()
+    let layers: Map<str, str> = Map.new()
+    for i in 0..atoms.len() {
+        let layer: V = if a.get("layers").is_list() { given[i] } else { atoms[i].get("kind") }
+        let _ = layers.put(atoms[i].get("id").show(), layer.json())
+    }
+    let raw: Vec<str> = []
+    for x in atoms {
+        raw.push(with_fields(x, [("layer", layers.lookup(x.get("id").show()) ?? "null")]))
+    }
+    let raw_nodes: str = json_arr(raw)
+    let g = repair_graph(V.of(raw_nodes), lineage.get("links"), false)?
+    let roots: V = lineage.get("roots")
+    let marked: Vec<str> = []
+    for n in V.of(g.nodes).list() {
+        let root: bool = roots.has(n.get("id").text())
+        marked.push(with_fields(n, [("ref", with_fields(n.get("ref"), [("root", jbool(root))]))]))
+    }
+    let nodes: str = json_arr(marked)
+    let laid: str = layout_blueprint(V.of(nodes), V.of(g.edges))
+    let scope: str = "\"blueprint\""
+    let scene: str = new_scene(V.of(scope), a.get("repoId"), a.get("title"), now, laid, g.edges, a.get("scanAt").json(), .None)
+    "{\"scene\":$scene,\"issues\":${g.issues}}"
+}
+
+/// `String(n.repoId || n.title || n.nodeId || '')`
+priv fn board_id(n: V) -> str {
+    let id: V = n.get("repoId")
+    if !id.truthy() {
+        id = n.get("title")
+    }
+    if !id.truthy() {
+        id = n.get("nodeId")
+    }
+    id.or("")
+}
+
+/// The part after the last slash, or the whole text when that's empty.
+priv fn last_part(s: str) -> str {
+    let .Ok(i) = try s.rfind("/") else { return s.clone() }
+    if i + 1 == s.len() { s.clone() } else { s[i + 1..s.len()].clone() }
+}
+
+/// The saved library as a board. `only` limits it to a collection's repos.
+priv fn library_scene(a: V, now: str) -> str {
+    let meta: Map<str, V> = Map.new()
+    for r in a.get("repos").list() {
+        let _ = meta.put(r.get("repoId").show(), r.clone())
+    }
+    let keep: Map<str, bool> = Map.new()
+    for id in a.get("only").list() {
+        let _ = keep.put(id.show(), true)
+    }
+    let all: bool = !a.get("only").truthy()
+    let nodes: Vec<str> = []
+    // Saved links name a node by its hashed id; some use the board's own id.
+    let by_node: Map<str, str> = Map.new()
+    for n in a.get("graph").get("nodes").list() {
+        let id: str = board_id(n)
+        let idea: bool = n.get("kind").is("idea")
+        if id.is_empty() {
+            continue
+        }
+        if !all {
+            let inside: bool = if idea { n.get("sources").len() > 0 } else { keep.contains(id) }
+            if idea {
+                for s in n.get("sources").list() {
+                    inside = inside && keep.contains(s.show())
+                }
+            }
+            if !inside {
+                continue
+            }
+        }
+        let m: V = meta.lookup(n.get("repoId").show()) ?? V { c: .None }
+        let score: V = m.get("health").get("score")
+        let ref = Obj.new()
+        ref.raw("repoId", n.get("repoId").json_or("null"))
+        ref.bool("analyzed", n.get("analyzed").truthy())
+        ref.raw("fit", m.get("fit").json_or("null"))
+        ref.raw("health", if kind_of(score.c) == .Some(.Number) { score.json() } else { "null" })
+        ref.raw("decision", m.get("decision").json_or("null"))
+        ref.raw("pitch", n.get("pitch").json_or("null"))
+        ref.raw("sources", n.get("sources").json_or("null"))
+        nodes.push(board_node(id, if idea { n.get("title").or("idea") } else { n.get("name").or(last_part(id)) }, if idea { "idea" } else { "repo" }, "null", ref.done()))
+        if !n.get("nodeId").nullish() {
+            let _ = by_node.put(n.get("nodeId").show(), id.clone())
+        }
+        let _ = by_node.put(id.clone(), id)
+    }
+    let edges: Vec<str> = []
+    for e in a.get("graph").get("edges").list() {
+        let .Some(from) = by_node.lookup(e.get("source").show()) else { continue }
+        let .Some(to) = by_node.lookup(e.get("target").show()) else { continue }
+        edges.push(board_edge(e.get("id").show(), from, to, e.get("label").or("ALTERNATIVE_TO"), "null"))
+    }
+    let names: str = "[\"corkboard\",\"Library\",null]"
+    let k: V = V.of(names)
+    new_scene(k.at(0), k.at(2), k.at(1), now, json_arr(nodes), json_arr(edges), "null", .None)
+}
+
+priv fn board_node(id: str, label: str, kind: str, layer: str, ref: str) -> str {
+    "{\"id\":${jstr(id)},\"label\":${jstr(label)},\"kind\":${jstr(kind)},\"layer\":$layer,\"x\":0,\"y\":0,\"pinned\":false,\"ref\":$ref}"
+}
+
+priv fn board_edge(id: str, from: str, to: str, rel: str, note: str) -> str {
+    "{\"id\":${jstr(id)},\"from\":${jstr(from)},\"to\":${jstr(to)},\"rel\":${jstr(rel)},\"note\":$note,\"userDrawn\":false}"
+}
+
+/// A Tech-Stack Builder answer as a board: repos, their links, and a card per gap.
+priv fn stack_scene(result: V, title: V, now: str) -> str {
+    let nodes: Vec<str> = []
+    let ids: Map<str, bool> = Map.new()
+    for r in result.get("roles").list() {
+        let id: str = r.get("repoId").show()
+        let ref = Obj.new()
+        ref.val("repoId", r.get("repoId"))
+        ref.raw("role", r.get("role").json_or("null"))
+        nodes.push(board_node(id, last_part(id), "repo", r.get("layer").json_or("null"), ref.done()))
+        let _ = ids.put(id, true)
+    }
+    let gap: u64 = 0
+    for g in result.get("gaps").list() {
+        nodes.push(board_node("gap:$gap", g.show(), "gap", "null", "{\"gap\":true}"))
+        gap += 1
+    }
+    let edges: Vec<str> = []
+    for it in result.get("integrations").list() {
+        let from: str = it.get("from").show()
+        let to: str = it.get("to").show()
+        if it.truthy() && ids.contains(from) && ids.contains(to) {
+            edges.push(board_edge("int:${edges.len()}", from, to, "integrates", it.get("glue").json_or("null")))
+        }
+    }
+    let names: str = "[\"stack\",${title.json_or(result.get("title").json_or("\"Stack\""))},null]"
+    let k: V = V.of(names)
+    new_scene(k.at(0), k.at(2), k.at(1), now, json_arr(nodes), json_arr(edges), "null", .Some(result.get("order").json_or("[]")))
+}
+
+// ---- tour.js ----
+
+/// Up to 15 stops: breadth-first from the best starting point, then whatever it didn't reach,
+/// most depended-on first.
+priv fn build_tour(scene: V, roots: V) -> str {
+    let nodes: Vec<V> = scene.get("nodes").list()
+    if nodes.is_empty() {
+        return "[]"
+    }
+    let s = slots_of(nodes)
+    let fan_in: Vec<u64> = []
+    let fan_out: Vec<u64> = []
+    let next: Vec<Vec<u64>> = []
+    for _ in s.names {
+        fan_in.push(0)
+        fan_out.push(0)
+        next.push([])
+    }
+    for e in scene.get("edges").list() {
+        let from: Option<u64> = s.of.lookup(e.get("from").show())
+        let to: Option<u64> = s.of.lookup(e.get("to").show())
+        if from is .Some(i) {
+            fan_out[i] += 1
+            if to is .Some(j) {
+                next[i].push(j)
+            }
+        }
+        if to is .Some(j) {
+            fan_in[j] += 1
+        }
+    }
+    let start: Option<u64> = .None
+    for r in roots.list() {
+        let .Some(i) = s.of.lookup(r.show()) else { continue }
+        if start is .Some(best) {
+            if fan_out[i] <= fan_out[best] {
+                continue
+            }
+        }
+        start = .Some(i)
+    }
+    let from: u64 = start ?? {
+        let best: u64 = s.ids[0]
+        for i in s.ids {
+            if fan_in[i] < fan_in[best] || (fan_in[i] == fan_in[best] && fan_out[i] > fan_out[best]) {
+                best = i
+            }
+        }
+        best
+    }
+    let seen: Vec<bool> = []
+    for _ in s.names {
+        seen.push(false)
+    }
+    let order: Vec<u64> = [from]
+    seen[from] = true
+    let at: u64 = 0
+    while at < order.len() {
+        let here: u64 = order[at]
+        for k in 0..next[here].len() {
+            let i: u64 = next[here][k]
+            if !seen[i] {
+                seen[i] = true
+                order.push(i)
+            }
+        }
+        at += 1
+    }
+    let rest: Vec<u64> = s.ids.clone()
+    rest.sort_by { x, y => fan_in[y].cmp(fan_in[x]) }
+    for i in rest {
+        if !seen[i] {
+            seen[i] = true
+            order.push(i)
+        }
+    }
+    let by_id = nodes_by_id(nodes)
+    let steps: Vec<str> = []
+    for i in order {
+        if steps.len() == 15 {
+            break
+        }
+        let n: V = by_id.lookup(s.names[i]) ?? continue
+        let o = Obj.new()
+        o.int("order", steps.len() + 1)
+        o.raw("nodeIds", "[${jstr(s.names[i])}]")
+        o.val("title", n.get("label"))
+        o.text("blurb", n.get("ref").get("purpose").or("${n.get("label").show()} (${n.get("kind").show()})."))
+        steps.push(o.done())
+    }
+    json_arr(steps)
+}

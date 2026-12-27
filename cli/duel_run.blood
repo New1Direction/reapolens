@@ -1,0 +1,140 @@
+namespace repolen
+
+// `repolen duel <needs.json>`: does the engine find better ideas than a Claude that's simply asked? For whoever works on
+// ReapoLens. Each need costs four to five questions to Claude, so it says how many needs it takes and does no more.
+
+/// How much each way gets to read, in letters. The same as the engine's list of combinations.
+const DUEL_ROOM: u64 = 110000
+
+priv fn one_of_two(way: str) -> bool { way == "alone" || way == "list" }
+
+priv struct Tally { wins: u64 = 0, n: u64 = 0 }
+
+pub fn duel_command(args: Vec<str>, words: Vec<str>, set: Settings) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { rl.Thrown } {
+    if words.is_empty() { fail thrown("which needs? repolen duel needs.json --take 3") }
+    if words[0] == "sum" { return duel_sum(words)? }
+    let ai: Ai = the_ai()?
+    let text: str = std.sys.Fs.read_text(words[0]) ?? fail thrown("could not read ${words[0]}")
+    let all: Vec<workshop.Brief> = workshop.briefs_from(text)?
+    let from: u64 = std.num.parse_u64(option(args, "--from")) ?? 0
+    let take: u64 = std.num.clamp(std.num.parse_u64(option(args, "--take")) ?? 1, 1, 60)
+    let bad: Vec<str> = []
+    let shelf: Vec<Shelved> = read_shelf(set.shelf, mut bad)
+    let every: Vec<workshop.Part> = workshop.may_show(all_parts(shelf), .Fast, read_openly(set.shelf))
+    let room: str = "${workshop.folder_of(set.shelf)}/chats"
+    let dir: str = "${workshop.folder_of(set.shelf)}/duels"
+    std.sys.Fs.make_dir_all(dir) catch { e => fail thrown("could not make $dir: ${e.kind.message()}") }
+    let done: u64 = 0
+    for i in from..std.num.min(from + take, all.len()) {
+        let b: view workshop.Brief = all[i]
+        let seed: u64 = 1000 + i
+        let parts: Vec<workshop.Part> = []
+        for p in every { if b.shelf.is_empty() || b.shelf.contains(p.repo) { parts.push(p.clone()) } }
+        let repos: Vec<(str, str)> = []
+        for r in repo_abouts(shelf) { if b.shelf.is_empty() || b.shelf.contains(r.0) { repos.push(r.clone()) } }
+        if repos.is_empty() { std.sys.Stdio.eprintln("repolen: need ${i + 1} wants projects that aren't on this shelf; left out"); continue }
+        let got: Vec<workshop.Duelist> = []
+        // With --keep, the plain ways' answers from before are used again: only what changed is asked for.
+        let before: str = if args.contains("--keep") { std.sys.Fs.read_text("$dir/$i.json") ?? "{}" } else { "{}" }
+        for a in rl.V.of(rl.json_parse(before) ?? "{}").get("answers").list() {
+            if one_of_two(a.get("way").text()) && workshop.entry_from(a.json(), a.get("way").text()) is .Some(e) { e.tokens = a.get("tokens").num0().to_u64(); e.seconds = a.get("seconds").num0().to_u64(); got.push(e) }
+        }
+        for way in ["alone", "list"] {
+            let had: bool = false
+            for e in got { had = had || e.way == way }
+            if had { continue }
+            let at: u64 = now_secs()
+            let .Some(r) = ask_alone(ai, workshop.PLAIN_THINKER, workshop.plain_words(b, repos, parts, way == "list", DUEL_ROOM), PITCH_MINUTES, room, "medium", || true)? else { continue }
+            if workshop.entry_from(r.text, way) is .Some(e) { e.tokens = r.tokens; e.seconds = now_secs() - at; got.push(e) }
+        }
+        let at: u64 = now_secs()
+        let same: bool = false
+        let rest: Vec<str> = []
+        if run_court(ai, parts, set.shelf, b.words, .Fast, seed, 1, { s => true }, repos)? is .Some(c) {
+            // Somebody who asks wants an answer: if the critics let none through, the one they liked best goes in.
+            let best: u64 = 0
+            for k in 0..c.pitches.len() { if c.pitches[k].side("worth") > c.pitches[best].side("worth") { best = k } }
+            if !c.chosen.is_empty() { best = c.chosen[0] }
+            for k in 0..c.pitches.len() { if k != best { rest.push(rl.jstr("${c.pitches[k].place}. ${c.pitches[k].name}: ${c.pitches[k].does} ${if c.pitches[k].out.is_empty() { "" } else { "[${c.pitches[k].out}]" }}")) } }
+            if !c.pitches.is_empty() {
+                let e: workshop.Duelist = workshop.entry_of(c.pitches[best], "engine")
+                e.tokens = c.tokens
+                e.seconds = now_secs() - at
+                got.push(e)
+                // The same without the critics: the one that came first.
+                if best == 0 { same = true } else { got.push(workshop.entry_of(c.pitches[0], "no critics")) }
+            }
+        }
+        let (asks, order) = workshop.duel_words(b, got, parts, seed * 7919 + now_secs())
+        let .Some(j) = ask_alone(ai, workshop.DUEL_JUDGE, asks, PITCH_MINUTES, room, "medium", || true)? else { continue }
+        if !workshop.heard_judge(mut got, order, b.checks.len(), j.text) { std.sys.Stdio.eprintln("repolen: the judge's answer to need ${i + 1} wasn't whole; left out"); continue }
+        let o = rl.Obj.new()
+        o.text("need", b.id)
+        o.int("checks", b.checks.len())
+        o.raw("open", if b.open { "true" } else { "false" })
+        o.raw("sameWithoutCritics", if same { "true" } else { "false" })
+        o.int("judgeTokens", j.tokens)
+        o.text("model", j.model)
+        let es: Vec<str> = []
+        for e in got { es.push(workshop.entry_json(e)) }
+        o.raw("answers", rl.json_arr(es))
+        o.raw("turnedDown", rl.json_arr(rest))
+        std.sys.Fs.write_atomic("$dir/$i.json", std.bytes.of_str("${o.done()}\n")) catch { e => fail thrown("could not keep it: ${e.kind.message()}") }
+        done += 1
+        std.sys.Stdio.eprintln("repolen: need ${i + 1} done")
+    }
+    "\n  ${workshop.count(done, "need")} done. See how it went: repolen duel sum $dir\n\n"
+}
+
+/// The totals of a folder of duels. Never shows what the needs or the answers were.
+priv fn duel_sum(words: Vec<str>) -> str needs { std.sys.Fs } fails { rl.Thrown } {
+    if words.len() < 2 { fail thrown("which folder? repolen duel sum <folder>") }
+    let runs: Vec<str> = []
+    for e in std.sys.Fs.list(words[1]) ?? [] {
+        if !e.name.ends_with(".json") { continue }
+        let text: str = std.sys.Fs.read_text("${words[1]}/${e.name}") ?? "{}"
+        runs.push(rl.json_parse(text) ?? "{}")
+    }
+    if runs.is_empty() { fail thrown("no duels in ${words[1]}") }
+    let o: str = "\n  ${workshop.count(runs.len(), "need")}. The judge was an AI, not a person.\n\n"
+    for way in ["alone", "list", "engine", "no critics"] {
+        let (n, met, asked, tokens, secs): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
+        let sums: Vec<f64> = [0.0, 0.0, 0.0]
+        for run in runs {
+            let r = rl.V.of(run)
+            for a in r.get("answers").list() {
+                if a.get("way").text() != way { continue }
+                n += 1
+                met += a.get("met").num0().to_u64()
+                asked += r.get("checks").num0().to_u64()
+                tokens += a.get("tokens").num0().to_u64()
+                secs += a.get("seconds").num0().to_u64()
+                for k in 0..3 { sums[k] += a.get(["useful", "new", "doable"][k]).num0() }
+            }
+        }
+        if n == 0 { continue }
+        let m: f64 = n.to_f64()
+        o.push("  $way: $met of $asked checks, useful ${tenth(sums[0] / m)}, new ${tenth(sums[1] / m)}, doable ${tenth(sums[2] / m)}, ${tokens / n / 1000}k tokens and ${secs / n} s each ($n answers)\n")
+    }
+    o.push("\n")
+    for pair in [("engine", "alone"), ("engine", "list"), ("engine", "no critics"), ("list", "alone")] {
+        let t = Tally {}
+        for run in runs {
+            let r = rl.V.of(run)
+            let (x, y): (u64, u64) = (0, 0)
+            for a in r.get("answers").list() {
+                if a.get("way").text() == pair.0 { x = a.get("place").num0().to_u64() }
+                if a.get("way").text() == pair.1 { y = a.get("place").num0().to_u64() }
+            }
+            if x == 0 || y == 0 { continue }
+            t.n += 1
+            if x < y { t.wins += 1 }
+        }
+        if t.n == 0 { continue }
+        let (p, lo, hi) = workshop.share_of(t.wins, t.n)
+        o.push("  ${pair.0} wins against ${pair.1}: ${t.wins} of ${t.n} (${(p * 100.0).round().to_u64()}%, the true share is between ${(lo * 100.0).round().to_u64()}% and ${(hi * 100.0).round().to_u64()}%)\n")
+    }
+    "$o\n"
+}
+
+priv fn tenth(x: f64) -> str { let t: u64 = (x * 10.0).round().to_u64(); "${t / 10}.${t % 10}" }

@@ -1,0 +1,187 @@
+namespace rl
+
+// Port of taxonomy.js: the controlled capability vocabulary for the Combinator. The LAYER of
+// a tag drives adjacency (do two repos sit in the same or a neighbouring space); the TAG
+// drives disjointness (do they play different roles).
+
+pub fn taxonomy_call(f: str, a: V) -> Option<str> fails { Thrown } {
+    if f == "TAXONOMY" {
+        let o = Obj.new()
+        for row in LAYERS {
+            o.raw(row.0, json_list(row.1.split(" ")))
+        }
+        return .Some(o.done())
+    }
+    if f == "ALL_TAGS" {
+        let tags = all_tags()
+        tags.push("other")
+        return .Some(json_list(tags))
+    }
+    if f == "layerOf" {
+        return .Some(as_text(layer_of(a.at(0).show())))
+    }
+    if f == "isValidTag" {
+        return .Some(jbool(a.at(0).is_str() && is_valid_tag(a.at(0).text())))
+    }
+    if f == "layersAdjacent" {
+        return .Some(jbool(layers_adjacent(a.at(0).show(), a.at(1).show())))
+    }
+    if f == "normalizeCapabilities" {
+        return .Some(json_list(normalize_capabilities(a.at(0), a.at(1).num0())))
+    }
+    if f == "deriveCapabilities" {
+        return .Some(json_list(derive_capabilities(a.at(0), a.at(1).num0())))
+    }
+    .None
+}
+
+/// Layer -> its tags.
+const LAYERS: [(str, str); 10] = [
+    ("storage", "vector-index database cache object-store file-store"),
+    ("compute", "inference-runtime training sandbox microvm scheduler workflow-engine"),
+    ("io", "scraping api-gateway message-queue streaming"),
+    ("ui", "ui-rendering terminal-ui visualization 3d"),
+    ("agent", "agent-runtime agent-orchestration skill-pack tool-use memory"),
+    ("ml", "fine-tuning embeddings rag evaluation multimodal optimization"),
+    ("security", "auth secrets sandboxing audit grc"),
+    ("data", "parsing transformation osint analytics"),
+    ("devtools", "cli build-toolchain testing debugging reverse-engineering"),
+    ("domain", "trading finance education bot content-gen"),
+]
+
+/// Layers that cohere; same layer is always adjacent.
+const NEIGHBOURS: [(str, str); 10] = [
+    ("storage", "compute data ml"),
+    ("compute", "storage agent ml"),
+    ("ml", "compute storage agent data"),
+    ("agent", "compute ml devtools"),
+    ("data", "storage ml io"),
+    ("io", "data compute"),
+    ("ui", "devtools domain"),
+    ("security", "compute devtools"),
+    ("devtools", "agent ui security"),
+    ("domain", "ui data"),
+]
+
+/// Keyword hints per tag, conservative to avoid false positives. The fallback when the model
+/// omits capabilities.
+/// Tag -> phrases, separated by `|`.
+const KEYWORD_HINTS: [(str, str); 49] = [
+    ("vector-index", "vector index|vector database|hnsw|nearest neighbor|ann index|embedding index"),
+    ("database", "database|datastore|key-value store|sql engine"),
+    ("cache", "caching|cache layer"),
+    ("object-store", "object store|blob store"),
+    ("file-store", "file sharing|file store|file storage"),
+    ("inference-runtime", "inference runtime|inference server|model serving|inference engine"),
+    ("training", "model training|pretrain"),
+    ("sandbox", "sandbox"),
+    ("microvm", "microvm|firecracker|kvm guest|virtual machine"),
+    ("scheduler", "scheduler|job scheduling"),
+    ("workflow-engine", "workflow engine|workflow|pipeline engine|deterministic kernel"),
+    ("scraping", "scraping|scraper|web crawl|crawler"),
+    ("api-gateway", "api gateway|gateway"),
+    ("message-queue", "message queue|message bus|pub/sub"),
+    ("streaming", "streaming|websocket"),
+    ("ui-rendering", "ui framework|user interface|frontend|rendering|jsx|component-based"),
+    ("terminal-ui", "terminal ui|tui|terminal emulator"),
+    ("visualization", "visualization|visualisation|dashboard|chart"),
+    ("3d", "webgl|three.js|3d viewer|mesh"),
+    ("agent-runtime", "agent runtime|autonomous agent|agent framework"),
+    ("agent-orchestration", "multi-agent|agent orchestration|orchestrator|agent workflow"),
+    ("skill-pack", "skill pack|skill collection|skills"),
+    ("tool-use", "tool use|tool-calling|function calling|mcp "),
+    ("memory", "memory layer|context window|ledger"),
+    ("fine-tuning", "fine-tuning|fine tune|lora|qlora"),
+    ("embeddings", "embedding model|embeddings"),
+    ("rag", "retrieval-augmented|retrieval augmented|rag pipeline|rag chatbot"),
+    ("evaluation", "evaluation|benchmark|auditor|calibration"),
+    ("multimodal", "multimodal|vision-language|image and text|omni"),
+    ("optimization", "optimization|optimisation|profiler|performance experiment"),
+    ("auth", "authentication|oauth|identity provider|authorization"),
+    ("secrets", "secret manager|credential|token scoping|vault"),
+    ("sandboxing", "seccomp|capability drop|isolation layer"),
+    ("audit", "audit layer|compliance|governance"),
+    ("grc", "grc|governance risk"),
+    ("parsing", "parser|parsing|lexer|ast "),
+    ("transformation", "transformation|transpile|etl"),
+    ("osint", "osint|investigation tool|reconnaissance"),
+    ("analytics", "analytics|metrics dashboard"),
+    ("cli", "command-line|command line|cli tool"),
+    ("build-toolchain", "toolchain|compiler|bundler|cross-compilation|wasm"),
+    ("testing", "testing framework|test suite|ctf platform"),
+    ("debugging", "debugger|dynamic analysis|tracer"),
+    ("reverse-engineering", "reverse engineer|disassembler|decompiler|ida pro|ghidra"),
+    ("trading", "trading|trading terminal"),
+    ("finance", "personal finance|budgeting|expense"),
+    ("education", "educational|tutorial|teaching"),
+    ("bot", "discord bot|telegram bot|chatbot"),
+    ("content-gen", "content generation|authoring tool"),
+]
+
+/// `Object.values(TAXONOMY).flat()`
+pub fn all_tags() -> Vec<str> {
+    let out: Vec<str> = []
+    for row in LAYERS {
+        for t in row.1.split(" ") {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+pub fn layer_of(tag: str) -> str {
+    for row in LAYERS {
+        if row.1.split(" ").contains(tag) {
+            return row.0.clone()
+        }
+    }
+    "other"
+}
+
+pub fn is_valid_tag(tag: str) -> bool { tag == "other" || layer_of(tag) != "other" }
+
+pub fn layers_adjacent(a: str, b: str) -> bool {
+    if a == b {
+        return true
+    }
+    for row in NEIGHBOURS {
+        if (row.0 == a && row.1.split(" ").contains(b)) || (row.0 == b && row.1.split(" ").contains(a)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates an AI-produced capabilities array: known tags only, lowercased, deduped, capped.
+pub fn normalize_capabilities(raw: V, max: f64) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in raw.list() {
+        let tag: str = std.text.lower(js_trim(t.or("")))
+        if is_valid_tag(tag) && !out.contains(tag) {
+            out.push(tag)
+        }
+        if out.len().to_f64() >= max {
+            break
+        }
+    }
+    out
+}
+
+/// Deterministic keyword -> tag fallback.
+pub fn derive_capabilities(meta: V, max: f64) -> Vec<str> {
+    let built: V = meta.get("tech_stack").get("built_with")
+    let hay: str = std.text.lower("${meta.get("category").or("")} ${built.join(" ")} ${meta.get("tags").join(" ")} ${meta.get("eli5").or("")}")
+    let out: Vec<str> = []
+    for row in KEYWORD_HINTS {
+        for k in row.1.split("|") {
+            if hay.contains(k) {
+                out.push(row.0.clone())
+                break
+            }
+        }
+        if out.len().to_f64() >= max {
+            break
+        }
+    }
+    out
+}

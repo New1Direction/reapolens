@@ -1,0 +1,305 @@
+namespace rl
+
+// The AI provider calls of background.js: what to send, how to read the answer and what an
+// error means. The JS side does the fetch, the timeout and the retries.
+
+const FIRST_CLASS: [(str, str); 5] = [("nous", "Nous"), ("google", "Gemini"), ("openrouter", "OpenRouter"), ("xai", "Grok"), ("anthropic", "Anthropic")]
+
+/// The name a provider goes by in messages.
+priv fn provider_label(reg: V, id: str) -> str {
+    for p in FIRST_CLASS {
+        if p.0 == id {
+            return p.1.clone()
+        }
+    }
+    provider(reg, id).get("label").or(id)
+}
+
+pub fn ai_call(f: str, a: V) -> Option<str> fails { Thrown } {
+    let reg: V = V.of(PROVIDERS)
+    let id: str = a.at(0).show()
+    if f == "label" {
+        return .Some(as_text(provider_label(reg, id)))
+    }
+    if f == "request" {
+        return .Some(ai_request(reg, id, a.at(1), a.at(2), a.at(3), a.at(4).truthy())?)
+    }
+    if f == "reply" {
+        return .Some(ai_reply(reg, id, a.at(1), a.at(2))?)
+    }
+    if f == "error" {
+        return .Some(as_text(ai_error(reg, id, a.at(1).show(), a.at(2), a.at(3).truthy())))
+    }
+    if f == "backoff" {
+        // Nous: wait as long as it asks, else 2 s, 4 s, 8 s; null when it isn't worth waiting.
+        let busy: bool = a.at(0).num0() == 429.0 || a.at(0).num0() == 503.0
+        let n: f64 = a.at(2).num0()
+        if !busy || n >= 3.0 {
+            return .Some("null")
+        }
+        let asked: f64 = a.at(1).num0()
+        if asked > 0.0 && asked < std.f64.INFINITY {
+            return .Some(jnum(asked * 1000.0))
+        }
+        return .Some(jnum(if n < 1.0 { 2000.0 } else if n < 2.0 { 4000.0 } else { 8000.0 }))
+    }
+    if f == "untestable" {
+        if provider(reg, id).undef() {
+            return .Some(test_result(false, false, "Unknown provider"))
+        }
+        if !is_compat_connected(reg, id, a.at(1)) && !a.at(2).truthy() {
+            return .Some(test_result(false, false, "Not configured — add a key / endpoint first."))
+        }
+        return .Some("null")
+    }
+    if f == "tested" {
+        let ok: bool = std.text.lower(a.at(0).or("")).contains("ready")
+        return .Some(test_result(true, ok, if ok { "Model responded correctly." } else { "Reached the model, but the reply was unexpected: ${slice16(a.at(0).show(), 80)}" }))
+    }
+    if f == "testFailed" {
+        // An auth, model or quota error still proves the endpoint is reachable.
+        let msg: str = a.at(0).text()
+        let low: str = std.text.lower(msg)
+        for s in ["failed to fetch", "networkerror", "enotfound", "econnrefused", "load failed"] {
+            if low.contains(s) {
+                return .Some(test_result(false, false, "Could not reach the endpoint: $msg"))
+            }
+        }
+        return .Some(test_result(true, false, "Endpoint reachable, but the call failed: $msg"))
+    }
+    .None
+}
+
+priv fn test_result(connection: bool, works: bool, detail: str) -> str {
+    let o = Obj.new()
+    o.bool("ok", works)
+    o.bool("connection", connection)
+    o.bool("function", works)
+    o.text("detail", detail)
+    o.done()
+}
+
+/// Room for a reply. Current models think first, and that counts as part of the reply.
+pub const REPLY_TOKENS: u64 = 16000
+
+/// `{ model, max_tokens, messages: [{ role: 'user', content }] }`. OpenAI's current models refuse
+/// the older name of the limit, so `limit` says what to call it.
+pub fn chat_body(model: str, prompt: V, limit: str, tokens: u64) -> str {
+    let msg = Obj.new()
+    msg.text("role", "user")
+    msg.val("content", prompt)
+    let o = Obj.new()
+    o.text("model", model)
+    o.int(limit, tokens)
+    o.raw("messages", json_arr([msg.done()]))
+    o.done()
+}
+
+// ---- Claude: the extension, the command line and the MCP server all ask it this way ----
+
+pub const CLAUDE_MODEL: str = "claude-sonnet-5-6"
+
+/// Models from before the effort setting. They refuse a request that has it.
+const NO_EFFORT: [str; 6] = ["claude-3", "claude-haiku-4", "claude-sonnet-4-5", "claude-sonnet-4-2", "claude-opus-4-1", "claude-opus-4-2"]
+/// Models whose declined requests Anthropic can pass on to another Claude model.
+const FALLS_BACK: [str; 4] = ["claude-opus-5", "claude-fable-5", "claude-sonnet-5-5", "claude-sonnet-5-6"]
+
+priv fn starts_with_any(s: str, starts: [str]) -> bool {
+    for p in starts {
+        if s.starts_with(p) {
+            return true
+        }
+    }
+    false
+}
+
+/// A Messages request. `system` may be "".
+pub fn claude_body(model: str, system: str, prompt: V) -> str {
+    let msg = Obj.new()
+    msg.text("role", "user")
+    msg.val("content", prompt)
+    let o = Obj.new()
+    o.text("model", model)
+    o.int("max_tokens", REPLY_TOKENS)
+    if !system.is_empty() {
+        o.text("system", system)
+    }
+    o.raw("messages", json_arr([msg.done()]))
+    if model.starts_with("claude-") && !starts_with_any(model, NO_EFFORT) {
+        o.raw("output_config", "{\"effort\":\"medium\"}")
+    }
+    if starts_with_any(model, FALLS_BACK) {
+        o.text("fallbacks", "default")
+    }
+    o.done()
+}
+
+/// The headers a Messages request needs besides the key.
+pub fn claude_headers(model: str) -> Vec<(str, str)> {
+    let h: Vec<(str, str)> = [("anthropic-version", "2023-06-01")]
+    if starts_with_any(model, FALLS_BACK) {
+        h.push(("anthropic-beta", "server-side-fallback-2026-07-01"))
+    }
+    h
+}
+
+/// The text of a Messages reply, "" when it has none. Other blocks, such as thinking, have no text.
+pub fn claude_text(reply: V, label: str) -> str fails { Thrown } {
+    if reply.get("stop_reason").is("refusal") {
+        let why: str = reply.get("stop_details").get("category").or("")
+        fail Thrown { msg: if why.is_empty() { "$label declined to answer this request" } else { "$label declined to answer this request ($why)" } }
+    }
+    let out: str = ""
+    for b in reply.get("content").list() {
+        out.push(b.get("text").or(""))
+    }
+    if js_trim(out).is_empty() && reply.get("stop_reason").is("max_tokens") {
+        fail Thrown { msg: "$label ran out of room before it answered; try again" }
+    }
+    out
+}
+
+priv fn request(label: str, url: str, headers: Vec<(str, str)>, body: str) -> str {
+    let h = Obj.new()
+    h.text("Content-Type", "application/json")
+    for x in headers {
+        h.text(x.0, x.1)
+    }
+    let o = Obj.new()
+    o.text("label", label)
+    o.text("url", url)
+    o.raw("headers", h.done())
+    o.raw("body", body)
+    o.done()
+}
+
+priv fn bearer(key: V) -> (str, str) { ("Authorization", "Bearer ${key.show()}") }
+
+priv fn anthropic_headers(key: str) -> Vec<(str, str)> {
+    [("anthropic-version", "2023-06-01"), ("anthropic-dangerous-direct-browser-access", "true"), ("x-api-key", key.clone())]
+}
+
+/// `alt` marks a sign-in's second route: xAI's chat proxy, or OpenAI through ChatGPT.
+priv fn ai_request(reg: V, id: str, model: V, prompt: V, keys: V, alt: bool) -> str fails { Thrown } {
+    if id == "nous" {
+        // An earlier build saved Step 3.7 under a bare name the API doesn't know.
+        let step: str = "stepfun/step-3.7-flash"
+        let m: str = if model.is("Step-3.7-Flash") || model.is("step-3.7-flash") { step } else { model.or(step) }
+        return request("Nous", "https://inference-api.nousresearch.com/v1/chat/completions", [bearer(keys.get("nousKey"))], chat_body(m, prompt, "max_tokens", REPLY_TOKENS))
+    }
+    if id == "google" {
+        let part = Obj.new()
+        part.val("text", prompt)
+        let url: str = "https://generativelanguage.googleapis.com/v1beta/models/${encode_uri(model.or("gemini-helium"))}:generateContent"
+        return request("Gemini", url, [("x-goog-api-key", keys.get("googleKey").show())], "{\"contents\":[{\"parts\":[${part.done()}]}],\"generationConfig\":{\"responseMimeType\":\"application/json\",\"maxOutputTokens\":$REPLY_TOKENS}}")
+    }
+    if id == "openrouter" {
+        return request("OpenRouter", "https://openrouter.ai/api/v1/chat/completions", [bearer(keys.get("openrouterKey"))], openrouter_body(model.or(FREE_MODEL), prompt))
+    }
+    if id == "anthropic" {
+        if !keys.get("anthropicKey").truthy() {
+            fail Thrown { msg: "No Anthropic credentials — add an API key in Settings" }
+        }
+        let m: str = model.or(CLAUDE_MODEL)
+        let headers = claude_headers(m)
+        headers.push(("anthropic-dangerous-direct-browser-access", "true"))
+        headers.push(("x-api-key", keys.get("anthropicKey").show()))
+        headers.push(("accept", "application/json"))
+        return request("Anthropic", "https://api.anthropic.com/v1/messages", headers, claude_body(m, "", prompt))
+    }
+    if id == "xai" {
+        if !keys.get("xaiKey").truthy() {
+            fail Thrown { msg: "No xAI credential — connect in Settings" }
+        }
+        let m: str = model.or("grok-4.7")
+        let headers: Vec<(str, str)> = [bearer(keys.get("xaiKey"))]
+        if alt {
+            headers.push(("x-grok-model-override", m.clone()))
+            headers.push(("user-agent", "xai-grok-cli"))
+        }
+        return request("xAI", if alt { XAI_PROXY } else { "https://api.x.ai/v1/chat/completions" }, headers, chat_body(m, prompt, "max_tokens", REPLY_TOKENS))
+    }
+    let label: str = provider_label(reg, id)
+    if provider(reg, id).undef() {
+        fail Thrown { msg: "Unknown provider: $id" }
+    }
+    let m: str = model.or(compat_model(reg, id, keys))
+    if m.is_empty() {
+        fail Thrown { msg: "$label: choose a model in Settings" }
+    }
+    if id == "ollama" {
+        // Its own endpoint can force JSON. The OpenAI-compatible one ignores the thinking
+        // controls of local Qwen models, which then answer with nothing.
+        return request(label, "http://localhost:11434/api/chat", [], ollama_body(V.of(jstr(m)), prompt, V.of("1600")))
+    }
+    let url: str = compat_endpoint(reg, id, keys)
+    if url.is_empty() {
+        fail Thrown { msg: "$label: no endpoint configured" }
+    }
+    let key: V = keys.get("${id}Key")
+    let protocol: str = compat_protocol(reg, id, keys)
+    let headers: Vec<(str, str)> = []
+    if protocol == "anthropic" {
+        headers = anthropic_headers(key.or(""))
+    } else if key.truthy() {
+        headers.push(if protocol == "azure" { ("api-key", key.show()) } else { bearer(key) })
+    }
+    // Behind an address or a deployment of the user's own, the model may be small or old.
+    let known: bool = provider(reg, id).get("models").len() > 0 && !own_address(id, keys)
+    let limit: str = if known && id == "openai" { "max_completion_tokens" } else { "max_tokens" }
+    request(label, url, headers, chat_body(m, prompt, limit, if known { REPLY_TOKENS } else { 4096 }))
+}
+
+/// The model's text; throws when the reply has none.
+priv fn ai_reply(reg: V, id: str, reply: V, keys: V) -> str fails { Thrown } {
+    let first: V = reply.get("choices").at(0)
+    if id == "openrouter" && first.get("finish_reason").is("length") {
+        fail Thrown { msg: "OpenRouter reached the 16,000-token scan limit; retry the scan." }
+    }
+    if id == "ollama" {
+        if reply.get("done_reason").is("length") {
+            fail Thrown { msg: "Ollama reached its scan completion limit; retry the scan." }
+        }
+        first = reply
+    }
+    let chat: V = first.get("message").get("content")
+    let label: str = match id {
+        "nous" => "Nous",
+        "google" => "Gemini",
+        "openrouter" => "OpenRouter",
+        "xai" => "xAI",
+        "anthropic" => "Anthropic",
+        "ollama" => "Ollama",
+        _ => return providers_call(if compat_protocol(reg, id, keys) == "anthropic" { "parseAnthropicText" } else { "parseOpenAiText" }, V.of("[${reply.json()}]"))? ?? "null",
+    }
+    let t: V = match id {
+        "google" => reply.get("candidates").at(0).get("content").get("parts").at(0).get("text"),
+        "anthropic" => V.of(jstr(claude_text(reply, label)?)),
+        _ => chat,
+    }
+    if !t.truthy() {
+        fail Thrown { msg: "$label returned no text content" }
+    }
+    t.json()
+}
+
+priv fn ai_error(reg: V, id: str, status: str, err: V, alt: bool) -> str {
+    let said: V = err.get("error").get("message")
+    if id == "nous" && (err.get("x402Version").truthy() || status == "402") {
+        return "Nous returned a pay-per-request (x402) challenge — your key isn’t drawing on membership credits. Check your plan/key at portal.nousresearch.com."
+    }
+    if id == "ollama" {
+        let own: V = if err.get("error").nullish() { err.get("message") } else { err.get("error") }
+        return if own.nullish() { "Ollama API error $status" } else { own.show() }
+    }
+    if id == "xai" {
+        return said.or("xAI API error $status at ${if alt { XAI_PROXY } else { "https://api.x.ai/v1/chat/completions" }}")
+    }
+    // Registry providers may put the message at the top level; the others never do.
+    let own: bool = id == "google" || id == "openrouter" || id == "anthropic" || (id == "openai" && alt)
+    if said.nullish() && !own {
+        said = err.get("message")
+    }
+    let label: str = if id == "openai" && alt { "OpenAI" } else { provider_label(reg, id) }
+    if said.nullish() { "$label API error $status" } else { said.show() }
+}

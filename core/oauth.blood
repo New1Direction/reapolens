@@ -1,0 +1,323 @@
+namespace rl
+
+// Ports of the request and response handling in oauth-openai.js and oauth-xai.js. The fetches,
+// the clock and chrome.storage stay on the JS side.
+
+const OPENAI_CLIENT: str = "app_EMoamEEZ73f0CkXaXp7hrann"
+const OPENAI_REDIRECT: str = "http://localhost:1455/auth/callback"
+const OPENAI_SCOPES: str = "openid profile email offline_access"
+const OPENAI_AUTHORIZE: str = "https://auth.openai.com/oauth/authorize"
+
+const OPENAI_CONSTS: [(str, str); 12] = [
+    ("OPENAI_CLIENT_ID", OPENAI_CLIENT),
+    ("OPENAI_AUTHORIZE_URL", OPENAI_AUTHORIZE),
+    ("OPENAI_TOKEN_URL", "https://auth.openai.com/oauth/token"),
+    ("OPENAI_REDIRECT_URI", OPENAI_REDIRECT),
+    ("OPENAI_SCOPES", OPENAI_SCOPES),
+    ("OPENAI_OAUTH_VERIFIER_KEY", "repolens_openai_oauth_verifier"),
+    ("OPENAI_OAUTH_STATE_KEY", "repolens_openai_oauth_state"),
+    ("OPENAI_OAUTH_ERROR_KEY", "repolens_openai_oauth_error"),
+    ("OPENAI_CREDENTIALS_KEY", "openaiOauthCredentials"),
+    ("OPENAI_API_KEY_NAME", "openaiKey"),
+    ("expired", "OpenAI session expired — please reconnect in Settings"),
+    ("mismatch", "State mismatch — possible CSRF"),
+]
+
+const HOUR_S: f64 = 3600.0
+
+pub fn oauth_openai_call(f: str, a: V) -> Option<str> {
+    for c in OPENAI_CONSTS {
+        if c.0 == f {
+            return .Some(as_text(c.1))
+        }
+    }
+    if f == "OPENAI_REFRESH_SKEW_SECONDS" {
+        return .Some("60")
+    }
+    if f == "isOpenAITokenExpired" {
+        let creds: V = a.at(0)
+        if !creds.get("access_token").truthy() || !creds.get("expires_at").truthy() {
+            return .Some("true")
+        }
+        let skew: f64 = a.at(1).num0()
+        let from: f64 = a.at(2).num0() + (if skew > 0.0 { skew } else { 0.0 }) * 1000.0
+        let .Some(until) = creds.get("expires_at").num() else { return .Some("false") }
+        return .Some(jbool(from >= until))
+    }
+    if f == "record" {
+        let o = Obj.new()
+        for k in ["access_token", "refresh_token", "id_token", "expires_at"] {
+            o.raw(k, a.at(0).get(k).json_or("null"))
+        }
+        return .Some(o.done())
+    }
+    if f == "buildOpenAIAuthorizeUrl" {
+        // The last two ask for org membership in the id_token and the short consent flow.
+        let q: V = a.at(0)
+        return .Some(as_text("$OPENAI_AUTHORIZE?${form_query([
+            ("response_type", "code"),
+            ("client_id", OPENAI_CLIENT),
+            ("redirect_uri", OPENAI_REDIRECT),
+            ("scope", OPENAI_SCOPES),
+            ("code_challenge", q.get("challenge").show()),
+            ("code_challenge_method", "S256"),
+            ("state", q.get("state").show()),
+            ("id_token_add_organizations", "true"),
+            ("codex_cli_simplified_flow", "true"),
+        ])}"))
+    }
+    if f == "isOpenAIOAuthCallbackUrl" {
+        return .Some(jbool(is_loopback_callback(a.at(0).show())))
+    }
+    if f == "callback" {
+        let url: str = a.at(0).or("")
+        if !is_loopback_callback(url) {
+            return .Some("null")
+        }
+        let o = Obj.new()
+        for k in ["code", "state", "error", "error_description"] {
+            o.raw(k, jstr_or_null(query_param(url, k)))
+        }
+        return .Some(o.done())
+    }
+    if f == "exchangeForm" {
+        return .Some(form([
+            ("grant_type", "authorization_code"),
+            ("code", a.at(0).show()),
+            ("redirect_uri", OPENAI_REDIRECT),
+            ("client_id", OPENAI_CLIENT),
+            ("code_verifier", a.at(1).show()),
+        ]))
+    }
+    if f == "refreshForm" {
+        return .Some(form([
+            ("grant_type", "refresh_token"),
+            ("client_id", OPENAI_CLIENT),
+            ("refresh_token", a.at(0).show()),
+            ("scope", OPENAI_SCOPES),
+        ]))
+    }
+    if f == "mintForm" {
+        return .Some(form([
+            ("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"),
+            ("client_id", OPENAI_CLIENT),
+            ("requested_token", "openai-api-key"),
+            ("subject_token", a.at(0).show()),
+            ("subject_token_type", "urn:ietf:params:oauth:token-type:id_token"),
+        ]))
+    }
+    if f == "credentials" {
+        // Some refresh responses omit a rotated refresh or id token: keep the prior one.
+        let t: V = a.at(0)
+        let prior: V = a.at(1)
+        let o = Obj.new()
+        o.val("access_token", t.get("access_token"))
+        for k in ["refresh_token", "id_token"] {
+            o.val(k, if t.get(k).truthy() || !prior.truthy() { t.get(k) } else { prior.get(k) })
+        }
+        o.num("expires_at", a.at(2).num0() + seconds(t.get("expires_in"), HOUR_S) * 1000.0)
+        return .Some(o.done())
+    }
+    if f == "tokenError" {
+        return .Some(as_text(token_error(a.at(0).or(""), a.at(1).show(), a.at(2).or(""))))
+    }
+    if f == "mintError" {
+        let detail: str = token_error(a.at(0).or(""), a.at(1).show(), "")
+        return .Some(as_text("Couldn't enable API access for this ChatGPT account: $detail"))
+    }
+    .None
+}
+
+/// `Number(v || fallback)`; NaN passes through.
+priv fn seconds(v: V, fallback: f64) -> f64 {
+    if v.truthy() { v.num() ?? std.f64.NAN } else { fallback }
+}
+
+priv fn is_loopback_callback(raw: str) -> bool {
+    let .Some(u) = parse_url(raw) else { return false }
+    (u.hostname == "localhost" || u.hostname == "127.0.0.1") && u.pathname == "/auth/callback"
+}
+
+/// A readable message from an OAuth token endpoint's error body.
+pub fn token_error(body: str, status: str, fallback: str) -> str {
+    let last: str = if fallback.is_empty() { "Token request failed ($status)" } else { fallback.clone() }
+    let parsed: str = json_parse(body) catch { _ => "null" }
+    let e: V = V.of(parsed)
+    if e.nullish() {
+        return if body.is_empty() { last } else { slice16(body, 160) }
+    }
+    let detail: V = e.get("error")
+    let nested: str = detail.get("message").or("")
+    let named: str = if !nested.is_empty() { nested } else if detail.is_obj() || detail.is_list() { "" } else { detail.or("") }
+    e.get("error_description").or(if named.is_empty() { e.get("message").or(last) } else { named })
+}
+
+/// A form body as a plain object, for `new URLSearchParams(...)`.
+priv fn form(fields: Vec<(str, str)>) -> str {
+    let o = Obj.new()
+    for x in fields {
+        o.text(x.0, x.1)
+    }
+    o.done()
+}
+
+/// application/x-www-form-urlencoded, as URLSearchParams writes it.
+pub fn form_query(fields: Vec<(str, str)>) -> str {
+    let parts: Vec<str> = []
+    for x in fields {
+        parts.push("${form_encode(x.0)}=${form_encode(x.1)}")
+    }
+    std.text.join(parts, "&")
+}
+
+priv fn form_encode(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        let plain: bool = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 42 || c == 45 || c == 46 || c == 95
+        if plain {
+            b.push_byte(c)
+        } else if c == 32 {
+            b.push_byte(43)
+        } else {
+            b.push_str(percent(c))
+        }
+    }
+    b.to_str() ?? ""
+}
+
+/// `new URL(url).searchParams.get(name)`
+pub fn query_param(url: str, name: str) -> Option<str> {
+    let end: u64 = url.find("#") ?? url.len()
+    let start: u64 = url.find("?") ?? end
+    if start >= end {
+        return .None
+    }
+    let query: str = url[start + 1..end].clone()
+    for part in query.split("&") {
+        let pair: str = part.clone()
+        let eq: u64 = pair.find("=") ?? pair.len()
+        if form_decode(pair[0..eq].clone()) == name && !pair.is_empty() {
+            return .Some(form_decode(if eq < pair.len() { pair[eq + 1..pair.len()].clone() } else { "" }))
+        }
+    }
+    .None
+}
+
+priv fn hex_digit(c: u8) -> Option<u8> {
+    if c >= 48 && c <= 57 {
+        return .Some(c - 48)
+    }
+    let low: u8 = if c >= 65 && c <= 70 { c + 32 } else { c }
+    if low >= 97 && low <= 102 { .Some(low - 87) } else { .None }
+}
+
+priv fn form_decode(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        i += 1
+        if c == 43 {
+            b.push_byte(32)
+            continue
+        }
+        if c == 37 && i + 1 < s.len() {
+            if hex_digit(s.byte(i)) is .Some(hi) && hex_digit(s.byte(i + 1)) is .Some(lo) {
+                b.push_byte(hi * 16 + lo)
+                i += 2
+                continue
+            }
+        }
+        b.push_byte(c)
+    }
+    b.to_str() ?? s.clone()
+}
+
+const XAI_CLIENT: str = "b1a00492-073a-47ea-816f-4c329264a828"
+const XAI_SCOPES: str = "openid profile email offline_access grok-cli:access"
+pub const XAI_PROXY: str = "https://cli-chat-proxy.grok.com/v1/chat/completions"
+
+const XAI_CONSTS: [(str, str); 7] = [
+    ("XAI_CLIENT_ID", XAI_CLIENT),
+    ("XAI_DEVICE_CODE_URL", "https://auth.x.ai/oauth2/device/code"),
+    ("XAI_TOKEN_URL", "https://auth.x.ai/oauth2/token"),
+    ("XAI_CHAT_PROXY", XAI_PROXY),
+    ("XAI_SCOPES", XAI_SCOPES),
+    ("missing", "xAI token expired — please reconnect in Settings"),
+    ("expired", "xAI session expired — please reconnect in Settings"),
+]
+
+pub fn oauth_xai_call(f: str, a: V) -> Option<str> {
+    for c in XAI_CONSTS {
+        if c.0 == f {
+            return .Some(as_text(c.1))
+        }
+    }
+    if f == "deviceForm" {
+        return .Some(form([("client_id", XAI_CLIENT), ("scope", XAI_SCOPES)]))
+    }
+    if f == "pollForm" {
+        return .Some(form([
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ("device_code", a.at(0).show()),
+            ("client_id", XAI_CLIENT),
+        ]))
+    }
+    if f == "refreshForm" {
+        return .Some(form([("grant_type", "refresh_token"), ("client_id", XAI_CLIENT), ("refresh_token", a.at(0).show())]))
+    }
+    if f == "deviceError" {
+        let e: V = a.at(0)
+        return .Some(as_text(e.get("error_description").or(e.get("error").or("Device code request failed (${a.at(1).show()})"))))
+    }
+    if f == "pollError" {
+        // Null while the user is still signing in, or when xAI asks for slower polling.
+        let e: V = a.at(0)
+        if e.get("error").is("authorization_pending") || e.get("error").is("slow_down") {
+            return .Some("null")
+        }
+        return .Some(as_text(e.get("error_description").or(e.get("error").or("Token polling failed"))))
+    }
+    if f == "stored" {
+        // The flat keys are what earlier versions read.
+        let t: V = a.at(0)
+        let rec = Obj.new()
+        rec.val("access_token", t.get("access_token"))
+        rec.val("refresh_token", t.get("refresh_token"))
+        let until: str = match t.get("expires_in").num() {
+            .Some(s) => jnum(a.at(1).num0() + s * 1000.0),
+            .None => "null",
+        }
+        rec.raw("expires_at", until)
+        let o = Obj.new()
+        o.raw("xaiCredentials", rec.done())
+        o.val("xaiKey", t.get("access_token"))
+        o.val("xaiRefresh", t.get("refresh_token"))
+        o.raw("xaiExpiry", until)
+        return .Some(o.done())
+    }
+    if f == "legacy" {
+        // Sign-ins saved before the structured record: { creds, token } to upgrade them.
+        let s: V = a.at(0)
+        if !s.get("xaiKey").truthy() && !s.get("xaiRefresh").truthy() {
+            return .Some("null")
+        }
+        let creds = Obj.new()
+        creds.raw("access_token", s.get("xaiKey").json_or("null"))
+        creds.raw("refresh_token", s.get("xaiRefresh").json_or("null"))
+        creds.raw("expires_at", s.get("xaiExpiry").json_or("null"))
+        let left: f64 = if s.get("xaiExpiry").truthy() { std.f64.floor((s.get("xaiExpiry").num0() - a.at(1).num0()) / 1000.0) } else { 0.0 }
+        let token = Obj.new()
+        token.raw("access_token", s.get("xaiKey").json_or("null"))
+        token.raw("refresh_token", s.get("xaiRefresh").json_or("null"))
+        token.num("expires_in", if left > 0.0 { left } else { 0.0 })
+        return .Some("{\"creds\":${creds.done()},\"token\":${token.done()}}")
+    }
+    if f == "isFresh" {
+        let c: V = a.at(0)
+        let fresh: bool = c.get("access_token").truthy() && c.get("expires_at").truthy() && a.at(1).num0() < c.get("expires_at").num0() - 60000.0
+        return .Some(jbool(fresh))
+    }
+    .None
+}

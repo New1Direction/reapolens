@@ -1,0 +1,947 @@
+namespace workshop
+
+// Reads the languages whose bodies stand in braces: Java, C#, Kotlin, Swift, PHP, Dart, Scala and their like. It walks
+// over what stands at one level and jumps over bodies, so odd code inside a function can't confuse it.
+
+/// Where a declaration stands.
+struct Within {
+    /// The class it's in, "" outside of one.
+    owner: str = "",
+    /// "" outside, else class, type, enum, library or more (added to a type from elsewhere).
+    kind: str = "",
+    /// Nobody outside can use what's in here.
+    shut: bool = false,
+    /// Called on the class itself: a companion object, a singleton.
+    fixed: bool = false,
+}
+
+/// What stands in front of a declaration.
+struct Front {
+    start: u64,
+    /// The first token that isn't a mark or one of those words.
+    at: u64,
+    doc: str,
+    hidden: bool = false,
+    shown: bool = false,
+    fixed: bool = false,
+    listed: bool = false,
+}
+
+/// Methods every class has.
+const EVERY: str = " toString equals hashCode compareTo clone finalize ToString Equals GetHashCode Dispose Finalize encode hash dispose initState didUpdateWidget createState build noSuchMethod serialVersionUID description debugDescription viewDidLoad onCreate onDestroy onStart onStop onPause onResume awakeFromNib layoutSubviews prepareForReuse "
+
+/// Whether token `i` is one of the words of a row.
+fn Code.of(c: Code, t: Tongue, i: u64, list: str) -> bool {
+    if list.is_empty() || !c.is_word(i) { return false }
+    has(list, if t.free { std.text.ascii_lower_str(c.text(i)) } else { c.text(i) })
+}
+
+/// How far the line of token `i` is indented.
+fn Code.indent(c: Code, i: u64) -> u64 {
+    let k: u64 = i
+    while k > 0 && !c.toks[k].first { k -= 1 }
+    c.toks[k].col
+}
+
+/// Where what starts at `i` is over: after its `;`, or where a line starts that isn't further in.
+fn Code.past_item(c: Code, i: u64, to: u64) -> u64 {
+    let col: u64 = c.indent(i)
+    let j: u64 = i
+    while j < to {
+        if j > i && c.toks[j].first && c.toks[j].col <= col && !c.sym(j, 123) && !c.sym(j, 125) && !c.sym(j, 41) { return j }
+        if c.sym(j, 59) { return j + 1 }
+        if c.sym(j, 123) || c.sym(j, 40) || c.sym(j, 91) { j = c.past(j) } else { j += 1 }
+    }
+    std.num.max(to, i + 1)
+}
+
+fn read_braces(c: Code, t: Tongue, mut f: FileFacts) { braces(c, t, 0, c.toks.len(), Within {}, 0, mut f) }
+
+fn front_of(c: Code, t: Tongue, i: u64, to: u64) -> Front {
+    let f = Front { start: i, at: i, doc: c.doc(i) }
+    let j: u64 = i
+    while j < to {
+        if c.sym(j, 64) && c.is_word(j + 1) && !c.word(j + 1, "interface") {
+            // `@Inject`, `@get:Rule`, `@JvmName("x")`
+            j += 2
+            while (c.sym(j, 46) || c.sym(j, 58)) && c.is_word(j + 1) && !c.toks[j + 1].first { j += 2 }
+            if c.sym(j, 40) && !c.toks[j].first { j = c.past(j) }
+        } else if c.sym(j, 91) && (t.name == "C#" || t.name == "HLSL" || t.name == "Metal" || t.name == "Vala") {
+            j = c.past(j)
+        } else if c.sym(j, 35) && c.sym(j + 1, 91) {
+            j = c.past(j + 1)
+        } else if c.of(t, j, t.hide) || c.of(t, j, t.show) {
+            let hide: bool = c.of(t, j, t.hide)
+            // `private(set) var` can be read by all.
+            if hide && c.sym(j + 1, 40) && c.word(j + 2, "set") { hide = false } else if hide { f.hidden = true } else { f.shown = true }
+            j += 1
+            if (c.sym(j, 40) && !(t.name == "C#" || t.name == "Java")) || (c.sym(j, 91) && t.name == "Scala") { j = c.past(j) }
+        } else if is_mod(c, t, j) && (c.is_word(j + 1) || c.sym(j + 1, 60) || c.sym(j + 1, 64) || c.sym(j + 1, 91) || c.sym(j + 1, 45) || (c.sym(j + 1, 40) && (c.word(j, "public") || c.word(j, "internal") || t.name == "C#" || t.name == "Dart"))) {
+            if c.of(t, j, " static companion factory global ") { f.fixed = true }
+            if c.word(j, "enum") { f.listed = true }
+            j += 1
+            if c.sym(j, 40) && t.name == "Swift" { j = c.past(j) }
+            // `non-sealed`
+            if c.sym(j, 45) { j += 2 }
+        } else if c.word(j, "class") && t.name == "Swift" && (c.any(j + 1, ["func", "var"]) || is_mod(c, t, j + 1)) {
+            f.fixed = true
+            j += 1
+        } else { break }
+        if f.doc.is_empty() { f.doc = c.doc(j) }
+    }
+    f.at = std.num.min(j, to)
+    f
+}
+
+/// Whether others can use it, by the words in front.
+fn Front.open(h: Front, t: Tongue, w: Within) -> bool {
+    if h.hidden || w.shut { return false }
+    // Java and C# say so for everything in a class; Zig, V and Gleam everywhere.
+    if t.how == .Types { return h.shown || t.show.is_empty() || w.kind.is_empty() || w.kind == "type" }
+    h.shown || t.show.is_empty() || w.kind == "type"
+}
+
+fn braces(c: Code, t: Tongue, from: u64, to: u64, w: Within, depth: u64, mut f: FileFacts) {
+    let i: u64 = from
+    while i < to {
+        if c.toks[i].kind == .Str || (c.toks[i].kind == .Sym && !c.sym(i, 64) && !c.sym(i, 91) && !c.sym(i, 35) && !c.sym(i, 60) && !(c.sym(i, 40) && t.how == .Types)) {
+            // Statements between the declarations, as in a script.
+            i = if c.sym(i, 123) || c.sym(i, 40) { c.past(i) } else { i + 1 }
+            continue
+        }
+        let h: Front = front_of(c, t, i, to)
+        let k: u64 = h.at
+        if k >= to { break }
+        if w.kind.is_empty() && c.any(k, ["namespace", "package", "module"]) && !has(t.types, c.text(k)) && (c.is_word(k + 1) || c.sym(k + 1, 123)) {
+            i = space_line(c, t, k, to, w, depth, mut f)
+            continue
+        }
+        if w.kind.is_empty() && c.of(t, k, t.uses) {
+            i = import_line(c, t, k, to, mut f)
+            continue
+        }
+        let at: u64 = if c.sym(k, 64) && c.word(k + 1, "interface") { k + 1 } else { k }
+        if c.of(t, at, t.types) && names_type(c, t, at) {
+            i = std.num.max(type_decl(c, t, at, h, w, to, depth, mut f), i + 1)
+            continue
+        }
+        if c.of(t, k, t.fns) {
+            i = std.num.max(fn_decl(c, t, k, h, w, to, mut f), i + 1)
+            continue
+        }
+        if !w.owner.is_empty() && c.any(k, ["constructor", "init", "this"]) && (c.sym(k + 1, 40) || c.sym(k + 1, 60) || ((c.sym(k + 1, 63) || c.sym(k + 1, 33)) && c.sym(k + 2, 40))) && t.name != "C#" && t.name != "Java" {
+            let p: u64 = k + 1
+            while p < to && !c.sym(p, 40) { p += 1 }
+            if !h.hidden { built_from(mut f, w.owner, inputs(c, t, p)) }
+            i = c.past_item(i, to)
+            continue
+        }
+        if t.name == "Zig" && c.any(k, ["const", "var"]) && c.is_word(k + 1) {
+            i = std.num.max(zig_const(c, t, k, h, w, to, depth, mut f), i + 1)
+            continue
+        }
+        if t.name == "Odin" && c.is_word(k) && c.sym(k + 1, 58) && c.sym(k + 2, 58) {
+            i = std.num.max(odin_const(c, t, k, h, w, to, mut f), i + 1)
+            continue
+        }
+        if t.name == "R" && c.is_word(k) && w.kind.is_empty() {
+            i = std.num.max(r_line(c, t, k, h, to, mut f), i + 1)
+            continue
+        }
+        if c.of(t, k, t.vals) && c.is_word(k + 1) {
+            if w.kind.is_empty() {
+                let name: str = c.text(k + 1)
+                f.defines.push(name.clone())
+                if h.open(t, w) && f.gives.len() < 200 { f.gives.push(give(name, name, "value", name, c.toks[k].line, h.doc)) }
+            }
+            i = c.past_item(i, to)
+            continue
+        }
+        if t.how == .Types {
+            i = std.num.max(typed_decl(c, t, k, h, w, to, mut f), i + 1)
+            continue
+        }
+        i = c.past_item(i, to)
+    }
+}
+
+/// A word that may stand before a declaration. `extern` is one in every language that has it.
+priv fn is_mod(c: Code, t: Tongue, k: u64) -> bool { c.of(t, k, t.mods) || c.word(k, "extern") }
+
+/// Whether the type word at `k` really starts one: `record`, `type` and `object` can be names too.
+priv fn names_type(c: Code, t: Tongue, k: u64) -> bool {
+    if c.word(k, "object") && c.sym(k + 1, 123) { return true }
+    if c.word(k, "extension") { return c.is_word(k + 1) }
+    if !c.is_word(k + 1) { return false }
+    let j: u64 = k + 2
+    if c.of(t, k + 1, t.types) && c.is_word(k + 2) { j = k + 3 }
+    // `record foo = …` and `struct foo bar(…)` in C.
+    if c.is_word(j) && !c.toks[j].first && !c.any(j, ["extends", "implements", "with", "is", "on", "where", "from", "to", "constructor", "private", "internal", "protected", "public", "permits", "derives", "has", "of", "acquires", "sealed", "final", "using", "actual", "expect", "async"]) { return false }
+    if c.sym(j, 61) && !has(" enum typedef type ", c.text(k)) { return false }
+    if (t.how == .Types && c.any(k, ["struct", "enum", "union"])) && (c.sym(j, 42) || c.sym(j, 41)) { return false }
+    true
+}
+
+/// `namespace A\B;`, `package a.b`, `namespace X { … }`.
+priv fn space_line(c: Code, t: Tongue, k: u64, to: u64, w: Within, depth: u64, mut f: FileFacts) -> u64 {
+    let j: u64 = k + 1
+    let name: str = ""
+    while j < to && !c.sym(j, 59) && !c.sym(j, 123) && !(c.toks[j].first && j > k + 1) {
+        if c.is_word(j) {
+            if !name.is_empty() { name.push(".") }
+            name.push(c.text(j))
+        }
+        j += 1
+    }
+    if f.space.is_empty() { f.space = name } else if t.name == "Scala" && c.word(k, "package") && depth == 0 { f.space = "${f.space}.$name" }
+    if c.sym(j, 123) {
+        let e: u64 = c.past(j)
+        if depth < 6 { braces(c, t, j + 1, std.num.min(e, to + 1) - 1, w, depth + 1, mut f) }
+        return e
+    }
+    if c.sym(j, 59) { j + 1 } else { j }
+}
+
+/// One line that brings something in, in any of these languages. Returns the token after it.
+fn import_line(c: Code, t: Tongue, k: u64, to: u64, mut f: FileFacts) -> u64 {
+    let end: u64 = k + 1
+    while end < to && !c.sym(end, 59) && !(c.toks[end].first && end > k + 1 && c.toks[end].col <= c.indent(k)) { end = if c.sym(end, 123) || c.sym(end, 40) { c.past(end) } else { end + 1 } }
+    end = std.num.min(end, to)
+    let next: u64 = if c.sym(end, 59) { end + 1 } else { end }
+    for j in k + 1..end { if c.is_str(j) {
+        let spec: str = c.text(j)
+        if c.word(k, "part") && c.word(k + 1, "of") { return next }
+        if !spec.is_empty() && spec.len() < 200 { bring_in(mut f, spec, [], true, c.word(k, "export")) }
+        // Dart: `import 'a.dart' if (dart.library.io) 'b.dart'`
+        return next
+    } }
+    if c.any(k, ["library", "export", "part"]) { return next }
+    // `import a.b.{C, D as E}`, `use A\B\{C, D}`, `import a/b.{c}`
+    let j: u64 = k + 1
+    let fixed: bool = false
+    while c.any(j, ["static", "function", "const", "struct", "class", "enum", "protocol", "func", "var", "typealias", "type", "global"]) && c.is_word(j + 1) {
+        fixed = fixed || c.word(j, "static")
+        j += 1
+    }
+    // `using Json = Newtonsoft.Json.Linq`
+    if c.sym(j + 1, 61) && c.is_word(j) { j += 2 }
+    paths_in(c, j, end, "", mut f, t)
+    next
+}
+
+/// Every path of `a.b.{c, d => e}, f.g`, written out with dots.
+priv fn paths_in(c: Code, from: u64, to: u64, lead: str, mut f: FileFacts, t: Tongue) {
+    let path: str = lead.clone()
+    let j: u64 = from
+    let star: bool = false
+    let fresh: bool = true
+    while j <= to {
+        if j == to || c.sym(j, 44) {
+            if (!fresh || star) && !path.is_empty() { bring_in(mut f, path, if star { [] } else { [last_name(path)] }, star, false) }
+            path = lead.clone()
+            star = false
+            fresh = true
+            j += 1
+            continue
+        }
+        if c.sym(j, 123) {
+            paths_in(c, j + 1, std.num.max(c.past(j), j + 2) - 1, path, mut f, t)
+            path = lead.clone()
+            fresh = true
+            star = false
+            j = c.past(j)
+            while j < to && !c.sym(j, 44) { j += 1 }
+            continue
+        }
+        if c.sym(j, 42) || c.word(j, "_") { star = true } else if c.any(j, ["as", "show", "hide", "exposing", "hiding", "qualified"]) || c.sym(j, 61) || c.sym(j, 40) {
+            // Another name for it changes nothing about where it's from.
+            while j < to && !c.sym(j, 44) { j = if c.sym(j, 40) { c.past(j) } else { j + 1 } }
+            continue
+        } else if c.is_word(j) {
+            if !path.is_empty() { path.push(".") }
+            path.push(c.text(j))
+            fresh = false
+        } else if c.sym(j, 58) && !c.sym(j + 1, 58) && !c.sym(j - 1, 58) && t.name == "D" {
+            // `import std.stdio : writeln;`
+            star = true
+            while j < to { j += 1 }
+            continue
+        }
+        j += 1
+    }
+}
+
+/// `C` of `a.b.C`.
+fn last_name(path: str) -> str {
+    let from: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == 46 { from = i + 1 } }
+    path[from..path.len()].clone()
+}
+
+fn bring_in(mut f: FileFacts, spec: str, move names: Vec<str>, star: bool, again: bool) {
+    for m in f.imports { if m.spec == spec && m.star == star { return } }
+    if f.imports.len() < 400 { f.imports.push(Import { spec: spec.clone(), names, star, again, outs: [] }) }
+}
+
+/// Says what a class is made from, unless that's known.
+fn built_from(mut f: FileFacts, owner: str, move takes: Vec<Port>) {
+    for g in mut f.gives { if g.name == owner && g.kind != "function" {
+        if g.takes.is_empty() { g.takes = takes }
+        return
+    } }
+}
+
+/// What a function that's added to a type takes: one of those first.
+fn with_self(owner: str, takes: Vec<Port>) -> Vec<Port> {
+    let out: Vec<Port> = [Port.of("self", owner)]
+    for p in takes { out.push(p.clone()) }
+    out
+}
+
+fn without_first(takes: Vec<Port>) -> Vec<Port> {
+    let out: Vec<Port> = []
+    for i in 1..takes.len() { out.push(takes[i].clone()) }
+    out
+}
+
+/// Adds a method to its class, or a function that belongs to a type from elsewhere to the file.
+fn put_fn(mut f: FileFacts, w: Within, move g: Give, open: bool, fixed: bool) {
+    let name: str = g.name.clone()
+    if w.kind.is_empty() { f.defines.push(name.clone()) }
+    if (name == "main" || name == "Main" || name == "_main") && (w.kind.is_empty() || fixed) {
+        f.starts = true
+        return
+    }
+    if !open || name.starts_with("_") || has(EVERY, name) || name.is_empty() { return }
+    if w.kind.is_empty() || w.kind == "more" {
+        if w.kind == "more" && !fixed { g.takes = with_self(w.owner, g.takes) }
+        for h in f.gives { if h.name == name && h.kind == "function" { return } }
+        if f.gives.len() < 400 { f.gives.push(g) }
+        return
+    }
+    for h in mut f.gives { if h.name == w.owner && h.kind != "function" {
+        if h.ways.len() < 24 && !has_way(h, name) { h.ways.push(Way { name, takes: g.takes.clone(), gives: g.gives.clone(), direct: fixed || w.fixed }) }
+        return
+    } }
+}
+
+/// A class, interface, enum or extension at `k`. Returns the token after it.
+priv fn type_decl(c: Code, t: Tongue, k: u64, h: Front, w: Within, to: u64, depth: u64, mut f: FileFacts) -> u64 {
+    let word: str = if t.free { std.text.ascii_lower_str(c.text(k)) } else { c.text(k) }
+    let listed: bool = h.listed || word == "enum"
+    let j: u64 = k + 1
+    // `enum class`, `record struct`, `mixin class`, `enum abstract`
+    while c.of(t, j, t.types) && c.is_word(j + 1) && !c.toks[j + 1].first { j += 1 }
+    let name: str = ""
+    if c.is_word(j) && !c.toks[j].first {
+        name = c.text(j)
+        j += 1
+        // Move: `module 0x1::coin`. Swift: `extension Foo.Bar`.
+        while (c.sym(j, 46) || (c.sym(j, 58) && c.sym(j + 1, 58))) && (c.is_word(j + 1) || c.is_word(j + 2)) {
+            j += if c.sym(j, 46) { 1 } else { 2 }
+            name = c.text(j)
+            j += 1
+        }
+    }
+    let line: u64 = c.toks[k].line
+    let own: u64 = j
+    if c.sym(j, 60) { j = std.num.max(past_angles(c, j), j + 1) } else if c.sym(j, 91) && t.name == "Scala" { j = c.past(j) }
+    let more: bool = word == "extension"
+    // The body, and what it's built on.
+    let col: u64 = c.indent(h.start)
+    let parent: str = ""
+    let on: str = ""
+    let makes: Vec<Port> = []
+    let body: u64 = 0
+    let flat: bool = false
+    while j < to {
+        if c.sym(j, 123) {
+            body = j
+            break
+        }
+        if c.sym(j, 59) || (c.toks[j].first && c.toks[j].col <= col && !c.sym(j, 41) && !c.sym(j, 58)) { break }
+        if c.sym(j, 61) && !listed { break }
+        if c.sym(j, 40) {
+            // What Kotlin, Scala, C# and Java's records are made from.
+            if parent.is_empty() && !more { for p in inputs(c, t, j) { makes.push(p.clone()) } }
+            j = c.past(j)
+            continue
+        }
+        // Scala 3: `class Foo(a: Int):`, and the body is what's further in.
+        if t.name == "Scala" && c.sym(j, 58) && j + 1 < to && c.toks[j + 1].first && c.toks[j + 1].col > col {
+            body = j
+            flat = true
+            break
+        }
+        if c.sym(j, 58) || c.any(j, ["extends", "implements", "with", "is", "from", "on"]) {
+            let e: u64 = j + 1
+            while c.is_word(e) && (c.sym(e + 1, 46) || (c.sym(e + 1, 58) && c.sym(e + 2, 58))) { e += if c.sym(e + 1, 46) { 2 } else { 3 } }
+            if c.is_word(e) {
+                if c.word(j, "on") { on = c.text(e) } else if parent.is_empty() { parent = c.text(e) }
+                j = e + 1
+                continue
+            }
+        }
+        if c.sym(j, 60) { j = std.num.max(past_angles(c, j), j + 1) } else if c.sym(j, 91) { j = c.past(j) } else { j += 1 }
+    }
+    let end: u64 = if body == 0 { std.num.min(if c.sym(j, 59) { j + 1 } else if c.sym(j, 61) { c.past_item(h.start, to) } else { j }, to) } else if flat { indented(c, body + 1, to, col) } else { std.num.min(c.past(body), to) }
+    if depth > 6 { return end }
+    let inner: (u64, u64) = if body == 0 { (0, 0) } else { (body + 1, if flat { end } else { std.num.max(end, body + 2) - 1 }) }
+    // `companion object`, and a module of Cairo or Move, which only holds others.
+    if name.is_empty() || word == "mod" || word == "module" {
+        if name.is_empty() && !w.owner.is_empty() { braces(c, t, inner.0, inner.1, Within { owner: w.owner.clone(), kind: w.kind.clone(), shut: w.shut || h.hidden, fixed: true }, depth + 1, mut f) } else if w.kind.is_empty() {
+            if word == "module" && f.space.is_empty() { f.space = name.clone() }
+            braces(c, t, inner.0, inner.1, Within {}, depth + 1, mut f)
+        }
+        return end
+    }
+    if more || word == "impl" {
+        // What it adds to: `extension Foo`, `extension Trim on String`, `impl Foo of Bar`.
+        let owner: str = if !on.is_empty() { on } else { name.clone() }
+        let known: bool = false
+        for g in f.gives { known = known || (g.name == owner && g.kind != "function") }
+        if known { braces(c, t, inner.0, inner.1, Within { owner, kind: "class", shut: h.hidden || w.shut }, depth + 1, mut f) } else {
+            if t.name == "Dart" && w.kind.is_empty() { f.defines.push(name.clone()) }
+            braces(c, t, inner.0, inner.1, Within { owner, kind: "more", shut: h.hidden || w.shut }, depth + 1, mut f)
+        }
+        return end
+    }
+    if w.kind.is_empty() {
+        f.defines.push(name.clone())
+        if !parent.is_empty() { f.known.push((name.clone(), parent.clone())) }
+    }
+    // Classes in a class are its own business.
+    if !w.kind.is_empty() || !h.open(t, w) || name.starts_with("_") { return end }
+    let shape: bool = word == "interface" || word == "protocol" || word == "typedef" || word == "union" || word == "type" || (word == "trait" && !has(" Scala PHP Groovy ", t.name)) || (word == "struct" && has(" GLSL HLSL Metal OpenCL WGSL Solidity ", t.name))
+    // A Scala object next to its class is the same thing for whoever uses it.
+    let twin: bool = false
+    for g in f.gives { twin = twin || (g.name == name && g.kind != "function") }
+    if !twin && f.gives.len() < 400 {
+        let g: Give = give(name, name, if shape { "type" } else { "class" }, c.slice(h.start, if body == 0 { std.num.max(j, own) } else { body }), line, h.doc)
+        g.sig = short_sig(c.slice(k, if body == 0 { std.num.max(j, own) } else { body }))
+        g.gives.ty = name.clone()
+        g.takes = move makes
+        f.gives.push(move g)
+    }
+    let from: u64 = inner.0
+    // `A(1), B(2);` and only then the methods.
+    if listed && has(" Java Kotlin Dart Groovy C# Apex Vala D ", t.name) {
+        while from < inner.1 && !c.sym(from, 59) { from = if c.sym(from, 40) || c.sym(from, 123) || c.sym(from, 91) { c.past(from) } else { from + 1 } }
+    }
+    let had: u64 = f.gives.len()
+    braces(c, t, from, inner.1, Within { owner: name.clone(), kind: if shape { "type" } else if word == "library" { "library" } else if listed { "enum" } else { "class" }, fixed: word == "object" || word == "library" }, depth + 1, mut f)
+    let _ = had
+    // A list of names with nothing it can do is a type.
+    if listed { for g in mut f.gives { if g.name == name && g.kind == "class" && g.ways.is_empty() { g.kind = "type" } } }
+    end
+}
+
+/// Where the lines that stand further in than `col` end.
+fn indented(c: Code, from: u64, to: u64, col: u64) -> u64 {
+    let j: u64 = from
+    while j < to && !(c.toks[j].first && c.toks[j].col <= col) { j += 1 }
+    j
+}
+
+/// `fun name(…): T { … }` at the word `k`. Returns the token after it.
+priv fn fn_decl(c: Code, t: Tongue, k: u64, h: Front, w: Within, to: u64, mut f: FileFacts) -> u64 {
+    let end: u64 = c.past_item(h.start, to)
+    let j: u64 = k + 1
+    let of: str = ""
+    if c.sym(j, 60) { j = std.num.max(past_angles(c, j), j + 1) }
+    if c.sym(j, 38) { j += 1 }
+    // V: `fn (mut r Ring) push(…)`
+    if t.name == "V" && c.sym(j, 40) {
+        let ps: Vec<Port> = inputs(c, t, j)
+        if !ps.is_empty() { of = head_of(ps[0].ty.replace("&", "").replace("mut ", "")) }
+        j = c.past(j)
+    }
+    // Kotlin: `fun String.words()`, `fun <T> List<T>.second()`
+    let from: u64 = j
+    if t.name == "Kotlin" || t.name == "Perl" {
+        let z: u64 = j
+        while z < end && !c.sym(z, 40) && !c.sym(z, 123) && !c.sym(z, 61) { z = if c.sym(z, 60) { std.num.max(past_angles(c, z), z + 1) } else { z + 1 } }
+        if z > j { j = z - 1 }
+        if t.name == "Kotlin" && j > from + 1 { of = c.slice(from, j - 1) }
+    }
+    // PowerShell: `function script:Get-Ring`
+    let mine: bool = t.name == "PowerShell" && c.any(j, ["script", "private", "local"]) && c.sym(j + 1, 58)
+    if t.name == "PowerShell" && c.is_word(j) && c.sym(j + 1, 58) { j += 2 }
+    if !c.is_word(j) { return end }
+    let name: str = c.text(j)
+    let at: u64 = j
+    j += 1
+    if c.sym(j, 60) { j = std.num.max(past_angles(c, j), j + 1) } else if c.sym(j, 91) && t.name == "Scala" { j = c.past(j) }
+    // Swift: `init?`; PowerShell: `function Foo {`.
+    let takes: Vec<Port> = []
+    let more: bool = false
+    while c.sym(j, 40) && j < end && !(more && c.toks[j].first) {
+        if !(t.name == "Scala" && c.any(j + 1, ["implicit", "using"])) { for p in inputs(c, t, j) { takes.push(p.clone()) } }
+        j = c.past(j)
+        more = true
+        if t.name != "Scala" { break }
+    }
+    let (ty, body): (str, u64) = given(c, t, j, end)
+    if t.name == "PowerShell" || t.name == "Perl" { if takes.is_empty() && c.sym(body, 123) { takes = named_inside(c, t, body, c.past(body)) } }
+    let g: Give = give(name, name, "function", c.slice(from, std.num.max(std.num.min(body, end), at + 1)), c.toks[k].line, h.doc)
+    g.takes = move takes
+    g.gives.ty = ty
+    let open: bool = h.open(t, w) && !mine
+    if t.name == "Solidity" {
+        for x in j..std.num.min(body, end) { if c.any(x, ["private", "internal"]) && w.kind != "library" { open = false } }
+        if c.word(k, "modifier") { open = false }
+    }
+    if name == "__construct" {
+        if !h.hidden { built_from(mut f, w.owner, g.takes.clone()) }
+        return end
+    }
+    if t.name == "PHP" && name.starts_with("__") { return end }
+    // `@param` and `@return` of PHP and the like, where the code doesn't say.
+    told_types(h.doc, mut g)
+    if !of.is_empty() { put_fn(mut f, Within { owner: of.clone(), kind: if t.name == "V" && type_here(f, of) { "class" } else { "more" }, shut: w.shut || !w.kind.is_empty() }, g, open, false) } else { put_fn(mut f, w, g, open, h.fixed) }
+    end
+}
+
+/// `@param string $name` and `@return int` in the comment above, for what the code leaves open.
+fn told_types(doc: str, mut g: Give) {
+    if !doc.contains("@param") && !doc.contains("@return") { return }
+    for raw in doc.lines() {
+        let l: str = raw.trim()
+        if spot(l, "@param ") is .Some(z) {
+            let ws: Vec<str> = parts_of(l[z + 7..l.len()].clone())
+            if ws.len() < 2 { continue }
+            for p in mut g.takes {
+                if !p.ty.is_empty() { continue }
+                // PHP says the type first, Lua, YARD and JSDoc the name.
+                if ws[1].replace("$", "") == p.name { p.ty = ws[0].replace("{", "").replace("}", "") } else if ws[0].replace("?", "") == p.name && !ws[1].starts_with("-") {
+                    let ty: str = ws[1].replace("[", "").replace("]", "")
+                    if plain_type(ty) { p.ty = ty }
+                }
+            }
+        }
+        if g.gives.ty.is_empty() && spot(l, "@return") is .Some(z) {
+            let rest: str = l[z + 7..l.len()].clone()
+            if rest.starts_with("s") { rest = rest[1..rest.len()].clone() }
+            let ws: Vec<str> = parts_of(rest)
+            if !ws.is_empty() {
+                let ty: str = ws[0].replace("[", "").replace("]", "").replace("{", "").replace("}", "")
+                if plain_type(ty) { g.gives.ty = ty }
+            }
+        }
+    }
+}
+
+/// A word in a comment that is a type, not the start of a sentence.
+priv fn plain_type(ty: str) -> bool {
+    if ty.is_empty() || ty.len() > 40 { return false }
+    has(" string String str number int integer Integer float Float bool boolean Boolean table array Array Hash Symbol void nil null function any mixed object self static true false double Numeric Proc IO Time Pathname logical character numeric list vector data.frame ", ty)
+        || ty.contains("|") || ty.contains("<") || ty.contains("\\") || ty.contains("::") || (is_upper(ty) && !has(" The A An If Whether Returns Return This Name Number True Null Optional Path File List ", ty) && words_of(ty).len() > 1)
+}
+
+fn parts_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in s.split(" ") { if !w.trim().is_empty() { out.push(w.trim().clone()) } }
+    out
+}
+
+/// What a function says it gives, from the token after its brackets, and where its body starts.
+fn given(c: Code, t: Tongue, from: u64, to: u64) -> (str, u64) {
+    let j: u64 = from
+    let a: u64 = 0
+    // `async throws`, `suspend`, `const`: until the mark of the type or the body.
+    while j < to && !c.sym(j, 123) && !c.sym(j, 59) {
+        if t.ret == "after" {
+            a = j
+            break
+        }
+        if t.ret == "->" && c.arrow(j, 45) {
+            a = j + 2
+            break
+        }
+        if t.ret == ":" && c.sym(j, 58) {
+            a = j + 1
+            break
+        }
+        if t.ret == "::" && c.sym(j, 58) && c.sym(j + 1, 58) {
+            a = j + 2
+            break
+        }
+        if t.ret == "returns" && c.word(j, "returns") && c.sym(j + 1, 40) {
+            let e: u64 = c.past(j + 1)
+            let ps: Vec<Port> = inputs(c, t, j + 1)
+            let b: u64 = e
+            while b < to && !c.sym(b, 123) && !c.sym(b, 59) { b += 1 }
+            return (if ps.is_empty() { "" } else { if ps[0].ty.is_empty() { ps[0].name.clone() } else { ps[0].ty.clone() } }, b)
+        }
+        if c.sym(j, 61) { break }
+        j += 1
+    }
+    let body: u64 = if a == 0 { j } else { a }
+    while body < to && !c.sym(body, 59) && !c.sym(body, 61) && !c.any(body, ["where", "requires"]) {
+        // `struct { … }` and `error{A, B}!T` give braces of their own.
+        if c.sym(body, 123) && !(t.name == "Zig" && body > 0 && c.any(body - 1, ["struct", "error", "enum", "union"])) { break }
+        if a > 0 && body > a && c.toks[body].first && t.ret != "after" && !c.sym(body, 123) { break }
+        body = if c.sym(body, 60) { std.num.max(past_angles(c, body), body + 1) } else if c.sym(body, 40) || c.sym(body, 91) || c.sym(body, 123) { c.past(body) } else { body + 1 }
+    }
+    let ty: str = if a > 0 { c.slice(a, std.num.min(body, to)) } else { "" }
+    // Where a function gives nothing it often says nothing.
+    if ty.is_empty() && has(" Kotlin Swift Zig V Gleam WGSL Move Cairo Odin ", t.name) && !(t.name == "Kotlin" && c.sym(body, 61)) { ty = "()" }
+    let b: u64 = body
+    while b < to && !c.sym(b, 123) && !c.sym(b, 59) && !c.sym(b, 61) { b += 1 }
+    (ty, b)
+}
+
+/// The inputs between the brackets that open at `open`, whichever way round the language writes them.
+fn inputs(c: Code, t: Tongue, open: u64) -> Vec<Port> {
+    let out: Vec<Port> = []
+    let end: u64 = std.num.max(c.past(open), open + 2) - 1
+    spread_inputs(c, t, open + 1, end, false, mut out)
+    // V and Go-like: `a, b int`
+    if t.name == "V" || t.name == "Odin" || t.name == "Pascal" {
+        let next: str = ""
+        for r in 0..out.len() {
+            let i: u64 = out.len() - 1 - r
+            if out[i].ty.is_empty() { out[i].ty = next.clone() }
+            next = out[i].ty.clone()
+        }
+    }
+    out
+}
+
+priv fn spread_inputs(c: Code, t: Tongue, from: u64, end: u64, loose: bool, mut out: Vec<Port>) {
+    let a: u64 = from
+    let j: u64 = from
+    let angle: u64 = 0
+    while j <= end {
+        if j == end || ((c.sym(j, 44) || c.sym(j, 59)) && angle == 0) {
+            if j > a && out.len() < 40 {
+                let p: Port = one_input(c, t, a, j)
+                if !p.name.is_empty() || !p.ty.is_empty() {
+                    if loose && !c.word(a, "required") { p.free = true }
+                    out.push(p)
+                }
+            }
+            a = j + 1
+            j += 1
+            continue
+        }
+        // Dart: `{int size = 3, required this.name}` and `[int? n]` can be left out.
+        if j == a && t.name == "Dart" && (c.sym(j, 123) || c.sym(j, 91)) {
+            let e: u64 = c.past(j)
+            spread_inputs(c, t, j + 1, std.num.max(e, j + 2) - 1, true, mut out)
+            j = e
+            a = j
+            continue
+        }
+        if c.sym(j, 40) || c.sym(j, 91) || c.sym(j, 123) {
+            j = std.num.min(c.past(j), end)
+            continue
+        }
+        if c.sym(j, 60) { angle += 1 } else if c.sym(j, 62) && angle > 0 && !(c.arrow(j - 1, 61) || c.arrow(j - 1, 45)) { angle -= 1 }
+        j += 1
+    }
+}
+
+const INPUT_MODS: str = " final const var val let ref out in inout params this required covariant late implicit using vararg noinline crossinline override public private protected internal readonly static mut comptime noalias calldata memory storage indexed payable device constant threadgroup thread uniform __global __local __constant __private restrict volatile lazy scope return byval byref optional paramarray escaping autoclosure sending borrowing consuming isolated unowned owned variadic cdef sink lent "
+
+/// One input between the tokens `a` and `b`.
+fn one_input(c: Code, t: Tongue, a: u64, b: u64) -> Port {
+    let p: Port = Port.of("", "")
+    let i: u64 = a
+    // Marks and words in front.
+    while i < b {
+        if c.sym(i, 64) {
+            i += 2
+            while c.sym(i, 46) && i + 1 < b { i += 2 }
+            if c.sym(i, 40) { i = std.num.min(c.past(i), b) }
+        } else if c.sym(i, 35) && c.sym(i + 1, 91) { i = std.num.min(c.past(i + 1), b) } else if c.sym(i, 91) && i + 1 < b && (t.name == "C#" || t.name == "PowerShell") && c.past(i) < b {
+            // `[int]$count`
+            if t.name == "PowerShell" && p.ty.is_empty() && !c.sym(i + 2, 40) { p.ty = c.slice(i + 1, c.past(i) - 1) }
+            i = c.past(i)
+        } else if i + 1 < b && c.of(t, i, INPUT_MODS) && !(c.sym(i + 1, 46) || c.sym(i + 1, 58) || c.sym(i + 1, 61) || c.sym(i + 1, 44)) { i += 1 } else { break }
+    }
+    if i >= b { return Port.of("", "") }
+    // What it is when it's left out.
+    let cut: u64 = i
+    let angle: u64 = 0
+    while cut < b {
+        if c.sym(cut, 60) { angle += 1 } else if c.sym(cut, 62) && angle > 0 { angle -= 1 }
+        if c.sym(cut, 61) && !c.sym(cut + 1, 62) && !c.sym(cut + 1, 61) { break }
+        cut = if c.sym(cut, 40) || c.sym(cut, 91) || c.sym(cut, 123) { std.num.min(c.past(cut), b) } else { cut + 1 }
+    }
+    if cut < b {
+        p.free = true
+        p.base = short_base(c.slice(cut + 1, b))
+        // `n := 2`
+        if cut > i && c.sym(cut - 1, 58) { cut -= 1 }
+    }
+    // `name: Type`
+    let colon: u64 = i
+    while colon < cut && !(c.sym(colon, 58) && !c.sym(colon + 1, 58) && !c.sym(colon - std.num.min(colon, 1), 58)) { colon = if c.sym(colon, 40) || c.sym(colon, 91) || c.sym(colon, 123) { std.num.min(c.past(colon), cut) } else { colon + 1 } }
+    if t.how != .Types && t.name != "PHP" && t.name != "Solidity" && colon < cut {
+        let n: u64 = colon
+        while n > i && !c.is_word(n - 1) { n -= 1 }
+        p.name = if n > i { c.text(n - 1) } else { "" }
+        // Swift: `with _: Int`.
+        if p.name == "_" && c.is_word(i) { p.name = c.text(i) }
+        let from: u64 = colon + 1
+        while from < cut && (c.of(t, from, INPUT_MODS) || (c.sym(from, 64) && c.is_word(from + 1))) && from + 1 < cut { from += if c.sym(from, 64) { 2 } else { 1 } }
+        p.ty = c.slice(from, cut)
+        if p.ty.ends_with("...") {
+            p.rest = true
+            p.free = true
+        }
+        if c.word(a, "vararg") || p.ty.starts_with("*") && t.name == "Scala" { p.rest = true }
+        if p.rest { p.ty = "${p.ty.replace("...", "")}[]" }
+        if p.name == "self" || p.name == "this" { return Port.of("", "") }
+        return p
+    }
+    let last: u64 = if t.how == .Types && colon < cut { colon } else { cut }
+    // `V`: the name first, then the type.
+    if t.name == "V" {
+        p.name = c.text(i)
+        p.ty = c.slice(i + 1, last)
+        return p
+    }
+    // `Type name`, `$name`, `Type name[4]`, `void f(int x)`.
+    let n: u64 = last
+    while n > i && !c.is_word(n - 1) {
+        // Back over `[4]` and `(int x)`.
+        if c.sym(n - 1, 93) || c.sym(n - 1, 41) {
+            let k: u64 = n - 1
+            while k > i && c.past(k) != n { k -= 1 }
+            n = k
+        } else { n -= 1 }
+    }
+    if n <= i { return Port.of("", "") }
+    let at: u64 = n - 1
+    p.name = c.text(at)
+    if p.name.starts_with("$") { p.name = p.name[1..p.name.len()].clone() }
+    if at > i && c.sym(at - 1, 46) && c.sym(at - 2, 46) {
+        p.rest = true
+        p.free = true
+    }
+    if at > i && !c.word(i, "this") && !c.word(i, "super") {
+        let e: u64 = at
+        while e > i && (c.sym(e - 1, 46) || c.sym(e - 1, 38) && t.name == "PHP" || c.sym(e - 1, 64) || c.sym(e - 1, 37) || c.sym(e - 1, 92)) { e -= 1 }
+        p.ty = c.slice(i, e)
+        if last > at + 1 && c.sym(at + 1, 91) { p.ty = "${p.ty}[]" }
+        if last > at + 1 && c.sym(at + 1, 40) { p.ty = "Function" }
+        if p.rest && !p.ty.is_empty() { p.ty = "${p.ty}[]" }
+    } else if at == i && has(" Solidity ", t.name) {
+        // `returns (uint256)`
+        p.ty = p.name.clone()
+        p.name = ""
+    }
+    if p.name == "self" || p.name == "this" { return Port.of("", "") }
+    p
+}
+
+/// `my ($self, $file) = @_;`, `my $x = shift;` and `param([int]$Count)` at the start of a body.
+priv fn named_inside(c: Code, t: Tongue, body: u64, end: u64) -> Vec<Port> {
+    let out: Vec<Port> = []
+    let i: u64 = body + 1
+    if t.name == "PowerShell" {
+        while i < end && i < body + 60 {
+            if c.of(t, i, " param ") && c.sym(i + 1, 40) { return inputs(c, t, i + 1) }
+            i = if c.sym(i, 40) || c.sym(i, 91) { c.past(i) } else { i + 1 }
+        }
+        return out
+    }
+    while c.word(i, "my") && i < end {
+        let e: u64 = i + 1
+        while e < end && !c.sym(e, 59) { e += 1 }
+        let shift: bool = false
+        let all: bool = false
+        for x in i..e {
+            shift = shift || c.word(x, "shift")
+            all = all || c.word(x, "_")
+        }
+        if !shift && !all { break }
+        for x in i + 1..e {
+            if c.sym(x, 61) { break }
+            let n: str = c.text(x)
+            if n.starts_with("$") && n.len() > 1 && n != r"$self" && n != r"$class" && out.len() < 12 { out.push(Port.of(n[1..n.len()].clone(), "")) }
+        }
+        i = e + 1
+        if all { break }
+    }
+    out
+}
+
+/// `public static List<String> split(String s, int n) { … }`, a field or a property. Returns the token after it.
+priv fn typed_decl(c: Code, t: Tongue, k: u64, h: Front, w: Within, to: u64, mut f: FileFacts) -> u64 {
+    let end: u64 = c.past_item(h.start, to)
+    let s: u64 = k
+    if c.sym(s, 60) { s = std.num.max(past_angles(c, s), s + 1) }
+    if c.sym(s, 123) { return c.past(s) }
+    if !c.is_word(s) && !c.sym(s, 40) { return end }
+    if c.any(s, ["return", "throw", "if", "else", "for", "while", "switch", "do", "try", "goto", "case", "default", "typedef", "using", "import", "assert", "new", "delete", "await", "print", "println", "alias", "template", "mixin", "unittest", "version", "operator", "typealias"]) { return end }
+    let x: u64 = s
+    let name: u64 = 0
+    let calls: bool = false
+    let field: bool = false
+    while x < end {
+        if c.sym(x, 40) {
+            if x == s || c.any(x - 1, ["Function", "__attribute__", "layout", "__declspec", "alignas", "align", "register", "attribute"]) {
+                x = c.past(x)
+                if x < end && c.is_word(x) && !c.any(s, ["void", "Future"]) && c.any(s, ["layout", "__attribute__", "__declspec", "alignas", "align"]) { s = x }
+                continue
+            }
+            let n: u64 = x - 1
+            // `parse<T>(…)`, and D's `parse(T)(…)`.
+            if c.sym(n, 62) {
+                let q: u64 = n
+                while q > s && past_angles(c, q) != n + 1 { q -= 1 }
+                n = q - std.num.min(q, 1)
+            }
+            if c.is_word(n) {
+                name = n
+                calls = true
+            }
+            break
+        }
+        if c.sym(x, 61) || c.sym(x, 59) || c.sym(x, 44) || c.sym(x, 123) {
+            if (c.arrow(x, 61) || c.sym(x, 123)) && x > s + 1 && c.is_word(x - 1) {
+                name = x - 1
+                field = true
+            }
+            break
+        }
+        x = if c.sym(x, 60) { std.num.max(past_angles(c, x), x + 1) } else if c.sym(x, 91) { c.past(x) } else { x + 1 }
+    }
+    if name == 0 && !(calls && name == s) { return end }
+    if !calls && !field { return end }
+    for q in s..name { if c.any(q, ["operator", "return", "new"]) { return end } }
+    let n: str = c.text(name)
+    if n == "this" || n == "get" || n == "set" || one_of(n, ["if", "for", "while", "switch", "catch", "return", "sizeof"]) { return end }
+    let named: bool = name > s + 1 && c.sym(name - 1, 46) && c.text(name - 2) == w.owner && !w.owner.is_empty()
+    let open: bool = h.open(t, w) && !n.starts_with("_")
+    if calls && !w.owner.is_empty() && ((name == s && n == w.owner) || (named && name == s + 2)) {
+        // A constructor; Dart's and Vala's can have names of their own.
+        let takes: Vec<Port> = inputs(c, t, x)
+        if open || (t.how == .Types && !h.hidden) { built_from(mut f, w.owner, takes.clone()) }
+        if named && open { put_fn(mut f, w, Give { takes, gives: Port.of("", w.owner), ..give(n, n, "function", c.slice(s, c.past(x)), c.toks[name].line, "") }, true, true) }
+        return end
+    }
+    // `foo(…)` without a type is a call, except in Dart and Groovy.
+    if name == s && !(t.name == "Dart" || (t.name == "Groovy" && k > h.start)) { return end }
+    let e: u64 = name
+    let ty: str = if name > s { c.slice(s, e) } else { "" }
+    if field {
+        let getter: bool = ty.ends_with(" get") || ty == "get"
+        ty = if ty == "get" { "" } else if getter { ty[0..ty.len() - 4].trim().clone() } else { ty }
+        if w.kind.is_empty() || !open || has(EVERY, n) { return end }
+        for g in mut f.gives { if g.name == w.owner && g.kind != "function" && g.ways.len() < 24 && !has_way(g, n) {
+            g.ways.push(Way { name: n.clone(), takes: [], gives: Port.of("", ty), field: true, direct: h.fixed })
+            break
+        } }
+        return end
+    }
+    let g: Give = give(n, n, "function", c.slice(s, c.past(x)), c.toks[name].line, h.doc)
+    let after: u64 = c.past(x)
+    g.takes = inputs(c, t, x)
+    // D: `auto parse(T)(string s)`
+    if t.name == "D" && c.sym(after, 40) { g.takes = inputs(c, t, after) }
+    g.gives.ty = ty
+    told_types(h.doc, mut g)
+    // An entry point of a shader is what it's for, a function without a body only a promise.
+    if w.kind.is_empty() && !c.sym(after, 123) && has(" GLSL HLSL Metal OpenCL CUDA ", t.name) {
+        let b: u64 = after
+        while b < end && !c.sym(b, 123) { b += 1 }
+        if b >= end { open = false }
+    }
+    put_fn(mut f, w, g, open, h.fixed)
+    end
+}
+
+// ---- Languages with a way of their own ----
+
+/// Zig: `pub const Ring = struct { … };`, `const std = @import("std");`
+priv fn zig_const(c: Code, t: Tongue, k: u64, h: Front, w: Within, to: u64, depth: u64, mut f: FileFacts) -> u64 {
+    let end: u64 = c.past_item(h.start, to)
+    let name: str = c.text(k + 1)
+    let j: u64 = k + 2
+    while j < end && !c.sym(j, 61) { j = if c.sym(j, 40) || c.sym(j, 91) || c.sym(j, 123) { c.past(j) } else { j + 1 } }
+    j += 1
+    if w.kind.is_empty() { f.defines.push(name.clone()) }
+    if c.sym(j, 64) && c.word(j + 1, "import") && c.is_str(j + 3) { return end }
+    while c.any(j, ["packed", "extern"]) { j += 1 }
+    if c.any(j, ["struct", "enum", "union", "opaque", "error"]) {
+        let b: u64 = j + 1
+        while b < end && !c.sym(b, 123) { b = if c.sym(b, 40) { c.past(b) } else { b + 1 } }
+        if b >= end || !w.kind.is_empty() || !h.open(t, w) { return end }
+        let g: Give = give(name, name, if c.word(j, "error") { "type" } else { "class" }, "const $name = ${c.text(j)}", c.toks[k].line, h.doc)
+        g.gives.ty = name.clone()
+        f.gives.push(move g)
+        braces(c, t, b + 1, std.num.max(c.past(b), b + 2) - 1, Within { owner: name.clone(), kind: "class" }, depth + 1, mut f)
+        // What doesn't take one of its own is called on the type.
+        for x in mut f.gives { if x.name == name {
+            for m in mut x.ways { if m.takes.is_empty() || !(m.takes[0].ty.contains(name) || m.takes[0].ty.contains("Self") || m.takes[0].ty.contains("@This")) { m.direct = true } else { m.takes = without_first(m.takes) } }
+            let made: Vec<Port> = []
+            for q in 0..x.ways.len() { if x.ways[q].name == "init" && made.is_empty() { made = x.ways[q].takes.clone() } }
+            if x.takes.is_empty() { x.takes = made }
+            if x.ways.is_empty() && x.kind == "class" { x.kind = "type" }
+        } }
+        return end
+    }
+    if w.kind.is_empty() && h.open(t, w) && !c.sym(j, 64) { f.gives.push(give(name, name, "value", name, c.toks[k].line, h.doc)) }
+    end
+}
+
+/// Odin: `push :: proc(r: ^Ring, x: int) -> bool { … }`, `Ring :: struct { … }`
+priv fn odin_const(c: Code, t: Tongue, k: u64, h: Front, w: Within, to: u64, mut f: FileFacts) -> u64 {
+    let end: u64 = c.past_item(h.start, to)
+    let name: str = c.text(k)
+    let j: u64 = k + 3
+    while c.any(j, ["inline", "no_inline"]) { j += 1 }
+    if c.word(j, "proc") {
+        let p: u64 = j + 1
+        if c.is_str(p) { p += 1 }
+        if !c.sym(p, 40) { return end }
+        let g: Give = give(name, name, "function", c.slice(k, c.past(p)), c.toks[k].line, h.doc)
+        g.takes = inputs(c, t, p)
+        g.gives.ty = given(c, t, c.past(p), end).0
+        put_fn(mut f, w, g, true, false)
+    } else if c.any(j, ["struct", "enum", "union", "bit_set", "distinct"]) {
+        f.defines.push(name.clone())
+        let g: Give = give(name, name, "type", "$name :: ${c.text(j)}", c.toks[k].line, h.doc)
+        g.gives.ty = name.clone()
+        f.gives.push(move g)
+    } else { f.defines.push(name) }
+    end
+}
+
+/// R: `read_rows <- function(path, n = 10) { … }`
+priv fn r_line(c: Code, t: Tongue, k: u64, h: Front, to: u64, mut f: FileFacts) -> u64 {
+    let end: u64 = c.past_item(h.start, to)
+    let name: str = c.text(k)
+    if c.any(k, ["library", "require", "requireNamespace"]) && c.sym(k + 1, 40) {
+        bring_in(mut f, c.text(k + 2), [], true, false)
+        return end
+    }
+    if name == "source" && c.sym(k + 1, 40) && c.is_str(k + 2) {
+        bring_in(mut f, c.text(k + 2), [], true, false)
+        return end
+    }
+    let j: u64 = if c.sym(k + 1, 60) && c.sym(k + 2, 45) { k + 3 } else if c.sym(k + 1, 61) && !c.sym(k + 2, 61) { k + 2 } else { return end }
+    if c.word(j, "function") && c.sym(j + 1, 40) {
+        let g: Give = give(name, name, "function", "$name${c.slice(j + 1, c.past(j + 1))}", c.toks[k].line, h.doc)
+        g.takes = inputs(c, t, j + 1)
+        told_types(h.doc, mut g)
+        // Packages say which ones are for others.
+        put_fn(mut f, Within {}, g, !name.starts_with("."), false)
+    } else if c.any(j, ["R6Class", "setRefClass"]) {
+        f.defines.push(name.clone())
+        let g: Give = give(name, name, "class", name, c.toks[k].line, h.doc)
+        let b: u64 = j + 1
+        let e: u64 = c.past(b)
+        for x in b..e {
+            if c.is_word(x) && c.sym(x + 1, 61) && c.word(x + 2, "function") && c.sym(x + 3, 40) && g.ways.len() < 24 {
+                if c.word(x, "initialize") { g.takes = inputs(c, t, x + 3) } else if !c.text(x).starts_with(".") { g.ways.push(Way { name: c.text(x), takes: inputs(c, t, x + 3), gives: Port.of("", "") }) }
+            }
+        }
+        f.gives.push(move g)
+    } else { f.defines.push(name) }
+    end
+}

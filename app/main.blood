@@ -1,0 +1,211 @@
+namespace app
+
+// The window and its workers: one for quick things on this Mac, one for what takes a while, two that look
+// things up on GitHub, one that runs builds, one that talks with the AI. It's also started as its own helpers, and is no window then (see `Errand`).
+
+@derive(Copy, Eq)
+priv enum Win { Main }
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    match errand() {
+        .Tools => return provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Live } { repolen.serve_mcp(repolen.read_settings(), repolen.chat_kit()) },
+        // Plain http only for product pages, as in `repolen mcp`.
+        .Mcp => return provide { std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true }) } { repolen.serve_mcp(repolen.read_settings()) },
+        .Web => return provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(repolen.web_rules()) } { repolen.web_talk() },
+        .Watch { pid, dir } => return keep_watch(pid, dir),
+        .Nothing => return 2,
+        .Window => {},
+    }
+    provide { ui.WindowHost, ui.desktop.Host.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live } {
+        let quick = std.sync.Channel.unbounded<Job>()
+        let slow = std.sync.Channel.unbounded<Job>()
+        let finds = std.sync.Channel.unbounded<Job>()
+        let talks = std.sync.Channel.unbounded<Job>()
+        let runs = std.sync.Channel.unbounded<Job>()
+        let tries = std.sync.Channel.unbounded<Job>()
+        let makes = std.sync.Channel.unbounded<Job>()
+        // One for every build that can be on at the same time.
+        let l1 = std.sync.Channel.unbounded<Job>()
+        let l2 = std.sync.Channel.unbounded<Job>()
+        let l3 = std.sync.Channel.unbounded<Job>()
+        let l4 = std.sync.Channel.unbounded<Job>()
+        let news = std.sync.Channel.unbounded<News>()
+        let code: u8 = 0
+        let env: std.sys.EnvMap = std.sys.Env.snapshot()
+        scope {
+            let a = fork { work(quick, news, env) }
+            let b = fork { work(slow, news, env) }
+            let c = fork { talk_work(talks, news, env) }
+            let d = fork { work(finds, news, env) }
+            let e = fork { work(finds, news, env) }
+            let f = fork { run_work(runs, news, env) }
+            let t = fork { try_work(tries, news, env) }
+            let m = fork { make_work(makes, news, env) }
+            let g = fork { run_work(l1, news, env) }
+            let h = fork { run_work(l2, news, env) }
+            let i = fork { run_work(l3, news, env) }
+            let j = fork { run_work(l4, news, env) }
+            let _ = quick.send(.Load)
+            // Read before the window opens, so that it never opens in the wrong colours.
+            let prefs: repolen.Prefs = repolen.read_prefs()
+            let mac_dark: bool = prefs.look != .Auto || repolen.mac_is_dark()
+            code = window(State { now: now_s(), waiting: 1, prefs, mac_dark }, ui.app.Size { w: 1240.0, h: 800.0 }, quick, slow, finds, talks, runs, tries, makes, l1, l2, l3, l4, news)
+            // Files are written whole or not at all, so a job that's cut off here leaves nothing broken.
+            std.sys.Process.exit(code)
+            a.join_ok()
+            b.join_ok()
+            c.join_ok()
+            d.join_ok()
+            e.join_ok()
+            f.join_ok()
+            t.join_ok()
+            m.join_ok()
+            g.join_ok()
+            h.join_ok()
+            i.join_ok()
+            j.join_ok()
+        }
+        quick.release()
+        slow.release()
+        finds.release()
+        talks.release()
+        runs.release()
+        tries.release()
+        makes.release()
+        l1.release()
+        l2.release()
+        l3.release()
+        l4.release()
+        news.release()
+        code
+    }
+}
+
+/// Opens the window on a state and keeps it going until it's closed.
+pub fn window(move start: State, size: ui.app.Size, quick: std.sync.Channel<Job>, slow: std.sync.Channel<Job>, finds: std.sync.Channel<Job>, talks: std.sync.Channel<Job>, runs: std.sync.Channel<Job>, tries: std.sync.Channel<Job>, makes: std.sync.Channel<Job>, l1: std.sync.Channel<Job>, l2: std.sync.Channel<Job>, l3: std.sync.Channel<Job>, l4: std.sync.Channel<Job>, news: std.sync.Channel<News>) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Env, ui.desktop.Host } {
+    let s: State = move start
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    let fonts = ui.app.FontSet.new()
+    // A stencil-like face for headings, as on a workshop wall. Every Mac has it.
+    fonts.add(ui.FACE_USER, "DIN Condensed")
+    r.set_fonts(move fonts)
+    let sized: u64 = 100
+    while r.next(mut s, |s, mut sh| {
+        // Bigger words need a bigger window for the same things.
+        let grown: f32 = s.prefs.size.to_f32() / 100.0
+        sh.window_with(.Main, "ReapoLens", ui.app.WindowSpec {
+            kind: .Standard { initial_size: size, min: .Some(ui.app.Size { w: 980.0 * grown, h: 620.0 * grown }) },
+            theme: if s.light() { .Light } else { .Dark },
+        })
+        sh.on_change(|info| Msg.Focus(info.focused))
+        // Only while something is going on. An idle window has no clock running.
+        let ms: i64 = s.tempo()
+        if ms > 0 { sh.every("news$ms", std.time.millis(ms), .Poll) }
+    }, |_w, s, mut v| { provide { Skin.Is(s.light()) } { draw(s, mut v) } }, |mut s, move m, mut c| {
+        if m is .Poll {
+            loop {
+                let .Ok(n) = news.try_recv() else { break }
+                hear(mut s, n)
+            }
+        }
+        if m is .Quit { c.quit() }
+        s.now = now_s()
+        update(mut s, m)
+        for j in s.outbox {
+            if place_of(j) is .Some(p) {
+                let _ = match p { 1 => l1.send(j.clone()), 2 => l2.send(j.clone()), 3 => l3.send(j.clone()), _ => l4.send(j.clone()) }
+                continue
+            }
+            let _ = if j is .Talk { .. } || j is .Hush { talks.send(j.clone()) } else if j is .TryParts { .. } || j is .StopTry { tries.send(j.clone()) } else if j is .Make { .. } || j is .Problems { .. } || j is .BuildIdea { .. } || j is .LookUp { .. } || j is .TestHard { .. } || j is .Rewrite { .. } || j is .StopMake || j is .Workshop { .. } || j is .ForgeSpec { .. } { makes.send(j.clone()) } else if is_run(j) { runs.send(j.clone()) } else if is_quick(j) { quick.send(j.clone()) } else if is_find(j) { finds.send(j.clone()) } else { slow.send(j.clone()) }
+        }
+        s.outbox = []
+        if s.want_keys && s.page == .Chat {
+            c.focus(box_id())
+            s.want_keys = false
+        }
+        if s.want_search && s.page == .Discover {
+            c.focus(search_id())
+            s.want_search = false
+        }
+    }) {
+        if s.prefs.size != sized {
+            sized = s.prefs.size
+            let _ = r.with_window(.Main, |mut w| { let _ = w.set_ui_scale(sized * 10) })
+            r.invalidate(.Main)
+        }
+        // Pictures live on the graphics card, which only the window can reach.
+        if !s.new_faces.is_empty() {
+            let fresh: Vec<Face> = s.new_faces.clone()
+            s.new_faces = []
+            for f in fresh {
+                let id: ui.ImageId = ui.ImageId.none()
+                let _ = r.with_window(.Main, |mut w| { id = w.upload_image(f.dots, f.side, f.side) })
+                if !id.is_none() { s.faces.insert(f.owner.clone(), id) }
+            }
+            r.invalidate(.Main)
+        }
+        // So does the Mac's own window for picking a file.
+        if s.pick_file {
+            s.pick_file = false
+            let ask = ui.desktop.OpenFileOptions { title: .Some("Open a shared build"), prompt: .Some("Open"), allowed_extensions: [workshop.SHARED_END] }
+            if (ui.desktop.open_files(ask) ?? .None) is .Some(paths) && !paths.is_empty() {
+                update(mut s, .Craft(.OpenShared { path: paths[0].clone() }))
+                for j in s.outbox { let _ = quick.send(j.clone()) }
+                s.outbox = []
+                r.invalidate(.Main)
+            }
+        }
+        // The clipboard belongs to the window, so it's served here.
+        match s.clip {
+            .Nothing => {},
+            .Give { text } => { let _ = ui.engine.host_clipboard_write(r.window_handle(.Main), text); s.clip = .Nothing },
+            .Want => {
+                s.clip = .Nothing
+                if ui.engine.host_clipboard_read(r.window_handle(.Main)) is .Some(text) {
+                    s.draft.write(.Put(text))
+                    r.invalidate(.Main)
+                }
+            },
+            .WantKey { brain } => {
+                s.clip = .Nothing
+                update(mut s, .Set(.KeyPasted(brain, (ui.engine.host_clipboard_read(r.window_handle(.Main)) ?? "").trim().clone())))
+                for j in s.outbox { let _ = if is_find(j) { finds.send(j.clone()) } else { quick.send(j.clone()) } }
+                s.outbox = []
+                r.invalidate(.Main)
+            },
+            .WantText => {
+                s.clip = .Nothing
+                update(mut s, .Craft(.Pasted { text: ui.engine.host_clipboard_read(r.window_handle(.Main)) ?? "" }))
+                for j in s.outbox { let _ = if is_run(j) { runs.send(j.clone()) } else { quick.send(j.clone()) } }
+                s.outbox = []
+                r.invalidate(.Main)
+            },
+        }
+    }
+    if r.open_error_count() > 0 { 2 } else { 0 }
+}
+
+priv fn is_quick(j: Job) -> bool {
+    match j {
+        .Load | .KeepPrefs { .. } | .AskMac | .Ring | .Match { .. } | .Fits { .. } | .KeepBuild { .. } | .ReadBuild { .. } | .DropBuild { .. } | .ShareBuild { .. } | .ReadShared { .. } | .Open { .. } | .Keep { .. } | .ReadChat { .. } | .ReadForecasts | .ReadMade | .Judge { .. } | .JudgeBundle { .. } | .DropForecast { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn is_find(j: Job) -> bool {
+    match j {
+        .CheckLinks | .AddTools | .KeepKey { .. } | .DropKey { .. } | .Trend { .. } | .Search { .. } | .Readme { .. } | .Faces { .. } | .CheckForecasts { .. } | .Who { .. } | .Radar { .. } => true,
+        _ => false,
+    }
+}
+
+/// The place of a build that stays on, counted from 1.
+priv fn place_of(j: Job) -> Option<u64> {
+    match j {
+        .StartLive { place, .. } | .StopLive { place } => if place > 0 && place <= MOST_ON { .Some(place) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn is_run(j: Job) -> bool { j is .RunBuild { .. } || j is .StopRun || j is .GetPacks { .. } }

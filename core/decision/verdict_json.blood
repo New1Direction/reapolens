@@ -1,0 +1,140 @@
+namespace decision
+
+// The verdict as data, for coding agents and the extension: the call, what it rests on, and
+// what would change it.
+
+pub fn Call.id(c: Call) -> str {
+    match c {
+        .Use => "use",
+        .Caution => "caution",
+        .Avoid => "avoid",
+    }
+}
+
+pub fn Hazard.id(h: Hazard) -> str { std.text.ascii_lower_str(h.label()) }
+
+pub fn Tone.id(t: Tone) -> str {
+    match t {
+        .Good => "good",
+        .Warn => "warn",
+        .Bad => "bad",
+    }
+}
+
+/// One sentence: the call, the score and the strongest reasons for it.
+pub fn explain(a: Assessment, mode: str) -> str {
+    let reasons: Vec<str> = main_reasons(a)
+    let o: str = "${a.call.label()} for $mode: risk score ${a.risk} of 100."
+    if !reasons.is_empty() {
+        o.push(" ${std.text.join(reasons, ". ")}.")
+    }
+    o
+}
+
+/// The two strongest reasons for the call. "Use it" also names the worst thing known: a throwaway
+/// prototype can live with an archived repo, but nobody should find that out later.
+priv fn main_reasons(a: Assessment) -> Vec<str> {
+    if a.call != .Use {
+        return strongest(a, .Bad, 2)
+    }
+    let out: Vec<str> = strongest(a, .Good, 2)
+    for s in strongest(a, .Bad, 1) {
+        out.push("But: $s")
+    }
+    out
+}
+
+/// The `n` signals of one tone that moved a hazard the most.
+pub fn strongest(a: Assessment, tone: Tone, n: u64) -> Vec<str> {
+    let taken: Vec<u64> = []
+    let out: Vec<str> = []
+    while out.len() < n {
+        let best: i64 = -1
+        let top: f64 = -1.0
+        for i in 0..a.signals.len() {
+            let w: f64 = std.f64.abs(a.signals[i].weight)
+            if a.signals[i].tone == tone && !taken.contains(i) && w > top {
+                best = i.to_i64()
+                top = w
+            }
+        }
+        if best < 0 {
+            break
+        }
+        let k: u64 = best.to_u64()
+        taken.push(k)
+        out.push(a.signals[k].text.clone())
+    }
+    out
+}
+
+/// A clean result that rests on too little: `limits` says what could not be read.
+priv fn Assessment.unsure(a: Assessment, limits: str) -> bool { !limits.is_empty() && a.call == .Use }
+
+pub fn Assessment.label(a: Assessment, limits: str) -> str { if a.unsure(limits) { "NOT ENOUGH EVIDENCE" } else { a.call.label() } }
+
+/// `limits` says what could not be read. With gaps like that a clean result means "unknown",
+/// never "use it"; a bad one still stands.
+pub fn verdict_json(a: Assessment, e: Evidence, repo: str, mode: str, limits: str = "") -> str {
+    let unsure: bool = a.unsure(limits)
+    let why: str = if unsure { limits.clone() } else if limits.is_empty() { explain(a, mode) } else { "${explain(a, mode)} $limits" }
+    let reasons: Vec<str> = if unsure { [] } else { main_reasons(a) }
+    if !limits.is_empty() {
+        reasons.push(limits.clone())
+    }
+    let hazards: Vec<str> = []
+    for h in a.hazards {
+        let o = rl.Obj.new()
+        o.text("hazard", h.hazard.id())
+        o.num("risk_score", h.pct.to_f64())
+        hazards.push(o.done())
+    }
+    let signals: Vec<str> = []
+    for s in a.signals {
+        let o = rl.Obj.new()
+        o.text("tone", s.tone.id())
+        o.text("hazard", s.hazard.id())
+        o.num("weight", s.weight)
+        o.text("text", s.text)
+        signals.push(o.done())
+    }
+    let loss = rl.Obj.new()
+    loss.num("use", round2(a.losses.use_it))
+    loss.num("caution", round2(a.losses.caution))
+    loss.num("avoid", round2(a.losses.avoid))
+    let o = rl.Obj.new()
+    o.text("call", if unsure { "unknown" } else { a.call.id() })
+    o.text("label", a.label(limits))
+    o.num("risk_score", a.risk.to_f64())
+    o.text("profile", mode)
+    o.text("why", why)
+    o.raw("reasons", rl.json_list(reasons))
+    o.raw("hazards", rl.json_arr(hazards))
+    o.raw("evidence", rl.json_arr(signals))
+    o.raw("check_first", rl.json_list(a.checks))
+    o.raw("expected_loss", loss.done())
+    o.text("repo", repo)
+    o.raw("package", if e.package.is_empty() { "null" } else { rl.jstr("${e.ecosystem}:${e.package}${if e.version.is_empty() { "" } else { "@${e.version}" }}") })
+    o.raw("package_folder", if e.package_folder.is_empty() { "null" } else { rl.jstr(e.package_folder) })
+    o.raw("direct_dependencies", if e.direct_deps < 0 { "null" } else { rl.jnum(e.direct_deps.to_f64()) })
+    o.raw("last_release_days", if e.released_days() < 0 { "null" } else { rl.jnum(e.released_days().to_f64()) })
+    o.text("as_of", std.time.format_date(std.time.civil_from_days(e.day)))
+    o.text("basis", "Fixed rules over public evidence. The score ranks risk; it is not a measured probability.")
+    o.done()
+}
+
+priv fn round2(x: f64) -> f64 { std.f64.floor(x * 100.0 + 0.5) / 100.0 }
+
+/// The verdict when there is nothing to judge at all.
+pub fn no_verdict_json(repo: str, mode: str, why: str) -> str {
+    let o = rl.Obj.new()
+    o.text("call", "unknown")
+    o.text("label", "NOT ENOUGH EVIDENCE")
+    o.text("profile", mode)
+    o.text("why", why)
+    o.raw("hazards", "[]")
+    o.raw("evidence", "[]")
+    o.raw("check_first", "[]")
+    o.text("repo", repo)
+    o.done()
+}

@@ -1,0 +1,634 @@
+namespace rl
+
+// `V` is a JavaScript value as the ported modules see it: a borrowed JSON cursor, or
+// `undefined`. Method names follow what the JS source does with the value.
+
+@derive(Copy)
+pub struct V {
+    pub c: Option<std.json.Cursor>,
+}
+
+/// A JS `throw new Error(msg)`. The bridge re-throws it on the JS side.
+pub struct Thrown {
+    pub msg: str,
+}
+
+/// A value from already-validated JSON text.
+pub fn V.of(json: str) -> V { V { c: .Some(std.json.Cursor.new(json)) } }
+
+pub fn V.at(v: V, i: u64) -> V {
+    let .Some(c) = v.c else { return v }
+    if !v.is_list() {
+        return V { c: .None }
+    }
+    V { c: arg(c, i) }
+}
+
+/// `v?.key`
+pub fn V.get(v: V, key: str) -> V { V { c: rl.get(v.c, key) } }
+
+pub fn V.truthy(v: V) -> bool { rl.truthy(v.c) }
+
+pub fn V.nullish(v: V) -> bool { is_nullish(v.c) }
+
+pub fn V.undef(v: V) -> bool { v.c.is_none() }
+
+pub fn V.is_str(v: V) -> bool { kind_of(v.c) == .Some(.Str) }
+
+pub fn V.is_list(v: V) -> bool { kind_of(v.c) == .Some(.Array) }
+
+pub fn V.is_obj(v: V) -> bool { kind_of(v.c) == .Some(.Object) }
+
+/// `String(v)`
+pub fn V.show(v: V) -> str { tpl(v.c) }
+
+/// `String(v ?? '')`
+pub fn V.text(v: V) -> str { rl.text(v.c) }
+
+/// `String(v || fallback)`
+pub fn V.or(v: V, fallback: str) -> str {
+    if v.truthy() { v.show() } else { fallback.clone() }
+}
+
+/// `v === s`
+pub fn V.is(v: V, s: str) -> bool { v.is_str() && v.text() == s }
+
+/// `Number(v)`; NaN becomes `.None`.
+pub fn V.num(v: V) -> Option<f64> { rl.num(v.c) }
+
+/// `Number(v) || 0`
+pub fn V.num0(v: V) -> f64 { rl.num(v.c) ?? 0.0 }
+
+/// `v?.length || 0`
+pub fn V.len(v: V) -> u64 { len_of(v.c) }
+
+/// The elements when `v` is an array, else empty.
+pub fn V.list(v: V) -> Vec<V> {
+    let out: Vec<V> = []
+    for x in items(v.c) {
+        out.push(V { c: .Some(x) })
+    }
+    out
+}
+
+/// Own keys, in order.
+pub fn V.keys(v: V) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(c) = v.c else { return out }
+    if !v.is_obj() {
+        return out
+    }
+    let walk = c
+    while true {
+        let k: str = match walk.next_field() ?? .None {
+            .Some(f) => f.key_str() ?? "",
+            .None => break,
+        }
+        out.push(k)
+    }
+    out
+}
+
+/// The value's JSON text (`null` for undefined).
+pub fn V.json(v: V) -> str {
+    let .Some(c) = v.c else { return "null" }
+    let .Ok(b) = try c.raw() else { return "null" }
+    std.text.from_utf8_slice(b) ?? "null"
+}
+
+/// JSON of `v || fallback` (fallback is JSON text).
+pub fn V.json_or(v: V, fallback: str) -> str {
+    if v.truthy() { v.json() } else { fallback.clone() }
+}
+
+/// JSON of `v ?? fallback`.
+pub fn V.json_nn(v: V, fallback: str) -> str {
+    if v.nullish() { fallback.clone() } else { v.json() }
+}
+
+/// JSON of `Array.isArray(v) ? v.map(String) : []`.
+pub fn V.json_strs(v: V) -> str { json_list(v.strs()) }
+
+/// JSON of `Array.isArray(v) ? v : []`.
+pub fn V.json_list(v: V) -> str { if v.is_list() { v.json() } else { "[]" } }
+
+/// `v.map(String)`
+pub fn V.strs(v: V) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in v.list() {
+        out.push(x.show())
+    }
+    out
+}
+
+/// `v.slice(0, max).join(sep)`: null and undefined elements join as "".
+pub fn V.join(v: V, sep: str, max: u64 = 18446744073709551615) -> str {
+    let out: Vec<str> = []
+    for x in v.list() {
+        if out.len() >= max {
+            break
+        }
+        out.push(x.text())
+    }
+    std.text.join(out, sep)
+}
+
+/// `v.includes(s)` for an array of strings.
+pub fn V.has(v: V, s: str) -> bool {
+    for x in v.list() {
+        if x.is(s) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether an array holds a null (v3 reads a property of each entry and throws on one).
+pub fn V.has_null(v: V) -> bool {
+    for x in v.list() {
+        if x.nullish() {
+            return true
+        }
+    }
+    false
+}
+
+/// Writes a JSON object, keeping JS's key order.
+pub struct Obj {
+    priv s: str,
+}
+
+pub fn Obj.new() -> Obj { Obj { s: "{" } }
+
+/// `key: <json>`
+pub fn Obj.raw(mut o: Obj, key: str, json: str) {
+    if o.s.len() > 1 {
+        o.s.push(",")
+    }
+    o.s.push(jstr(key))
+    o.s.push(":")
+    o.s.push(json)
+}
+
+/// `key: 'text'`
+pub fn Obj.text(mut o: Obj, key: str, s: str) { o.raw(key, jstr(s)) }
+
+pub fn Obj.num(mut o: Obj, key: str, n: f64) { o.raw(key, jnum(n)) }
+
+pub fn Obj.int(mut o: Obj, key: str, n: u64) { o.raw(key, std.text.show(n)) }
+
+pub fn Obj.bool(mut o: Obj, key: str, b: bool) { o.raw(key, jbool(b)) }
+
+/// `key: v`, dropped when undefined, as JSON.stringify does.
+pub fn Obj.val(mut o: Obj, key: str, v: V) {
+    if !v.undef() {
+        o.raw(key, v.json())
+    }
+}
+
+pub fn Obj.done(move o: Obj) -> str {
+    o.s.push("}")
+    o.s
+}
+
+pub fn jbool(b: bool) -> str { if b { "true" } else { "false" } }
+
+/// JSON number (NaN and infinities become null, as in JSON.stringify).
+pub fn jnum(n: f64) -> str {
+    if n != n || n > 1.7976931348623157e308 || n < -1.7976931348623157e308 { "null" } else { num_str(n) }
+}
+
+/// A JSON array of strings.
+pub fn json_list(xs: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for x in xs {
+        parts.push(jstr(x))
+    }
+    json_arr(parts)
+}
+
+/// A JSON array from element JSON.
+pub fn json_arr(parts: Vec<str>) -> str { "[${std.text.join(parts, ",")}]" }
+
+/// A JSON array of indexes, used where JS must keep object identity.
+pub fn json_idx(xs: Vec<u64>) -> str {
+    let parts: Vec<str> = []
+    for x in xs {
+        parts.push(std.text.show(x))
+    }
+    json_arr(parts)
+}
+
+/// `JSON.stringify(JSON.parse(json), null, 2)` for JSON without spaces between tokens.
+pub fn json_pretty(json: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let depth: u64 = 0
+    let quoted: bool = false
+    let i: u64 = 0
+    while i < json.len() {
+        let c: u8 = json.byte(i)
+        if quoted {
+            b.push_byte(c)
+            if c == 92 {
+                i += 1
+                b.push_byte(json.byte(i))
+            } else if c == 34 {
+                quoted = false
+            }
+        } else if c == 123 || c == 91 {
+            b.push_byte(c)
+            if json.byte(i + 1) == c + 2 {
+                i += 1
+                b.push_byte(c + 2)
+            } else {
+                depth += 1
+                new_line(mut b, depth)
+            }
+        } else if c == 125 || c == 93 {
+            depth -= 1
+            new_line(mut b, depth)
+            b.push_byte(c)
+        } else {
+            b.push_byte(c)
+            if c == 34 {
+                quoted = true
+            } else if c == 44 {
+                new_line(mut b, depth)
+            } else if c == 58 {
+                b.push_byte(32)
+            }
+        }
+        i += 1
+    }
+    b.to_str() ?? json.clone()
+}
+
+priv fn new_line(mut b: std.bytes.Bytes, depth: u64) {
+    b.push_byte(10)
+    for _ in 0..depth {
+        b.push_str("  ")
+    }
+}
+
+/// `lines.filter(Boolean).join(sep)`
+pub fn join_filled(lines: Vec<str>, sep: str) -> str {
+    let out: Vec<str> = []
+    for l in lines {
+        if !l.is_empty() {
+            out.push(l.clone())
+        }
+    }
+    std.text.join(out, sep)
+}
+
+/// `s.slice(0, n)` in UTF-16 units. A cut through a surrogate pair drops the half character.
+pub fn slice16(s: str, n: u64) -> str {
+    if s.len() <= n {
+        return s.clone()
+    }
+    let units: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let w: u64 = if d.c >= 65536 { 2 } else { 1 }
+        if units + w > n {
+            break
+        }
+        units += w
+        i += d.len
+    }
+    s[0..i].clone()
+}
+
+/// `t = String(s || '').trim(); t.length > max ? t.slice(0, max) + '…' : t`
+pub fn truncate(v: V, max: u64) -> str {
+    let t: str = js_trim(v.or(""))
+    if utf16_len(t) > max { "${slice16(t, max)}…" } else { t }
+}
+
+/// `text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')`
+pub fn strip_fences(raw: str) -> str {
+    let t: str = js_trim(raw)
+    if t.starts_with("```") {
+        let rest: str = t[3..t.len()].clone()
+        let word: bool = rest.len() >= 4 && std.text.ascii_lower_str(rest[0..rest.floor_char_boundary(4)].clone()) == "json"
+        t = trim_start_js(if word { rest[4..rest.len()].clone() } else { rest })
+    }
+    if t.ends_with("```") {
+        t = trim_end_js(t[0..t.len() - 3].clone())
+    }
+    t
+}
+
+pub fn trim_start_js(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if !is_js_space(d.c) {
+            break
+        }
+        i += d.len
+    }
+    s[i..s.len()].clone()
+}
+
+pub fn trim_end_js(s: str) -> str {
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        i += d.len
+        if !is_js_space(d.c) {
+            last = i
+        }
+    }
+    s[0..last].clone()
+}
+
+/// The text from the first `{` to the last `}` (`/\{[\s\S]*\}/` and the indexOf/lastIndexOf pairs).
+pub fn brace_span(s: str) -> Option<str> {
+    let .Ok(a) = try s.find("{") else { return .None }
+    let .Ok(b) = try s.rfind("}") else { return .None }
+    if b < a {
+        return .None
+    }
+    .Some(s[a..b + 1].clone())
+}
+
+/// `JSON.parse(s)`, keeping the text for `V.of`.
+pub fn json_parse(s: str) -> str fails { Thrown } {
+    let _ = std.json.Doc.parse(s) catch {
+        e => fail Thrown { msg: "Unexpected token in JSON at position ${e.offset()}" },
+    }
+    s.clone()
+}
+
+/// `JSON.stringify(JSON.parse(json))`: one line, no spaces, plain escapes. Model replies and API
+/// answers go through this before their parts are pasted into other JSON.
+pub fn json_canon(json: str) -> str fails { Thrown } {
+    let j: str = json_parse(json)?
+    let out: str = std.text.with_capacity(j.len())
+    canon_into(std.json.Cursor.new(j), mut out) catch {
+        std.json.Bad { .. } => fail Thrown { msg: "Unexpected token in JSON" },
+    }
+    out
+}
+
+/// Walks the value once: looking keys up one by one would be slow in objects with thousands.
+priv fn canon_into(c: std.json.Cursor, mut out: str) -> () fails { std.json.Bad } {
+    let kind: std.json.Kind = c.kind()?
+    if kind == .Object {
+        out.push("{")
+        let first: bool = true
+        let it: std.json.Cursor = c
+        while true {
+            let .Some(f) = it.next_field()? else { break }
+            if !first {
+                out.push(",")
+            }
+            first = false
+            out.push(jstr(std.json.key_str(f.key_raw)?))
+            out.push(":")
+            canon_into(f.value, mut out)?
+        }
+        out.push("}")
+    } else if kind == .Array {
+        out.push("[")
+        let first: bool = true
+        let it: std.json.Cursor = c
+        while true {
+            let .Some(x) = it.next_elem()? else { break }
+            if !first {
+                out.push(",")
+            }
+            first = false
+            canon_into(x, mut out)?
+        }
+        out.push("]")
+    } else if kind == .Str {
+        out.push(jstr(c.as_str()?))
+    } else if kind == .Number {
+        out.push(jnum(c.as_f64()?))
+    } else {
+        out.push(if kind == .Null { "null" } else { jbool(c.as_bool()?) })
+    }
+}
+
+/// JS `a.localeCompare(b)`: letters ignore case first, then lowercase sorts before uppercase.
+pub fn locale_cmp(a: str, b: str) -> Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    let tie: Ordering = .Equal
+    while i < a.len() && j < b.len() {
+        let x = std.text.decode_char(a, i)
+        let y = std.text.decode_char(b, j)
+        let rx: u64 = collate_rank(x.c)
+        let ry: u64 = collate_rank(y.c)
+        if rx != ry {
+            return rx.cmp(ry)
+        }
+        if tie == .Equal && x.c != y.c {
+            tie = if y.c < x.c { .Less } else { .Greater }
+        }
+        i += x.len
+        j += y.len
+    }
+    if i < a.len() {
+        return .Greater
+    }
+    if j < b.len() {
+        return .Less
+    }
+    tie
+}
+
+/// From ICU's root collation, for the characters U+0020 to U+007E.
+const ASCII_RANK: [u8; 95] = [0, 6, 10, 22, 32, 23, 21, 9, 11, 12, 18, 26, 3, 2, 8, 19, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 5, 4, 27, 28, 29, 7, 17, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 13, 20, 14, 25, 1, 24, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 15, 30, 16, 31]
+
+/// Primary collation weight for printable ASCII, in ICU root order; other characters follow.
+priv fn collate_rank(c: u32) -> u64 {
+    if c >= 32 && c < 127 {
+        return ASCII_RANK[(c - 32).to_u64()].to_u64()
+    }
+    1000 + c.to_u64()
+}
+
+/// `n.toLocaleString()` in en-US: thousands separators, up to three decimals.
+pub fn locale_num(v: Option<f64>) -> str {
+    let .Some(n) = v else { return "NaN" }
+    locale_fixed(n, 0, 3)
+}
+
+/// `n.toLocaleString('en-US', { minimumFractionDigits, maximumFractionDigits })`. Rounds the
+/// number as printed, halves away from zero, which is what browsers do.
+pub fn locale_fixed(n: f64, min: u64, max: u64) -> str {
+    let abs: f64 = if n < 0.0 { 0.0 - n } else { n }
+    let s: str = if abs >= 1e21 { to_fixed(abs, 0) } else if abs < 0.000001 { "0" } else { num_str(abs) }
+    let dot: u64 = s.find(".") ?? s.len()
+    let digits: Vec<u8> = []
+    for i in 0..dot {
+        digits.push(s.byte(i) - 48)
+    }
+    for k in 1..=max {
+        digits.push(if dot + k < s.len() { s.byte(dot + k) - 48 } else { 0 })
+    }
+    if dot + max + 1 < s.len() && s.byte(dot + max + 1) >= 53 {
+        let i: u64 = digits.len()
+        while i > 0 && digits[i - 1] == 9 {
+            digits[i - 1] = 0
+            i -= 1
+        }
+        if i > 0 {
+            digits[i - 1] += 1
+        } else {
+            let grown: Vec<u8> = [1]
+            for d in digits {
+                grown.push(d)
+            }
+            digits = grown
+        }
+    }
+    let whole: u64 = digits.len() - max
+    let end: u64 = digits.len()
+    while end > whole + min && digits[end - 1] == 0 {
+        end -= 1
+    }
+    let out: str = if n < 0.0 { "-" } else { "" }
+    for i in 0..end {
+        if i == whole {
+            out.push(".")
+        } else if i > 0 && i < whole && (whole - i) % 3 == 0 {
+            out.push(",")
+        }
+        let d: u64 = digits[i].to_u64()
+        out.push(HEX[d..d + 1])
+    }
+    out
+}
+
+/// `encodeURIComponent(s)`
+pub fn encode_uri(s: str) -> str {
+    let out: str = ""
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let plain: bool = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46 || b == 33 || b == 126 || b == 42 || b == 39 || b == 40 || b == 41
+        if plain {
+            out.push(s[i..i + 1])
+        } else {
+            out.push(percent(b))
+        }
+    }
+    out
+}
+
+const HEX: str = "0123456789ABCDEF"
+
+/// `%XX`
+pub fn percent(b: u8) -> str {
+    let hi: u64 = (b / 16).to_u64()
+    let lo: u64 = (b % 16).to_u64()
+    "%${HEX[hi..hi + 1]}${HEX[lo..lo + 1]}"
+}
+
+const DAY_MS: f64 = 86400000.0
+
+/// `new Date(ms).toISOString()`
+pub fn iso_from_ms(ms: f64) -> str {
+    let days: i64 = std.f64.floor(ms / DAY_MS).to_i64()
+    let rest: u64 = (ms - days.to_f64() * DAY_MS).to_u64()
+    // Days to a civil date, on a calendar whose year starts in March.
+    let z: i64 = days + 719468
+    let era: i64 = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe: i64 = z - era * 146097
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp: i64 = (5 * doy + 2) / 153
+    let d: i64 = doy - (153 * mp + 2) / 5 + 1
+    let m: i64 = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y: i64 = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    let hms: str = "${pad(rest / 3600000, 2)}:${pad(rest / 60000 % 60, 2)}:${pad(rest / 1000 % 60, 2)}.${pad(rest % 1000, 3)}"
+    "${pad(y.to_u64(), 4)}-${pad(m.to_u64(), 2)}-${pad(d.to_u64(), 2)}T${hms}Z"
+}
+
+pub fn pad(n: u64, width: u64) -> str {
+    let s: str = std.text.show(n)
+    while s.len() < width {
+        s = "0$s"
+    }
+    s
+}
+
+/// `Date.parse(s)` for ISO 8601 text (what RepoLens stores); `.None` stands for NaN.
+pub fn parse_iso(s: str) -> Option<f64> {
+    let .Some(y) = digits(s, 0, 4) else { return .None }
+    if s.len() < 10 || s.byte(4) != 45 || s.byte(7) != 45 {
+        return .None
+    }
+    let .Some(m) = digits(s, 5, 2) else { return .None }
+    let .Some(d) = digits(s, 8, 2) else { return .None }
+    if m < 1 || m > 12 || d < 1 || d > 31 {
+        return .None
+    }
+    let ms: f64 = days_from_civil(y, m, d).to_f64() * DAY_MS
+    if s.len() == 10 {
+        return .Some(ms)
+    }
+    if s.len() < 16 || s.byte(10) != 84 || s.byte(13) != 58 {
+        return .None
+    }
+    let .Some(h) = digits(s, 11, 2) else { return .None }
+    let .Some(mi) = digits(s, 14, 2) else { return .None }
+    ms += h.to_f64() * 3600000.0 + mi.to_f64() * 60000.0
+    let i: u64 = 16
+    if i < s.len() && s.byte(i) == 58 {
+        let .Some(sec) = digits(s, 17, 2) else { return .None }
+        ms += sec.to_f64() * 1000.0
+        i = 19
+        if i < s.len() && s.byte(i) == 46 {
+            i += 1
+            let unit: f64 = 100.0
+            let from: u64 = i
+            while i < s.len() && s.byte(i) >= 48 && s.byte(i) <= 57 {
+                if i < from + 3 {
+                    ms += (s.byte(i) - 48).to_f64() * unit
+                    unit = unit / 10.0
+                }
+                i += 1
+            }
+        }
+    }
+    let zone: str = s[i..s.len()].clone()
+    if zone == "Z" {
+        return .Some(ms)
+    }
+    if zone.len() == 6 && (zone.byte(0) == 43 || zone.byte(0) == 45) && zone.byte(3) == 58 {
+        let .Some(zh) = digits(zone, 1, 2) else { return .None }
+        let .Some(zm) = digits(zone, 4, 2) else { return .None }
+        let off: f64 = zh.to_f64() * 3600000.0 + zm.to_f64() * 60000.0
+        return .Some(if zone.byte(0) == 43 { ms - off } else { ms + off })
+    }
+    .None
+}
+
+priv fn digits(s: str, from: u64, n: u64) -> Option<i64> {
+    if from + n > s.len() {
+        return .None
+    }
+    let v: i64 = 0
+    for i in from..from + n {
+        let b: u8 = s.byte(i)
+        if b < 48 || b > 57 {
+            return .None
+        }
+        v = v * 10 + (b - 48).to_i64()
+    }
+    .Some(v)
+}
+
+priv fn days_from_civil(year: i64, m: i64, d: i64) -> i64 {
+    let y: i64 = if m <= 2 { year - 1 } else { year }
+    let era: i64 = (if y >= 0 { y } else { y - 399 }) / 400
+    let yoe: i64 = y - era * 400
+    let doy: i64 = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}

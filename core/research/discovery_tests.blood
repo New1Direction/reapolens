@@ -1,0 +1,89 @@
+namespace research
+
+// Tests for Phase 1: 7 snowball research strategies, multi-source parsers (Reddit, arXiv, Dev.to,
+// Discourse, NDJSON envelope), frustration & demand classification, and observed-vs-inferred separation.
+
+const DAY_NOW: u64 = 20810
+
+test "seven research strategies plan covers all 7 axes and applies author exclusions mechanically" {
+    let plan: StrategyPlan = plan_seven_strategies("apple silicon rl training", "https://github.com/org/rl/issues/10", "maker_dan", [], DAY_NOW, ResearchBudget { include_reddit: true, include_forums: true, include_papers: true })
+    assert plan.axes_planned.len() == 7
+    for a in all_axes() { assert plan.axes_planned.contains(a) }
+    // Verify Critique step excludes original author mechanically.
+    let crit: Option<StrategyStep> = .None
+    for s in plan.steps { if s.axis == .Critique { crit = .Some(s.clone()); break } }
+    let .Some(cstep) = crit else { assert false; return }
+    assert cstep.exclude_authors.contains("maker_dan")
+    let leaves: Vec<Leaf> = [
+        Leaf { url: "https://a", sort: .Comment, text: "works great for me", who: "maker_dan" },
+        Leaf { url: "https://b", sort: .Comment, text: "OOMs on 16GB M4", who: "alice" },
+    ]
+    let kept: Vec<Leaf> = filter_step_leaves(cstep, leaves)
+    assert kept.len() == 1 && kept[0].who == "alice"
+    // Author axis keeps only target author.
+    let auth: Option<StrategyStep> = .None
+    for s in plan.steps { if s.axis == .Author { auth = .Some(s.clone()); break } }
+    let .Some(astep) = auth else { assert false; return }
+    let kept_a: Vec<Leaf> = filter_step_leaves(astep, leaves)
+    assert kept_a.len() == 1 && kept_a[0].who == "maker_dan"
+}
+
+test "multi-source parsers decode reddit, arxiv, devto, discourse, and adapter envelopes safely" {
+    let reddit_json: str = "{\"data\":{\"children\":[{\"data\":{\"id\":\"abc\",\"permalink\":\"/r/ml/comments/abc/mps_oom/\",\"title\":\"MPS silently falls back to CPU on M4\",\"selftext\":\"I lose hours every week to silent CPU fallback.\",\"author\":\"alice\",\"created_utc\":1798000000,\"score\":45,\"num_comments\":18}},{\"data\":{\"id\":\"bot1\",\"permalink\":\"/r/ml/comments/bot1/x/\",\"title\":\"Auto\",\"selftext\":\"x\",\"author\":\"AutoModerator\",\"created_utc\":1798000000}}]}}"
+    let rds: Vec<DiscoveryItem> = reddit_items_in(reddit_json, 100)
+    assert rds.len() == 1 && rds[0].source == "Reddit" && rds[0].votes == 45 && rds[0].who == "alice"
+
+    let arxiv_xml: str = "<feed><entry><id>http://arxiv.org/abs/2601.12345v1</id><title>Fast RL on Unified Memory</title><summary>Zero-copy rollouts on Apple Silicon.</summary><published>2026-01-15T00:00:00Z</published><author><name>Jane Doe</name></author></entry></feed>"
+    let papers: Vec<Leaf> = arxiv_in(arxiv_xml, 100)
+    assert papers.len() == 1 && papers[0].url == "https://arxiv.org/abs/2601.12345v1" && papers[0].who == "Jane Doe"
+
+    let devto_json: str = "[{\"id\":99,\"title\":\"Why local RL hurts on 16GB laptops\",\"description\":\"Manual workarounds everywhere\",\"url\":\"https://dev.to/bob/rl-pain\",\"published_at\":\"2026-11-10T00:00:00Z\",\"public_reactions_count\":22,\"comments_count\":7,\"user\":{\"username\":\"bob\"}}]"
+    let devs: Vec<DiscoveryItem> = devto_items_in(devto_json, 100)
+    assert devs.len() == 1 && devs[0].source == "Dev.to" && devs[0].who == "bob"
+
+    let disc_json: str = "{\"topics\":[{\"id\":7,\"title\":\"Metal MPS memory leak in PPO\",\"slug\":\"metal-mps-leak\",\"posts_count\":12}],\"posts\":[{\"topic_id\":7,\"username\":\"carol\",\"blurb\":\"Crashes with OOM after 200 steps\",\"created_at\":\"2026-12-01T10:00:00Z\",\"like_count\":9}]}"
+    let discs: Vec<DiscoveryItem> = discourse_items_in("discuss.pytorch.org", disc_json, 100)
+    assert discs.len() == 1 && discs[0].url == "https://discuss.pytorch.org/t/metal-mps-leak/7"
+
+    // Strict envelope validation drops non-HTTPS and wrong-schema lines.
+    let env_ndjson: str = "{\"schema\":\"repolen-discovery/1\",\"id\":\"e1\",\"source\":\"Reddit\",\"url\":\"https://www.reddit.com/r/ml/comments/1/x\",\"title\":\"OOM during local RL\",\"text\":\"Manual script workaround\",\"who\":\"dave\",\"date\":\"2026-12-10\",\"votes\":14,\"replies\":5,\"sort\":\"forum\",\"axis\":\"critique\"}\n{\"schema\":\"bad\",\"url\":\"https://x.com/a\",\"title\":\"ignored\"}\n{\"schema\":\"repolen-discovery/1\",\"url\":\"http://insecure.local/x\",\"title\":\"ignored\"}\n"
+    let envs: Vec<DiscoveryItem> = envelope_items_in(env_ndjson, 100)
+    assert envs.len() == 1 && envs[0].axis == .Critique && envs[0].who == "dave"
+}
+
+test "demand ledger separates real complaints from promo/speculation/noise and never fabricates WTP" {
+    let items: Vec<DiscoveryItem> = [
+        DiscoveryItem { id: "EV-001", source: "GitHub", url: "https://github.com/org/rl/issues/1", title: "PyTorch MPS silently falls back to CPU during PPO", text: "This is broken and drives me crazy. Currently I manually run a bash script every day to monitor memory and restart.", who: "alice", day: DAY_NOW - 120, date: "2026-08-29", votes: 34, replies: 11, axis: .Seed },
+        DiscoveryItem { id: "EV-002", source: "Reddit", url: "https://www.reddit.com/r/ml/comments/2/mps/", title: "Is there a tool to catch MPS CPU fallback on 16GB M4?", text: "I tried three libraries and gave up on all of them because of OOM crashes. I would pay $20/mo for a clean local profiler.", who: "bob", day: DAY_NOW - 15, date: "2026-12-12", votes: 28, replies: 9, axis: .Critique },
+        // Same-author repeat from alice on another platform -> must NOT count as a 3rd author.
+        DiscoveryItem { id: "EV-003", source: "Hacker News", url: "https://news.ycombinator.com/item?id=99", title: "MPS fallback is still broken", text: "Still wasting hours every week on silent fallback.", who: "Alice", day: DAY_NOW - 10, date: "2026-12-17", votes: 5, replies: 2, axis: .Thread },
+        // Syndicated copypasta under another username -> collapsed as duplicate.
+        DiscoveryItem { id: "EV-004", source: "Dev.to", url: "https://dev.to/reposter/mps", title: "PyTorch MPS silently falls back to CPU", text: "This is broken and drives me crazy. Currently I manually run a bash script every day to monitor memory and restart.", who: "copier", day: DAY_NOW - 5, date: "2026-12-22", votes: 1, replies: 0, axis: .Seed },
+        // Marketing promo -> filtered.
+        DiscoveryItem { id: "EV-005", source: "Hacker News", url: "https://news.ycombinator.com/item?id=100", title: "Show HN: We launched our cloud RL platform", text: "Check out our new cloud dashboard and join our waitlist!", who: "founder", day: DAY_NOW - 3, date: "2026-12-24", votes: 120, replies: 40, axis: .Seed },
+        // Shallow engagement -> filtered.
+        DiscoveryItem { id: "EV-006", source: "GitHub", url: "https://github.com/org/rl/issues/1#c2", title: "Re: MPS", text: "+1", who: "lurker", day: DAY_NOW - 2, date: "2026-12-25", votes: 1, replies: 0, axis: .Thread },
+        // Pure speculation -> filtered.
+        DiscoveryItem { id: "EV-007", source: "Reddit", url: "https://www.reddit.com/r/ml/comments/3/idea/", title: "Random thought", text: "What if someday in 10 years people might eventually train RL on watches? Pure speculation.", who: "dreamer", day: DAY_NOW - 1, date: "2026-12-26", votes: 2, replies: 0, axis: .Seed },
+    ]
+    let d: DemandLedger = analyze_demand("apple silicon rl training MPS", items, ["founder"], DAY_NOW)
+    assert d.independent_authors == 2 && d.sources_with_real_signals.len() == 2
+    assert d.same_author_collapsed == 1 && d.duplicates_collapsed == 1
+    assert d.marketing_filtered == 1 && d.engagement_noise_filtered == 1 && d.speculation_filtered == 1
+    assert d.meets_confidence_floor
+    assert d.workarounds.len() == 1 && d.wtp_quotes.len() == 1
+    assert d.trend == "persistent"
+    assert !d.observed.is_empty() && !d.inferred.is_empty()
+    // When nobody states WTP, wtp_quotes is strictly empty (never invented).
+    let no_wtp: DemandLedger = analyze_demand("mps", [items[0].clone()], [], DAY_NOW)
+    assert no_wtp.wtp_quotes.is_empty() && !no_wtp.meets_confidence_floor
+}
+
+test "engagement log-reference normalization and mode-aware freshness decay behave monotonically" {
+    assert engagement_score("Hacker News", 0, 0) == 0
+    assert engagement_score("Hacker News", 100, 50) > engagement_score("Hacker News", 5, 2)
+    assert engagement_score("Hacker News", 5000, 1000) <= 100
+    assert freshness_score(DAY_NOW, DAY_NOW, 30, .StrictRecent) == 100
+    assert freshness_score(DAY_NOW - 45, DAY_NOW, 30, .StrictRecent) == 0
+    assert freshness_score(DAY_NOW - 45, DAY_NOW, 30, .Evergreen) == 40
+}

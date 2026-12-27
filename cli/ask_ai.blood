@@ -1,0 +1,519 @@
+namespace repolen
+
+// The AI that answers: Claude, ChatGPT, Gemini or DeepSeek, whichever the user chose. Three of them are programs on this
+// Mac, signed in with the user's own plan. ChatGPT and DeepSeek can also be asked over the web with the user's own key
+// (see `web_talk`). Whoever it is gets the same rules, and no tools but ReapoLens's own: no files, no shell, no web.
+
+@derive(Copy, Eq)
+pub enum Brain { Claude, ChatGpt, Gemini, DeepSeek }
+
+pub const BRAINS: [Brain; 4] = [.Claude, .ChatGpt, .Gemini, .DeepSeek]
+
+/// Its name in the settings and in the Keychain.
+pub fn Brain.word(b: Brain) -> str { match b { .Claude => "claude", .ChatGpt => "chatgpt", .Gemini => "gemini", .DeepSeek => "deepseek" } }
+
+pub fn Brain.name(b: Brain) -> str { match b { .Claude => "Claude", .ChatGpt => "ChatGPT", .Gemini => "Gemini", .DeepSeek => "DeepSeek" } }
+
+/// Who hands out the keys for it, and sends the bill.
+pub fn Brain.maker(b: Brain) -> str { if b == .ChatGpt { "OpenAI" } else { b.name() } }
+
+pub fn brain_named(word: str) -> Option<Brain> {
+    for b in BRAINS { if b.word() == word { return .Some(b) } }
+    .None
+}
+
+/// One that can be asked. Without a path it's asked over the web, with the key.
+pub struct Ai { pub brain: Brain, pub path: str = "", pub key: str = "" }
+
+pub fn Ai.name(a: Ai) -> str { a.brain.name() }
+
+/// What an answer is paid with.
+pub fn bill_of(b: Brain, keyed: bool) -> str {
+    match b { .Claude => "your Claude plan", .ChatGpt => if keyed { "your OpenAI key" } else { "your ChatGPT plan" }, .Gemini => "your Google plan", .DeepSeek => "your DeepSeek key" }
+}
+
+pub fn Ai.bill(a: Ai) -> str { bill_of(a.brain, a.path.is_empty()) }
+
+/// Whether it threw away the conversation it was told to go on with.
+pub fn lost_it(said: str) -> bool {
+    said.contains("No conversation found") || said.contains("no rollout found") || (said.contains("conversation \"") && said.contains("not found"))
+}
+
+/// What to type in the Terminal to sign in, or "" when it takes a key.
+pub fn Brain.sign_in(b: Brain) -> str { match b { .Claude => "claude auth login", .ChatGpt => "codex login", .Gemini => "agy login", .DeepSeek => "" } }
+
+/// Where its program is to be had, or its keys.
+pub fn Brain.page(b: Brain) -> str {
+    match b { .Claude => "https://claude.com/claude-code", .ChatGpt => "https://developers.openai.com/codex/cli", .Gemini => "https://antigravity.google/product/antigravity-cli", .DeepSeek => "https://platform.deepseek.com/api_keys" }
+}
+
+/// What it says when it can't, in words that tell you what to do.
+pub fn Ai.trouble(a: Ai, said: str) -> str {
+    let low: str = std.text.ascii_lower_str(said)
+    if said.trim().is_empty() { return "${a.name()} stopped without saying why. Try again." }
+    // A key has its own words for this already.
+    if a.path.is_empty() { return said.clone() }
+    for sign in ["/login", "invalid api key", "authentication", "oauth token", "not logged in", "401 unauthorized", "please sign in", "not signed in", "login required"] {
+        if low.contains(sign) { return "${a.name()} isn't signed in. Open Settings and sign in again." }
+    }
+    said.clone()
+}
+
+/// How its answers are written down. What's asked over the web comes back the way Claude Code writes.
+@derive(Copy, Eq)
+pub enum Tongue { Claude, Codex, Agy }
+
+pub fn Ai.tongue(a: Ai) -> Tongue {
+    if a.path.is_empty() { return .Claude }
+    match a.brain { .ChatGpt => .Codex, .Gemini => .Agy, _ => .Claude }
+}
+
+// ---- Where they are ----
+
+const PLACES: [str; 5] = ["/.local/bin/claude", "/.claude/local/claude", "/.npm-global/bin/claude", "/.bun/bin/claude", "/bin/claude"]
+
+/// Where Claude Code is. An app started from the Finder knows no PATH, so the usual places are tried.
+pub fn find_claude() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let own: str = std.sys.Env.var("REPOLEN_CLAUDE") ?? ""
+    if own.starts_with("/") {
+        return if (std.sys.Fs.exists(own) ?? false) { .Some(own) } else { .None }
+    }
+    let tries: Vec<str> = []
+    let home: str = std.sys.Env.var("HOME") ?? ""
+    if home.starts_with("/") {
+        for p in PLACES {
+            tries.push("$home$p")
+        }
+    }
+    tries.push("/opt/homebrew/bin/claude")
+    tries.push("/usr/local/bin/claude")
+    for t in tries {
+        if (std.sys.Fs.exists(t) ?? false) {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+/// Codex, OpenAI's own program: the way to a ChatGPT plan.
+pub fn find_codex() -> Option<str> needs { std.sys.Fs, std.sys.Env } { find_ai_program("codex", "REPOLEN_CODEX") }
+
+/// Antigravity's `agy`, Google's own program. Since June 2026 it's the only way to a Google plan; the old `gemini` isn't.
+pub fn find_agy() -> Option<str> needs { std.sys.Fs, std.sys.Env } { find_ai_program("agy", "REPOLEN_AGY") }
+
+priv fn find_ai_program(name: str, own: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let given: str = std.sys.Env.var(own) ?? ""
+    if given.starts_with("/") { return if really_there(given) { .Some(given) } else { .None } }
+    let dirs: Vec<str> = []
+    for d in (std.sys.Env.var("PATH") ?? "").split(":") { if d.starts_with("/") { dirs.push(d.clone()) } }
+    let home: str = std.sys.Env.var("HOME") ?? ""
+    if home.starts_with("/") {
+        for d in ["/.local/bin", "/.bun/bin", "/.npm-global/bin", "/.gemini/bin"] { dirs.push("$home$d") }
+        if (try std.sys.Fs.list("$home/.nvm/versions/node")) is .Ok(all) { for e in all { dirs.push("$home/.nvm/versions/node/${e.name}/bin") } }
+    }
+    dirs.push("/opt/homebrew/bin")
+    dirs.push("/usr/local/bin")
+    first_there(dirs, name)
+}
+
+/// The first folder that has it. A link whose program was removed stays behind and doesn't count.
+pub fn first_there(dirs: Vec<str>, name: str) -> Option<str> needs { std.sys.Fs } {
+    for d in dirs { if really_there("$d/$name") { return .Some("$d/$name") } }
+    .None
+}
+
+fn really_there(path: str) -> bool needs { std.sys.Fs } { if (try std.sys.Fs.resolve(path)) is .Ok(real) { std.sys.Fs.exists(real) ?? false } else { false } }
+
+/// This one, if it's there. A key the user gave goes before the plan: they went out of their way for it.
+pub fn ai_of(b: Brain) -> Option<Ai> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let key: str = key_of(b)
+    if !key.is_empty() { return .Some(Ai { brain: b, key }) }
+    let path: Option<str> = match b { .Claude => find_claude(), .ChatGpt => find_codex(), .Gemini => find_agy(), .DeepSeek => .None }
+    if path is .Some(p) { .Some(Ai { brain: b, path: p.clone() }) } else { .None }
+}
+
+/// The one the user chose, or the first that's signed in when they never chose. It's never swapped for another by itself:
+/// that could cost money they didn't mean to spend.
+pub fn the_ai() -> Ai needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { rl.Thrown } {
+    if brain_named(read_prefs().ai) is .Some(b) {
+        return ai_of(b) ?? fail thrown("${b.name()} isn't connected. Connect it in the app's Settings, or choose another there")
+    }
+    if look_at_links().who("") is .Some(b) && ai_of(b) is .Some(a) { return a }
+    fail thrown("this needs an AI: Claude, ChatGPT, Gemini or DeepSeek. Connect one in the app's Settings")
+}
+
+/// Who will most likely answer, without asking anybody whether they're signed in: that takes a second or two.
+pub fn near_ai() -> Option<Ai> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if brain_named(read_prefs().ai) is .Some(b) { return ai_of(b) }
+    for b in BRAINS { if ai_of(b) is .Some(a) { return .Some(a) } }
+    .None
+}
+
+/// The same as `the_ai`, for what can go on without one.
+pub fn any_ai() -> Option<Ai> needs { std.sys.Fs, std.sys.Env, std.sys.Process } { if (try the_ai()) is .Ok(a) { .Some(a) } else { .None } }
+
+// ---- Keys ----
+
+/// Where an AI is asked over the web, and which model there.
+pub struct Host { pub base: str, pub model: str, pub keys: str }
+
+pub fn host_of(b: Brain) -> Option<Host> {
+    match b {
+        .ChatGpt => .Some(Host { base: "https://api.openai.com/v1", model: "gpt-6.2-sol", keys: "https://platform.openai.com/api-keys" }),
+        .DeepSeek => .Some(Host { base: "https://api.deepseek.com", model: "deepseek-v4-pro", keys: "https://platform.deepseek.com/api_keys" }),
+        _ => .None,
+    }
+}
+
+/// Whether this can be a key of theirs. Whatever else was on the clipboard is never sent anywhere.
+pub fn like_a_key(text: str) -> bool {
+    if text.len() < 20 || text.len() > 300 || !text.starts_with("sk-") || text.starts_with("sk-ant-") { return false }
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95) { return false }
+    }
+    true
+}
+
+/// Keys are in the Mac's Keychain under this name. Another home for ReapoLens has keys of its own.
+priv fn key_room() -> str needs { std.sys.Env } {
+    let home: str = std.sys.Env.var("REPOLEN_HOME") ?? ""
+    if home.is_empty() { "ReapoLens" } else { "ReapoLens ${short_hash(home)[0..8]}" }
+}
+
+/// The user's key, or "".
+pub fn key_of(b: Brain) -> str needs { std.sys.Env, std.sys.Process } {
+    if host_of(b).is_none() { return "" }
+    answer_from("/usr/bin/security", ["find-generic-password", "-a", b.word(), "-s", key_room(), "-w"]) ?? ""
+}
+
+/// The key goes in through a pipe: on a command line other programs could read it.
+pub fn keep_key(b: Brain, key: str) needs { std.sys.Env, std.sys.Process } fails { rl.Thrown } {
+    if host_of(b).is_none() || !like_a_key(key) { fail thrown("that doesn't look like a key from ${b.maker()}") }
+    let cmd = std.sys.command("/usr/bin/security")
+    std.sys.arg(mut cmd, "-i")
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { _ => fail thrown("the Keychain didn't open") }
+    let _ = try child.write_all("add-generic-password -U -a ${b.word()} -s \"${key_room()}\" -l \"ReapoLens: ${b.name()} key\" -w \"$key\"\n")
+    child.close_stdin()
+    let _ = try child.wait_within(20000000000)
+    child.abort()
+    if key_of(b) != key { fail thrown("the Keychain didn't take the key") }
+}
+
+pub fn drop_key(b: Brain) needs { std.sys.Env, std.sys.Process } {
+    let _ = answer_from("/usr/bin/security", ["delete-generic-password", "-a", b.word(), "-s", key_room()])
+}
+
+/// The last four letters, to tell one key from another.
+pub fn key_end(key: str) -> str { if key.len() < 20 { "" } else { key[key.len() - 4..key.len()].clone() } }
+
+// ---- How they're started ----
+
+pub struct Ask {
+    pub rules: str,
+    pub words: str,
+    /// low, medium or high. "" leaves it to the AI.
+    pub effort: str = "",
+    /// Goes on with this conversation.
+    pub session: str = "",
+    /// How ReapoLens's tools are started, the way Claude Code wants to read it, or "" for none.
+    pub hands: str = "",
+    /// What those tools are, as JSON.
+    pub tools: str = "",
+}
+
+pub struct Start {
+    pub program: str,
+    pub args: Vec<str>,
+    /// What it reads.
+    pub input: str,
+    /// Where it's started.
+    pub room: str,
+    /// What it isn't told about its surroundings, and what it's told on top.
+    pub without: Vec<str> = [],
+    pub with: Vec<str> = [],
+}
+
+/// What Codex comes with and doesn't get here.
+const CODEX_OFF: [str; 24] = [
+    "shell_tool", "unified_exec", "shell_snapshot", "apps", "plugins", "remote_plugin", "hooks", "goals", "multi_agent", "multi_agent_v2", "view_image", "image_generation",
+    "browser_use", "browser_use_external", "computer_use", "in_app_browser", "sleep_tool", "tool_suggest", "skill_mcp_dependency_install", "workspace_dependencies",
+    "default_mode_request_user_input", "defer_async_user_messaging", "model_catalog_lookup", "model_catalog_in_context",
+]
+
+/// Keys that may lie around. With them a program could bill the user's account instead of using their plan.
+const STRAY_KEYS: [str; 8] = ["OPENAI_API_KEY", "CODEX_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_API_KEY", "DEEPSEEK_API_KEY", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"]
+
+/// Files for this one question go into `dir`, a folder only the user can read. `room` is where a conversation is found again.
+pub fn start_for(ai: Ai, q: Ask, dir: str, room: str) -> Start needs { std.sys.Fs, std.sys.Process } fails { rl.Thrown } {
+    let stray: Vec<str> = []
+    for k in STRAY_KEYS { stray.push(k.clone()) }
+    if ai.path.is_empty() {
+        let o = rl.Obj.new()
+        o.text("host", ai.brain.word())
+        o.text("key", ai.key)
+        o.text("rules", q.rules)
+        o.text("words", q.words)
+        o.text("effort", q.effort)
+        o.raw("tools", if q.tools.is_empty() { "[]" } else { q.tools.clone() })
+        let me: str = std.sys.Process.self_path() catch { _ => fail thrown("ReapoLens can't find itself") }
+        let with: Vec<str> = []
+        for e in hands_env(q.hands) { with.push("${e.0}=${e.1}") }
+        return Start { program: me, args: [WEB_WORD.clone()], input: o.done(), room: room.clone(), without: stray, with }
+    }
+    try {
+        match ai.brain {
+            .ChatGpt => write_text_to("$dir/rules.md", q.rules)?,
+            .Gemini => {
+                std.sys.Fs.make_dir_all("$dir/.agents/agents")?
+                write_text_to("$dir/.agents/agents/repolen.md", agy_agent(q))?
+                if !q.hands.is_empty() { write_text_to("$dir/.agents/mcp_config.json", agy_hands(q.hands))? }
+            },
+            _ => if !q.hands.is_empty() { write_text_to("$dir/tools.json", q.hands)? },
+        }
+    } catch { e => fail thrown("could not write the question: ${e.kind.message()}") }
+    match ai.brain {
+        .ChatGpt => Start { program: ai.path.clone(), args: codex_args(q, dir, room), input: q.words.clone(), room: room.clone(), without: stray },
+        .Gemini => {
+            let m = rl.Obj.new()
+            m.text("content", q.words)
+            Start { program: ai.path.clone(), args: agy_args(q), input: "{\"event\":\"user\",\"message\":${m.done()}}\n", room: dir.clone(), without: stray }
+        },
+        // No limit on how long a tool may take: anything over two minutes would go on out of sight, and its answer would be lost.
+        _ => Start { program: ai.path.clone(), args: claude_args(q, dir), input: q.words.clone(), room: room.clone(), without: stray, with: ["CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0"] },
+    }
+}
+
+priv fn write_text_to(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text(path, text)? }
+
+/// The surroundings of ReapoLens's tools, from the way they're started. A GitHub token is never in there, only a pointer to it.
+priv fn hands_env(hands: str) -> Vec<(str, str)> {
+    let env = rl.V.of(rl.json_parse(hands) ?? "{}").get("mcpServers").get("repolen").get("env")
+    let out: Vec<(str, str)> = []
+    for k in env.keys() { if k != "GITHUB_TOKEN" { out.push((k.clone(), env.get(k).text())) } }
+    out
+}
+
+pub fn claude_args(q: Ask, dir: str) -> Vec<str> {
+    let out: Vec<str> = ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--tools", "", "--strict-mcp-config", "--mcp-config"]
+    if q.hands.is_empty() { out.push("{\"mcpServers\":{}}") } else { out.push("$dir/tools.json"); out.push("--allowedTools"); out.push("mcp__repolen") }
+    for a in ["--permission-mode", "dontAsk", "--setting-sources", ""] { out.push(a.clone()) }
+    if q.hands.is_empty() { out.push("--no-session-persistence") }
+    if !q.effort.is_empty() { out.push("--effort"); out.push(q.effort.clone()) }
+    out.push("--system-prompt")
+    out.push(q.rules.clone())
+    if !q.session.is_empty() { out.push("--resume"); out.push(q.session.clone()) }
+    out
+}
+
+pub fn codex_args(q: Ask, dir: str, room: str) -> Vec<str> {
+    let out: Vec<str> = ["exec", "--json", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "-s", "read-only", "-C", room.clone(), "--web-search", "disabled"]
+    // Only a new conversation takes this; one that goes on keeps it.
+    if q.session.is_empty() { out.push("--no-subagents") }
+    if q.hands.is_empty() { out.push("--ephemeral") }
+    for f in CODEX_OFF { out.push("--disable"); out.push(f.clone()) }
+    let set: Vec<str> = [
+        "approval_policy=\"never\"", "model_instructions_file=${rl.jstr("$dir/rules.md")}", "project_doc_max_bytes=0", "include_environment_context=false", "include_permissions_instructions=false", "skills.include_instructions=false",
+    ]
+    if !q.effort.is_empty() { set.push("model_reasoning_effort=${rl.jstr(q.effort)}") }
+    if !q.hands.is_empty() {
+        let h = rl.V.of(rl.json_parse(q.hands) ?? "{}").get("mcpServers").get("repolen")
+        let args: Vec<str> = []
+        for a in h.get("args").strs() { args.push(rl.jstr(a)) }
+        let env: Vec<str> = []
+        for e in hands_env(q.hands) { env.push("${e.0}=${rl.jstr(e.1)}") }
+        set.push("mcp_servers.repolen={command=${rl.jstr(h.get("command").text())},args=[${std.text.join(args, ",")}],env={${std.text.join(env, ",")}},env_vars=[\"GITHUB_TOKEN\"],default_tools_approval_mode=\"approve\",tool_timeout_sec=1800,startup_timeout_sec=30}")
+    }
+    for s in set { out.push("-c"); out.push(s.clone()) }
+    if !q.session.is_empty() { out.push("resume"); out.push(q.session.clone()) }
+    out.push("-")
+    out
+}
+
+/// Only ReapoLens's tools may be used without asking, and nobody is there to be asked.
+pub fn agy_args(q: Ask) -> Vec<str> {
+    let allow: str = if q.hands.is_empty() { "" } else { "\"mcp(repolen/*)\"" }
+    let deny: str = "\"command(*)\",\"read_file(*)\",\"write_file(*)\",\"read_url(*)\",\"execute_url(*)\",\"download_url(*)\"${if q.hands.is_empty() { ",\"mcp(*)\"" } else { "" }}"
+    let out: Vec<str> = [
+        "--input-format", "stream-json", "--output-format", "stream-json", "--no-server", "--disable-slash-commands", "--agent", "repolen",
+        "--settings", "{\"agentMode\":\"\",\"toolPermission\":\"request-review\",\"permissions\":{\"allow\":[$allow],\"deny\":[$deny]}}",
+    ]
+    if !q.session.is_empty() { out.push("--conversation"); out.push(q.session.clone()) }
+    out
+}
+
+/// Without `excludeDefaultComponents` it would have a shell, files and the web. It then isn't told what ReapoLens's tools
+/// are either, so that's said here.
+priv fn agy_agent(q: Ask) -> str {
+    let head: str = "---\nname: repolen\ndescription: ReapoLens\nexcludeDefaultComponents: true\ntools: []\nmainAgent: true\nsubagent: false\ncommandExecutionPolicy: \"off\"\n---\n\n${q.rules}\n"
+    if q.tools.is_empty() { return head }
+    let list: Vec<str> = []
+    for t in rl.V.of(rl.json_parse(q.tools) ?? "[]").list() {
+        list.push("### ${t.get("name").text()}\n${t.get("description").text()}\nArguments: ${t.get("inputSchema").json()}")
+    }
+    "$head\n## Your tools\n\nYou reach each of them with call_mcp_tool: ServerName is \"repolen\", ToolName is its name here, Arguments is an object. These are all there are.\n\n${std.text.join(list, "\n\n")}\n"
+}
+
+priv fn agy_hands(hands: str) -> str {
+    let h = rl.V.of(rl.json_parse(hands) ?? "{}").get("mcpServers").get("repolen")
+    let env = rl.Obj.new()
+    for e in hands_env(hands) { env.text(e.0, e.1) }
+    "{\"mcpServers\":{\"repolen\":{\"command\":${h.get("command").json()},\"args\":${h.get("args").json()},\"env\":${env.done()},\"timeoutSeconds\":1800}}}"
+}
+
+/// What a program gets to know about its surroundings: the same as this one, with the way to its helpers. A window started
+/// from the Dock knows hardly any.
+pub fn env_with(have: std.sys.EnvMap, home: str, without: Vec<str>, with: Vec<str>) -> Vec<str> {
+    let path: str = have.get("PATH") ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+    let out: Vec<str> = ["PATH=$home:$path:/opt/homebrew/bin:/usr/local/bin"]
+    let own: Vec<str> = ["PATH"]
+    for w in with { out.push(w.clone()); own.push(w[0..std.text.find(w, "=") ?? w.len()].clone()) }
+    for e in have.entries_bytes() {
+        let key: str = std.text.from_utf8_lossy(e.key.view_of())
+        if !own.contains(key) && !without.contains(key) { out.push("$key=${std.text.from_utf8_lossy(e.value.view_of())}") }
+    }
+    out
+}
+
+/// The folder of a program, and Node's: Codex is started by it, and an app from the Dock doesn't know where it is.
+pub fn way_to(program: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let own: str = workshop.folder_of(program)
+    if !program.ends_with("/codex") { return own }
+    if find_program("node", ways()) is .Some(node) { "$own:${workshop.folder_of(node)}" } else { own }
+}
+
+/// Starts it. Its question goes in through a pipe, never on the command line, where other programs could read it.
+pub fn start_ai(name: str, s: Start) -> std.sys.IoChild needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { rl.Thrown } {
+    let cmd = std.sys.command(s.program)
+    for a in s.args { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, s.room)
+    cmd.env = .Some(env_with(std.sys.Env.snapshot(), way_to(s.program), s.without, s.with))
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { e => fail thrown("could not start $name: ${e.kind.message()}") }
+}
+
+// ---- One question, one answer ----
+
+/// What came back, and from which model.
+pub struct Reply {
+    pub text: str,
+    pub model: str = "",
+    /// Words read and written, as the plan or the bill counts them.
+    pub tokens: u64 = 0,
+}
+
+/// How an answer ended, gathered from what was written down on the way.
+pub struct End { pub over: bool = false, pub bad: bool = false, pub text: str = "", pub why: str = "", pub model: str = "", pub tokens: u64 = 0 }
+
+pub fn End.hear(mut e: End, how: Tongue, line: str) {
+    // Most lines are single words on the way.
+    if how == .Claude && !line.contains("\"result\"") { return }
+    let v = rl.V.of(rl.json_parse(line.trim().clone()) ?? return)
+    if how == .Claude && !v.get("type").nullish() && !v.get("type").is("result") { return }
+    match how {
+        .Claude => {
+            e.over = true
+            e.text = v.get("result").text()
+            e.bad = v.get("is_error").truthy()
+            if e.bad { e.why = e.text.clone() }
+            let models: Vec<str> = v.get("modelUsage").keys()
+            if !models.is_empty() { e.model = models[0].clone() }
+            let u = v.get("usage")
+            e.tokens = counted(u.get("input_tokens").num0() + u.get("output_tokens").num0() + u.get("cache_read_input_tokens").num0() + u.get("cache_creation_input_tokens").num0())
+        },
+        .Codex => match v.get("type").text() {
+            "item.completed" => if v.get("item").get("type").is("agent_message") { e.text = v.get("item").get("text").text() },
+            "error" => e.why = v.get("message").text(),
+            "turn.failed" => { e.over = true; e.bad = true; e.why = v.get("error").get("message").text() },
+            "turn.completed" => { e.over = true; e.tokens = counted(v.get("usage").get("input_tokens").num0() + v.get("usage").get("output_tokens").num0()) },
+            _ => {},
+        },
+        .Agy => match v.get("event").text() {
+            "init" => e.model = v.get("init").get("model").text(),
+            "result" => {
+                let r = v.get("result")
+                e.over = true
+                e.text = r.get("response").text()
+                e.bad = !r.get("status").is("SUCCESS")
+                e.why = r.get("error").text()
+                e.tokens = counted(r.get("usage").get("total_tokens").num0())
+            },
+            _ => {},
+        },
+    }
+}
+
+priv fn counted(n: f64) -> u64 { std.num.max(n, 0.0).to_u64() }
+
+/// The last thing a program said on its way out.
+pub fn last_line(text: str) -> str {
+    let out: str = ""
+    for l in text.split("\n") { if !l.trim().is_empty() { out = l.trim().clone() } }
+    rl.one_line(if out.starts_with("Error: ") { out[7..out.len()].clone() } else { out }, 300)
+}
+
+/// Nothing heard for this long means that nothing will come. Codex and `agy` say nothing while they think, so they get longer.
+const SILENCE: u64 = 150
+const LONG_SILENCE: u64 = 420
+
+/// Asks once: it gets words and gives words back. It can read no file, run nothing and use no tool. `on` is called a few
+/// times a second; when it says false, the AI is stopped and nothing comes back.
+pub fn ask_alone(ai: Ai, rules: str, words: str, minutes: u64, room: str, effort: str, on: () -> bool) -> Option<Reply> needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } fails { rl.Thrown } {
+    let dir: str = "$room/ask-${std.sys.Process.pid()}-${std.time.wall_ns()}"
+    try { std.sys.Fs.make_dir_all(room)?; std.sys.Fs.create_dir_mode(dir, 448)? } catch { e => fail thrown("could not make $dir: ${e.kind.message()}") }
+    defer gone(dir)
+    let name: str = ai.name()
+    // Not on the leash: that hands words over through a pipe with a name, and there Claude Code never sees their end.
+    // It has no tools here, so if this program goes away it can only finish its answer to nobody.
+    let s: Start = start_for(ai, Ask { rules: rules.clone(), words: words.clone(), effort: effort.clone() }, dir, room)?
+    let child = start_ai(name, s)?
+    let _ = try child.write_all(s.input)
+    child.close_stdin()
+    let quiet: u64 = if ai.tongue() == .Claude { SILENCE } else { LONG_SILENCE }
+    let out = std.bytes.Bytes.new()
+    let errs = std.bytes.Bytes.new()
+    let from: u64 = now_secs()
+    let heard: u64 = from
+    let seen: u64 = 0
+    let end = End {}
+    let why: str = ""
+    loop {
+        if !on() { let_go(move child); return .None }
+        let _ = try child.read_stderr_within(mut errs, 1000000)
+        match try child.read_stdout_within(mut out, 200000000) {
+            .Ok(n) => if n == 0 { break } else { heard = now_secs() },
+            .Err(e) => if e.kind != .TimedOut { break },
+        }
+        while seen < out.len() {
+            if out.view_of()[seen] != 10 { seen += 1; continue }
+            let line: str = std.text.from_utf8_lossy(out.view_of()[0..seen])
+            out.consume(seen + 1)
+            seen = 0
+            end.hear(ai.tongue(), line)
+        }
+        if end.over { break }
+        if now_secs() > heard + quiet { why = "$name stopped answering"; break }
+        if now_secs() > from + minutes * 60 { why = "$name took longer than ${workshop.count(minutes, "minute")}, so it was stopped"; break }
+        if out.len() > 8000000 { why = "$name's answer never ended"; break }
+    }
+    let _ = try child.read_stderr_within(mut errs, 50000000)
+    // Without an end of line behind it, it's still the answer.
+    if !end.over && why.is_empty() { end.hear(ai.tongue(), std.text.from_utf8_lossy(out.view_of())) }
+    if why.is_empty() { child.abort() } else { let_go(move child) }
+    if !why.is_empty() { fail thrown(why) }
+    if end.bad || end.text.trim().is_empty() {
+        let more: str = if end.why.trim().is_empty() { last_line(std.text.from_utf8_lossy(errs.view_of())) } else { rl.one_line(end.why, 300) }
+        fail thrown(if more.is_empty() { "$name gave no answer" } else { "$name couldn't answer: $more" })
+    }
+    .Some(Reply { text: end.text.clone(), model: if end.model.is_empty() { name } else { end.model.clone() }, tokens: end.tokens })
+}
+
+/// A polite word first: Codex is only a starter, and has to end the program it started itself.
+priv fn let_go(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let _ = try std.sys.Process.kill(child.pid().to_u64(), std.os.SIGTERM)
+    let _ = try child.wait_within(1500000000)
+    child.abort()
+}
+
+priv fn gone(dir: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(dir) }
+
+priv fn now_secs() -> u64 needs { std.sys.Clock } { (std.time.wall_ns() / 1000000000).to_u64() }

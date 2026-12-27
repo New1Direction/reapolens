@@ -1,0 +1,139 @@
+namespace rl
+
+// Ports of ask-library.js and ask-repo.js: grounded Q&A over the library or one repo.
+
+pub fn ask_library_call(f: str, a: V) -> Option<str> {
+    if f == "buildAskPrompt" {
+        return .Some(as_text(build_ask_prompt(a.at(0), a.at(1))))
+    }
+    if f == "parseAskAnswer" {
+        return .Some(as_text(js_trim(a.at(0).or(""))))
+    }
+    if f == "buildFilterPrompt" {
+        return .Some(as_text(build_filter_prompt(a.at(0), a.at(1))))
+    }
+    if f == "parseFilterResult" {
+        return .Some(json_list(parse_filter_result(a.at(0))))
+    }
+    .None
+}
+
+priv fn missing(question: V, docs: V) -> bool { !question.truthy() || !docs.is_list() || docs.len() == 0 }
+
+/// One `--- owner/name ---` section per library repo.
+priv fn corpus(docs: V) -> str {
+    let out: Vec<str> = []
+    for d in docs.list() {
+        let desc: V = d.get("description")
+        let health: V = d.get("health")
+        let eli5: V = d.get("eli5")
+        out.push(join_filled([
+            "--- ${d.get("repoId").or("unknown")} ---",
+            if desc.truthy() { "Description: ${truncate(desc, 120)}" } else { "" },
+            line_if("Category: ", d.get("category")),
+            list_line("Capabilities: ", d.get("capabilities"), ", ", ALL),
+            if health.truthy() { "Health: ${health.show()}/100" } else { "" },
+            line_if("Decision: ", d.get("decision")),
+            if eli5.truthy() { "Summary: ${truncate(eli5, 180)}" } else { "" },
+        ], "\n"))
+    }
+    std.text.join(out, "\n\n")
+}
+
+pub fn build_ask_prompt(question: V, docs: V) -> str {
+    if missing(question, docs) {
+        return ""
+    }
+    """
+You are RepoLens, a developer assistant. Answer the question below using ONLY the repositories listed here — these are from the user's own analyzed library. Cite repo names in your answer. Keep it to 2–4 sentences unless the question clearly needs more. If none of these repos address the question, say so briefly.
+
+${fenced(corpus(docs))}
+
+Question: ${question.show()}
+"""
+}
+
+pub fn build_filter_prompt(question: V, docs: V) -> str {
+    if missing(question, docs) {
+        return ""
+    }
+    """
+You are RepoLens filtering a user's repository library.
+The user wants to find: "${question.show()}"
+
+Return a JSON array of repoId strings (from the list below) that best match the request, sorted by relevance (most relevant first). Include only repos that clearly match. Return [] if none match. Return ONLY valid JSON — no prose, no markdown, no explanation.
+
+${fenced(corpus(docs))}
+"""
+}
+
+/// The AI's ranked repoIds; empty on any parsing failure.
+pub fn parse_filter_result(raw: V) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Ok(t) = try json_parse(strip_fences(raw.or(""))) else { return out }
+    for x in V.of(t).list() {
+        let s: str = js_trim(x.show())
+        if !s.is_empty() {
+            out.push(s)
+        }
+    }
+    out
+}
+
+pub fn ask_repo_call(f: str, a: V) -> Option<str> {
+    if f == "buildAskRepoPrompt" {
+        return .Some(as_text(build_ask_repo_prompt(a.at(0), a.at(1), a.at(2))))
+    }
+    if f == "parseAskRepoAnswer" {
+        return .Some(as_text(js_trim(a.at(0).or(""))))
+    }
+    .None
+}
+
+pub fn build_ask_repo_prompt(question: V, a: V, history: V) -> str {
+    if !question.truthy() || !a.get("repoId").truthy() {
+        return ""
+    }
+    let id: str = a.get("repoId").show()
+    let flags: Vec<str> = []
+    for f in a.get("red_flags").list() {
+        let t: V = if f.is_str() { f } else { f.get("text") }
+        if t.truthy() && flags.len() < 5 {
+            flags.push(t.show())
+        }
+    }
+    let alts: Vec<str> = []
+    for x in a.get("alternatives").list() {
+        if alts.len() < 4 {
+            alts.push(x.get("name").or(x.text()))
+        }
+    }
+    let desc: V = a.get("description")
+    let eli5: V = a.get("eli5")
+    let tech: V = a.get("technical")
+    let score: V = a.get("health").get("score")
+    let lines: str = join_filled([
+        "## $id",
+        if desc.truthy() { "Description: ${truncate(desc, 200)}" } else { "" },
+        line_if("Primary language: ", a.get("language")),
+        line_if("License: ", a.get("license")),
+        stars_line(a.get("stars")),
+        line_if("Category: ", a.get("category")),
+        if eli5.truthy() { "\nSummary: ${truncate(eli5, 300)}" } else { "" },
+        if tech.truthy() { "\nTechnical: ${truncate(tech, 300)}" } else { "" },
+        list_line("\nUse cases: ", a.get("use_cases"), "; ", 5),
+        list_line("\nPros: ", a.get("pros"), "; ", ALL),
+        list_line("\nCons: ", a.get("cons"), "; ", ALL),
+        if flags.is_empty() { "" } else { "\nRed flags: ${std.text.join(flags, "; ")}" },
+        list_line("\nCapabilities: ", a.get("capabilities"), ", ", ALL),
+        if score.truthy() { "\nHealth score: ${score.show()}/100" } else { "" },
+        if alts.is_empty() { "" } else { "\nAlternatives: ${std.text.join(alts, ", ")}" },
+    ], "\n")
+    let turns: Vec<str> = []
+    for h in history.list() {
+        turns.push("Q: ${h.get("question").show()}\nA: ${truncate(h.get("answer"), 200)}")
+    }
+    let prior: str = if turns.is_empty() { "" } else { "\n\n## Prior conversation\n${std.text.join(turns, "\n\n")}" }
+    let role: str = "You are RepoLens. Answer the question about **${named(a.get("repoId"))}** using ONLY the analysis data below. Be specific and cite details. 2–4 sentences unless the question clearly needs more. If the data does not contain enough information to answer, say so."
+    "$role\n${fenced("$lines$prior")}\n\nQuestion: ${question.show()}"
+}

@@ -1,0 +1,339 @@
+namespace repolen
+
+// `repolen daily`: takes apart today's trending repos, some that are about to trend and the next few
+// all-time top ones, and puts them on the shelf. What it brings in leaves again after a while; what the user took apart stays.
+
+/// Smaller than `teardown` allows, so a round stays light on the connection.
+const DAILY_ARCHIVE: u64 = 125829120
+
+/// Fewer than `teardown` keeps, so a month of finds doesn't bury the user's own parts.
+const DAILY_PARTS: u64 = 40
+
+/// Below this it's a list of links or a page, not a machine.
+const FEWEST_PARTS: u64 = 3
+
+priv struct Wishes {
+    trending: u64,
+    rising: u64,
+    top: u64,
+    keep: u64,
+    language: str,
+    since: str,
+}
+
+pub fn number(args: Vec<str>, name: str, usual: u64, most: u64) -> u64 fails { rl.Thrown } {
+    let s: str = option(args, name)
+    if s.is_empty() {
+        if args.contains(name) {
+            fail thrown("$name needs a number")
+        }
+        return usual
+    }
+    let n: u64 = 0
+    for c in s.chars() {
+        if c < 48 || c > 57 || n > most {
+            fail thrown("$name needs a number from 0 to $most")
+        }
+        n = n * 10 + (c.to_u64() - 48)
+    }
+    if n > most {
+        fail thrown("$name needs a number from 0 to $most")
+    }
+    n
+}
+
+pub fn wishes(args: Vec<str>) -> Wishes fails { rl.Thrown } {
+    // Eight inspections and a short look at what's rising fit in GitHub's sixty requests an hour without a token.
+    let w = Wishes {
+        trending: number(args, "--trending", 3, 25)?, rising: number(args, "--rising", 3, 25)?, top: number(args, "--top", 2, 25)?,
+        keep: number(args, "--keep", 30, 365)?, language: language_in(args)?, since: option(args, "--since"),
+    }
+    if w.keep == 0 {
+        fail thrown("--keep needs at least one day")
+    }
+    if w.since.is_empty() {
+        w.since = "daily"
+    }
+    if !workshop.one_of(w.since, ["daily", "weekly", "monthly"]) {
+        fail thrown("--since is daily, weekly or monthly")
+    }
+    w
+}
+
+pub fn language_in(args: Vec<str>) -> str fails { rl.Thrown } {
+    let s: str = std.text.ascii_lower_str(option(args, "--language"))
+    for c in s.chars() {
+        if !(c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 43 || c == 35 || c == 45) {
+            fail thrown("--language is one language, such as rust or c++")
+        }
+    }
+    s
+}
+
+/// Text from GitHub, or a sentence about why not.
+pub fn page(url: str, accept: str, token: str) -> str needs { http.Client } fails { rl.Thrown } {
+    let resp: http.ClientResponse = try { send(github_get(url, token, accept)?)? } catch { _ => fail thrown("GitHub could not be reached") }
+    if resp.status != 200 {
+        fail thrown(if resp.status == 403 || resp.status == 429 { "GitHub's limit is reached; try again in an hour" } else { "GitHub answered HTTP ${resp.status}" })
+    }
+    std.text.from_utf8_lossy(resp.bytes())
+}
+
+priv fn trending_now(w: Wishes) -> Vec<str> needs { http.Client } fails { rl.Thrown } {
+    let lang: str = if w.language.is_empty() { "" } else { "/${rl.encode_uri(w.language)}" }
+    // A public page: it gets no token.
+    let names: Vec<str> = workshop.trending_in(page("https://github.com/trending$lang?since=${w.since}", "text/html", "")?)
+    if names.is_empty() {
+        fail thrown("no repos on it; the page may have changed, or nothing is trending in that language")
+    }
+    names
+}
+
+priv fn top_page(w: Wishes, n: u64, token: str) -> Vec<str> needs { http.Client } fails { rl.Thrown } {
+    // Only languages the workshop reads.
+    let langs: str = if w.language.is_empty() { "language:python language:typescript language:javascript language:rust language:go" } else { "language:${w.language}" }
+    let url: str = "https://api.github.com/search/repositories?q=${rl.encode_uri("stars:>5000 archived:false $langs")}&sort=stars&order=desc&per_page=100&page=$n"
+    workshop.found_in(rl.V.of(rl.json_parse(page(url, "application/vnd.github+json", token)?) ?? "{}"))
+}
+
+priv enum Brought {
+    In { t: workshop.Teardown },
+    /// Won't work next time either.
+    LeftOut { why: str },
+    /// Worth another try tomorrow.
+    Later { why: str },
+}
+
+priv fn bring_in(slug: str, found: str, day: u64, dir: str, token: str) -> Brought needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let opened: Opened = try { open_github(slug, "", token, [], DAILY_ARCHIVE)? } catch {
+        rl.Thrown { msg } => return if msg.contains(TOO_BIG) { .LeftOut { why: "too big for a daily round" } } else { .Later { why: msg.clone() } },
+    }
+    let t: workshop.Teardown = try { take_apart(opened, lay_out(opened), DAILY_PARTS)? } catch {
+        rl.Thrown { .. } => return .LeftOut { why: "no code the workshop reads" },
+    }
+    if t.parts.len() < FEWEST_PARTS {
+        return .LeftOut { why: "hardly any parts" }
+    }
+    t.found = found.clone()
+    t.day = day
+    inspect(slug, mut t, token)
+    try { put_on_shelf(dir, t, "")? } catch { rl.Thrown { msg } => return .Later { why: msg.clone() } }
+    note_open(dir, slug, token)
+    .In { t }
+}
+
+pub struct Round {
+    day: u64,
+    dir: str,
+    token: str,
+    keep: u64,
+    seen: Vec<workshop.Seen>,
+    came: Vec<workshop.Teardown>,
+    left_out: Vec<workshop.Seen>,
+    trouble: Vec<str>,
+    /// Failures in a row. After a few, GitHub or the network is down.
+    misses: u64,
+}
+
+pub fn start_round(dir: str, token: str, keep: u64) -> Round needs { std.sys.Fs, std.sys.Clock } {
+    let log: str = std.sys.Fs.read_text(seen_path(dir)) ?? "{}"
+    Round {
+        day: (std.time.wall_ns() / 86400000000000).to_u64(), dir: dir.clone(), token: token.clone(), keep, seen: workshop.seen_from(rl.V.of(rl.json_parse(log) ?? "{}")),
+        came: [], left_out: [], trouble: [], misses: 0,
+    }
+}
+
+priv fn Round.gave_up(r: Round) -> bool { r.misses >= 3 }
+
+/// Works down a list until `want` repos are in. Returns how many came in.
+pub fn Round.walk(mut r: Round, names: Vec<str>, found: str, want: u64) -> u64 needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let got: u64 = 0
+    for slug in names {
+        if got >= want || r.gave_up() || r.left_out.len() >= 25 {
+            break
+        }
+        if !workshop.is_due(slug, found, r.seen, r.day, r.keep) {
+            continue
+        }
+        std.sys.Stdio.eprintln("repolen: taking $slug apart ...")
+        let one = workshop.Seen { repo: slug.clone(), day: r.day, found: found.clone(), why: "" }
+        match bring_in(slug, found, r.day, r.dir, r.token) {
+            .In { t } => {
+                got += 1
+                r.misses = 0
+                r.came.push(t.clone())
+            },
+            .LeftOut { why } => {
+                r.misses = 0
+                one.why = why.clone()
+                r.left_out.push(one.clone())
+            },
+            .Later { why } => {
+                r.misses += 1
+                r.trouble.push("Skipped $slug for now: ${rl.one_line(why, 200)}")
+                continue
+            },
+        }
+        r.seen.push(move one)
+        // After every repo, so a round that gets cut off isn't done twice.
+        try { write_whole(seen_path(r.dir), workshop.seen_json(r.seen))? } catch { rl.Thrown { msg } => r.trouble.push(msg.clone()) }
+    }
+    got
+}
+
+priv fn seen_path(dir: str) -> str { "${workshop.folder_of(dir)}/daily.json" }
+
+pub fn daily(args: Vec<str>, dir: str, token: str) -> str needs { http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process } fails { rl.Thrown } {
+    if args.contains("--stop") {
+        return stop_daily()?
+    }
+    let w: Wishes = wishes(args)?
+    let at: str = option(args, "--schedule")
+    if !at.is_empty() || args.contains("--schedule") {
+        return start_daily(at, w, dir)?
+    }
+    let r: Round = start_round(dir, token, w.keep)
+    let day: u64 = r.day
+    let bad: Vec<str> = []
+    let shelf: Vec<Shelved> = read_shelf(dir, mut bad)
+    // What the user took apart is already here, and stays theirs. Only for this round, not for the log.
+    let logged: u64 = r.seen.len()
+    let own: Vec<str> = own_names(shelf)
+    if w.trending > 0 {
+        let names: Vec<str> = try { trending_now(w)? } catch {
+            rl.Thrown { msg } => {
+                r.trouble.push("Could not read GitHub's trending page: $msg.")
+                []
+            },
+        }
+        let _ = r.walk(others(names, own), "trending", w.trending)
+    }
+    if w.rising > 0 && !r.gave_up() {
+        let names: Vec<str> = try { to_take(climb(w.rising + w.top, w.language, dir, token, mut r.trouble)?) } catch {
+            rl.Thrown { msg } => {
+                r.trouble.push("Could not look for rising repos: $msg.")
+                []
+            },
+        }
+        let _ = r.walk(others(names, own), "rising", w.rising)
+    }
+    let got: u64 = 0
+    // The search stops at a thousand repos.
+    for n in 1..11u64 {
+        if got >= w.top || r.gave_up() {
+            break
+        }
+        let names: Vec<str> = try { top_page(w, n, token)? } catch {
+            rl.Thrown { msg } => {
+                r.trouble.push("Could not read GitHub's top list: $msg.")
+                break
+            },
+        }
+        if names.is_empty() {
+            break
+        }
+        got += r.walk(others(names, own), "top", w.top - got)
+    }
+    let gone: u64 = 0
+    for s in shelf {
+        // One that just came back has a new date on disk and stays.
+        let back: bool = false
+        for t in r.came {
+            back = back || t.repo == s.teardown.repo
+        }
+        if !back && workshop.has_expired(s.teardown, day, w.keep) && (try std.sys.Fs.remove("$dir/${shelf_file(s.teardown.repo)}")) is .Ok(_) {
+            gone += 1
+        }
+    }
+    if r.came.is_empty() && r.seen.len() == logged && !r.trouble.is_empty() {
+        fail thrown(std.text.join(r.trouble, "\n  "))
+    }
+    let text: str = workshop.round_text(day, r.came, r.left_out, r.trouble, gone)
+    write_whole("${workshop.folder_of(dir)}/today.txt", printable(text))?
+    text.push("  Put it to work: repolen ideas\n\n")
+    text
+}
+
+/// What the user took apart, in small letters. A round would turn it into a find that leaves after a while.
+pub fn own_names(shelf: Vec<Shelved>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in shelf {
+        if s.teardown.found.is_empty() {
+            out.push(std.text.ascii_lower_str(s.teardown.repo))
+        }
+    }
+    out
+}
+
+pub fn others(names: Vec<str>, own: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in names {
+        if !own.contains(std.text.ascii_lower_str(n)) {
+            out.push(n.clone())
+        }
+    }
+    out
+}
+
+// ---- Every day by itself ----
+
+priv fn launch_path() -> str needs { std.sys.Env } fails { rl.Thrown } {
+    let home: str = std.sys.Env.var("HOME") ?? ""
+    if !home.starts_with("/") {
+        fail thrown("don't know where your home folder is; set HOME")
+    }
+    "$home/Library/LaunchAgents/${workshop.DAILY_LABEL}.plist"
+}
+
+/// `load` and `unload` take a file. The newer `bootout` takes a whole login session when the file is missing.
+priv fn launchctl(words: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/launchctl")
+    for w in words {
+        std.sys.arg(mut cmd, w)
+    }
+    let .Ok(o) = try std.sys.Process.run_status(cmd) else { return false }
+    o.status == .Code { code: 0 }
+}
+
+priv fn start_daily(at: str, w: Wishes, dir: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { rl.Thrown } {
+    let when: (u64, u64) = workshop.clock_time(at) ?? fail thrown("at what time? try: repolen daily --schedule 9:00")
+    let run: str = own_path()
+    if !run.starts_with("/") {
+        run = find_program("repolen", ways()) ?? fail thrown("don't know where repolen is; start it with its full path")
+    }
+    let words: Vec<str> = [run.clone(), "daily", "--trending", "${w.trending}", "--rising", "${w.rising}", "--top", "${w.top}", "--keep", "${w.keep}", "--since", w.since.clone()]
+    if !w.language.is_empty() {
+        words.push("--language")
+        words.push(w.language.clone())
+    }
+    let minute: str = if when.1 < 10 { "0${when.1}" } else { "${when.1}" }
+    if std.os.target() != .MacOs {
+        return "\n  ReapoLens can only set this up by itself on a Mac. Add this line with `crontab -e`:\n\n    ${when.1} ${when.0} * * * ${std.text.join(words, " ")}\n\n"
+    }
+    let path: str = launch_path()?
+    let home: str = workshop.folder_of(dir)
+    try {
+        std.sys.Fs.make_dir_all(workshop.folder_of(path))?
+        std.sys.Fs.make_dir_all(home)?
+    } catch { e => fail thrown("could not make a folder: ${e.kind.message()}") }
+    if std.sys.Fs.exists(path) ?? false {
+        let _ = launchctl(["unload", path.clone()])
+    }
+    let own_home: str = std.sys.Env.var("REPOLEN_HOME") ?? ""
+    write_whole(path, workshop.launch_file(words, when, if own_home.is_empty() { "" } else { home }, "$home/daily.log"))?
+    if !launchctl(["load", path.clone()]) || !launchctl(["list", workshop.DAILY_LABEL]) {
+        let _ = try std.sys.Fs.remove(path)
+        fail thrown("macOS didn't accept the schedule, so nothing was changed")
+    }
+    "\n  Every day at ${when.0}:$minute ReapoLens takes ${w.trending} trending, ${w.rising} rising and ${w.top} top repos apart. A sleeping Mac does it on waking.\n  Read the latest round: $home/today.txt\n  Turn it off: repolen daily --stop\n\n"
+}
+
+priv fn stop_daily() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { rl.Thrown } {
+    let path: str = launch_path()?
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return "\n  The daily round wasn't on.\n\n"
+    }
+    let _ = launchctl(["unload", path.clone()])
+    std.sys.Fs.remove(path) catch { e => fail thrown("could not remove $path: ${e.kind.message()}") }
+    "\n  The daily round is off. Your shelf stays as it is.\n\n"
+}

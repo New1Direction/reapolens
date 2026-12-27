@@ -1,0 +1,814 @@
+namespace rl
+
+// The Library page (library.js), part one: the card grid, stats, filter chips, and the hover,
+// evaluation and quick-decision panels. The DOM, its events and chrome.* stay on the JS side.
+//
+// Functions take rows plus the page's lookup tables, all keyed by repo id:
+//   { decisions, evals, notes, rubric, collections, nlFilter, pinned, selected, compare }
+
+const DAY: f64 = 86400000.0
+pub const LANG_COLORS: str = """
+{"JavaScript":"#f1e05a","TypeScript":"#3178c6","Python":"#3572A5","Rust":"#dea584","Go":"#00ADD8",
+"Java":"#b07219","Ruby":"#701516","C++":"#f34b7d","C":"#555555","C#":"#178600","PHP":"#4F5D95",
+"Swift":"#F05138","Kotlin":"#A97BFF","Shell":"#89e051","HTML":"#e34c26","CSS":"#563d7c","Vue":"#41b883","Dart":"#00B4AB"}
+"""
+
+pub fn library_call(f: str, a: V) -> Option<str> {
+    if f == "grid" {
+        return .Some(grid(a.at(0), a.at(1), a.at(2), a.at(3).num0()))
+    }
+    if f == "hover" {
+        return .Some(as_text(hover(a.at(0), a.at(1), a.at(2), a.at(3), a.at(4).num0())))
+    }
+    if f == "selection" {
+        return .Some(selection(a.at(0).num0(), a.at(1).truthy()))
+    }
+    if f == "stats" {
+        return .Some(as_text(stats_bar(a.at(0), a.at(1), a.at(2).num0(), a.at(3))))
+    }
+    if f == "nlBanner" {
+        return .Some(as_text(nl_banner(a.at(0))))
+    }
+    if f == "importConfirm" {
+        return .Some(as_text(import_confirm(a.at(0), a.at(1))))
+    }
+    if f == "caps" {
+        return .Some(as_text(cap_chips(a.at(0), a.at(1).text(), a.at(2).truthy())))
+    }
+    if f == "decisionChips" {
+        return .Some(as_text(decision_chips(a.at(0), a.at(1), a.at(2).text())))
+    }
+    if f == "collectionChips" {
+        return .Some(as_text(collection_chips(a.at(0), a.at(1).text(), a.at(2).show())))
+    }
+    if f == "boards" {
+        return .Some(as_text(boards_menu(a.at(0), a.at(1))))
+    }
+    if f == "askAnswer" {
+        let v: V = a.at(0)
+        if v.get("loading").truthy() {
+            return .Some("\"<span class=\\\"ask-spinner\\\">Asking your library…</span>\"")
+        }
+        if v.get("error").truthy() {
+            return .Some(as_text("<span class=\"ask-err\">${esc(v.get("error").show())}</span><button class=\"ask-dismiss\" aria-label=\"Dismiss\">✕</button>"))
+        }
+        if v.get("answer").truthy() {
+            return .Some(as_text("<div class=\"ask-text\">${esc(v.get("answer").show())}</div><button class=\"ask-dismiss\" aria-label=\"Dismiss answer\">✕</button>"))
+        }
+        return .Some("\"\"")
+    }
+    if f == "quickDecision" {
+        return .Some(as_text(quick_decision(a.at(0).show(), a.at(1), a.at(2).or(""))))
+    }
+    if f == "evalPanel" {
+        return .Some(as_text(eval_panel(a.at(0), a.at(1), a.at(2).show(), a.at(3).truthy())))
+    }
+    if f == "rubric" {
+        return .Some(rubric_from(a.at(0).show(), a.at(1)))
+    }
+    if f == "empty" {
+        let vee: str = if a.at(0).nullish() { """
+<svg class="lib-empty-glyph" width="72" height="72" viewBox="0 0 72 72" fill="none" aria-hidden="true">
+  <circle class="leg l1" cx="30" cy="30" r="19" stroke="currentColor" stroke-width="3.5" stroke-linecap="round"/>
+  <path class="leg l2" d="M44 44 L62 62" stroke="currentColor" stroke-width="3.5" stroke-linecap="round"/>
+</svg>
+"""
+        } else { "<div class=\"vee is-empty\" aria-hidden=\"true\" style=\"margin-bottom:14px\">${a.at(0).show()}</div>" }
+        return .Some(as_text("""
+${vee}<h2>No repos yet</h2><p>Open any <b>GitHub / GitLab / npm / PyPI</b> page and click the RepoLens icon —<br>every scan lands here automatically.</p><button id="lib-tour-chip" class="lib-tour-chip" type="button">✦ New here? Take the tour</button>
+"""
+        ))
+    }
+    if f == "sparks" {
+        // The health line of every repo scanned more than once, by repo id.
+        let o = Obj.new()
+        for id in a.at(0).keys() {
+            if snapshot_trend(a.at(0).get(id)) is .Some(json) {
+                let line: str = spark_line(V.of(json))
+                if !line.is_empty() {
+                    o.text(id, line)
+                }
+            }
+        }
+        return .Some(o.done())
+    }
+    if f == "milestone" {
+        return .Some(as_text(milestone_card(a.at(0).show())))
+    }
+    library_tables_call(f, a)
+}
+
+priv fn spark_line(trend: V) -> str {
+    let .Some(svg) = sparkline(trend.get("series"), V.of("{\"metric\":\"health\",\"width\":96,\"height\":22}")) else { return "" }
+    let by: f64 = trend.get("healthDelta").num0()
+    let delta: str = if by == 0.0 { "" } else { "<b>${if by > 0.0 { "+" } else { "" }}${num_str(by)}</b> · " }
+    let days: str = if trend.get("daysSpan").truthy() { " · ${trend.get("daysSpan").show()}d" } else { "" }
+    "<div class=\"lc-spark fit-${esc(trend.get("fitTo").show())}\">$svg<span class=\"lc-spark-cap\">$delta${trend.get("count").show()} scans$days</span></div>"
+}
+
+/// The offer of the second tour, once the library has a few real repos.
+priv fn milestone_card(text: str) -> str {
+    """
+    <div class="cm-card" role="dialog" aria-modal="true" aria-label="Take the milestone tour?"><p class="cm-text">${esc(text)}</p><div class="cm-ctl"><button class="cm-skip">Don't ask</button><button>Maybe later</button><button>Show me</button></div></div>
+    """
+}
+
+/// The lookup tables, indexed once per call.
+pub struct Shelf {
+    pub decisions: Map<str, V>,
+    pub evals: Map<str, V>,
+    pub notes: Map<str, V>,
+    pub pinned: Map<str, bool>,
+    pub selected: Map<str, bool>,
+    pub compare: Map<str, bool>,
+    pub boards: Vec<Board>,
+    pub rubric: V,
+    pub now: f64,
+}
+
+pub struct Board {
+    pub name: str,
+    pub color: str,
+    pub ids: Map<str, bool>,
+}
+
+pub fn Shelf.new(ctx: V, now: f64) -> Shelf {
+    let boards: Vec<Board> = []
+    for c in ctx.get("collections").list() {
+        if c.truthy() {
+            boards.push(Board { name: c.get("name").show(), color: safe_color(c.get("color")), ids: id_set(c.get("repoIds")) })
+        }
+    }
+    Shelf {
+        decisions: by_key(ctx.get("decisions")),
+        evals: by_key(ctx.get("evals")),
+        notes: by_key(ctx.get("notes")),
+        pinned: id_set(ctx.get("pinned")),
+        selected: id_set(ctx.get("selected")),
+        compare: id_set(ctx.get("compare")),
+        boards: boards,
+        rubric: ctx.get("rubric"),
+        now: now,
+    }
+}
+
+/// An object's fields by key.
+pub fn by_key(v: V) -> Map<str, V> {
+    let out: Map<str, V> = Map.new()
+    let .Some(c) = v.c else { return out }
+    if !v.is_obj() {
+        return out
+    }
+    // A field borrows the cursor that yields it, so note the bounds first (see `items`).
+    let src: [u8] = c.raw() ?? return out
+    let ends: Vec<(str, u64, u64)> = []
+    let walk = std.json.Cursor.new(src)
+    while true {
+        let .Some(f) = walk.next_field() ?? .None else { break }
+        let key: str = f.key_str() ?? ""
+        let n: u64 = (f.value.raw() ?? break).len()
+        let end: u64 = walk.offset()
+        ends.push((key, end - n, end))
+    }
+    for e in ends {
+        let _ = out.put(e.0.clone(), V { c: .Some(std.json.Cursor.new(src[e.1..e.2])) })
+    }
+    out
+}
+
+pub fn id_set(v: V) -> Map<str, bool> {
+    let out: Map<str, bool> = Map.new()
+    for x in v.list() {
+        let _ = out.put(x.text(), true)
+    }
+    out
+}
+
+pub fn Shelf.decision(s: Shelf, id: str) -> V { s.decisions.lookup(id) ?? V { c: .None } }
+
+pub fn Shelf.eval(s: Shelf, id: str) -> V { s.evals.lookup(id) ?? V { c: .None } }
+
+pub fn Shelf.note(s: Shelf, id: str) -> str { (s.notes.lookup(id) ?? V { c: .None }).text() }
+
+/// The label of a decision record ("Adopt").
+pub fn decision_label(d: V) -> str { decision_name(d.get("decision").show()) }
+
+pub fn decision_name(key: str) -> str { V.of(DECISION_META).get(key).get("label").or(key) }
+
+pub fn stars_text(r: V) -> str {
+    let n: f64 = r.get("stars").num0()
+    if n >= 1000.0 { "${to_fixed(n / 1000.0, 1)}k" } else { r.get("stars").text() }
+}
+
+/// Only a hex color may reach an inline style: a backup file could carry anything.
+pub fn safe_color(v: V) -> str {
+    let s: str = v.show()
+    let ok: bool = s.starts_with("#") && s.len() >= 4 && s.len() <= 9
+    if ok {
+        for i in 1..s.len() {
+            let b: u8 = s.byte(i)
+            if !((b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)) {
+                return "#818cf8"
+            }
+        }
+        return s
+    }
+    "#818cf8"
+}
+
+pub fn lang_dot(name: V) -> str {
+    let n: str = name.show()
+    "<span class=\"lc-dot\" style=\"background:${V.of(LANG_COLORS).get(n).or("#64748b")}\" title=\"${esc(n)}\"></span>"
+}
+
+/// Escaped text with the search term marked. Matches the raw text, so "amp" never marks half
+/// of an escaped "&amp;".
+priv fn hilite(t: str, q: str) -> str {
+    if q.is_empty() {
+        return esc(t)
+    }
+    // Lowercase per character, remembering where each byte came from.
+    let low: str = ""
+    let from: Vec<u64> = []
+    let i: u64 = 0
+    while i < t.len() {
+        let d = std.text.decode_char(t, i)
+        let lc: str = std.text.lower(t[i..i + d.len].clone())
+        for _ in 0..lc.len() {
+            from.push(i)
+        }
+        low.push(lc)
+        i += d.len
+    }
+    from.push(t.len())
+    let out: str = ""
+    let done: u64 = 0
+    let at: u64 = 0
+    while at < low.len() {
+        let hit: u64 = low[at..low.len()].find(q) ?? break
+        let start: u64 = from[at + hit]
+        let end: u64 = from[at + hit + q.len()]
+        out.push(esc(t[done..start].clone()))
+        out.push("<mark class=\"lc-hl\">${esc(t[start..end].clone())}</mark>")
+        done = end
+        at = at + hit + q.len()
+    }
+    out.push(esc(t[done..t.len()].clone()))
+    out
+}
+
+/// `text.slice(0, n)`, with "…" when something was cut.
+pub fn cut_text(t: str, n: u64) -> str {
+    if utf16_len(t) > n { "${slice16(t, n)}…" } else { t.clone() }
+}
+
+/// An element id made from a repo id.
+priv fn dom_id(id: str) -> str {
+    let out: str = ""
+    for ch in esc(id).chars() {
+        let c: u64 = ch.to_u64()
+        let ok: bool = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        if ok {
+            out.push_char(ch)
+        } else {
+            out.push(if c >= 65536 { "--" } else { "-" })
+        }
+    }
+    out
+}
+
+/// Milliseconds since an ISO stamp; `.None` when there is no valid one.
+pub fn age(iso: V, now: f64) -> Option<f64> {
+    if !iso.truthy() {
+        return .None
+    }
+    let .Some(t) = parse_iso(iso.show()) else { return .None }
+    .Some(now - t)
+}
+
+pub fn is_stale(r: V, now: f64) -> bool { (age(r.get("savedAt"), now) ?? 0.0) > 30.0 * DAY }
+
+/// A fit change: "up" or "down", and its arrow.
+priv fn fit_move(delta: V) -> (str, str) {
+    if fit_rank(delta.get("to").text()) < fit_rank(delta.get("from").text()) { ("up", "↑") } else { ("down", "↓") }
+}
+
+pub fn decision_chip(d: V) -> str { "<span class=\"lc-decision\" data-d=\"${esc(d.get("decision").show())}\">${esc(decision_label(d))}</span>" }
+
+/// The visible rows as cards, pinned ones first: { ids, count, html }.
+priv fn grid(rows: V, state: V, ctx: V, now: f64) -> str {
+    let s = Shelf.new(ctx, now)
+    let all: Vec<V> = rows.list()
+    let shown: Vec<u64> = apply_filters(read_rows(rows), state, ctx)
+    let query: str = state.get("query").text()
+    let hq: str = if !ctx.get("nlFilter").truthy() && utf16_len(query) >= 2 { std.text.lower(query) } else { "" }
+    let ids: Vec<str> = []
+    let top: str = ""
+    let rest: str = ""
+    let pins: u64 = 0
+    for i in shown {
+        let id: str = all[i].get("repoId").text()
+        if s.pinned.contains(id) {
+            top.push(card(all[i], s, hq, pins))
+            pins += 1
+        } else {
+            rest.push(card(all[i], s, hq, ids.len() - pins))
+        }
+        ids.push(id)
+    }
+    let html: str = if ids.is_empty() {
+        "<p style=\"color:var(--muted);padding:20px 0\">No repos match these filters.</p>"
+    } else if top.is_empty() {
+        rest
+    } else {
+        "<div class=\"lib-section-label\">📌 Pinned</div>$top<div class=\"lib-section-label lib-section-rest\">All repos</div>$rest"
+    }
+    let o = Obj.new()
+    o.raw("ids", json_list(ids))
+    o.text("count", if ids.len() == all.len() { "${all.len()} repos" } else { "${ids.len()} of ${all.len()}" })
+    o.text("html", html)
+    o.done()
+}
+
+/// `at` is the card's place in its section: each enters 40 ms after the one before it.
+priv fn card(r: V, s: Shelf, hq: str, at: u64) -> str {
+    let id: str = r.get("repoId").text()
+    let name: str = r.get("name").show()
+    let owner: str = if id.contains("/") { id[0..id.find("/") ?? 0].clone() } else { "" }
+    let sel: bool = s.selected.contains(id)
+    let pin: bool = s.pinned.contains(id)
+    let cmp: bool = s.compare.contains(id)
+    let cached: bool = r.get("hasCache").truthy()
+    let fit: V = r.get("fit")
+    let saved: V = r.get("savedAt")
+    let when: str = relative_time(saved.or(""), s.now)
+    let note: str = s.note(id)
+
+    let dots: str = ""
+    for l in r.get("languages").list() {
+        dots.push(lang_dot(l.get("name")))
+    }
+    let tags: str = ""
+    let n: u64 = 0
+    for c in r.get("capabilities").strs() {
+        if n < 4 {
+            tags.push("<span class=\"lc-tag\" data-cap=\"${esc(c)}\" title=\"Filter by ${esc(c)}\">${hilite(c, hq)}</span>")
+        }
+        n += 1
+    }
+    let names: Vec<str> = []
+    let board_dots: str = ""
+    for b in s.boards {
+        if b.ids.contains(id) {
+            if names.len() < 5 {
+                board_dots.push("<span class=\"lc-board-dot\" style=\"background:${b.color}\"></span>")
+            }
+            names.push(b.name.clone())
+        }
+    }
+    if !names.is_empty() {
+        tags.push("<span class=\"lc-boards\" title=\"${esc(std.text.join(names, ", "))}\">$board_dots</span>")
+    }
+
+    let d: V = s.decision(id)
+    let decided: str = ""
+    if d.truthy() {
+        let ago: str = if d.get("savedAt").truthy() { relative_time(d.get("savedAt").show(), s.now) } else { "" }
+        let at: str = if d.get("savedAt").truthy() { "<span class=\"lc-dec-when\"> · ${esc(ago)}</span>" } else { "" }
+        decided = "<span class=\"lc-decision\" data-d=\"${esc(d.get("decision").show())}\" title=\"Decided ${if d.get("savedAt").truthy() { ago } else { "some time ago" }}\">${esc(decision_label(d))}$at</span>"
+    }
+    let moved: str = ""
+    let delta: V = r.get("fitDelta")
+    if delta.truthy() {
+        let m = fit_move(delta)
+        let was: str = esc(delta.get("from").show())
+        let is_now: str = esc(delta.get("to").show())
+        moved = "<span class=\"lc-fit-delta ${m.0}\" title=\"Fit changed since last scan: $was → $is_now\">${m.1} $was → $is_now</span>"
+    }
+    let platform: str = r.get("platform").or("")
+    let badge: str = match platform {
+        "" => "",
+        "github" => "",
+        "npm" => "npm",
+        "pypi" => "PyPI",
+        "gitlab" => "GL",
+        _ => esc(platform),
+    }
+    let score: str = if compute_score(s.eval(id), s.rubric) is .Some(x) {
+        "<button class=\"lc-eval-badge\" data-act=\"eval\" title=\"Evaluation: ${to_fixed(x, 1)}/5 — click to edit\">▣ ${to_fixed(x, 1)}</button>"
+    } else {
+        "<button class=\"lc-eval-badge lc-eval-empty\" data-act=\"eval\" title=\"Add evaluation scores\">▣</button>"
+    }
+    let fresh: bool = if age(saved, s.now) is .Some(ms) { ms < DAY } else { false }
+    let scanned: str = if fresh {
+        "<span class=\"lc-today\" title=\"Scanned ${esc(when)}\">Today</span>"
+    } else if !when.is_empty() {
+        "<span class=\"lc-when\" title=\"Last scanned ${esc(saved.show())}\">scanned ${esc(when)}</span>"
+    } else {
+        ""
+    }
+    let blurb: V = r.get("blurb")
+    let learned = match r.get("masteryLevel").or("new") {
+        "explored" => ("explored", "◐", "Explored"),
+        "understood" => ("understood", "●", "Understood"),
+        _ => ("new", "○", "New"),
+    }
+
+    """
+<div class="lib-card${if sel { " is-selected" } else { "" }}${if pin { " is-pinned" } else { "" }}" style="animation-delay:${(if at > 15 { 15 } else { at }) * 40}ms" data-repo="${esc(id)}" title="${if cached { "Open the saved analysis (instant, no AI call)" } else { "Open the project page" }}">
+    <div class="lc-top">
+      <input type="checkbox" class="lc-check"${if sel { " checked" } else { "" }} aria-label="Select ${esc(name)} for removal" title="Select for bulk removal">
+      ${"<span class=\"lib-mastery m-${learned.0}\" title=\"${learned.2}\">${learned.1}</span>"}<span class="lc-name">${hilite(name, hq)}</span>
+      ${if is_demo(r) { "<span class=\"cm-badge-demo\" title=\"A sample repo Vee seeded for the tour\">DEMO</span>" } else { "" }}
+      ${if owner.is_empty() { "" } else { "<span class=\"lc-owner\">${hilite(owner, hq)}</span>" }}
+      ${if badge.is_empty() { "" } else { "<span class=\"lc-platform\" title=\"${esc(platform)}\">$badge</span>" }}
+      <span class="lc-chip fit-${esc(fit.get("level").show())}"${why_title(fit)}>${esc(fit.get("label").show())}</span>
+      ${moved}
+      ${decided}
+      ${score}
+      ${if pin { "<span class=\"lc-pin-badge\" title=\"Pinned\">📌</span>" } else { "" }}
+    </div>
+    ${if blurb.truthy() { "<div class=\"lc-blurb\">${hilite(blurb.show(), hq)}</div>" } else { "" }}
+    ${if note.is_empty() { "" } else { "<div class=\"lc-note-preview\" data-act=\"note\">${esc(cut_text(note, 80))}</div>" }}
+    <div class="lc-meta">
+      ${if r.get("health").truthy() { "<span class=\"lc-health\">♥ ${esc(r.get("health").show())}</span>" } else { "" }}
+      ${if r.get("stars").num0() >= 1.0 { "<span class=\"lc-stars\">${esc(stars_text(r))}★</span>" } else { "" }}
+      ${if r.get("category").truthy() { "<span class=\"lc-cat\">${esc(r.get("category").show())}</span>" } else { "" }}
+      ${if dots.is_empty() { "" } else { "<span class=\"lc-langs\">$dots</span>" }}
+      ${scanned}
+      ${if is_stale(r, s.now) { "<span class=\"lc-stale\" title=\"Analysis is over 30 days old — consider re-scanning\" data-act=\"rescan\">⟳ stale</span>" } else { "" }}
+    </div>
+    ${r.get("spark").or("")}
+    ${if tags.is_empty() { "" } else { "<div class=\"lc-tags\">$tags</div>" }}
+    <div class="lc-actions">
+      <button class="lc-act${if pin { " lc-act-pin-on" } else { "" }}" data-act="pin" title="${if pin { "Unpin" } else { "Pin to top" }}">📌</button>
+      ${if cached { "<button class=\"lc-act\" data-act=\"quick-ask\" title=\"Ask a quick question about this repo\">? Ask</button>" } else { "" }}
+      <button class="lc-act${if cmp { " lc-act-cmp-on" } else { "" }}" data-act="compare" title="${if cmp { "Remove from compare" } else { "Add to compare (pick 2)" }}">⇄</button>
+      <button class="lc-act${if note.is_empty() { "" } else { " lc-act-note-on" }}" data-act="note" title="${if note.is_empty() { "Add a personal note" } else { "Edit note" }}">✎</button>
+      <button class="lc-act" data-act="boards" title="Add to a collection">▦ Boards</button>
+      <button class="lc-act" data-act="rescan" title="Run a fresh scan (AI call)">↻ Re-scan</button>
+      ${if cached { "<button class=\"lc-act\" data-act=\"copy-md\" title=\"Copy analysis summary as Markdown\">📋</button>" } else { "" }}
+      <button class="lc-act" data-act="source" title="Open the project page">Source ↗</button>
+      <button class="lc-act lc-act-del" data-act="remove" title="Remove from library and local history">✕</button>
+    </div>
+    <div class="lc-quick-ask hidden" id="lc-qa-${dom_id(id)}">
+      <input class="lc-qa-input" placeholder="Ask a question…" type="text">
+      <div class="lc-qa-answer hidden"></div>
+    </div>
+    <div class="lc-note-panel hidden" id="lc-np-${dom_id(id)}">
+      <textarea class="lc-note-input" placeholder="Add a personal note…" rows="3"></textarea>
+      <div class="lc-note-footer">
+        <span class="lc-note-hint">Ctrl+Enter to save · Esc to close</span>
+        <button class="lc-note-save">Save</button>
+      </div>
+    </div>
+  </div>
+"""
+}
+
+pub fn why_title(fit: V) -> str { if fit.get("why").truthy() { " title=\"${esc(fit.get("why").show())}\"" } else { "" } }
+
+/// The preview shown while the pointer rests on a card.
+priv fn hover(full: V, row: V, d: V, note: V, now: f64) -> str {
+    let html: str = ""
+    if d.truthy() {
+        let at: str = if d.get("savedAt").truthy() { " <span class=\"lchc-when\">${esc(relative_time(d.get("savedAt").show(), now))}</span>" } else { "" }
+        html.push("<p class=\"lchc-dec\">${decision_chip(d)}$at</p>")
+    }
+    let delta: V = row.get("fitDelta")
+    if delta.truthy() {
+        let m = fit_move(delta)
+        html.push("<p class=\"lchc-delta ${m.0}\">${m.1} fit: ${esc(delta.get("from").show())} → ${esc(delta.get("to").show())}</p>")
+    }
+    if note.truthy() {
+        html.push("<p class=\"lchc-note\">\"${esc(cut_text(note.show(), 100))}\"</p>")
+    }
+    if full.get("eli5").truthy() {
+        html.push("<p class=\"lchc-eli5\">${esc(slice16(full.get("eli5").show(), 200))}</p>")
+    }
+    html.push(hover_list("Strengths", "lchc-pros", full.get("pros"), 3))
+    html.push(hover_list("Weaknesses", "lchc-cons", full.get("cons"), 2))
+    html
+}
+
+priv fn hover_list(title: str, cls: str, xs: V, max: u64) -> str {
+    let li: str = ""
+    let n: u64 = 0
+    for x in xs.strs() {
+        if n < max {
+            li.push("<li>${esc(x)}</li>")
+        }
+        n += 1
+    }
+    if li.is_empty() { "" } else { "<p class=\"lchc-section\">$title</p><ul class=\"lchc-list $cls\">$li</ul>" }
+}
+
+/// The bulk-selection bar's labels for `n` selected repos.
+priv fn selection(n: f64, all: bool) -> str {
+    let c: str = num_str(n)
+    let stack: bool = n >= 2.0 && n <= 6.0
+    let o = Obj.new()
+    o.text("count", "$c selected")
+    o.text("all", if all { "Select none" } else { "Select all" })
+    o.bool("stack", stack)
+    o.text("stackTitle", if stack { "Build a wiring diagram from $c repos" } else if n < 2.0 { "Select 2–6 repos to build a stack" } else { "Select at most 6 repos" })
+    o.bool("compare", n >= 2.0)
+    o.text("compareText", if n >= 2.0 { "⊞ Compare $c" } else { "⊞ Compare" })
+    o.text("compareTitle", if n >= 2.0 { "Compare $c repos side-by-side" } else { "Select 2+ repos to compare" })
+    o.done()
+}
+
+/// How many repos carry each decision, in the order adopt, trial, hold, reject.
+priv fn decision_counts(decisions: V) -> Vec<u64> {
+    let counts: Vec<u64> = [0, 0, 0, 0]
+    for d in by_key(decisions).values_view() {
+        for i in 0..4 {
+            if d.get("decision").is(DECISION_KEYS[i]) {
+                counts[i] += 1
+            }
+        }
+    }
+    counts
+}
+
+pub const DECISION_KEYS: [str; 4] = ["adopt", "trial", "hold", "reject"]
+
+/// `rows` leaves out the tour's sample repo; `levels` are the mastery levels reached.
+priv fn stats_bar(rows: V, decisions: V, now: f64, levels: V) -> str {
+    let json: str = library_stats(rows)
+    let st: V = V.of(json)
+    let total: u64 = rows.len()
+    if total == 0 {
+        return ""
+    }
+    let pills: str = ""
+    let segs: str = ""
+    for lvl in ["strong", "solid", "care", "risky", "unrated"] {
+        let n: str = st.get("byFit").get(lvl).show()
+        if n != "0" {
+            pills.push("<span class=\"ls-pill $lvl\">$n $lvl</span>")
+            segs.push("<span class=\"ls-bar-seg ls-bar-$lvl\" style=\"flex:$n\" title=\"$n $lvl\"></span>")
+        }
+    }
+    let stale: u64 = 0
+    for r in rows.list() {
+        if is_stale(r, now) {
+            stale += 1
+        }
+    }
+    let counts: Vec<u64> = decision_counts(decisions)
+    let decided: u64 = counts[0] + counts[1] + counts[2] + counts[3]
+    let parts: Vec<str> = []
+    for i in 0..4 {
+        if counts[i] > 0 {
+            let label: str = decision_name(DECISION_KEYS[i])
+            parts.push("<button class=\"ls-dec ${DECISION_KEYS[i]}\" title=\"Show $label\" data-filter-dec=\"${DECISION_KEYS[i]}\">${counts[i]} $label</button>")
+        }
+    }
+    if total > decided {
+        parts.push("<button class=\"ls-dec undecided\" title=\"Show Undecided\" data-filter-dec=\"undecided\">${total - decided} undecided</button>")
+    }
+    let pct: str = num_str(js_round(decided.to_f64() / total.to_f64() * 100.0))
+    let known: V = V.of(aggregate_mastery(levels))
+    let explored: str = if known.get("explored").truthy() { " · ${known.get("explored").show()} explored" } else { "" }
+    """
+
+    <span class="ls-total"
+      ><span class="ls-total-n" data-count="${total}">${total}</span> repo${if total == 1 { "" } else { "s" }}</span
+    >
+    ${"<span class=\"ls-triage-pct\" title=\"$decided of $total repos triaged\">$pct% triaged</span>"} ${if segs.is_empty() { "" } else { "<span class=\"ls-bar\" title=\"Fit distribution\">$segs</span>" }}
+    <span class="ls-pills">${pills}</span>
+    ${if st.get("avgHealth").nullish() { "" } else { "<span class=\"ls-health\">avg health <span class=\"ls-health-n\" data-count=\"${st.get("avgHealth").show()}\">${st.get("avgHealth").show()}</span></span>" }}
+    ${if stale > 0 { "<button class=\"ls-stale\" id=\"refresh-stale\" title=\"Queue stale repos for a fresh scan\">↻ $stale stale</button>" } else { "" }} ${if decided > 0 { "<span class=\"ls-dec-row\">${std.text.join(parts, "<span class=\"ls-dec-sep\">·</span>")}</span>" } else { "" }} ${if known.get("total").truthy() { "<span class=\"ls-mastery\" title=\"Self-graded understanding from deep-dive checks\">Understood ${known.get("understood").show()} of ${known.get("total").show()}$explored</span>" } else { "" }}
+  
+"""
+}
+
+/// The "AI filter" banner; empty when no such filter is on.
+priv fn nl_banner(nl: V) -> str {
+    if !nl.truthy() {
+        return ""
+    }
+    let q: str = esc(nl.get("question").text())
+    if !nl.get("ids").truthy() {
+        return "<span class=\"nlf-spinner\">⟳</span> <span class=\"nlf-text\">AI filtering for <em>$q</em>…</span>"
+    }
+    let n: u64 = nl.get("ids").len()
+    let result: str = if nl.get("error").truthy() {
+        "<span class=\"nlf-err\">${esc(nl.get("error").show())}</span>"
+    } else if n > 0 {
+        "<span class=\"nlf-count\">$n match${if n == 1 { "" } else { "es" }}</span>"
+    } else {
+        "<span class=\"nlf-none\">No matches found</span>"
+    }
+    "<span class=\"nlf-label\">✦ AI: <em>$q</em></span>$result<button class=\"nlf-clear\" id=\"nlf-clear\">✕ Clear</button>"
+}
+
+priv fn import_confirm(c: V, warnings: V) -> str {
+    """
+
+    ${if warnings.len() > 0 { "<p class=\"lic-msg\" style=\"color:var(--fit-care)\">${esc(warnings.at(0).show())}</p>" } else { "" }}
+    <p class="lic-msg">
+      This backup has <b>${c.get("repos").show()}</b> repo${plural_s(c.get("repos"))},
+      <b>${c.get("cache").show()}</b> cached scan${plural_s(c.get("cache"))} and
+      <b>${c.get("edges").show()}</b> connection${plural_s(c.get("edges"))}. How should it be applied?
+    </p>
+    <div class="lic-actions">
+      <button
+        class="lib-btn"
+        id="imp-merge"
+        title="Add these repos to your library, overwriting any with the same id"
+      >
+        Merge into my library
+      </button>
+      <button
+        class="lib-btn lib-btn-danger"
+        id="imp-replace"
+        title="Wipe the current library and restore only this backup"
+      >
+        Replace everything
+      </button>
+      <button class="lib-btn" id="imp-cancel">Cancel</button>
+    </div>
+  
+"""
+}
+
+priv fn plural_s(n: V) -> str { if n.num0() == 1.0 { "" } else { "s" } }
+
+const CAPS_VISIBLE: u64 = 10
+
+/// Capability filter chips: the first ten, and the rest once expanded.
+priv fn cap_chips(rows: V, active: str, expanded: bool) -> str {
+    let caps: Vec<str> = capabilities_of(rows)
+    let html: str = ""
+    for i in 0..caps.len() {
+        if i < CAPS_VISIBLE || expanded {
+            html.push("<button class=\"lib-cap${if caps[i] == active { " on" } else { "" }}\" data-cap=\"${esc(caps[i])}\">${esc(caps[i])}</button>")
+        }
+    }
+    if caps.len() > CAPS_VISIBLE {
+        html.push("<button class=\"lib-cap lib-cap-more\" data-toggle-caps>${if expanded { "− less" } else { "+ ${caps.len() - CAPS_VISIBLE} more" }}</button>")
+    }
+    html
+}
+
+priv fn decision_chips(rows: V, decisions: V, active: str) -> str {
+    let counts: Vec<u64> = decision_counts(decisions)
+    let total: u64 = counts[0] + counts[1] + counts[2] + counts[3]
+    if total == 0 {
+        return ""
+    }
+    let html: str = filter_chip("", "All decisions", total, active)
+    for i in 0..4 {
+        if counts[i] > 0 {
+            html.push(filter_chip(DECISION_KEYS[i], decision_name(DECISION_KEYS[i]), counts[i], active))
+        }
+    }
+    let known = by_key(decisions)
+    let left: u64 = 0
+    for r in rows.list() {
+        if !known.contains(r.get("repoId").text()) {
+            left += 1
+        }
+    }
+    if left > 0 {
+        html.push(filter_chip("undecided", "Undecided", left, active))
+    }
+    html
+}
+
+priv fn filter_chip(id: str, label: str, n: u64, active: str) -> str {
+    "<button class=\"lib-coll${if active == id { " on" } else { "" }}\" data-dec=\"$id\">$label<span class=\"coll-n\">$n</span></button>"
+}
+
+/// All · each collection · New · Delete. `cols` come sorted by name.
+priv fn collection_chips(cols: V, active: str, total: str) -> str {
+    let html: str = "<button class=\"lib-coll${if active.is_empty() { " on" } else { "" }}\" data-coll=\"\">All<span class=\"coll-n\">$total</span></button>"
+    for c in cols.list() {
+        let on: str = if active == c.get("id").text() { " on" } else { "" }
+        let dot: str = if c.get("color").truthy() { color_dot(c) } else { "" }
+        html.push("<button class=\"lib-coll$on\" data-coll=\"${esc(c.get("id").text())}\">$dot${esc(c.get("name").text())}<span class=\"coll-n\">${c.get("repoIds").len()}</span></button>")
+    }
+    html.push("<button class=\"lib-coll lib-coll-new\" data-coll-new=\"1\" title=\"Create a collection\">＋ New</button>")
+    if !active.is_empty() {
+        html.push("<button class=\"lib-coll lib-coll-del\" data-coll-del=\"1\" title=\"Delete this collection\">Delete collection</button>")
+    }
+    html
+}
+
+priv fn color_dot(c: V) -> str { "<span class=\"coll-dot\" style=\"background:${safe_color(c.get("color"))}\"></span>" }
+
+/// The per-card "add to a collection" menu.
+priv fn boards_menu(cols: V, id: V) -> str {
+    let html: str = ""
+    for c in cols.list() {
+        html.push("<button class=\"bp-row\" data-id=\"${esc(c.get("id").text())}\"><span class=\"bp-check\">${if col_has(c, id) { "✓" } else { "" }}</span>${color_dot(c)}<span class=\"bp-name\">${esc(c.get("name").text())}</span></button>")
+    }
+    if html.is_empty() {
+        html = "<div class=\"bp-empty\">No collections yet.</div>"
+    }
+    "$html<button class=\"bp-row bp-new\" data-new=\"1\">＋ New collection…</button>"
+}
+
+const DECISION_HUES: [str; 4] = ["#22c55e", "#3b82f6", "#f59e0b", "#ef4444"]
+
+/// The decision a fit level suggests; empty for unrated repos.
+pub fn fit_decision(level: str) -> str {
+    match level {
+        "strong" => "adopt",
+        "solid" => "trial",
+        "care" => "hold",
+        "risky" => "reject",
+        _ => "",
+    }
+}
+
+priv fn quick_decision(id: str, row: V, current: str) -> str {
+    let hint: str = fit_decision(row.get("fit").get("level").text())
+    let slash: u64 = id.find("/") ?? 0
+    let name: str = if slash > 0 { id[slash + 1..id.len()].clone() } else { id.clone() }
+    let html: str = "<p class=\"qdec-heading\">${esc(name)}</p>"
+    if !hint.is_empty() {
+        let health: str = if row.get("health").truthy() { " · ♥ ${esc(row.get("health").show())}" } else { "" }
+        html.push("""
+<button class="qdec-vee" data-d="${hint}" title="Accept Vee's suggestion"><span class="qdec-vee-ic" aria-hidden="true">✦</span><span class="qdec-vee-tier">${decision_name(hint)}</span><span class="qdec-vee-why">${esc(row.get("fit").get("label").text())}${health}</span></button>
+"""
+        )
+    }
+    for i in 0..4 {
+        let key: str = DECISION_KEYS[i].clone()
+        let hinted: bool = hint == key && current != key
+        html.push("""
+<button class="qdec-btn${if current == key { " qdec-active" } else { "" }}${if hinted { " qdec-suggested" } else { "" }}" data-d="${key}" style="--qdec-color:${DECISION_HUES[i]}">${decision_name(key)}${if hinted { "<span class=\"qdec-sug-mark\" aria-label=\"Vee suggestion\"> ✦</span>" } else { "" }}</button>
+"""
+        )
+    }
+    if !current.is_empty() {
+        html.push("<button class=\"qdec-btn qdec-clear\" data-d=\"\">Clear</button>")
+    }
+    html
+}
+
+/// The scoring panel. `saved` is whether the repo already has an evaluation to clear.
+priv fn eval_panel(entry: V, rubric: V, name: str, saved: bool) -> str {
+    let list: str = ""
+    for crit in rubric.list() {
+        let score: f64 = entry.get("scores").get(crit.get("id").show()).num0()
+        let stars: str = ""
+        for v in 1..6 {
+            let on: bool = v.to_f64() <= score
+            stars.push("""
+<button class="ep-star${if on { " active" } else { "" }}" data-crit="${esc(crit.get("id").show())}" data-val="${v}" aria-label="${v}/5">${if on { "★" } else { "☆" }}</button>
+"""
+            )
+        }
+        list.push("<div class=\"ep-row\"><span class=\"ep-crit\">${esc(crit.get("name").show())}</span><span class=\"ep-stars\">$stars</span></div>")
+    }
+    """
+
+    <div class="ep-header">
+      <span class="ep-title">▣ Evaluate</span>
+      <span class="ep-name">${esc(name)}</span>
+      ${if compute_score(entry, rubric) is .Some(x) { "<span class=\"ep-avg\">${to_fixed(x, 1)}/5</span>" } else { "" }}
+    </div>
+    <div class="ep-criteria">${list}</div>
+    <textarea class="ep-note" placeholder="Note (optional)…" rows="2">${esc(entry.get("note").or(""))}</textarea>
+    <div class="ep-footer">
+      <button class="ep-save">Save</button>
+      ${if saved { "<button class=\"ep-clear\">Clear</button>" } else { "" }}
+    </div>
+"""
+}
+
+/// Criteria typed by the user, up to six, separated by commas or new lines. Names that already
+/// exist keep their id, so their scores survive. `null` when nothing was typed.
+priv fn rubric_from(input: str, current: V) -> str {
+    let out: Vec<str> = []
+    for part in input.replace("\n", ",").split(",") {
+        let name: str = js_trim(part)
+        if name.is_empty() || out.len() >= 6 {
+            continue
+        }
+        let found: str = ""
+        for c in current.list() {
+            if found.is_empty() && c.get("name").is(name) {
+                found = c.json()
+            }
+        }
+        if found.is_empty() {
+            let id: str = ""
+            for ch in std.text.lower(name).chars() {
+                let c: u64 = ch.to_u64()
+                if (c >= 48 && c <= 57) || (c >= 97 && c <= 122) {
+                    id.push_char(ch)
+                } else {
+                    id.push(if c >= 65536 { "__" } else { "_" })
+                }
+            }
+            found = "{\"id\":${jstr(slice16(id, 20))},\"name\":${jstr(name)},\"weight\":1}"
+        }
+        out.push(found)
+    }
+    if out.is_empty() { "null" } else { json_arr(out) }
+}

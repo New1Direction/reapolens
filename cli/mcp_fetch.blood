@@ -1,0 +1,374 @@
+namespace repolen
+
+// What the MCP tools read from the network: repositories, packages, source files, product pages
+// and model replies. Everything that comes back is data for the core; nothing here decides.
+
+const REPO_TIMEOUT_MS: u64 = 20000
+
+/// One registry document can hold every version ever published.
+const MAX_REGISTRY_BYTES: u64 = 67108864
+
+/// A repo or package as the tools use it.
+pub struct RepoRead {
+    pub ref: rl.RepoRef,
+    /// The scan prompt's input (JSON).
+    pub data: str,
+    /// GitHub's metadata, or the registry's entry for the latest version (JSON).
+    pub meta: str,
+    pub readme: str,
+}
+
+priv fn thrown(msg: str) -> rl.Thrown { rl.Thrown { msg: msg.clone() } }
+
+/// A finished request, or why there is none, in words for the agent.
+priv fn answer_of(url: str, token: str, what: str, ms: u64, cap: u64) -> http.ClientResponse needs { http.Client } fails { rl.Thrown } {
+    let req: http.ClientRequest = github_or_plain(url, token)?
+    let limits = http.ClientTimeout { connect_ms: std.num.min<u64>(ms, 10000), headers_ms: ms, total_ms: ms, idle_ms: ms }
+    let ready: http.ClientRequest = req.with_timeout(limits).with_max_response_bytes(cap)
+    http.execute_with_redirects(ready, http.RedirectConfig { strip_sensitive_cross_origin: true, allow_https_downgrade: false }) catch {
+        e => fail thrown(if timed_out(e) { "$what timed out after ${ms / 1000}s" } else { "$what failed: ${e.describe()}" }),
+    }
+}
+
+/// Only GitHub's own hosts ever see the GitHub token.
+priv fn github_or_plain(url: str, token: str) -> http.ClientRequest fails { rl.Thrown } {
+    let github: bool = url.starts_with("https://api.github.com/") || url.starts_with("https://raw.githubusercontent.com/")
+    try {
+        if github { github_get(url, token, "application/vnd.github+json")? } else { http.ClientRequest.get(url).with_header("User-Agent", USER_AGENT)? }
+    } catch {
+        _ => fail thrown("Could not ask $url"),
+    }
+}
+
+pub fn timed_out(e: http.ClientError) -> bool {
+    match e {
+        .Request { kind, .. } => kind is .Timeout { .. },
+        _ => false,
+    }
+}
+
+/// A JSON document the tool can't do without.
+priv fn need_json(url: str, token: str, cap: u64) -> str needs { http.Client } fails { rl.Thrown } {
+    let resp: http.ClientResponse = answer_of(url, token, "Repository metadata", REPO_TIMEOUT_MS, cap)?
+    if resp.status < 200 || resp.status > 299 {
+        fail thrown("HTTP ${resp.status} for $url${hint(resp.status, url, token)}")
+    }
+    rl.json_parse(std.text.from_utf8_lossy(resp.bytes()))?
+}
+
+/// GitHub answers 403 or 429 once an address without a token has used up its hour.
+priv fn hint(status: u16, url: str, token: str) -> str {
+    if (status == 403 || status == 429) && token.is_empty() && url.starts_with("https://api.github.com/") {
+        " (GitHub's hourly limit for anonymous use; set GITHUB_TOKEN to raise it)"
+    } else {
+        ""
+    }
+}
+
+/// A body the tool can do without: "" when it didn't come.
+priv fn maybe_text(url: str, token: str) -> str needs { http.Client } {
+    let resp: http.ClientResponse = answer_of(url, token, "Request", REPO_TIMEOUT_MS, http.FETCH_MAX_BYTES) ?? return ""
+    if resp.status < 200 || resp.status > 299 { "" } else { std.text.from_utf8_lossy(resp.bytes()) }
+}
+
+/// The same for JSON: `null` when it didn't come or isn't JSON.
+priv fn maybe_json(url: str, token: str) -> str needs { http.Client } {
+    rl.json_canon(maybe_text(url, token)) ?? "null"
+}
+
+/// The text of a GitHub file answer (`{ encoding: "base64", content }`), "" for anything else.
+priv fn file_text(json: str) -> str {
+    let f: rl.V = rl.V.of(json)
+    if !f.get("encoding").is("base64") {
+        return ""
+    }
+    let packed: str = f.get("content").text().replace("\n", "").clone()
+    let bytes: Vec<u8> = std.enc.base64_decode_vec_with(std.bytes.of_str(packed), .Standard, .Lenient) ?? return ""
+    std.text.from_utf8_lossy(bytes)
+}
+
+pub fn read_repo(move ref: rl.RepoRef, token: str) -> RepoRead needs { http.Client, std.tasks.Tasks } fails { rl.Thrown } {
+    rl.check_repo_ref(ref)?
+    let id: str = rl.jstr(ref.id)
+    if ref.platform == "github" {
+        let api: str = "https://api.github.com/repos/${ref.id}"
+        let (meta, file, langs) = all { need_json(api, token, http.FETCH_MAX_BYTES)?, maybe_json("$api/readme", token), maybe_json("$api/languages", token) }
+        let readme: str = file_text(file)
+        let data: str = rl.fetched("github", [id, meta.clone(), rl.jstr(readme), langs])?
+        return RepoRead { ref, data, meta, readme }
+    }
+    if ref.platform == "gitlab" {
+        let api: str = "https://gitlab.com/api/v4/projects/${rl.encode_uri(ref.id)}"
+        let (meta, readme, langs) = all { need_json(api, "", http.FETCH_MAX_BYTES)?, maybe_text("$api/repository/files/README.md/raw?ref=HEAD", ""), maybe_json("$api/languages", "") }
+        let data: str = rl.fetched("gitlab", [id, meta.clone(), rl.jstr(readme), langs])?
+        return RepoRead { ref, data, meta, readme }
+    }
+    if ref.platform == "npm" {
+        let doc: str = need_json("https://registry.npmjs.org/${ref.id}", "", MAX_REGISTRY_BYTES)?
+        let d: rl.V = rl.V.of(doc)
+        let latest: str = d.get("versions").get(d.get("dist-tags").get("latest").text()).json_or("null")
+        let head = rl.Obj.new()
+        head.val("description", d.get("description"))
+        head.val("readme", d.get("readme"))
+        let data: str = rl.fetched("npm", [id, head.done(), latest.clone()])?
+        return RepoRead { ref, data, meta: latest, readme: d.get("readme").text() }
+    }
+    let doc: str = need_json("https://pypi.org/pypi/${ref.id}/json", "", MAX_REGISTRY_BYTES)?
+    let info: str = rl.V.of(doc).get("info").json_or("null")
+    let kept = rl.Obj.new()
+    kept.raw("info", info)
+    let readme: str = rl.V.of(info).get("description").text()
+    RepoRead { ref, data: rl.fetched("pypi", [id, info])?, meta: kept.done(), readme }
+}
+
+const MAX_TREE_PATHS: u64 = 200
+const MAX_FILE_CHARS: u64 = 2500
+
+/// The file tree and the most telling files, for the tools that explain how a repo works.
+pub fn read_source(r: RepoRead, token: str) -> str needs { http.Client, std.tasks.Tasks } fails { rl.Thrown } {
+    if r.ref.platform != "github" {
+        return "{\"tree\":[],\"files\":[],\"degraded\":true}"
+    }
+    let api: str = "https://api.github.com/repos/${r.ref.id}"
+    let branch: str = rl.V.of(r.meta).get("default_branch").or("main")
+    let url: str = "$api/git/trees/${path_uri(branch)}?recursive=1"
+    let resp: http.ClientResponse = answer_of(url, token, "Repository tree", REPO_TIMEOUT_MS, MAX_REGISTRY_BYTES)?
+    if resp.status < 200 || resp.status > 299 {
+        fail thrown("GitHub ${resp.status} for $url")
+    }
+    let tree: str = rl.json_parse(std.text.from_utf8_lossy(resp.bytes()))?
+    let paths: Vec<str> = []
+    for e in rl.V.of(tree).get("tree").list() {
+        if e.get("type").is("blob") {
+            paths.push(e.get("path").text())
+        }
+    }
+    let wanted: Vec<str> = rl.select_key_files(paths)
+    let texts: Vec<str> = std.tasks.par_map(wanted, |p| file_text(maybe_json("$api/contents/${path_uri(p)}", token)))
+    let files: Vec<str> = []
+    for i in 0..wanted.len() {
+        if !texts[i].is_empty() {
+            let o = rl.Obj.new()
+            o.text("path", wanted[i])
+            o.text("content", rl.slice16(texts[i], MAX_FILE_CHARS))
+            files.push(o.done())
+        }
+    }
+    let shown: Vec<str> = []
+    for p in paths {
+        if shown.len() < MAX_TREE_PATHS {
+            shown.push(p.clone())
+        }
+    }
+    let o = rl.Obj.new()
+    o.bool("degraded", files.is_empty() && shown.is_empty())
+    o.raw("tree", rl.json_list(shown))
+    o.raw("files", rl.json_arr(files))
+    o.done()
+}
+
+/// `encodeURIComponent` for a path, keeping its slashes.
+priv fn path_uri(p: str) -> str { rl.encode_uri(p).replace("%2F", "/").clone() }
+
+/// Everything the server takes from its environment, read once at startup.
+pub struct Settings {
+    pub github_token: str,
+    /// REPOLENS_MCP_PROVIDER, or "" to use the first provider with a key.
+    pub provider: str,
+    /// One entry per `rl.model_hosts()`: its key ("" when unset) and its model.
+    pub keys: Vec<str>,
+    pub models: Vec<str>,
+    pub model_timeout_ms: u64,
+    pub report_dir: str,
+    /// `report_dir` is the user's choice, not the default in the shared temp folder.
+    pub chosen_dir: bool,
+    pub open_reports: bool,
+    /// The workshop's shelf; "" when there is no home folder.
+    pub shelf: str,
+    /// What the user of this Mac is called here. No search may have it in it.
+    pub me: Vec<str>,
+}
+
+/// The names that this Mac knows its user by.
+pub fn user_names() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for n in ["USER", "HOME"] {
+        let v: str = workshop.file_name(std.sys.Env.var(n) ?? "")
+        if !v.is_empty() && !out.contains(v) { out.push(v) }
+    }
+    out
+}
+
+pub fn read_settings() -> Settings needs { std.sys.Env } {
+    let keys: Vec<str> = []
+    let models: Vec<str> = []
+    for h in rl.model_hosts() {
+        keys.push(std.sys.Env.var(h.key_env) ?? "")
+        models.push(std.sys.Env.var_non_empty(h.model_env) ?? h.model.clone())
+    }
+    let wait: u64 = 180000
+    for name in ["ANTHROPIC_TIMEOUT_MS", "REPOLENS_MCP_TIMEOUT_MS"] {
+        let n: f64 = std.num.parse_f64((std.sys.Env.var(name) ?? "").trim()) ?? 0.0
+        if n >= 1.0 && n < 86400000.0 {
+            wait = n.to_u64()
+        }
+    }
+    Settings {
+        github_token: std.sys.Env.var("GITHUB_TOKEN") ?? "",
+        provider: std.sys.Env.var("REPOLENS_MCP_PROVIDER") ?? "",
+        keys,
+        models,
+        model_timeout_ms: wait,
+        chosen_dir: std.sys.Env.var_non_empty("REPOLENS_MCP_REPORT_DIR").is_some(),
+        shelf: shelf_dir() ?? "",
+        me: user_names(),
+        report_dir: std.sys.Env.var_non_empty("REPOLENS_MCP_REPORT_DIR") ?? "${rl.trim_slash(std.sys.temp_dir())}/repolens-mcp-reports",
+        open_reports: (std.sys.Env.var("REPOLENS_MCP_OPEN_REPORT") ?? "") != "0",
+    }
+}
+
+/// The key for GitHub: `GITHUB_TOKEN`, or else the login of GitHub's own program, unless the user said no to that in
+/// the settings or with `REPOLEN_NO_GH=1`. It only ever goes to `api.github.com`, and is never printed, logged or kept.
+pub fn resolve_github_token() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let own: str = (std.sys.Env.var("GITHUB_TOKEN") ?? "").trim().clone()
+    if !own.is_empty() { return own }
+    if (std.sys.Env.var("REPOLEN_NO_GH") ?? "") == "1" || !read_prefs().github { return "" }
+    gh_login()
+}
+
+pub fn read_settings_cli() -> Settings needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let s: Settings = read_settings()
+    if s.github_token.is_empty() { s.github_token = resolve_github_token() }
+    s
+}
+
+/// Asks the configured model. The key only ever goes into that provider's own header.
+pub fn call_model(prompt: str, set: Settings) -> str needs { http.Client } fails { rl.Thrown } {
+    let hosts: Vec<rl.ModelHost> = rl.model_hosts()
+    let keyed: Vec<bool> = []
+    for k in set.keys {
+        keyed.push(!k.is_empty())
+    }
+    let i: u64 = rl.pick_model_host(set.provider, keyed)?
+    let label: str = hosts[i].label.clone()
+    let m: rl.ModelRequest = rl.model_request(hosts[i].id, set.models[i], prompt)
+    let ms: u64 = set.model_timeout_ms
+    let limits = http.ClientTimeout { connect_ms: std.num.min<u64>(ms, 10000), headers_ms: ms, total_ms: ms, idle_ms: ms }
+    let req: http.ClientRequest = try {
+        let r = http.ClientRequest.post(m.url).with_json_body(m.body).with_timeout(limits).with_header(m.key_header, "${m.key_prefix}${set.keys[i]}")?
+        for h in m.headers {
+            r = r.with_header(h.0, h.1)?
+        }
+        r
+    } catch {
+        _ => fail thrown("$label's API key has characters a request can't carry"),
+    }
+    // No redirects: a model API never needs one, and following it could hand the key to another host.
+    let resp: http.ClientResponse = http.Client.execute(req) catch {
+        e => fail thrown(if timed_out(e) { "$label request timed out after ${ms}ms" } else { "$label request failed: ${e.describe()}" }),
+    }
+    rl.model_reply(hosts[i].id, label, resp.status.to_u64(), std.text.from_utf8_lossy(resp.bytes()))?
+}
+
+pub struct Page {
+    pub url: str,
+    pub title: str,
+    pub text: str,
+}
+
+/// A public product page. Each address on the way is checked by name and by what it resolves to,
+/// and the client refuses private addresses again when it connects. All of it, redirects included,
+/// has to finish within one time limit.
+pub fn read_page(raw: rl.V) -> Page needs { http.Client, http.HostLookup, std.sys.Clock } fails { rl.Thrown } {
+    let start: u64 = std.sys.Clock.now()
+    let _ = rl.product_host(raw)?
+    let url: str = (std.url.parse(rl.js_trim(raw.text())) catch { _ => fail thrown("analyze_product requires a valid URL") }).href()
+    for _hop in 0..=20u64 {
+        let host: str = rl.product_host(rl.V.of(rl.jstr(url)))?
+        let ips: Vec<str> = http.HostLookup.resolve(host) catch { _ => fail thrown("analyze_product could not find $host") }
+        if ips.is_empty() {
+            fail thrown(rl.public_only())
+        }
+        for ip in ips {
+            if rl.is_private_host(ip) || http.is_private(ip) {
+                fail thrown(rl.public_only())
+            }
+        }
+        let spent: u64 = (std.sys.Clock.now() - start) / 1000000
+        if spent >= PAGE_MS {
+            fail thrown(PAGE_LATE)
+        }
+        let (status, headers, html) = page_head(url, PAGE_MS - spent)?
+        if status >= 300 && status < 400 {
+            let to: str = headers.location.clone()
+            if to.is_empty() {
+                fail thrown("Product page redirect $status without Location header")
+            }
+            url = (std.url.resolve(url, to) catch { _ => fail thrown("analyze_product requires a valid URL") }).href()
+            continue
+        }
+        if status < 200 || status > 299 {
+            fail thrown("Product page HTTP $status")
+        }
+        if !headers.kind.contains("text/html") && !headers.kind.contains("text/plain") {
+            fail thrown("Unsupported product content type: ${if headers.kind.is_empty() { "unknown" } else { headers.kind }}")
+        }
+        if headers.size > rl.MAX_HTML_BYTES {
+            fail thrown("Product page exceeds ${rl.MAX_HTML_BYTES} bytes")
+        }
+        return Page { title: rl.page_title(html, host), text: rl.page_text(html), url }
+    }
+    fail thrown("Product page redirected too many times")
+}
+
+const PAGE_MS: u64 = 20000
+const PAGE_LATE: str = "Product page timed out after 20s"
+
+struct PageHead {
+    location: str,
+    kind: str,
+    size: u64,
+}
+
+/// One answer, its body cut at the size limit instead of refused.
+priv fn page_head(url: str, ms: u64) -> (u16, PageHead, str) needs { http.Client } fails { rl.Thrown } {
+    let req: http.ClientRequest = try {
+        http.ClientRequest.get(url).with_header("User-Agent", USER_AGENT)?
+            .with_timeout(http.ClientTimeout { connect_ms: std.num.min<u64>(ms, 10000), headers_ms: ms, total_ms: ms, idle_ms: ms })
+    } catch {
+        _ => fail thrown("analyze_product requires a valid URL"),
+    }
+    let (status, headers, body) = (http.Client.open(req) catch { e => fail thrown(page_error(e)) }).into_parts()
+    let head = PageHead {
+        location: headers.get("location") ?? "",
+        kind: headers.get("content-type") ?? "",
+        size: std.num.parse_u64(headers.get("content-length") ?? "0") ?? 0,
+    }
+    let bytes: Vec<u8> = []
+    let wanted: bool = status >= 200 && status < 300 && head.size <= rl.MAX_HTML_BYTES
+    while wanted && bytes.len() < rl.MAX_HTML_BYTES {
+        let part: http.ClientBodyChunk = http.Client.read_body(mut body, 65536) catch {
+            e => {
+                http.Client.close_body_quiet(move body)
+                fail thrown(page_error(e))
+            },
+        }
+        if part.data.is_empty() && part.done {
+            break
+        }
+        bytes.append_copy(part.data)
+    }
+    http.Client.close_body_quiet(move body)
+    if bytes.len() > rl.MAX_HTML_BYTES {
+        bytes.truncate(rl.MAX_HTML_BYTES)
+    }
+    (status, head, std.text.from_utf8_lossy(bytes))
+}
+
+priv fn page_error(e: http.ClientError) -> str {
+    if timed_out(e) {
+        return PAGE_LATE
+    }
+    let text: str = e.describe()
+    if std.text.ascii_lower_str(text).contains("private") { rl.public_only() } else { "Product page failed: $text" }
+}

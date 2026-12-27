@@ -1,0 +1,79 @@
+namespace repolen
+
+fn listed(names: Vec<str>, total: u64) -> str {
+    let rows: Vec<str> = []
+    for n in names {
+        rows.push("{\"full_name\":\"$n\",\"description\":\"About $n\",\"language\":\"Rust\",\"stargazers_count\":12}")
+    }
+    "{\"total_count\":$total,\"items\":[${std.text.join(rows, ",")}]}"
+}
+
+fn why_search(typed: str) -> str needs { http.Client, std.sys.Clock } {
+    try {
+        let _ = search_github(typed, .Best, "", 1, "")?
+        ""
+    } catch {
+        rl.Thrown { msg } => msg,
+    }
+}
+
+test "a trending list is the same after it was written down, and rubbish is no list" {
+    let t = Trend { at: 77, language: "Rust", since: "weekly", repos: [workshop.Repo { name: "a/b", about: "It says \"hi\"", stars: 5, gained: 2 }] }
+    assert trend_from(trend_json(t)) == t
+    assert trend_from("not json").repos.is_empty()
+    assert trend_from("{\"since\":\"../x\"}").since == "daily"
+    assert trend_path("/home/me/.repolen/shelf") == "/home/me/.repolen/app-trending.json"
+}
+
+test "a search with enough answers is asked once" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Live } {
+        http.ClientStubCtrl.on_get("/search/repositories", 200, listed(["a/1", "a/2", "a/3", "a/4", "a/5", "a/6", "a/7", "a/8", "a/9"], 95))
+        let f: Found = search_github("fast parser", .Best, "", 1, "")?
+        assert f.repos.len() == 9 && f.more && !f.loose
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "a search that finds next to nothing is widened once, and nothing is listed twice" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Live } {
+        http.ClientStubCtrl.on_get("/search/repositories", 200, listed(["a/1", "a/2"], 2))
+        let f: Found = search_github("sketchy hand drawn charts", .Best, "", 1, "")?
+        assert http.ClientStubCtrl.request_count() == 2
+        assert f.repos.len() == 2 && !f.loose && !f.more
+        // One word can't be loosened.
+        let _ = search_github("charts", .Best, "", 1, "")?
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "what GitHub refuses is said in words that help" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Live } {
+        http.ClientStubCtrl.on_get("/search/repositories", 403, "{}")
+        assert why_search("charts").contains("10 searches a minute")
+        assert why_search("   ") == "type what you're looking for first"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/search/repositories", 422, "{}")
+        assert why_search("nobody/nothing-here") == "GitHub has no public repo called nobody/nothing-here"
+        assert why_search("charts") == "GitHub can't search for that; try other words"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/search/repositories", 500, "")
+        assert why_search("charts") == "GitHub answered HTTP 500"
+    }
+}
+
+test "a README is found under another name, and a repo without one has none" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status: 404 })) } {
+        http.ClientStubCtrl.on_get("/tj/thing/HEAD/Readme.md", 200, "# Thing\n\nIt does things.")
+        assert readme_text("tj/thing", "", 4000)?.contains("It does things.")
+        assert readme_text("tj/other", "", 4000)? == ""
+    }
+}
+
+test "a repo's file list is kept for an hour, for that repo only" {
+    let files: Vec<workshop.RepoFile> = [workshop.RepoFile { path: "src/a b.js", size: 12 }, workshop.RepoFile { path: "x.md", size: 0 }]
+    let t: str = map_text("A/b", 5000, files)
+    let back: Vec<workshop.RepoFile> = map_from(t, "a/B", 5100)
+    assert back.len() == 2 && back[0].path == "src/a b.js" && back[0].size == 12
+    assert map_from(t, "a/c", 5100).is_empty() && map_from(t, "a/b", 9000).is_empty() && map_from("", "a/b", 5100).is_empty()
+    assert map_from("5000 a/b\n3 ../../etc/passwd", "a/b", 5100).is_empty()
+}

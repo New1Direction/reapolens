@@ -1,0 +1,197 @@
+namespace workshop
+
+priv fn stock(repo: str, files: Vec<(str, str)>, papers: Vec<(str, str)>) -> Stock {
+    let src: Vec<Source> = []
+    for f in files {
+        src.push(Source { path: f.0.clone(), text: f.1.clone() })
+    }
+    let pap: Vec<Source> = []
+    for f in papers {
+        pap.push(Source { path: f.0.clone(), text: f.1.clone() })
+    }
+    Stock { repo: repo.clone(), commit: "c1", license: "MIT", yard: yard(files, papers), sources: src, papers: pap, licenses: [Source { path: "LICENSE", text: "MIT License" }] }
+}
+
+priv fn file_in(p: Project, path: str) -> str {
+    for f in p.files {
+        if f.path == path {
+            return f.text.clone()
+        }
+    }
+    "no $path"
+}
+
+priv fn parts_from(s: Stock) -> Vec<Part> { tear_down(s.yard, About { repo: s.repo.clone(), commit: "c1", license: "MIT", text: "" }, 20).parts }
+
+priv fn built(stocks: Vec<Stock>, names: Vec<str>) -> Project {
+    let all: Vec<Part> = []
+    for s in stocks {
+        for p in parts_from(s) {
+            all.push(p.clone())
+        }
+    }
+    let picked: Vec<Part> = []
+    for n in names {
+        let i: u64 = part_named(all, n) ?? 999
+        picked.push(all[i].clone())
+    }
+    let none = Project { files: [], assets: [], kind: "failed", copied: 0 }
+    build("idea", picked, lay_bench(picked, all, true), stocks) ?? none
+}
+
+test "a build copies the part and what it reaches, and cuts index files down" {
+    let a = stock("m/tone", [
+        ("src/index.ts", "export { Clock } from './clock';\nexport { Synth } from './synth';\nexport * from './math';\n"),
+        ("src/clock.ts", "import { half } from './index';\nimport type { Beat } from './beat';\nimport tick from 'ticker';\nexport class Clock {\n  constructor(rate: number) {}\n  last?: Beat;\n  get times(): number[] { return [half(tick)] }\n}\n"),
+        ("src/math.ts", "export function half(x: number): number { return x / 2 }\n"),
+        ("src/beat.ts", "export interface Beat { at: number }\n"),
+        ("src/synth.ts", "export class Synth { play(): void {} }\n"),
+    ], [("package.json", "{\"dependencies\":{\"ticker\":\"^2.1.0\"}}")])
+    let b = stock("d/pen", [("lib/pen.js", "/** Draws. @param {number[]} points */\nexport default function pen(points) {}\n")], [("package.json", "{\"type\":\"module\"}")])
+    let p: Project = built([a, b], ["Clock", "pen"])
+    assert p.kind == "js"
+    assert p.copied == 5
+    assert file_in(p, "parts/m-tone/src/index.ts").ends_with("export * from './math';\n")
+    assert !file_in(p, "parts/m-tone/src/index.ts").contains("synth")
+    assert file_in(p, "parts/m-tone/src/synth.ts").starts_with("no ")
+    assert file_in(p, "parts/m-tone/LICENSE") == "MIT License"
+    assert file_in(p, "package.json").contains("\"ticker\": \"^2.1.0\"")
+    let main: str = file_in(p, "src/main.ts")
+    assert main.contains("import { Clock } from '../parts/m-tone/src/clock';")
+    assert main.contains("import pen from '../parts/d-pen/lib/pen.js';")
+    assert main.contains("const step1 = clock.times;")
+    assert main.contains("pen(step1)")
+    assert file_in(p, "check.mjs").contains("\"parts/m-tone/src/beat.ts\": [\"Beat\"]")
+    assert file_in(p, "NOTICE.md").contains("https://github.com/m/tone/tree/c1")
+}
+
+test "Python parts keep their package and lose the rest of it" {
+    let a = stock("p/box", [
+        ("src/box/__init__.py", "from .lid import Lid\nfrom .hinge import Hinge\n"),
+        ("src/box/lid.py", "from ._tools import wrap\n\nclass Lid:\n    def open(self, text: str) -> str:\n        return wrap(text)\n"),
+        ("src/box/_tools.py", "def wrap(text: str) -> str:\n    return text\n"),
+        ("src/box/hinge.py", "class Hinge:\n    pass\n"),
+    ], [])
+    let p: Project = built([a], ["Lid"])
+    assert p.kind == "py"
+    assert file_in(p, "parts/p-box/src/box/__init__.py").starts_with("# Left empty")
+    assert file_in(p, "parts/p-box/src/box/_tools.py").starts_with("def wrap")
+    assert file_in(p, "parts/p-box/src/box/hinge.py").starts_with("no ")
+    assert file_in(p, "main.py").contains("from box.lid import Lid")
+}
+
+test "no path from a repo can leave the project" {
+    for bad in ["../x", "a/../../x", "/etc/passwd", "a//b", "a\\..\\b", "C:x", ".git/hooks/pre-commit", "a/./b", "", "a\nb", "a'b.js", "a`b.js"] {
+        assert "$bad ${safe_path(bad)}" == "$bad false"
+    }
+    assert safe_path("src/[id]/page (1).tsx")
+    assert part_folder("../..") .starts_with("parts/")
+}
+
+test "the shop shows repo text as data, never as markup" {
+    let p: Part = toy("a/b#x", "function", "string", "string", "MIT", .Js, "words", "parse")
+    p.about = "</script><img src=x onerror=alert(1)>"
+    let t = Teardown { repo: "a/b", commit: "", license: "MIT", about: "", field: "", parts: [p], frame: [], files: 1, lines: 1, more: 0, unread: [] }
+    let page: str = shop_page([t], 1)
+    assert !page.contains("<img src=x")
+    assert page.contains("\\u003c/script>")
+}
+
+test "a one-file project is one part, called and described like the project" {
+    let y: Yard = yard([("index.js", "// shortcuts for easier formulas\nexport function getPosition(date, lat, lng) { return date }\n")], [])
+    let t: Teardown = tear_down(y, About { repo: "m/suncalc", commit: "", license: "", text: "Sun and moon positions" }, 20)
+    assert t.parts.len() == 1
+    assert t.parts[0].id.ends_with("suncalc")
+    assert t.parts[0].name == "suncalc"
+    assert t.parts[0].about == "Sun and moon positions"
+    // With two jobs in it, it's two parts.
+    let two: Yard = yard([("index.js", "export function getPosition(date, lat) { return date }\nexport function getTimes(date) { return date }\n")], [])
+    let names: Vec<str> = []
+    for p in tear_down(two, About { repo: "m/suncalc", commit: "", license: "", text: "Sun and moon positions" }, 20).parts { names.push(p.name.clone()) }
+    names.sort()
+    assert names == ["getPosition", "getTimes"]
+}
+
+priv fn tried(rows: str) -> Checked { read_check("hello from the project\nm1{\"now\":\"src/a.js\"}\nm2{\"rows\":[]}\nm1{\"rows\":$rows}\nm1{\"rows\":[]}\n", "m1") }
+
+const GOOD: str = "[{\"kind\":\"part\",\"how\":\"+\",\"name\":\"p: parts/a.js\",\"why\":\"loads\"},{\"kind\":\"own\",\"how\":\"+\",\"name\":\"src/a.js\",\"why\":\"loads\"},{\"kind\":\"test\",\"how\":\"+\",\"name\":\"adds\",\"why\":\"\"}]"
+
+test "only lines behind the mark are the check's own, and only the first outcome counts" {
+    let c = tried(GOOD)
+    assert c.ended && c.rows.len() == 3 && c.now == "src/a.js"
+    assert c.printed == "hello from the project\nm2{\"rows\":[]}\n"
+    let none = read_check("{\"rows\":[]}\n", "m1")
+    assert !none.ended && check_line(none, []) == "it never finished"
+}
+
+test "a project works when nothing is broken, left to write or untested" {
+    let own: Vec<Source> = [Source { path: "src/a.js", text: "export const add = 1;\n" }, Source { path: "tests/a.test.js", text: "import { add } from '../src/a.js';\n" }]
+    assert whats_left("js", tried(GOOD), own).is_empty()
+    assert check_line(tried(GOOD), []) == "its one test passes"
+    let draft: Vec<Source> = [Source { path: "src/a.js", text: "const todo = (what) => 1;\nrun(todo('the place'));\n// TODO later\naddTodo(1); my.todo(2); TODOS;\n" }, own[1].clone()]
+    assert whats_left("js", tried(GOOD), draft) == ["src/a.js:2 still says todo", "src/a.js:3 still says todo"]
+    let lazy: Vec<Source> = [own[0].clone(), Source { path: "tests/a.test.js", text: "import '../parts/a.js';\n" }]
+    assert whats_left("js", tried(GOOD), lazy) == ["no test uses the project's own code, only the parts"]
+    assert whats_left("js", tried("[]"), own) == ["there are no tests yet (tests/*.test.js)"]
+    let bad = tried(GOOD.replace("\"how\":\"+\",\"name\":\"adds\",\"why\":\"\"", "\"how\":\"x\",\"name\":\"adds\",\"why\":\"1 !== 2\""))
+    assert whats_left("js", bad, own) == ["test “adds”: 1 !== 2"]
+    assert check_line(bad, ["x"]) == "its one test fails"
+    let packs = tried(GOOD.replace("\"how\":\"+\",\"name\":\"p: parts/a.js\",\"why\":\"loads\"", "\"how\":\"?\",\"name\":\"p: parts/a.js\",\"why\":\"needs the package react; run npm install, then check again\""))
+    assert whats_left("js", packs, own).len() == 1
+}
+
+test "a page that can't be opened here doesn't stop a project from working, but is told" {
+    let own: Vec<Source> = [Source { path: "tests/a.test.js", text: "import '../src/a.js';\n" }]
+    let c = tried(GOOD.replace("\"how\":\"+\",\"name\":\"src/a.js\",\"why\":\"loads\"", "\"how\":\"?\",\"name\":\"src/a.js\",\"why\":\"only loads in a web page (it wants document)\""))
+    assert whats_left("js", c, own).is_empty() && only_in_a_page(c)
+    assert check_text(c, []).contains("Only you can see if it looks right")
+}
+
+test "a page with old-style parts is built before it's shown" {
+    let old = stock("d/old", [("lib/twice.js", "/** Doubles. @param {number} x */\nfunction twice(x) { return x * 2 }\nmodule.exports = twice;\n")], [("package.json", "{}")])
+    assert file_in(built([old], ["twice"]), "package.json").contains("\"dev\": \"vite build && vite preview\"")
+    let modern = stock("d/new", [("lib/twice.js", "/** Doubles. @param {number} x */\nexport default function twice(x) { return x * 2 }\n")], [("package.json", "{}")])
+    assert file_in(built([modern], ["twice"]), "package.json").contains("\"dev\": \"vite\"")
+}
+
+test "a page can't use what only Node has" {
+    let own: Vec<Source> = [Source { path: "index.html", text: "" }, Source { path: "src/a.js", text: "import fs from 'node:fs';\n" }, Source { path: "tests/a.test.js", text: "import test from 'node:test';\nimport '../src/a.js';\n" }]
+    assert whats_left("js", tried(GOOD), own) == ["src/a.js uses Node's own modules, which a web page doesn't have"]
+    assert whats_left("js", tried(GOOD), [own[1].clone(), own[2].clone()]).is_empty()
+}
+
+test "only the project's own code may be written" {
+    for ok in ["src/main.js", "src/deep/er.ts", "tests/a.test.js", "index.html", "README.md", "src/look.css"] { assert own_path(ok, "js") }
+    for no in ["package.json", "check.mjs", "vite.config.js", "parts/a/b.js", "NOTICE.md", ".repolen/project.json", "src/../package.json", "src/.env", "src/package.json", "/etc/hosts", "tests/run.sh", "src/a.command", "main.py", "SRC/a.js", "src", ""] { assert !own_path(no, "js") }
+    for ok in ["main.py", "src/a.py", "tests/test_a.py"] { assert own_path(ok, "py") }
+    for no in ["check.py", "requirements.txt", "index.html", "setup.py", "src/a.js", "conftest.py"] { assert !own_path(no, "py") }
+    assert !own_path("src/a.js", "")
+}
+
+test "code from the internet doesn't come in through the project" {
+    assert loads_from_afar("index.html", "<body><SCRIPT defer src=\"https://x.y/z.js\"></script>")
+    assert loads_from_afar("src/a.js", "import x from \"https://x.y/z.js\";")
+    assert loads_from_afar("src/a.js", "await import('http://x')")
+    assert !loads_from_afar("index.html", "<a href=\"https://x.y\">x</a><script type=\"module\" src=\"/src/main.js\"></script><img src=\"https://x.y/z.png\">")
+    assert !loads_from_afar("src/a.js", "const home = 'https://x.y'; import a from './b.js';")
+}
+
+test "the check only expects what was copied, and its pieces don't run into each other" {
+    for (path, src, script) in [
+        ("src/math.ts", "export function half(x: number): number { return x / 2 }\nexport function twice(x: number): number { return x * 2 }\n", "check.mjs"),
+        ("math.py", "def half(x: float) -> float:\n    return x / 2\n\n\ndef twice(x: float) -> float:\n    return x * 2\n", "check.py"),
+    ] {
+        let s: Stock = stock("m/sum", [(path.clone(), src.clone())], [])
+        let p: Part = parts_from(s)[0].clone()
+        let one: Vec<Give> = []
+        for g in p.gives { if g.slot == "half" { one.push(g.clone()) } }
+        p.gives = one
+        p.cut = true
+        let made: Project = build("idea", [p.clone()], lay_bench([p.clone()], [p.clone()], true), [s])?
+        let text: str = file_in(made, script)
+        assert text.contains("\"half\"") && !text.contains("\"twice\"")
+        assert !file_in(made, "parts/m-sum/$path").contains("twice")
+        for mark in ["@LOADER@", "@TROUBLE@", "@KIND@", "@PARTS@", "@ROOTS@"] { assert !text.contains(mark) }
+        for l in text.lines() { assert !l.contains("))ours") && !l.starts_with("\"\"\"") }
+    }
+}

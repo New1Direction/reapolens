@@ -1,0 +1,304 @@
+namespace rl
+
+// Ports of backup.js (the whole library as one JSON file), settings-backup.js (shareable
+// settings, never secrets) and cache.js's entry shaping.
+
+const KINDS: str = "repos nodes edges cache collections decisions snapshots scenes"
+
+/// Upper bounds on one import, so a hostile or corrupt file can't pin the IndexedDB write
+/// lock or blow the storage quota. Anything past these is dropped with a warning.
+const MAX_ROWS: str = """
+{"repos":5000,
+"nodes":20000,
+"edges":50000,
+"cache":5000,
+"collections":2000,
+"decisions":5000,
+"snapshots":5000,
+"scenes":2000}
+"""
+
+pub fn backup_call(f: str, a: V) -> Option<str> {
+    if f == "BACKUP_FORMAT" {
+        return .Some("\"repolens-backup\"")
+    }
+    if f == "BACKUP_VERSION" {
+        return .Some("2")
+    }
+    if f == "MAX_STRING_LENGTHS" {
+        return .Some(MAX_STRINGS)
+    }
+    if f == "MAX_ROWS" {
+        return .Some(MAX_ROWS)
+    }
+    if f == "buildBackup" {
+        return .Some(build_backup(a.at(0), a.at(1)))
+    }
+    if f == "validateBackup" {
+        return .Some(validate_backup(a.at(0)))
+    }
+    if f == "summarizeBackup" {
+        let o = Obj.new()
+        for k in KINDS.split(" ") {
+            o.int(k, import_rows(a.at(0).get(k), k).rows.len())
+        }
+        return .Some(o.done())
+    }
+    if f == "backupFilename" {
+        return .Some(as_text("repolens-backup-${slice16(a.at(0).show(), 10)}.json"))
+    }
+    .None
+}
+
+/// The versioned envelope around already-gathered store rows.
+priv fn build_backup(parts: V, at: V) -> str {
+    let counts = Obj.new()
+    for k in KINDS.split(" ") {
+        counts.int(k, parts.get(k).list().len())
+    }
+    let o = Obj.new()
+    o.text("format", "repolens-backup")
+    o.int("version", 2)
+    o.val("exportedAt", at)
+    o.raw("counts", counts.done())
+    for k in KINDS.split(" ") {
+        o.raw(k, parts.get(k).json_list())
+    }
+    o.done()
+}
+
+/// Longest strings a backup may carry, in UTF-16 units like JavaScript's `.length`. Without
+/// them a file with few rows could still hold huge values.
+const MAX_STRINGS: str = """
+{"id":512,
+"repoId":256,
+"label":128,
+"scalar":20000}
+"""
+const MAX_ID: u64 = 512
+const MAX_REPO_ID: u64 = 256
+const MAX_LABEL: u64 = 128
+const MAX_TEXT: u64 = 20000
+
+pub fn within16(s: str, max: u64) -> bool { s.len() <= max || slice16(s, max).len() == s.len() }
+
+/// Every string in `v` is short enough. Nesting deeper than any real row counts as too long.
+priv fn strings_within(v: V, depth: u64) -> bool {
+    if v.is_str() {
+        return within16(v.text(), MAX_TEXT)
+    }
+    if depth == 0 {
+        return !(v.is_obj() || v.is_list())
+    }
+    if v.is_list() {
+        for x in v.list() {
+            if !strings_within(x, depth - 1) {
+                return false
+            }
+        }
+    } else if v.is_obj() {
+        for k in v.keys() {
+            if !strings_within(v.get(k), depth - 1) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn short_text(v: V, max: u64) -> bool { v.is_str() && v.truthy() && within16(v.text(), max) }
+
+priv fn has_id(r: V, key: str) -> bool { !r.get(key).nullish() && within16(r.get(key).show(), MAX_ID) }
+
+/// Whether a row carries what its store needs, at a sane size.
+priv fn row_ok(r: V, kind: str) -> bool {
+    let p: V = r.get("payload")
+    let shaped: bool = match kind {
+        "repos" => has_id(r, "id") && short_text(p.get("repoId"), MAX_REPO_ID),
+        "nodes" => has_id(r, "id") && !p.nullish(),
+        "edges" => has_id(r, "id") && has_id(r, "source") && has_id(r, "target") && short_text(r.get("label"), MAX_LABEL),
+        "cache" => short_text(r.get("repoId"), MAX_REPO_ID) && r.get("platform").is_str() && within16(r.get("platform").text(), 64),
+        "collections" => has_id(r, "id") && p.get("name").is_str() && within16(p.get("name").text(), 120),
+        "decisions" => has_id(r, "id") && short_text(p.get("repoId"), MAX_REPO_ID) && p.get("decision").truthy(),
+        "snapshots" => has_id(r, "id") && short_text(r.get("repoId"), MAX_REPO_ID) && r.get("snaps").is_list(),
+        _ => r.get("id").truthy() && within16(r.get("id").text(), MAX_ID) && r.get("scope").truthy() && within16(r.get("scope").text(), 64) && r.get("nodes").is_list() && r.get("edges").is_list(),
+    }
+    shaped && strings_within(match kind {
+        "edges" => r.get("properties"),
+        "cache" | "scenes" => r,
+        "snapshots" => r.get("snaps"),
+        _ => p,
+    }, 64)
+}
+
+struct Import {
+    rows: Vec<str>,
+    good: u64,
+    bad: u64,
+}
+
+/// The importable rows as JSON, clamped, with how many were good before the clamp and how
+/// many were dropped.
+priv fn import_rows(rows: V, kind: str) -> Import {
+    let max: u64 = V.of(MAX_ROWS).get(kind).num0().to_u64()
+    let got = Import { rows: [], good: 0, bad: 0 }
+    if !rows.is_list() {
+        return got
+    }
+    for r in rows.list() {
+        if !row_ok(r, kind) {
+            got.bad += 1
+            continue
+        }
+        got.good += 1
+        if got.good <= max {
+            got.rows.push(if kind == "snapshots" { snapshot_row(r) } else { r.json() })
+        }
+    }
+    got
+}
+
+/// The latest scans only, each with a list of flags, which the trend relies on.
+priv fn snapshot_row(r: V) -> str {
+    let all: Vec<V> = r.get("snaps").list()
+    let out: Vec<str> = []
+    for i in (if all.len() > 30 { all.len() - 30 } else { 0 })..all.len() {
+        let s: V = all[i]
+        out.push(if s.is_obj() { with_fields(s, [("flags", if s.get("flags").is_list() { s.get("flags").json() } else { "[]" })]) } else { s.json() })
+    }
+    with_fields(r, [("snaps", json_arr(out))])
+}
+
+/// `Number(v)` when it is a usable version, else 0.
+priv fn version_of(v: V) -> f64 { v.num0() }
+
+/// Never fails: a partly corrupt file still yields its good rows.
+priv fn validate_backup(d: V) -> str {
+    let errors: Vec<str> = []
+    let warnings: Vec<str> = []
+    let value = Obj.new()
+    if !d.is_obj() {
+        errors.push("Not a RepoLens backup file (empty or not a JSON object).")
+        for k in KINDS.split(" ") {
+            value.raw(k, "[]")
+        }
+    } else {
+        if !d.get("format").is("repolens-backup") {
+            errors.push("Unrecognized file — expected a \"repolens-backup\" export.")
+        }
+        let v: f64 = version_of(d.get("version"))
+        if v < 1.0 {
+            errors.push("Missing or invalid backup version.")
+        } else if v > 2.0 {
+            errors.push("This backup is from a newer RepoLens (format v${num_str(v)}); update the extension to import it.")
+        }
+        for k in KINDS.split(" ") {
+            let got = import_rows(d.get(k), k)
+            if got.bad > 0 {
+                let one: str = if k == "cache" { "cache" } else { k[0..k.len() - 1].clone() }
+                warnings.push("Backup has ${got.bad} invalid $one row${if got.bad == 1 { "" } else { "s" }}; skipping ${if got.bad == 1 { "it" } else { "them" }}.")
+            }
+            if got.good > got.rows.len() {
+                warnings.push("Backup has ${got.good} $k; importing the first ${got.rows.len()}.")
+            }
+            value.raw(k, json_arr(got.rows))
+        }
+    }
+    let o = Obj.new()
+    o.bool("ok", errors.is_empty())
+    o.raw("errors", json_list(errors))
+    o.raw("warnings", json_list(warnings))
+    o.raw("value", value.done())
+    o.done()
+}
+
+/// The only settings that cross the export/import boundary. Every key, token and credential
+/// is left out, in both directions.
+const SAFE_KEYS: str = "theme tone autoSave aiGapMs sktpgEnabled mascotEnabled animateIcon repoingStrip repoingLaunchLink partRouting anthropicModel googleModel openrouterModel xaiModel nousModel librarySort canvasEnabled canvasTourAutoplay onboardingSeen milestoneTourSeen milestoneSnoozeAt10"
+
+pub fn settings_backup_call(f: str, a: V) -> Option<str> {
+    if f == "SETTINGS_BACKUP_FORMAT" {
+        return .Some("\"repolens-settings\"")
+    }
+    if f == "SETTINGS_BACKUP_VERSION" {
+        return .Some("1")
+    }
+    if f == "SAFE_SETTING_KEYS" {
+        return .Some(json_list(SAFE_KEYS.split(" ")))
+    }
+    if f == "buildSettingsBackup" {
+        let o = Obj.new()
+        o.text("format", "repolens-settings")
+        o.int("version", 1)
+        o.val("exportedAt", a.at(1))
+        o.raw("settings", pick_safe(a.at(0)))
+        return .Some(o.done())
+    }
+    if f == "validateSettingsBackup" {
+        return .Some(validate_settings(a.at(0)))
+    }
+    .None
+}
+
+priv fn pick_safe(src: V) -> str {
+    let o = Obj.new()
+    for k in SAFE_KEYS.split(" ") {
+        o.val(k, src.get(k))
+    }
+    o.done()
+}
+
+priv fn validate_settings(d: V) -> str {
+    let errors: Vec<str> = []
+    if !d.is_obj() {
+        errors.push("Not a RepoLens settings file (empty or not a JSON object).")
+    } else {
+        if !d.get("format").is("repolens-settings") {
+            errors.push("Unrecognized file — expected a \"repolens-settings\" export.")
+        }
+        let v: f64 = version_of(d.get("version"))
+        if v < 1.0 {
+            errors.push("Missing or invalid settings version.")
+        } else if v > 1.0 {
+            errors.push("This settings file is from a newer RepoLens (v${num_str(v)}); update the extension to import it.")
+        }
+    }
+    let o = Obj.new()
+    o.bool("ok", errors.is_empty())
+    o.raw("errors", json_list(errors))
+    o.raw("value", pick_safe(d.get("settings")))
+    o.done()
+}
+
+/// Left out of a cached analysis: the raw README, and lens results that live one session.
+const NOT_CACHED: str = "readme deepDive systems ideate prioritize sktpg versus synergies loading status"
+
+pub fn cache_call(f: str, a: V) -> Option<str> {
+    if f == "cacheKey" {
+        return .Some(as_text(cache_key(a.at(0).show(), a.at(1).show())))
+    }
+    if f == "trim" {
+        // (platform, repoId, analysis, now)
+        let drop: Vec<(str, str)> = []
+        for k in NOT_CACHED.split(" ") {
+            drop.push((k.clone(), ""))
+        }
+        drop.push(("platform", a.at(0).json()))
+        drop.push(("repoId", a.at(1).json()))
+        drop.push(("cachedAt", a.at(3).json()))
+        return .Some(with_fields(a.at(2), drop))
+    }
+    if f == "importable" {
+        // Known platforms only, so a crafted backup can't inject odd cache keys.
+        let out: Vec<str> = []
+        for c in a.at(0).list() {
+            let p: V = c.get("platform")
+            let known: bool = p.is("github") || p.is("gitlab") || p.is("npm") || p.is("pypi")
+            out.push(if known && c.get("repoId").truthy() { jstr(cache_key(p.text(), c.get("repoId").show())) } else { "null" })
+        }
+        return .Some(json_arr(out))
+    }
+    .None
+}
+
+priv fn cache_key(platform: str, id: str) -> str { "rlcache:$platform:$id" }

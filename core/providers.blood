@@ -1,0 +1,817 @@
+namespace rl
+
+// Ports of providers.js (the registry of OpenAI- and Anthropic-compatible providers plus
+// request/response helpers), models.js (the picker catalog), routing.js (which provider and
+// model to try, in order), errors.js (one actionable message per failure) and retry.js's
+// backoff. background.js performs the fetches.
+
+/// endpoint: the full URL to POST to. A user can override it per provider (`<id>BaseUrl`).
+const PROVIDERS: str = """
+[{"id":"openai","label":"OpenAI (GPT)","protocol":"openai","hint":"Official OpenAI API","keyHint":"sk-…","endpoint":"https://api.openai.com/v1/chat/completions","embeddingsModel":"text-embedding-3-small","host":"https://api.openai.com/*","docsUrl":"https://platform.openai.com/api-keys","models":[{"value":"gpt-6.2-sol","label":"GPT-6.2 Sol","recommended":true},{"value":"gpt-6-luna","label":"GPT-6 Luna — fast"},{"value":"gpt-6.1-terra","label":"GPT-6.1 Terra"},{"value":"gpt-6.3-astra","label":"GPT-6.3 Astra — max quality"},{"value":"gpt-5.5","label":"GPT-5.5"},{"value":"gpt-5.4","label":"GPT-5.4"}]},
+{"id":"deepseek","label":"DeepSeek","protocol":"openai","hint":"api.deepseek.com","keyHint":"sk-…","endpoint":"https://api.deepseek.com/v1/chat/completions","host":"https://api.deepseek.com/*","docsUrl":"https://platform.deepseek.com/api_keys","models":[{"value":"deepseek-flash","label":"DeepSeek Flash","recommended":true},{"value":"deepseek-v4-pro","label":"DeepSeek V4 Pro — max quality"}]},
+{"id":"groq","label":"Groq","protocol":"openai","hint":"api.groq.com — very fast inference","keyHint":"gsk_…","endpoint":"https://api.groq.com/openai/v1/chat/completions","host":"https://api.groq.com/*","docsUrl":"https://console.groq.com/keys","models":[{"value":"openai/gpt-oss-120b","label":"gpt-oss 120B","recommended":true},{"value":"openai/gpt-oss-20b","label":"gpt-oss 20B — fast"}]},
+{"id":"nvidia","label":"NVIDIA NIM","protocol":"openai","hint":"integrate.api.nvidia.com","keyHint":"nvapi-…","endpoint":"https://integrate.api.nvidia.com/v1/chat/completions","host":"https://integrate.api.nvidia.com/*","docsUrl":"https://build.nvidia.com","models":[{"value":"nvidia/nemotron-3-ultra-550b-a55b","label":"Nemotron 3 Ultra","recommended":true},{"value":"nvidia/nemotron-3.5-lightning-30b-a3b","label":"Nemotron 3.5 Lightning — fast"},{"value":"z-ai/glm-5.3-flash","label":"GLM-5.3 Flash"}]},
+{"id":"moonshot","label":"Kimi (Moonshot)","protocol":"openai","hint":"api.moonshot.ai","keyHint":"sk-…","endpoint":"https://api.moonshot.ai/v1/chat/completions","host":"https://api.moonshot.ai/*","docsUrl":"https://platform.moonshot.ai/console/api-keys","models":[{"value":"kimi-k3.1-pro","label":"Kimi K3.1 Pro","recommended":true},{"value":"kimi-k3","label":"Kimi K3"}]},
+{"id":"moonshot_cn","label":"Kimi (Moonshot, 中国)","protocol":"openai","hint":"api.moonshot.cn","keyHint":"sk-…","endpoint":"https://api.moonshot.cn/v1/chat/completions","host":"https://api.moonshot.cn/*","docsUrl":"https://platform.moonshot.cn/console/api-keys","models":[{"value":"kimi-k3.1-pro","label":"Kimi K3.1 Pro","recommended":true},{"value":"kimi-k3","label":"Kimi K3"}]},
+{"id":"kimi_coding","label":"Kimi (Coding Plan)","protocol":"openai","hint":"api.kimi.com/coding","keyHint":"sk-…","endpoint":"https://api.kimi.com/coding/v1/chat/completions","host":"https://api.kimi.com/*","docsUrl":"https://www.kimi.com","models":[{"value":"k3.2-flash","label":"Kimi K3.2 Flash","recommended":true},{"value":"k3.1-pro","label":"Kimi K3.1 Pro — higher plans"}]},
+{"id":"zhipu","label":"智谱 GLM (Zhipu)","protocol":"openai","hint":"open.bigmodel.cn","keyHint":"id.secret","endpoint":"https://open.bigmodel.cn/api/paas/v4/chat/completions","host":"https://open.bigmodel.cn/*","docsUrl":"https://open.bigmodel.cn/usercenter/apikeys","models":[{"value":"glm-5.4","label":"GLM-5.4","recommended":true},{"value":"glm-5.3-flash","label":"GLM-5.3 Flash — fast"},{"value":"glm-4.7-flash","label":"GLM-4.7 Flash — free"}]},
+{"id":"aliyun","label":"阿里百炼 (Qwen)","protocol":"openai","hint":"dashscope.aliyuncs.com (compatible-mode)","keyHint":"sk-…","endpoint":"https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions","host":"https://dashscope.aliyuncs.com/*","docsUrl":"https://bailian.console.aliyun.com","models":[{"value":"qwen4-max","label":"Qwen4 Max","recommended":true},{"value":"qwen3.7-plus","label":"Qwen3.7 Plus"},{"value":"qwen3.8-flash","label":"Qwen3.8 Flash — fast"}]},
+{"id":"xiaomi","label":"小米 MiMo (Xiaomi)","protocol":"openai","hint":"api.xiaomimimo.com","keyHint":"sk-…","endpoint":"https://api.xiaomimimo.com/v1/chat/completions","host":"https://api.xiaomimimo.com/*","docsUrl":"https://xiaomimimo.com","models":[{"value":"mimo-v2.6-pro","label":"MiMo V2.6 Pro","recommended":true},{"value":"mimo-v2.6-flash","label":"MiMo V2.6 Flash — fast"}]},
+{"id":"volcengine","label":"火山引擎 Ark (Volcengine)","protocol":"openai","hint":"ark.cn-beijing.volces.com — Model is an endpoint id (ep-…)","keyHint":"API key","endpoint":"https://ark.cn-beijing.volces.com/api/v3/chat/completions","host":"https://ark.cn-beijing.volces.com/*","docsUrl":"https://www.volcengine.com/product/ark","models":[]},
+{"id":"azure","label":"Azure OpenAI","protocol":"azure","needsOrigin":true,"needsVersion":true,"hint":"Resource endpoint + API version; Model = your deployment name","keyHint":"Azure key","endpoint":"","host":"https://*/*","docsUrl":"https://portal.azure.com","defaultApiVersion":"2024-10-21","models":[]},
+{"id":"ollama_cloud","label":"Ollama Cloud","protocol":"openai","hint":"ollama.com","keyHint":"API key","endpoint":"https://ollama.com/v1/chat/completions","host":"https://ollama.com/*","docsUrl":"https://ollama.com/settings/keys","models":[{"value":"gpt-oss:120b","label":"gpt-oss 120B","recommended":true},{"value":"deepseek-v4.1-flash","label":"DeepSeek V4.1 Flash"}]},
+{"id":"ollama","label":"Ollama (Local)","protocol":"openai","keyless":true,"hint":"Run local models through Ollama — no key or per-token cost","endpoint":"http://localhost:11434/v1/chat/completions","host":"http://localhost/*","docsUrl":"https://ollama.com","models":[{"value":"llama3.2:3b","label":"Llama 3.2 3B — reliable local JSON","recommended":true},{"value":"qwen3:4b","label":"Qwen3 4B — coding and reasoning"},{"value":"qwen3:8b","label":"Qwen3 8B — stronger coding and reasoning"},{"value":"gemma3:4b","label":"Gemma 3 4B — lighter, long context"},{"value":"llama3.1","label":"Llama 3.1"},{"value":"deepseek-r1","label":"DeepSeek-R1"}]},
+{"id":"minimax","label":"MiniMax (Global)","protocol":"anthropic","hint":"api.minimax.io/anthropic","keyHint":"API key","endpoint":"https://api.minimax.io/anthropic/v1/messages","host":"https://api.minimax.io/*","docsUrl":"https://www.minimax.io/platform","models":[{"value":"MiniMax-M4","label":"MiniMax-M4","recommended":true},{"value":"MiniMax-M3.1-Flash","label":"MiniMax-M3.1 Flash — fast"}]},
+{"id":"minimax_cn","label":"MiniMax (中国)","protocol":"anthropic","hint":"api.minimaxi.com/anthropic","keyHint":"API key","endpoint":"https://api.minimaxi.com/anthropic/v1/messages","host":"https://api.minimaxi.com/*","docsUrl":"https://platform.minimaxi.com","models":[{"value":"MiniMax-M4","label":"MiniMax-M4","recommended":true},{"value":"MiniMax-M3.1-Flash","label":"MiniMax-M3.1 Flash — fast"}]},
+{"id":"custom","label":"Custom","protocol":"openai","custom":true,"hint":"Any OpenAI- or Anthropic-compatible endpoint","keyHint":"API key (optional)","endpoint":"","host":"https://*/*","docsUrl":"","models":[]}]
+"""
+
+// The functions below take the parsed registry (`V.of(PROVIDERS)`) as `reg`.
+
+pub fn providers_call(f: str, a: V) -> Option<str> fails { Thrown } {
+    let reg: V = V.of(PROVIDERS)
+    let id: str = a.at(0).show()
+    if f == "COMPAT_PROVIDERS" {
+        return .Some(PROVIDERS)
+    }
+    if f == "COMPAT_IDS" {
+        let ids: Vec<str> = []
+        for p in reg.list() {
+            ids.push(p.get("id").text())
+        }
+        return .Some(json_list(ids))
+    }
+    if f == "compatProviderById" {
+        return .Some(provider(reg, id).json())
+    }
+    // One independent storage slot per provider and purpose.
+    let slot: str = match f {
+        "provKeyName" => "Key",
+        "provModelName" => "Model",
+        "provBaseName" => "BaseUrl",
+        "provEnabledName" => "Enabled",
+        "provProtoName" => "Proto",
+        "provVerName" => "ApiVersion",
+        "provEmbedModelName" => "EmbedModel",
+        _ => "",
+    }
+    if !slot.is_empty() {
+        return .Some(as_text("$id$slot"))
+    }
+    if f == "compatStorageKeys" {
+        return .Some(json_list(storage_keys(reg)))
+    }
+    if f == "isCompatConnected" {
+        return .Some(jbool(is_compat_connected(reg, id, a.at(1))))
+    }
+    if f == "compatModelFor" {
+        return .Some(as_text(compat_model(reg, id, a.at(1))))
+    }
+    if f == "compatProtocol" {
+        return .Some(as_text(compat_protocol(reg, id, a.at(1))))
+    }
+    if f == "normalizeOpenAiUrl" {
+        return .Some(as_text(api_url(a.at(0).or(""), "/chat/completions")))
+    }
+    if f == "normalizeAnthropicUrl" {
+        return .Some(as_text(api_url(a.at(0).or(""), "/messages")))
+    }
+    if f == "compatEndpoint" {
+        return .Some(as_text(compat_endpoint(reg, id, a.at(1))))
+    }
+    match f {
+        "isDangerousEndpointUrl" => {
+            return .Some(jbool(is_dangerous_endpoint(a.at(0).or(""))))
+        },
+        "isAllowedCustomEndpointUrl" => {
+            return .Some(jbool(is_allowed_endpoint(a.at(0).or(""))))
+        },
+        "CUSTOM_ENDPOINT_POLICY_MESSAGE" => {
+            return .Some(as_text(endpoint_policy()))
+        },
+        "embeddingsModelFor" => {
+            return .Some(as_text(embeddings_model(reg, id, a.at(1))))
+        },
+        "compatEmbeddingsEndpoint" => {
+            return .Some(as_text(embeddings_endpoint(reg, id, a.at(1))))
+        },
+        "providerSupportsEmbeddings" => {
+            return .Some(jbool(can_embed(reg, id, a.at(1))))
+        },
+        "pickEmbeddingsProvider" => {
+            for p in reg.list() {
+                let pid: str = p.get("id").text()
+                if can_embed(reg, pid, a.at(0)) {
+                    let o = Obj.new()
+                    o.text("id", pid)
+                    o.text("endpoint", embeddings_endpoint(reg, pid, a.at(0)))
+                    o.val("key", a.at(0).get("${pid}Key"))
+                    o.text("model", embeddings_model(reg, pid, a.at(0)))
+                    return .Some(o.done())
+                }
+            }
+            return .Some("null")
+        },
+        "ollamaBody" => {
+            return .Some(ollama_body(a.at(0), a.at(1), a.at(2)))
+        },
+        "parseOllamaText" => {
+            let t: V = a.at(0).get("message").get("content")
+            if !t.truthy() {
+                fail Thrown { msg: "Ollama returned no text content" }
+            }
+            return .Some(t.json())
+        },
+        "isTruncatedOllamaResponse" => {
+            return .Some(jbool(a.at(0).get("done_reason").is("length")))
+        },
+        "embeddingsBody" => {
+            let o = Obj.new()
+            o.val("model", a.at(0))
+            o.val("input", a.at(1))
+            return .Some(o.done())
+        },
+        "parseEmbeddings" => {
+            return .Some(embeddings_in(a.at(0)))
+        },
+        _ => {},
+    }
+    if f == "openaiBody" || f == "anthropicBody" {
+        let msg = Obj.new()
+        msg.text("role", "user")
+        msg.val("content", a.at(1))
+        let o = Obj.new()
+        o.val("model", a.at(0))
+        o.val("max_tokens", a.at(2))
+        o.raw("messages", "[${msg.done()}]")
+        return .Some(o.done())
+    }
+    if f == "parseOpenAiText" {
+        return .Some(reply_or_throw(a.at(0).get("choices").at(0).get("message").get("content"))?)
+    }
+    if f == "parseAnthropicText" {
+        let content: V = a.at(0).get("content")
+        let t: V = content.at(0).get("text")
+        for b in content.list() {
+            if b.get("type").is("text") {
+                if !b.get("text").nullish() {
+                    t = b.get("text")
+                }
+                break
+            }
+        }
+        return .Some(reply_or_throw(t)?)
+    }
+    .None
+}
+
+/// The model for embeddings: the user's, else the registry's, else "".
+pub fn embeddings_model(reg: V, id: str, keys: V) -> str {
+    js_trim(keys.get("${id}EmbedModel").or(provider(reg, id).get("embeddingsModel").or("")))
+}
+
+/// The provider's /embeddings URL, next to its chat endpoint; "" when unknown.
+pub fn embeddings_endpoint(reg: V, id: str, keys: V) -> str {
+    let chat: str = compat_endpoint(reg, id, keys)
+    let path: str = "/chat/completions"
+    let base: str = chat[0..chat.find("?") ?? chat.len()].clone()
+    if base.ends_with(path) { "${base[0..base.len() - path.len()]}/embeddings" } else { chat }
+}
+
+/// Connected, speaks the OpenAI protocol and has an embeddings model.
+pub fn can_embed(reg: V, id: str, keys: V) -> bool {
+    compat_protocol(reg, id, keys) == "openai" && !embeddings_model(reg, id, keys).is_empty() && is_compat_connected(reg, id, keys)
+}
+
+/// Ollama's own chat request: its JSON mode avoids markdown around the reply.
+pub fn ollama_body(model: V, prompt: V, max_tokens: V) -> str {
+    let msg = Obj.new()
+    msg.text("role", "user")
+    msg.val("content", prompt)
+    let opts = Obj.new()
+    opts.val("num_predict", max_tokens)
+    let o = Obj.new()
+    o.val("model", model)
+    o.bool("stream", false)
+    o.text("format", "json")
+    o.raw("options", opts.done())
+    o.raw("messages", "[${msg.done()}]")
+    o.done()
+}
+
+/// The vectors in an /embeddings reply, in input order.
+priv fn embeddings_in(reply: V) -> str {
+    let rows: Vec<V> = if reply.get("data").is_list() { reply.get("data").list() } else { [] }
+    let at: Vec<u64> = []
+    let index: Vec<f64> = []
+    for i in 0..rows.len() {
+        at.push(i)
+        index.push(rows[i].get("index").num0())
+    }
+    at.sort_by { x, y => desc(index[y], index[x]) }
+    let out: Vec<str> = []
+    for i in at {
+        let v: V = rows[i].get("embedding")
+        out.push(if v.is_list() { v.json() } else { "[]" })
+    }
+    json_arr(out)
+}
+
+priv fn reply_or_throw(t: V) -> str fails { Thrown } {
+    if !t.truthy() {
+        fail Thrown { msg: "Provider returned no text content" }
+    }
+    t.json()
+}
+
+pub fn provider(reg: V, id: str) -> V {
+    for p in reg.list() {
+        if p.get("id").is(id) {
+            return p
+        }
+    }
+    V { c: .None }
+}
+
+/// Every storage key the registry can touch, for allowlisted reads and cleanup.
+priv fn storage_keys(reg: V) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in reg.list() {
+        let id: str = p.get("id").text()
+        out.push("${id}Key")
+        out.push("${id}Model")
+        out.push("${id}BaseUrl")
+        if p.get("keyless").truthy() {
+            out.push("${id}Enabled")
+        }
+        if p.get("custom").truthy() {
+            out.push("${id}Proto")
+        }
+        if p.get("needsVersion").truthy() {
+            out.push("${id}ApiVersion")
+        }
+        if p.get("embeddingsModel").truthy() {
+            out.push("${id}EmbedModel")
+        }
+    }
+    out
+}
+
+/// Usable right now? Keyless: explicitly enabled. Custom: endpoint set (the key is optional).
+/// Azure: resource and key. Everything else: key present.
+pub fn is_compat_connected(reg: V, id: str, keys: V) -> bool {
+    let p: V = provider(reg, id)
+    if p.undef() {
+        return false
+    }
+    if p.get("keyless").truthy() {
+        return keys.get("${id}Enabled").truthy()
+    }
+    if p.get("custom").truthy() {
+        return is_allowed_endpoint(keys.get("${id}BaseUrl").or(""))
+    }
+    if p.get("protocol").is("azure") && !is_allowed_endpoint(keys.get("${id}BaseUrl").or("")) {
+        return false
+    }
+    // Signed in with ChatGPT: the API key is minted from the session on first use.
+    if id == "openai" && keys.get("openaiOauthCredentials").get("refresh_token").truthy() {
+        return true
+    }
+    keys.get("${id}Key").truthy()
+}
+
+/// The chosen model, else the recommended one, else the first in the catalog.
+pub fn compat_model(reg: V, id: str, keys: V) -> str {
+    let models: V = provider(reg, id).get("models")
+    if models.undef() {
+        return ""
+    }
+    let best: V = models.at(0).get("value")
+    for m in models.list() {
+        if m.get("recommended").truthy() {
+            best = m.get("value")
+            break
+        }
+    }
+    current_id(id, keys.get("${id}Model").or(best.or("")), keys)
+}
+
+/// The user replaced the provider's address with their own.
+pub fn own_address(id: str, keys: V) -> bool { keys.get("${id}BaseUrl").truthy() }
+
+/// The id the provider uses now. Behind the user's own address a retired id may still be a real model.
+priv fn current_id(id: str, model: str, keys: V) -> str {
+    if own_address(id, keys) { js_trim(model) } else { canonical_model(id, model) }
+}
+
+pub fn compat_protocol(reg: V, id: str, keys: V) -> str {
+    let p: V = provider(reg, id)
+    if p.undef() {
+        return "openai"
+    }
+    if p.get("custom").truthy() {
+        return if keys.get("${id}Proto").is("anthropic") { "anthropic" } else { "openai" }
+    }
+    p.get("protocol").text()
+}
+
+priv fn trim_url(raw: str) -> str {
+    let u: str = js_trim(raw)
+    while u.ends_with("/") {
+        u = u[0..u.len() - 1].clone()
+    }
+    u
+}
+
+priv fn is_http(u: str) -> bool {
+    let low: str = std.text.ascii_lower_str(u)
+    low.starts_with("http://") || low.starts_with("https://")
+}
+
+/// Accepts a full URL or a base and returns one that can be POSTed to; "" unless http(s).
+priv fn api_url(raw: str, path: str) -> str {
+    let u: str = trim_url(raw)
+    if !is_http(u) {
+        return ""
+    }
+    if u.ends_with(path) {
+        return u
+    }
+    if ends_in_version(u) { "$u$path" } else { "$u/v1$path" }
+}
+
+/// `/\/v\d+$/`
+priv fn ends_in_version(u: str) -> bool {
+    let i: u64 = u.len()
+    while i > 0 && u.byte(i - 1) >= 48 && u.byte(i - 1) <= 57 {
+        i -= 1
+    }
+    i < u.len() && i >= 2 && u.byte(i - 1) == 118 && u.byte(i - 2) == 47
+}
+
+pub fn compat_endpoint(reg: V, id: str, keys: V) -> str {
+    let p: V = provider(reg, id)
+    let override: str = keys.get("${id}BaseUrl").or("")
+    if p.get("protocol").is("azure") {
+        // Azure puts the deployment (the model) and the api-version in the URL.
+        let base: str = trim_url(override)
+        let model: str = compat_model(reg, id, keys)
+        if model.is_empty() || !is_allowed_endpoint(base) {
+            return ""
+        }
+        let ver: str = js_trim(keys.get("${id}ApiVersion").or(p.get("defaultApiVersion").or("2024-10-21")))
+        return "$base/openai/deployments/${encode_uri(model)}/chat/completions?api-version=${encode_uri(ver)}"
+    }
+    if p.undef() || js_trim(override).is_empty() {
+        return p.get("endpoint").or("")
+    }
+    if !is_allowed_endpoint(override) {
+        return ""
+    }
+    api_url(override, if compat_protocol(reg, id, keys) == "anthropic" { "/messages" } else { "/chat/completions" })
+}
+
+const PARTS: str = """
+[{"id":"core","label":"Core scan"},
+{"id":"deepdive","label":"Deep Dive"},
+{"id":"lens","label":"Framework Lens"},
+{"id":"sktpg","label":"SKTPG"},
+{"id":"versus","label":"Versus"},
+{"id":"synergies","label":"Synergies"},
+{"id":"combinator","label":"Combinator"},
+{"id":"retag","label":"Re-tag library"},
+{"id":"docs","label":"Docs Quality"},
+{"id":"maintenance","label":"Maintenance"},
+{"id":"fits","label":"Fits MY Stack?"},
+{"id":"stack","label":"Stack Builder"}]
+"""
+
+/// provider id -> { label, models }, with exactly one recommended model each.
+const CATALOG: str = """
+{"anthropic":{"label":"Anthropic","models":[{"value":"claude-sonnet-5-6","label":"Claude Sonnet 5.6","recommended":true},{"value":"claude-opus-5-6","label":"Claude Opus 5.6 — max quality"},{"value":"claude-haiku-5-5","label":"Claude Haiku 5.5 — fast"}]},
+"google":{"label":"Gemini","models":[{"value":"gemini-helium","label":"Gemini Helium","recommended":true},{"value":"gemini-3.5-flash-lite","label":"Gemini 3.5 Flash-Lite — fast"},{"value":"gemini-3.6-flash","label":"Gemini 3.6 Flash"},{"value":"gemini-4-neon","label":"Gemini 4 Neon — paid keys only"}]},
+"nous":{"label":"Nous","models":[{"value":"stepfun/step-3.7-flash","label":"StepFun: Step 3.7 Flash","recommended":true},{"value":"stepfun/step-5","label":"StepFun: Step 5"},{"value":"anthropic/claude-sonnet-5.6","label":"Anthropic: Claude Sonnet 5.6"},{"value":"anthropic/claude-opus-5.6","label":"Anthropic: Claude Opus 5.6"}]},
+"openrouter":{"label":"OpenRouter","models":[{"value":"z-ai/glm-5.3:free","label":"Z.ai: GLM 5.3 — ★ Free, structured output","recommended":true}]},
+"xai":{"label":"xAI Grok","models":[{"value":"grok-4.7","label":"Grok 4.7","recommended":true},{"value":"grok-4.3","label":"Grok 4.3 — lower cost"},{"value":"grok-4.20-0309-reasoning","label":"Grok 4.20 Reasoning"}]}}
+"""
+
+/// Older ids that settings may still hold -> the ids providers accept now.
+const MODEL_ALIASES: str = """
+{"google":{"models/gemini-3.1-pro-preview":"gemini-3.1-pro-preview","models/gemini-3.5-flash":"gemini-3.6-flash","models/gemini-2.5-pro":"gemini-3.8-flash","models/gemini-2.5-flash":"gemini-3.5-flash-lite","gemini-2.5-flash":"gemini-3.5-flash-lite","gemini-2.5-pro":"gemini-3.8-flash","gemini-3.5-flash":"gemini-3.6-flash"},
+"nous":{"Step-3.7-Flash":"stepfun/step-3.7-flash","step-3.7-flash":"stepfun/step-3.7-flash","Hermes-4-405B":"stepfun/step-3.7-flash","NousResearch/Hermes-4-405B":"stepfun/step-3.7-flash","Hermes-4-70B":"stepfun/step-3.7-flash","NousResearch/Hermes-4-70B":"stepfun/step-3.7-flash","anthropic/claude-opus-4-8":"anthropic/claude-opus-4.8","nousresearch/hermes-4-405b":"stepfun/step-3.7-flash","nousresearch/hermes-4-70b":"stepfun/step-3.7-flash"},
+"openrouter":{"openrouter/free":"z-ai/glm-5.3:free","anthropic/claude-opus-4-8":"anthropic/claude-opus-4.8","anthropic/claude-sonnet-4-6":"anthropic/claude-sonnet-4.6","anthropic/claude-haiku-4-5-20251001":"anthropic/claude-haiku-4.5","z-ai/glm-5.2:free":"z-ai/glm-5.3:free"},
+"xai":{"grok-build-0.1":"grok-4.3"},
+"openai":{"o4-mini":"gpt-6-luna","gpt-4o":"gpt-6-luna","gpt-4.1":"gpt-6-luna","gpt-4.1-mini":"gpt-6-luna"},
+"deepseek":{"deepseek-chat":"deepseek-flash","deepseek-reasoner":"deepseek-flash"},
+"groq":{"llama-3.3-70b-versatile":"openai/gpt-oss-120b","llama-3.1-8b-instant":"openai/gpt-oss-20b","moonshotai/kimi-k2-instruct":"openai/gpt-oss-120b"},
+"nvidia":{"meta/llama-3.3-70b-instruct":"nvidia/nemotron-3-ultra-550b-a55b","deepseek-ai/deepseek-r1":"nvidia/nemotron-3-ultra-550b-a55b","qwen/qwen2.5-coder-32b-instruct":"nvidia/nemotron-3-ultra-550b-a55b"},
+"moonshot":{"kimi-k2-0905-preview":"kimi-k3.1-pro"},
+"moonshot_cn":{"kimi-k2-0905-preview":"kimi-k3.1-pro"},
+"kimi_coding":{"kimi-k2-0905-preview":"k3.2-flash"},
+"xiaomi":{"MiMo-7B-RL":"mimo-v2.6-flash"},
+"ollama_cloud":{"deepseek-v3.1:671b":"deepseek-v4.1-flash"}}
+"""
+
+pub fn models_call(f: str, a: V) -> Option<str> {
+    match f {
+        "PARTS" => .Some(PARTS),
+        "CATALOG" => .Some(CATALOG),
+        "MODEL_ALIASES" => .Some(MODEL_ALIASES),
+        "canonicalModel" => .Some(as_text(canonical_model(a.at(0).show(), a.at(1).or("")))),
+        _ => .None,
+    }
+}
+
+pub fn canonical_model(provider: str, model: str) -> str {
+    let value: str = js_trim(model)
+    V.of(MODEL_ALIASES).get(provider).get(value).or(value)
+}
+
+// ---- openrouter.js, openrouter-catalog.js ----
+
+const FREE_MODEL: str = "z-ai/glm-5.3:free"
+
+pub fn openrouter_call(module: str, f: str, a: V) -> Option<str> {
+    match "$module.$f" {
+        "openrouter.OPENROUTER_STRUCTURED_FREE_MODEL" => .Some(as_text(FREE_MODEL)),
+        "openrouter.OPENROUTER_SCAN_MAX_TOKENS" => .Some("$REPLY_TOKENS"),
+        "openrouter.openRouterScanBody" => .Some(openrouter_body(a.at(0).or(FREE_MODEL), a.at(1))),
+        "openrouter.isTruncatedOpenRouterResponse" => .Some(jbool(a.at(0).get("choices").at(0).get("finish_reason").is("length"))),
+        "openrouter-catalog.isFreeStructuredOpenRouterTextModel" => .Some(jbool(is_free_structured(a.at(0)))),
+        _ => .None,
+    }
+}
+
+/// The scan request. The free model always reasons, which spends the reply's tokens, so it is
+/// told to keep that short, and only routes that honor JSON mode are accepted.
+pub fn openrouter_body(model: str, prompt: V) -> str {
+    let msg = Obj.new()
+    msg.text("role", "user")
+    msg.val("content", prompt)
+    let o = Obj.new()
+    o.text("model", model)
+    o.int("max_tokens", REPLY_TOKENS)
+    o.raw("messages", "[${msg.done()}]")
+    if model == FREE_MODEL {
+        o.raw("reasoning", "{\"effort\":\"low\"}")
+        o.raw("response_format", "{\"type\":\"json_object\"}")
+        o.raw("provider", "{\"require_parameters\":true}")
+    }
+    o.done()
+}
+
+/// A text-only model that costs nothing and can answer in JSON mode.
+pub fn is_free_structured(m: V) -> bool {
+    let input: V = m.get("architecture").get("input_modalities")
+    let output: V = m.get("architecture").get("output_modalities")
+    let params: V = m.get("supported_parameters")
+    let price: V = m.get("pricing")
+    js_trim(m.get("id").or("")) != "openrouter/free" && input.is_list() && input.has("text") && output.is_list() && output.len() == 1 && output.at(0).is("text") && price.get("prompt").num() == .Some(0.0) && price.get("completion").num() == .Some(0.0) && params.is_list() && params.has("response_format")
+}
+
+/// The global fallback order: cheap and fast first, strongest last.
+const CHAIN: [str; 5] = ["nous", "google", "openrouter", "xai", "anthropic"]
+
+/// The model used when the user hasn't picked one.
+const DEFAULT_MODELS: str = """
+{"nous":"stepfun/step-3.7-flash",
+"google":"gemini-helium",
+"openrouter":"z-ai/glm-5.3:free",
+"xai":"grok-4.7",
+"anthropic":"claude-sonnet-5-6"}
+"""
+
+pub fn routing_call(f: str, a: V) -> Option<str> {
+    let reg: V = V.of(PROVIDERS)
+    if f == "CHAIN" {
+        let out: Vec<str> = []
+        for c in CHAIN {
+            out.push(c.clone())
+        }
+        return .Some(json_list(out))
+    }
+    if f == "DEFAULT_MODELS" {
+        return .Some(DEFAULT_MODELS)
+    }
+    if f == "isConnected" {
+        return .Some(jbool(is_connected(reg, a.at(0).show(), a.at(1))))
+    }
+    if f == "modelFor" {
+        return .Some(as_text(model_for(reg, a.at(0).show(), a.at(1))))
+    }
+    if f == "buildAttemptPlan" {
+        return .Some(attempt_plan(reg, a.at(0)))
+    }
+    .None
+}
+
+pub fn is_connected(reg: V, id: str, keys: V) -> bool {
+    if !in_chain(id) {
+        return is_compat_connected(reg, id, keys)
+    }
+    keys.get("${id}Key").truthy() || (id == "xai" && keys.get("xaiRefresh").truthy())
+}
+
+priv fn in_chain(id: str) -> bool {
+    for c in CHAIN {
+        if c == id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn model_for(reg: V, id: str, keys: V) -> str {
+    let fallback: V = V.of(DEFAULT_MODELS).get(id)
+    if fallback.undef() {
+        return compat_model(reg, id, keys)
+    }
+    canonical_model(id, keys.get("${id}Model").or(fallback.text()))
+}
+
+/// Ordered, de-duplicated { provider, model } attempts for a scan part: the per-part override
+/// first, then the chain, then any connected registry provider.
+priv fn attempt_plan(reg: V, q: V) -> str {
+    let keys: V = q.get("keys")
+    let plan: Vec<(str, str)> = []
+    let part: V = q.get("part")
+    let override: V = if part.truthy() { q.get("routing").get(part.show()) } else { V { c: .None } }
+    if override.truthy() && !override.is("default") {
+        let s: str = override.text()
+        let i: u64 = s.find(":") ?? 0
+        if i > 0 {
+            plan.push((s[0..i].clone(), s[i + 1..s.len()].clone()))
+        }
+    }
+    for c in CHAIN {
+        plan.push((c.clone(), ""))
+    }
+    for p in reg.list() {
+        plan.push((p.get("id").text(), ""))
+    }
+    let seen: Vec<str> = []
+    let out: Vec<str> = []
+    for step in plan {
+        if !is_connected(reg, step.0, keys) {
+            continue
+        }
+        let model: str = if step.1.is_empty() { model_for(reg, step.0, keys) } else { current_id(step.0, step.1, keys) }
+        let key: str = "${step.0}:$model"
+        if model.is_empty() || seen.contains(key) {
+            continue
+        }
+        seen.push(key)
+        out.push("{\"provider\":${jstr(step.0)},\"model\":${jstr(model)}}")
+    }
+    json_arr(out)
+}
+
+pub fn retry_call(f: str, a: V) -> Option<str> {
+    if f == "delay" {
+        // Math.min(maxDelayMs, baseDelayMs * factor ** attempt)
+        let ms: f64 = a.at(1).num0()
+        for _ in 0..a.at(0).num0().to_u64() {
+            ms = ms * a.at(2).num0()
+        }
+        let max: f64 = a.at(3).num0()
+        return .Some(jnum(if ms > max { max } else { ms }))
+    }
+    .None
+}
+
+/// What a failure is, whether to retry it, and how much the user can do about it.
+struct ErrorInfo {
+    kind: str,
+    retryable: bool,
+    fixable: bool,
+    priority: u64,
+    message: str,
+}
+
+fn ErrorInfo.json(e: ErrorInfo) -> str {
+    let o = Obj.new()
+    o.text("kind", e.kind)
+    o.bool("retryable", e.retryable)
+    o.bool("fixable", e.fixable)
+    o.int("priority", e.priority)
+    o.text("userMessage", e.message)
+    o.done()
+}
+
+pub fn errors_call(f: str, a: V) -> Option<str> {
+    if f == "categorizeError" {
+        return .Some(categorize(a.at(0), a.at(1).or("")).json())
+    }
+    if f == "errorActions" {
+        // Fixable errors offer Settings; everything transient, or with a known repo, Retry.
+        let k: V = a.at(0)
+        let settings: bool = k.is("none") || k.is("auth") || k.is("not_found") || k.is("bad_request")
+        return .Some("{\"settings\":${jbool(settings)},\"retry\":${jbool(a.at(1).truthy() || !settings)}}")
+    }
+    if f == "rankErrors" {
+        return .Some(rank_errors(a.at(0)))
+    }
+    .None
+}
+
+/// Classifies an Error, a string or { status, message }.
+priv fn categorize(err: V, provider: str) -> ErrorInfo {
+    let msg: str = if err.is_obj() { err.get("message").or("") } else { err.text() }
+    let low: str = std.text.lower(msg)
+    let st: V = err.get("status")
+    let status: f64 = if kind_of(st.c) == .Some(.Number) { st.num0() } else { status_in(msg) }
+    let kind: str = if low.contains("no ai provider configured") || low.contains("open settings to connect one") {
+        "none"
+    } else if status == 401.0 || status == 403.0 || has_word(low, "expired") || on_line(low, "invalid ", "key") || low.contains("unauthor") || low.contains("forbidden") || low.contains("reconnect") || on_line(low, "no ", " credential") || low.contains("add a key") {
+        "auth"
+    } else if status == 429.0 || low.contains("ratelimit") || rate_limit(low) || low.contains("too many requests") || low.contains("quota") {
+        "rate_limit"
+    } else if status == 404.0 || low.contains("not found") || low.contains("unknown model") || low.contains("no such model") || low.contains("does not exist") {
+        "not_found"
+    } else if status >= 500.0 || low.contains("server error") || low.contains("unavailable") || low.contains("bad gateway") || low.contains("gateway timeout") || low.contains("overloaded") {
+        "server"
+    } else if status == 400.0 || low.contains("bad request") || low.contains("invalid request") {
+        "bad_request"
+    } else if timed_out_after(low) {
+        // Our own request timeout: not retryable, so the plan moves to the next provider.
+        "timeout"
+    } else if low.contains("network") || low.contains("failed to fetch") || low.contains("fetch failed") || low.contains("timeout") || low.contains("timed out") || low.contains("connection refused") {
+        "network"
+    } else {
+        "unknown"
+    }
+    let priority: u64 = match kind {
+        "none" => 6,
+        "auth" => 5,
+        "not_found" => 4,
+        "bad_request" => 3,
+        "rate_limit" => 2,
+        "unknown" => 0,
+        _ => 1,
+    }
+    let retryable: bool = kind == "rate_limit" || kind == "server" || kind == "network"
+    let message: str = humanize(kind, provider, msg, status)
+    ErrorInfo { kind, retryable, fixable: priority >= 3, priority, message }
+}
+
+priv fn humanize(kind: str, provider: str, fallback: str, status: f64) -> str {
+    let who: str = if provider.is_empty() { "This provider" } else { provider.clone() }
+    match kind {
+        "none" => NO_PROVIDER,
+        "auth" => auth_message(who, js_trim(fallback), status),
+        "rate_limit" => "$who is rate-limited — wait a moment, or route this part to another provider.",
+        "not_found" => "$who didn’t recognize that model — pick a valid model in Settings.",
+        "server" => "$who is temporarily unavailable — retried and still failing. Try again shortly.",
+        "timeout" => "$who took too long to respond. Try again, or route this part to a faster provider in Settings.",
+        "network" => "Couldn’t reach ${if provider.is_empty() { "the provider" } else { provider.clone() }} — check your connection and retry.",
+        "bad_request" => if fallback.is_empty() { "$who rejected the request as malformed." } else { fallback.clone() },
+        _ => if fallback.is_empty() { "Something went wrong with the AI request." } else { fallback.clone() },
+    }
+}
+
+const NO_PROVIDER: str = "No AI provider connected — open Settings to add a key."
+
+/// The single most actionable failure: what the user can fix outranks what is transient.
+/// The provider's own reason when it gave one: a refused subscription token reads very
+/// differently from a mistyped key.
+priv fn auth_message(who: str, detail: str, status: f64) -> str {
+    // Local Ollama has no key; its 403 is the origin check.
+    if status == 403.0 && std.text.lower(who) == "ollama (local)" {
+        return "Ollama (Local) refused the request from the extension. Quit Ollama, start it again with OLLAMA_ORIGINS=chrome-extension://* set, then retry."
+    }
+    if detail.is_empty() || std.text.lower(detail).contains("credential was rejected") || is_bare_api_error(detail) {
+        return "$who’s credential was rejected — check or reconnect it in Settings."
+    }
+    "$who’s credential was rejected: $detail. Reconnect it in Settings."
+}
+
+/// `/^[\w ]+ API error \d+$/i`, which says nothing beyond the status.
+priv fn is_bare_api_error(s: str) -> bool {
+    let low: str = std.text.lower(s)
+    let at: u64 = low.rfind(" api error ") ?? 0
+    for i in 0..at {
+        let c: u8 = low.byte(i)
+        if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 32) {
+            return false
+        }
+    }
+    for i in at + 11..low.len() {
+        if low.byte(i) < 48 || low.byte(i) > 57 {
+            return false
+        }
+    }
+    at > 0 && at + 11 < low.len()
+}
+
+priv fn rank_errors(items: V) -> str {
+    let best: Option<ErrorInfo> = .None
+    for it in items.list() {
+        let e: V = if !it.get("error").nullish() { it.get("error") } else if !it.get("message").undef() { it.get("message") } else { it }
+        let info = categorize(e, it.get("provider").or(""))
+        let better: bool = match best {
+            .Some(b) => info.priority > b.priority,
+            .None => true,
+        }
+        if better {
+            best = .Some(info)
+        }
+    }
+    match best {
+        .Some(b) => b.json(),
+        .None => "{\"kind\":\"none\",\"userMessage\":${jstr(NO_PROVIDER)}}",
+    }
+}
+
+priv fn is_word(s: str, i: u64) -> bool {
+    if i >= s.len() {
+        return false
+    }
+    let b: u8 = s.byte(i)
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
+}
+
+/// Every index where `w` starts in `s`.
+priv fn hits(s: str, w: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let from: u64 = 0
+    while from < s.len() {
+        let .Ok(i) = try s[from..s.len()].find(w) else { break }
+        out.push(from + i)
+        from += i + w.len()
+    }
+    out
+}
+
+/// `/\bw\b/`
+priv fn has_word(s: str, w: str) -> bool {
+    for i in hits(s, w) {
+        if !(i > 0 && is_word(s, i - 1)) && !is_word(s, i + w.len()) {
+            return true
+        }
+    }
+    false
+}
+
+/// `/a.*b/`: `b` after `a` on the same line.
+priv fn on_line(s: str, a: str, b: str) -> bool {
+    for i in hits(s, a) {
+        let j: u64 = i + a.len()
+        let end: u64 = j
+        while end < s.len() {
+            let d = std.text.decode_char(s, end)
+            if is_line_term(d.c) {
+                break
+            }
+            end += d.len
+        }
+        if s[j..end].contains(b) {
+            return true
+        }
+    }
+    false
+}
+
+/// `/rate.limit/`
+priv fn rate_limit(s: str) -> bool {
+    for i in hits(s, "rate") {
+        let j: u64 = i + 4
+        if j < s.len() {
+            let d = std.text.decode_char(s, j)
+            if !is_line_term(d.c) && s[j + d.len..s.len()].starts_with("limit") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// `/timed out after \d+\s*s\b/`
+priv fn timed_out_after(s: str) -> bool {
+    for i in hits(s, "timed out after ") {
+        let from: u64 = i + "timed out after ".len()
+        let j: u64 = from
+        while j < s.len() && s.byte(j) >= 48 && s.byte(j) <= 57 {
+            j += 1
+        }
+        if j > from {
+            let rest: str = trim_start_js(s[j..s.len()].clone())
+            if rest.starts_with("s") && !is_word(rest, 1) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// The first standalone 4xx or 5xx in a message, else 0.
+priv fn status_in(s: str) -> f64 {
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if (b == 52 || b == 53) && !(i > 0 && is_word(s, i - 1)) && digit(s, i + 1) && digit(s, i + 2) && !is_word(s, i + 3) {
+            return ((b - 48).to_f64() * 100.0) + ((s.byte(i + 1) - 48).to_f64() * 10.0) + (s.byte(i + 2) - 48).to_f64()
+        }
+    }
+    0.0
+}
+
+priv fn digit(s: str, i: u64) -> bool { i < s.len() && s.byte(i) >= 48 && s.byte(i) <= 57 }

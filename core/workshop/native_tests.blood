@@ -1,0 +1,200 @@
+namespace workshop
+
+priv fn native_gives(path: str, src: str) -> Vec<Give> { read_file(path, src, lang_of(path) ?? .Js, Tables.new()).gives.clone() }
+
+priv fn native_text(src: str) -> str {
+    let all: Vec<Give> = native_gives("a/x.hpp", src)
+    let u: GlueFile = native_unit("k0", "parts/a/x.hpp", false, all, all)
+    let taken: Vec<LineTaken> = []
+    for _ in u.lines { taken.push(.Typed) }
+    u.text(taken)
+}
+
+test "a namespace and a template are remembered" {
+    let g: Vec<Give> = native_gives("a/x.hpp", "namespace a::b { namespace c { template <typename T, int N = 3> T most(const T* x) { return x[0]; } } int two(); }\nint one();\n")
+    assert g.len() == 3 && g[0].home == "a::b::c" && g[1].home == "a::b" && g[2].home == ""
+    assert g[0].form.contains("typename T") && g[1].form == ""
+}
+
+test "a list knows its own length, and what's filled in comes out" {
+    let t: str = native_text("float mean(const float *x, int n);\nvoid split(double v, int &whole, double &rest_out);\nvoid flip(int *x, size_t count);\n")
+    assert (if t.contains("(\"k0 mean\", 1, 1,") && t.contains("return mean(a[0].as<const float *>(), a[0].count());") { "" } else { t.clone() }) == ""
+    assert (if t.contains("double v2{}; ") && t.contains("rl_::with([&]() -> decltype(auto) { return split(a[0].as<double>(), v1, v2); }, v1, v2)") { "" } else { t.clone() }) == ""
+    assert (if t.contains("auto& v0 = a[0].held<int>(); ") && t.contains("flip(v0.data(), a[0].count())") { "" } else { t.clone() }) == ""
+}
+
+test "what can be left out is left out" {
+    let t: str = native_text("int pad(int x, int by = 4, bool left = false);\n")
+    assert (if t.contains("(\"k0 pad\", 1, 3,") && t.contains("if (n <= 1) { return rl_::gave([&]() -> decltype(auto) { return pad(a[0].as<int>()); }); } if (n <= 2)") { "" } else { t.clone() }) == ""
+}
+
+test "a class is made, asked and read where it lives" {
+    let t: str = native_text("namespace sys { class Gate { public: explicit Gate(bool open); bool update(long now); static int most(); }; struct Point { double x; double y; }; }\n")
+    assert (if t.contains("namespace sys { static rl_::Call c1(\"k0 Gate\", 1, 1,") && t.contains("rl_::fresh<Gate>(new Gate(a[0].as<bool>()))") { "" } else { t.clone() }) == ""
+    assert (if t.contains("static rl_::Of<Gate> c2(\"update\", 1, 1, [](Gate& it, rl_::In* a, int n)") && t.contains("it.update(a[0].as<long>())") && t.contains("\"k0 Gate.most\"") { "" } else { t.clone() }) == ""
+    assert (if t.contains("struct rl_::Fields<sys::Point>") && t.contains("if constexpr (requires { v.x; }) f(\"x\", v.x); if constexpr (requires { v.y; }) f(\"y\", v.y); ") { "" } else { t.clone() }) == ""
+}
+
+test "a line the compiler doesn't take is tried loosely, then left out, and the others stay on their line" {
+    let all: Vec<Give> = native_gives("a/x.h", "int one(int a);\nint two(int a);\n")
+    let u: GlueFile = native_unit("k1", "parts/a/x.h", true, all, [])
+    let rows: Vec<str> = []
+    for l in u.text([.Out, .Loose]).split("\n") { rows.push(l.clone()) }
+    assert rows[1] == "extern \"C\" {" && rows[3] == "}"
+    assert rows[GLUE_HEAD].is_empty() && rows[GLUE_HEAD + 1].contains("return two(a[0]);")
+    assert is_plain_c("int one(int a);", ["x.c"]) && !is_plain_c("#ifdef __cplusplus", ["x.c"]) && !is_plain_c("int one(int a);", ["x.cpp"])
+}
+
+test "the compiler's words say which lines it didn't take" {
+    let said: str = "native/glue_k0.cpp:6:20: error: no matching function\nIn file included from native/glue_k0.cpp:1:\nnative/side.hpp:90:5: error: static assertion failed\nIn file included from native/glue_k0.cpp:1:\nnative/glue_k0.cpp:9:3: note: in instantiation\nnative/glue_k0.cpp:7:1: note: something else\n"
+    assert refused_lines(said, "native/glue_k0.cpp") == [1, 4]
+    assert refused_lines("parts/a/x.h:3:1: error: unknown type\n", "native/glue_k0.cpp").is_empty()
+}
+
+test "an include counts from the folder the compiler has to know" {
+    assert counts_from("src/a/x.cpp", "x.h", "src/a/x.h") == .None
+    assert counts_from("src/a/x.cpp", "<crc/crc.h>", "src/lib/crc/crc.h") == .Some("src/lib")
+    assert counts_from("src/a/x.cpp", "lib/crc.h", "lib/crc.h") == .Some("")
+    let n = NativePlan { files: [native_unit("k0", "parts/a/x.h", true, native_gives("a/x.h", "int one(int a);\n"), [])], sources: ["parts/a/x.c"], dirs: ["parts/a"] }
+    assert native_plan_from(rl.V.of(rl.json_parse(n.json())?)).json() == n.json()
+}
+
+priv fn gate_part() -> (Part, Kit) {
+    let src: str = "namespace sys { class Gate { public: explicit Gate(bool open); bool update(long now); void shut(); }; float mean(const float *x, int n); }\n"
+    let p: Part = pilot_part()
+    p.lang = .Cpp
+    p.bricks = []
+    p.gives = native_gives("a/x.hpp", src)
+    let k = Kit { side: "native", homes: [] }
+    for g in p.gives { k.homes.push(("${p.id}|${g.slot}", "parts/a/x.hpp", "k0")) }
+    (p, k)
+}
+
+test "a C++ part is asked everything it can do, a method on a fresh one" {
+    let (p, k): (Part, Kit) = gate_part()
+    let asks: Vec<SideAsk> = side_asks(p, k)
+    let lines: str = ""
+    for a in asks { lines.push("${a.line}\n") }
+    assert (if lines.contains("{\"call\":[\"k0\",\"mean\"],\"args\":[[1,2,3,4]]}\n") { "" } else { lines.clone() }) == ""
+    assert (if lines.contains("{\"call\":[\"k0\",\"Gate\"],\"args\":[true]}\n{\"on\":{\"$$\":\"thing\",\"v\":0},\"way\":\"update\",\"args\":[3]}\n") { "" } else { lines.clone() }) == ""
+    let answers: Vec<str> = []
+    for a in asks { answers.push(if a.way == "update" { "{\"ok\":true}" } else if a.way == "shut" { "{\"ok\":null}" } else if a.slot == "Gate" { "{\"ok\":{\"$$\":\"thing\",\"v\":1,\"made\":\"Gate\",\"show\":{}}}" } else if a.given.contains("[1,2,3,4]") { "{\"how\":\"x\",\"why\":\"it crashed\"}" } else { "{\"ok\":2.5}" }) }
+    let t: TriedPart = judged(p, side_heard(asks, answers))
+    assert t.fared == .Works && t.gives.len() == 4
+    for g in t.gives { assert g.how == (if g.way == "shut" { "." } else { "+" }) }
+    // Builds get what ran, also what only sets something, without the length nobody has to say.
+    assert bricks_of(p).is_empty()
+    let all: Vec<Part> = [p]
+    mark_tried(mut all, Trial { repo: all[0].repo.clone(), commit: "c", at: 1, parts: [t] })
+    let names: Vec<str> = []
+    for b in bricks_of(all[0]) {
+        names.push("${b.name}/${b.holes.len()}")
+        assert b.lang == .Some(Lang.Cpp) && (b.tried == "runs") == (b.way != "shut")
+    }
+    assert std.text.join(names, " ") == "Gate/1 Gate.update/2 Gate.shut/1 mean/1"
+}
+
+test "C++ in a build runs next to JavaScript" {
+    let (p, k): (Part, Kit) = gate_part()
+    p.fared = .Some(.Works)
+    p.proven = [("mean", ""), ("Gate", ""), ("Gate", "update")]
+    let f: Flow = flow_from(rl.V.of("{\"bricks\":[{\"brick\":${rl.jstr(p.id)},\"use\":\"mean\",\"in\":{\"x\":\"[1,2]\"}},{\"brick\":${rl.jstr(p.id)},\"use\":\"Gate\",\"in\":{\"open\":\"true\"}},{\"brick\":${rl.jstr(p.id)},\"use\":\"Gate.update\",\"in\":{\"gate\":{\"from\":2},\"now\":\"5\"}}]}"), [p.clone()])?
+    assert f.lang() == .Some(Lang.Js) && f.sides() == ["native"] && f.gaps().is_empty()
+    let code: str = text_at(flow_files(f, Kit { sides: [k.clone()] })?, "src/flow.js")
+    assert (if code.contains("const mean = other('native', 'k0', 'mean');") && code.contains("=> mean([1") && code.contains("method(") { "" } else { code.clone() }) == ""
+}
+
+test "of a header for several machines, the one for a desktop comes along" {
+    let y: Yard = yard([
+        ("src/lib/wait.cpp", "#include <queue.h>\nint waiting(int n) { return n + SLOTS; }\n"),
+        ("platforms/nuttx/include/queue.h", "#define SLOTS 1\n"),
+        ("platforms/posix/include/queue.h", "#define SLOTS 2\n"),
+        ("platforms/nuttx/src/own.cpp", "#include <queue.h>\nint own(int n) { return n + SLOTS; }\n"),
+    ], [])
+    assert brings(y, "src/lib/wait.cpp") == "platforms/posix/include/queue.h"
+    // A file that belongs to one machine keeps that machine's.
+    assert brings(y, "platforms/nuttx/src/own.cpp") == "platforms/nuttx/include/queue.h"
+}
+
+test "a part that leans on half its project gets the nearest sources compiled" {
+    let files: Vec<(str, str)> = [("src/gate.hpp", "#include \"near.hpp\"\n#include \"hub.hpp\"\nint gate(int n);\n"), ("src/gate.cpp", "#include \"gate.hpp\"\nint gate(int n) { return near_by(n) + 1; }\n"),
+        ("src/near.hpp", "int near_by(int n);\n"), ("src/near.cpp", "#include \"near.hpp\"\nint near_by(int n) { return n; }\n")]
+    let hub: str = ""
+    for i in 0..30 {
+        hub.push("#include \"far_$i.hpp\"\n")
+        files.push(("src/far_$i.hpp", "int far_$i(int n);\n"))
+        files.push(("src/far_$i.cpp", "#include \"far_$i.hpp\"\nint far_$i(int n) { return n; }\n"))
+    }
+    files.push(("src/hub.hpp", hub))
+    let s: Stock = stock("a/b", files, [])
+    let gate: Part = pilot_part()
+    gate.repo = "a/b"
+    gate.files = [PartFile { path: "src/gate.hpp", lines: 3 }, PartFile { path: "src/gate.cpp", lines: 2 }]
+    let all: Vec<str> = []
+    for f in files { if f.0.ends_with(".cpp") { all.push("${part_folder("a/b")}/${f.0}") } }
+    assert all.len() == 32 && nearest_sources(all, [gate], [s]) == [all[0].clone(), all[1].clone()]
+}
+
+priv fn roles_of(sig: str) -> Vec<ArgRole> { native_roles(native_gives("a/x.hpp", sig)[0].takes) }
+
+test "whose length it is, and what's only room for an answer" {
+    assert roles_of("int pack(char *in, int inlen, char *out, int outlen);\n") == [ArgRole.Copied, ArgRole.Size, ArgRole.Fill, ArgRole.Size]
+    assert roles_of("void scale(const float *src, float by, float *dst, unsigned blockSize);\n") == [ArgRole.Given, ArgRole.Given, ArgRole.Fill, ArgRole.Size]
+    assert roles_of("void trim(char *s);\n") == [ArgRole.Text]
+    // The size belongs to the file and not to its name.
+    assert roles_of("int put(Tar *tar, const char *name, unsigned size);\n") == [ArgRole.Place, ArgRole.Given, ArgRole.Given]
+    assert roles_of("int run(void *ctx, int (*next)(int));\n") == [ArgRole.Given, ArgRole.Given]
+    assert native_text("void scale(const float *src, float by, float *dst, unsigned blockSize);\n").contains("rl_::Space<float> v2{a[0].count()}; ")
+}
+
+test "a type that stands in a macro is read, and a second maker is no method" {
+    let c: Vec<Give> = native_gives("a/x.h", "/* Reads it. */\nLIB_PUBLIC(Node *) node_parse(const char *value);\nLIB_API int node_count(const Node *n);\n")
+    assert c.len() == 2 && c[0].name == "node_parse" && c[0].gives.ty == "Node *" && c[1].gives.ty == "int"
+    let g: Vec<Give> = native_gives("a/x.hpp", "class Ini { public: LIB_API explicit Ini(const std::string& text); LIB_API explicit Ini(const char *at, size_t len); int errors() const; };\n")
+    assert g.len() == 1 && g[0].ways.len() == 1 && g[0].takes.len() == 1
+}
+
+test "a plain C header is said again so that C++ takes it" {
+    let t: str = c_for_cpp("static inline struct a *f(char *s) { struct a *p = (void*)(s - 1); return p; }\n")
+    assert t.contains("= (rl_::Any)(s - 1)") && t.contains("#define new c_new\n") && t.contains("#undef malloc\n")
+}
+
+test "what only wanted better input than made-up numbers is offered in builds" {
+    let said = [
+        ("size", "+", ""), ("clear", ".", ""),
+        ("back", "~", "it crashed: it reads or writes where it must not"), ("take", "~", "it takes a Backend, and this is a whole number"), ("load", "x", "it says: no such file"),
+        ("each", "~", "it takes a function<void ()>, and this is a whole number"), ("hook", "~", "it takes a function in C, and a build has none to give"),
+        ("far", "~", "it needs a::far(), which isn't in this part"), ("gone", "x", "can't be called from outside its project"), ("loop", "x", "never ends, or ends the whole program"),
+    ]
+    let ways: str = ""
+    let told: Vec<TriedGive> = [TriedGive { slot: "Box", how: "+", got: "a Box", made: "Box" }]
+    for x in said {
+        ways.push("${x.0}() const { return 1; } ")
+        told.push(TriedGive { slot: "Box", way: x.0.clone(), how: x.1.clone(), why: x.2.clone(), got: if x.1 == "+" { "12" } else { "" } })
+    }
+    let p: Part = pilot_part()
+    p.lang = .Cpp
+    p.gives = native_gives("a/x.hpp", "class Box { public: Box() {} ${ways.replace(" { return 1; } ", " { return 1; }\n int ").replace("size() const", "int size() const")}zz() const { return 0; } };\n")
+    let parts: Vec<Part> = [p.clone()]
+    mark_tried(mut parts, Trial { repo: p.repo.clone(), commit: "", at: 0, parts: [TriedPart { id: p.id.clone(), fared: .Works, why: "", gives: told, lines: 0 }] })
+    let there: Vec<str> = []
+    for b in bricks_of(parts[0]) { if !b.way.is_empty() { there.push(b.way.clone()) } }
+    assert std.text.join(there, " ") == "size clear back take load"
+}
+
+test "a list goes into a row of bytes or numbers in C as it is" {
+    let p: Part = pilot_part()
+    p.lang = .Cpp
+    p.fared = .Some(Fared.Works)
+    p.gives = native_gives("a/x.h", "unsigned short sum_of(unsigned short start, size_t length, const uint8_t *bytes);\nint biggest(const unsigned int *values, int count);\n")
+    let known = Shapes.new()
+    for g in mut p.gives { for t in mut g.takes { t.shape = known.of_type(t.ty, Map.new()) } }
+    p.proven = [("sum_of", ""), ("biggest", "")]
+    let all: Vec<Brick> = bricks_of(p)
+    assert all.len() == 2 && all[0].holes.len() == 2 && all[1].holes.len() == 1 && all[1].holes[0].port.shape == .List
+    let from: Brick = all[1].clone()
+    from.gives.shape = .List
+    assert bridges(from, all[0].holes[1]) == [Bridge.Straight, Bridge.Each] && bridges(from, all[1].holes[0])[0] == .Straight
+    let bytes: Port = all[0].holes[1].port.clone()
+    assert literal(bytes, "[1, 2]", false) == "[1, 2]" && literal(bytes, "abc", true) == "\"abc\".encode()"
+}

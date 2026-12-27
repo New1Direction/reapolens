@@ -1,0 +1,293 @@
+namespace app
+
+fn paper(repo: str, name: str, gives: str) -> str {
+    "{\"id\":\"$repo#$name\",\"name\":\"$name\",\"repo\":\"$repo\",\"language\":\"JavaScript\",\"about\":\"Does $name.\",\"license\":\"MIT\",\"offers\":[{\"name\":\"go\",\"slot\":\"go\",\"kind\":\"function\",\"signature\":\"go(x)\",\"line\":7,\"takes\":[{\"name\":\"x\",\"type\":\"string\",\"shape\":\"text\"}],\"gives\":{\"name\":\"\",\"type\":\"string\",\"shape\":\"$gives\"}}],\"files\":[{\"path\":\"src/a b.ts\",\"lines\":9}],\"removal\":\"easy\"}"
+}
+
+/// A small shelf: two projects, three parts.
+fn shelf() -> Vec<repolen.Shelved> {
+    let a: str = "{\"repo\":\"a/one\",\"commit\":\"c0ffee\",\"parts\":[${paper("a/one", "read", "text")},${paper("a/one", "count", "number")}]}"
+    let b: str = "{\"repo\":\"B/two\",\"commit\":\"\",\"parts\":[${paper("B/two", "draw", "text")}]}"
+    [
+        repolen.Shelved { teardown: workshop.teardown_from(rl.V.of(a)), source: "" },
+        repolen.Shelved { teardown: workshop.teardown_from(rl.V.of(b)), source: "/Users/me/two" },
+    ]
+}
+
+fn opened() -> State {
+    let s = State { now: 1000000, waiting: 1, prefs: repolen.Prefs { ai: "claude" } }
+    hear(mut s, .Shelf { all: shelf(), bad: [], feed: repolen.Feed {}, ai: .Some(.Claude), bill: "your Claude plan", chats: [], trend: repolen.Trend {}, forecasts: [], builds: [] })
+    s
+}
+
+/// What was sent to the workers since the last look, by kind.
+fn sent(mut s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for j in s.outbox {
+        out.push(match j {
+            .Load => "load", .KeepPrefs { .. } => "keep-prefs", .CheckLinks => "links", .AddTools => "add-tools", .KeepKey { .. } => "keep-key", .DropKey { .. } => "drop-key", .AskMac => "ask-mac", .Ring => "ring", .Look { .. } => "look", .Take { .. } => "take", .Match { .. } => "match", .Fits { .. } => "fits", .KeepBuild { .. } => "keep-build", .ReadBuild { .. } => "read-build",
+            .DropBuild { .. } => "drop-build", .KeepAsProject { .. } => "project", .RunBuild { .. } => "run", .StopRun => "stop-run", .StartLive { .. } => "start", .StopLive { .. } => "turn-off", .GetPacks { .. } => "packs", .Prove { .. } => "prove", .Open { .. } => "open", .Stop => "stop",
+            .Talk { .. } => "talk", .Hush => "hush", .Keep { .. } => "keep", .ReadChat { .. } => "read",
+            .Trend { .. } => "trend", .Search { .. } => "search", .Readme { .. } => "readme", .Faces { .. } => "faces",
+            .ReadForecasts => "forecasts", .CheckForecasts { .. } => "check", .DropForecast { .. } => "drop", .TryParts { .. } => "try", .StopTry => "stop-try", .ShareBuild { .. } => "share", .ReadShared { .. } => "read-shared", .GetParts { .. } => "get-parts",
+            .Make { .. } => "make", .Problems { .. } => "problems", .BuildIdea { .. } => "build-idea", .LookUp { .. } => "look-up", .Rewrite { .. } => "rewrite", .StopMake => "stop-make", .ReadMade => "read-made", .TestHard { .. } => "test-hard", .Who { .. } => "who", .Radar { .. } => "radar", .Workshop { .. } => "workshop", .ForgeSpec { .. } => "forge-spec", .ShipBundle { .. } => "ship-bundle", .Judge { .. } => "judge", .JudgeBundle { .. } => "judge-bundle",
+        })
+    }
+    s.outbox = []
+    out
+}
+
+test "opening the app asks the network for nothing and then sits still" {
+    let s: State = opened()
+    assert sent(mut s) == []
+    assert s.waiting == 0
+    assert s.loaded && s.parts.len() == 3
+    assert s.page == .Chat && s.ai.is_some()
+    // Projects take turns.
+    assert s.hits == [0u64, 2, 1]
+    for m in [Msg.Go(.Shelf), .Ask("draw"), .Only("a/one"), .Go(.Map), .Tab(.Rising), .Language("Rust"), .Poll, .More, .Hide, .Escape] {
+        update(mut s, m)
+    }
+    assert sent(mut s) == []
+}
+
+test "searching and picking a project narrow the shelf, escape undoes the search" {
+    let s: State = opened()
+    update(mut s, .SeeRepo("A/ONE"))
+    assert s.page == .Shelf && s.only == "a/one" && s.hits == [0u64, 1]
+    update(mut s, .Only("a/one"))
+    assert s.only == "" && s.hits.len() == 3
+    update(mut s, .Ask("draw"))
+    assert s.hits == [2u64]
+    update(mut s, .Escape)
+    assert s.asked == "" && s.hits.len() == 3
+}
+
+test "a repo is taken apart once at a time, and can be tried again after it failed" {
+    let s: State = opened()
+    update(mut s, .Take("  x/y "))
+    update(mut s, .Take("X/Y"))
+    update(mut s, .Take("  "))
+    assert sent(mut s) == ["take"]
+    assert s.on_now() == "x/y"
+    hear(mut s, .TakeFailed { what: "x/y", why: "No such repo." })
+    assert s.waiting == 0 && s.on_now() == "" && s.takes[0].failed == "No such repo."
+    update(mut s, .Take("x/y"))
+    assert s.takes.len() == 1 && s.takes[0].failed == ""
+    // One that's going on can't be dismissed.
+    update(mut s, .Forget("x/y"))
+    assert s.takes.len() == 1
+    let _ = sent(mut s)
+    hear(mut s, .Took { what: "x/y", repo: "x/y", parts: 4 })
+    assert sent(mut s) == ["load"]
+    assert s.takes[0].ended && s.takes[0].parts == 4
+    update(mut s, .Forget("x/y"))
+    assert s.takes.is_empty()
+}
+
+test "looking happens on a click, once" {
+    let s: State = opened()
+    update(mut s, .Language("Rust"))
+    update(mut s, .Look)
+    update(mut s, .Look)
+    assert sent(mut s) == ["look"]
+    hear(mut s, .LookFailed { why: "GitHub's hourly limit is used up." })
+    assert !s.looking && s.waiting == 0
+    update(mut s, .Look)
+    assert s.look_failed == "" && sent(mut s) == ["look"]
+    hear(mut s, .Looked { feed: repolen.Feed { at: 9, language: "Rust", looked: 5 } })
+    assert s.feed.at == 9 && !s.looking
+}
+
+test "a part that's gone from the shelf leaves the drawer, and a build keeps its bricks" {
+    let s: State = opened()
+    update(mut s, .Craft(.Part { id: "B/two#draw" }))
+    update(mut s, .Show("B/two#draw"))
+    let less: Vec<repolen.Shelved> = [shelf()[0].clone()]
+    hear(mut s, .Shelf { all: less, bad: [], feed: repolen.Feed {}, ai: .None, bill: "", chats: [], trend: repolen.Trend {}, forecasts: [], builds: [] })
+    assert s.table.flow.bricks.len() == 1 && s.open == ""
+}
+
+test "the drawer links to the version that was taken apart, or to the folder" {
+    let s: State = opened()
+    assert address(s, s.parts[0]) == "https://github.com/a/one/blob/c0ffee/src/a%20b.ts#L7"
+    assert address(s, s.parts[2]) == "/Users/me/two"
+}
+
+fn asked(words: str) -> State {
+    let s: State = opened()
+    update(mut s, .Say(words.clone()))
+    update(mut s, .Send)
+    s
+}
+
+fn question_in(s: State) -> Question {
+    for j in s.outbox {
+        if j is .Talk { question } { return question.clone() }
+    }
+    Question { chat: "", session: "", by: "", words: "", typed: [], note: "", story: "" }
+}
+
+fn did(tool: str, id: str, answer: str) -> Vec<Heard> { [.Doing { step: Step { id: id.clone(), tool: tool.clone(), what: "" } }, .Done { id: id.clone(), bad: false, text: answer.clone() }] }
+
+test "a message is sent once, kept, and answered in its chat" {
+    let s: State = opened()
+    update(mut s, .Send)
+    assert sent(mut s) == []
+    update(mut s, .Write(.Put("take ~/x apart")))
+    update(mut s, .Send)
+    update(mut s, .Say("again"))
+    update(mut s, .Send)
+    let asked: Question = question_in(s)
+    assert sent(mut s) == ["keep", "talk"]
+    assert s.talker == s.chat.id && s.chat.turns.len() == 2 && s.draft.text == "again" && s.waiting == 1
+    assert asked.words == "take ~/x apart" && asked.typed == ["take ~/x apart"] && asked.session == ""
+    assert asked.note.contains("3 parts from 2 projects")
+    hear(mut s, .Heard { chat: s.chat.id.clone(), heard: .Began { session: "abcdefgh-1", by: "claude" } })
+    hear(mut s, .Heard { chat: s.chat.id.clone(), heard: .Words { text: "Done." } })
+    hear(mut s, .Heard { chat: "someone else", heard: .Words { text: "No." } })
+    hear(mut s, .Heard { chat: s.chat.id.clone(), heard: .Over { bad: false, said: "Done." } })
+    assert s.talker == "" && s.waiting == 0 && s.chat.turns[1].text() == "Done." && s.chat.session == "abcdefgh-1"
+    assert sent(mut s) == ["keep"] && s.chats.len() == 1
+    // Only what the user wrote counts as typed.
+    update(mut s, .Send)
+    let then: Question = question_in(s)
+    assert then.typed == ["take ~/x apart", "again"] && then.session == "abcdefgh-1"
+}
+
+test "without Claude Code nothing is sent" {
+    let s: State = opened()
+    s.ai = .None
+    update(mut s, .Say("hello"))
+    update(mut s, .Send)
+    assert sent(mut s) == [] && s.draft.text == "hello"
+}
+
+test "the window goes along with the agent" {
+    let s: State = asked("plug them")
+    let _ = sent(mut s)
+    let id: str = s.chat.id.clone()
+    for h in did("take_apart", "1", "{\"repo\":\"a/one\",\"parts\":[]}") { hear(mut s, .Heard { chat: id.clone(), heard: h.clone() }) }
+    assert sent(mut s) == ["load"]
+    for h in did("make_build", "2", "{\"build\":\"77\",\"name\":\"Digest\",\"bricks\":2}") { hear(mut s, .Heard { chat: id.clone(), heard: h.clone() }) }
+    assert sent(mut s) == ["read-build"] && s.page == .Chat
+    hear(mut s, .BuildRead { id: "77", flow: .Some(two_bricks()) })
+    assert s.table.id == "77" && s.table.flow.bricks.len() == 2 && s.page == .Chat
+    // What the agent's run brought is on the bricks, as if the user had pressed Run.
+    let ran: str = "{\"build\":\"77\",\"name\":\"Digest\",\"bricks\":2,\"works\":true,\"results\":[{\"brick\":1,\"how\":\"+\",\"kind\":\"text\",\"size\":3},{\"brick\":2,\"how\":\"+\",\"kind\":\"text\",\"size\":5},{\"brick\":9,\"how\":\"+\"}]}"
+    for h in did("run_build", "3", ran) { hear(mut s, .Heard { chat: id.clone(), heard: h.clone() }) }
+    assert s.table.gave.len() == 2 && s.table.gave[1].told.size == 5
+    // What didn't work changes nothing.
+    let _ = sent(mut s)
+    hear(mut s, .Heard { chat: id.clone(), heard: .Doing { step: Step { id: "5", tool: "make_build", what: "" } } })
+    hear(mut s, .Heard { chat: id.clone(), heard: .Done { id: "5", bad: true, text: "no" } })
+    assert sent(mut s) == [] && s.table.id == "77"
+}
+
+test "an answer goes on while another chat is open, and can be stopped" {
+    let s: State = asked("first")
+    let one: str = s.chat.id.clone()
+    let _ = sent(mut s)
+    update(mut s, .NewChat)
+    assert s.chat.turns.is_empty() && s.aside.is_some()
+    hear(mut s, .Heard { chat: one.clone(), heard: .Words { text: "Still here." } })
+    update(mut s, .Say("second"))
+    update(mut s, .Send)
+    assert sent(mut s) == []
+    update(mut s, .OpenChat(one.clone()))
+    assert s.chat.id == one && s.chat.turns[1].text() == "Still here." && s.aside.is_none()
+    update(mut s, .Hush)
+    assert sent(mut s) == ["hush"]
+    hear(mut s, .Heard { chat: one.clone(), heard: .Over { bad: false, said: "" } })
+    assert s.talker == "" && s.chat.turns[1].stopped
+    update(mut s, .Hush)
+    update(mut s, .OpenChat("77"))
+    assert sent(mut s) == ["keep", "read"]
+}
+
+test "reading back holds still, and the end catches on again" {
+    let s: State = asked("hi")
+    update(mut s, .Roll(-100.0, 1000.0, 400.0))
+    assert s.back == .Some(500.0)
+    update(mut s, .Roll(-900.0, 1000.0, 400.0))
+    assert s.back == .Some(0.0)
+    update(mut s, .Roll(300.0, 1400.0, 400.0))
+    assert s.back == .Some(300.0)
+    update(mut s, .Roll(5000.0, 1400.0, 400.0))
+    assert s.back == .None
+    // Short enough to fit: nothing to scroll.
+    update(mut s, .Roll(-50.0, 400.0, 400.0))
+    assert s.back == .None
+}
+
+test "copying goes through the clipboard, and an answer is copied as it was written" {
+    let s: State = opened()
+    update(mut s, .Say("abc"))
+    update(mut s, .Write(.Copy))
+    assert s.clip is .Nothing
+    update(mut s, .Write(.All))
+    update(mut s, .Write(.Cut))
+    assert s.clip is .Give { text } && text == "abc"
+    assert s.draft.text == ""
+    update(mut s, .Write(.Paste))
+    assert s.clip is .Want
+}
+
+test "parts are only tried on a click, once at a time, and it can be stopped" {
+    let s: State = opened()
+    assert !sent(mut s).contains("try")
+    update(mut s, .StopTrying)
+    assert sent(mut s) == []
+    update(mut s, .TryParts)
+    update(mut s, .TryParts)
+    assert sent(mut s) == ["try"]
+    hear(mut s, .Tried { repo: "a/b", n: 3, all: 9 })
+    assert s.trying == .Some(("a/b", 3, 9))
+    update(mut s, .StopTrying)
+    update(mut s, .StopTrying)
+    assert sent(mut s) == ["stop-try"]
+    // What was found out is read from the shelf again, and nothing starts by itself.
+    hear(mut s, .TriesOver { why: "" })
+    assert s.trying.is_none() && !s.try_stop && sent(mut s) == ["load"]
+    // Word that comes in late doesn't bring it back.
+    hear(mut s, .Tried { repo: "a/b", n: 4, all: 9 })
+    assert s.trying.is_none()
+}
+
+test "what the shelf's search can't find is asked in the chat, on a click" {
+    let s: State = opened()
+    s.ai = .Some(.Claude)
+    s.draft = Draft.of("half a thought")
+    update(mut s, .AskShelf)
+    assert s.outbox.is_empty() || !sent(mut s).contains("talk")
+    update(mut s, .Ask("turn a photo into a stamp"))
+    update(mut s, .AskShelf)
+    assert s.page == .Chat && s.draft.text == "half a thought"
+    let q: Question = question_in(s)
+    assert q.words.contains("turn a photo into a stamp") && q.words.starts_with("Which of my parts")
+}
+
+test "a project's name is cut short on its button, but never its number" {
+    let t = workshop.Teardown { repo: "a/an-extremely-long-name-for-a-small-library", ..shelf()[0].teardown.clone() }
+    let words: str = chip_words(repolen.Shelved { teardown: t, ..shelf()[0].clone() })
+    assert words.contains("…  ") && words.ends_with("  ${shelf()[0].teardown.parts.len()}")
+}
+
+test "somebody's first click gets two small repos, one after the other, and tries their parts" {
+    let s: State = State { now: 1000000, loaded: true }
+    assert s.beginning()
+    update(mut s, .Starter)
+    update(mut s, .Starter)
+    assert sent(mut s) == ["take"] && s.starting
+    hear(mut s, .Took { what: STARTERS[0].clone(), repo: STARTERS[0].clone(), parts: 110 })
+    assert sent(mut s) == ["load", "take"] && s.trying.is_none()
+    hear(mut s, .Took { what: STARTERS[1].clone(), repo: STARTERS[1].clone(), parts: 19 })
+    assert sent(mut s) == ["load", "try"] && !s.starting && s.trying.is_some()
+    // Without the internet it says so once and can be pressed again.
+    let t: State = State { now: 1000000, loaded: true }
+    update(mut t, .Starter)
+    hear(mut t, .TakeFailed { what: STARTERS[0].clone(), why: "GitHub could not be reached" })
+    assert !t.starting && sent(mut t) == ["take"]
+    update(mut t, .Starter)
+    assert t.starting && sent(mut t) == ["take"]
+}

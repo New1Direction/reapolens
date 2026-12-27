@@ -1,0 +1,160 @@
+namespace workshop
+
+// People who wrote about a problem in public. This is the only thing on an idea's card that somebody besides an AI said,
+// so it's never mixed with guesses: who, where, when, and the link. Nothing here says that they'd want this idea.
+
+/// What somebody wrote.
+pub struct Voice {
+    pub repo: str,
+    pub title: str,
+    pub url: str,
+    pub who: str,
+    /// Days since 1970.
+    pub day: u64,
+    /// Others who agreed with a thumb, and how many answers there were.
+    pub thumbs: u64 = 0,
+    pub answers: u64 = 0,
+    pub open: bool = false,
+}
+
+pub struct Evidence {
+    /// What was searched for, word for word.
+    pub asked: Vec<str> = [],
+    pub at: u64 = 0,
+    pub voices: Vec<Voice> = [],
+    /// How many came up before those that miss the point and those by the same people were left out.
+    pub came: u64 = 0,
+}
+
+/// Room for this many on the disk, and searches per click. GitHub takes ten a minute from somebody without a token.
+pub const MOST_VOICES: u64 = 30
+pub const MOST_ASKED: u64 = 3
+
+/// Words only: a search made up by an AI can't pick whose issues are searched, or how.
+pub fn plain_search(s: str) -> str {
+    let out: Vec<str> = []
+    for w in rl.one_line(s, 120).split(" ") {
+        let t: str = ""
+        if w.contains(":") { continue }
+        for c in w.chars() { if c > 127 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95 { t.push_char(c) } }
+        if t.is_empty() || one_of(t, ["AND", "OR", "NOT"]) || t.starts_with("-") { continue }
+        if out.len() < 4 { out.push(t) }
+    }
+    std.text.join(out, " ")
+}
+
+/// What to search for, in the words that came with the idea. Its name is no use: nobody calls their problem that.
+pub fn searches(p: Option<Pitch>) -> Vec<str> {
+    let out: Vec<str> = []
+    if p is .Some(x) { for s in x.search { let q: str = plain_search(s); if !q.is_empty() && !out.contains(q) && out.len() < MOST_ASKED { out.push(q) } } }
+    out
+}
+
+pub fn issue_url(q: str) -> str { "https://api.github.com/search/issues?q=${rl.encode_uri("$q in:title is:issue")}&per_page=50&sort=reactions-%2B1&order=desc" }
+
+fn day_in(s: str) -> u64 {
+    if s.len() < 10 { return 0 }
+    let .Ok(d) = try std.time.parse_date(s[0..10]) else { return 0 }
+    std.num.max(std.time.days_from_civil(d), 0).to_u64()
+}
+
+/// The issues in GitHub's answer that are about what was asked. Their title has to have the words: many projects ask
+/// everybody to "redact secrets from logs", so the text says nothing. Programs that write issues don't count.
+pub fn voices_in(answer: str, q: str) -> (Vec<Voice>, u64) {
+    let out: Vec<Voice> = []
+    let v = rl.V.of(rl.json_parse(answer) ?? "{}")
+    let rows: Vec<rl.V> = v.get("items").list()
+    let words: Vec<str> = []
+    for w in std.text.lower(q).split(" ") { if w.len() > 2 && !words.contains(w) { words.push(if w.len() > 5 { w[0..5].clone() } else { w.clone() }) } }
+    for r in rows {
+        let who: str = r.get("user").get("login").text()
+        if who.is_empty() || who.ends_with("[bot]") || r.get("user").get("type").text() == "Bot" || !r.get("pull_request").nullish() { continue }
+        let title: str = rl.one_line(r.get("title").text(), 200)
+        let begin: str = std.text.lower(title)
+        let hit: u64 = 0
+        for w in words { if begin.contains(w) { hit += 1 } }
+        if words.is_empty() || hit * 3 < words.len() * 2 { continue }
+        let url: str = r.get("html_url").text()
+        if !url.starts_with("https://github.com/") { continue }
+        let path: Vec<str> = []
+        let rest: str = url[19..url.len()].clone()
+        for x in rest.split("/") { path.push(x.clone()) }
+        if path.len() < 4 { continue }
+        out.push(Voice {
+            repo: "${path[0]}/${path[1]}", title, url, who, day: day_in(r.get("created_at").text()), thumbs: whole(r.get("reactions").get("+1")), answers: whole(r.get("comments")), open: r.get("state").text() == "open",
+        })
+    }
+    (out, rows.len())
+}
+
+/// How much there is to a report: how many joined in, and each year that passed since makes it count less.
+priv fn Voice.weight(x: Voice, last: u64) -> u64 { (x.thumbs * 2 + x.answers + 4) * 365 / (365 + (last - x.day)) }
+
+/// One voice per person, and one per wording: somebody who writes the same in five projects is still one person.
+pub fn one_each(all: Vec<Voice>) -> Vec<Voice> {
+    let sorted: Vec<Voice> = all.clone()
+    let last: u64 = 0
+    for x in all { last = std.num.max(last, x.day) }
+    sorted.sort_by { a, b => if a.weight(last) != b.weight(last) { b.weight(last).cmp(a.weight(last)) } else if a.day != b.day { b.day.cmp(a.day) } else { a.url.cmp(b.url) } }
+    let (people, said): (Set<str>, Set<str>) = (Set.new(), Set.new())
+    let out: Vec<Voice> = []
+    for x in sorted {
+        let t: str = "${x.repo} ${std.text.lower(x.title)}"
+        if people.contains(x.who) || said.contains(t) || out.len() >= MOST_VOICES { continue }
+        people.insert(x.who.clone())
+        said.insert(t)
+        out.push(x.clone())
+    }
+    out
+}
+
+/// 9 May 2022.
+pub fn date_text(day: u64) -> str { "${day_text(day)} ${std.time.civil_from_days(day.to_i64()).year}" }
+
+pub fn Evidence.projects(e: Evidence) -> u64 {
+    let s: Set<str> = Set.new()
+    for x in e.voices { s.insert(x.repo.clone()) }
+    s.len()
+}
+
+/// What was found, in one sentence that claims no more than that.
+pub fn Evidence.words(e: Evidence) -> str {
+    let asked: str = std.text.join(e.asked, "”, “")
+    if e.voices.is_empty() { return "Nobody on GitHub wrote about “$asked”. That doesn't mean that nobody has the problem." }
+    let last: u64 = 0
+    for x in e.voices { last = std.num.max(last, x.day) }
+    "${if e.voices.len() == 1 { "One person" } else if e.voices.len() >= MOST_VOICES { "At least $MOST_VOICES different people" } else { "${e.voices.len()} different people" }} wrote about this in ${count(e.projects(), "project")}, the last on ${date_text(last)}. Read a few: they may mean something else."
+}
+
+pub fn evidence_json(e: Evidence) -> str {
+    let o = rl.Obj.new()
+    o.int("v", 1)
+    o.raw("asked", rl.json_list(e.asked))
+    o.int("at", e.at)
+    o.int("came", e.came)
+    let rows: Vec<str> = []
+    for x in e.voices {
+        let y = rl.Obj.new()
+        y.text("repo", x.repo)
+        y.text("title", x.title)
+        y.text("url", x.url)
+        y.text("who", x.who)
+        y.int("day", x.day)
+        y.int("thumbs", x.thumbs)
+        y.int("answers", x.answers)
+        y.bool("open", x.open)
+        rows.push(y.done())
+    }
+    o.raw("voices", rl.json_arr(rows))
+    o.done()
+}
+
+pub fn evidence_from(v: rl.V) -> Option<Evidence> {
+    if v.get("asked").list().is_empty() { return .None }
+    let e = Evidence { asked: v.get("asked").strs(), at: whole(v.get("at")), came: whole(v.get("came")) }
+    for x in v.get("voices").list() {
+        if !x.get("url").text().starts_with("https://github.com/") { continue }
+        e.voices.push(Voice { repo: x.get("repo").text(), title: x.get("title").text(), url: x.get("url").text(), who: x.get("who").text(), day: whole(x.get("day")), thumbs: whole(x.get("thumbs")), answers: whole(x.get("answers")), open: x.get("open").truthy() })
+    }
+    .Some(e)
+}

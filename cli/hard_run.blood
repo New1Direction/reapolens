@@ -1,0 +1,320 @@
+namespace repolen
+
+// Testing an idea hard: Claude writes the tests from what the idea promises, without seeing how it's built, and then
+// everything happens here, in the sandbox and without any AI: running them, comparing, seeing which parts matter, and
+// doing it again in a fresh folder.
+
+pub fn hard_dir(shelf: str) -> str { "${workshop.folder_of(shelf)}/hard" }
+
+/// The longest that writing the tests may take.
+pub const HARD_MINUTES: u64 = 10
+
+/// Which version of a build a test is about.
+pub fn flow_mark(f: workshop.Flow) -> str { sum_of(workshop.flow_json(f)) }
+
+pub fn read_hard(shelf: str, id: str) -> Option<workshop.HardTest> needs { std.sys.Fs } {
+    if !build_id(id) { return .None }
+    let text: str = std.sys.Fs.read_text("${hard_dir(shelf)}/$id.json") ?? { return .None }
+    workshop.hard_from(rl.V.of(rl.json_parse(text) ?? "{}"))
+}
+
+pub fn keep_hard(shelf: str, id: str, t: workshop.HardTest) needs { std.sys.Fs } fails { rl.Thrown } {
+    if !build_id(id) || shelf.is_empty() { fail thrown("can't keep a test under that name") }
+    try {
+        std.sys.Fs.make_dir_all(hard_dir(shelf))?
+        std.sys.Fs.write_atomic("${hard_dir(shelf)}/$id.json", std.bytes.of_str("${workshop.hard_json(t)}\n"))?
+    } catch { e => fail thrown("could not keep the test: ${e.kind.message()}") }
+}
+
+/// How far a hard test is.
+pub enum HardStep {
+    /// Claude is writing the tests.
+    Writing,
+    /// Claude is repairing what fell.
+    Mending,
+    /// This many of them are done, and this many held.
+    Running { done: u64, all: u64, held: u64 },
+    /// Is this part needed?
+    Weighing { part: str },
+    Again,
+}
+
+/// Where tests run: a folder of their own, because every run writes its code there. A run on the bench, or a test in
+/// another window, would otherwise be mixed up with this one.
+fn test_room(shelf: str) -> str needs { std.sys.Process } { "${runs_dir(shelf)}-test-${std.sys.Process.pid()}" }
+
+/// What's left of tests that were cut short: folders like that which nobody touched for six hours.
+fn drop_old_rooms(shelf: str) needs { std.sys.Fs, std.sys.Clock } {
+    let home: str = workshop.folder_of(shelf)
+    for e in std.sys.Fs.list(home) ?? [] {
+        if e.kind != .Dir || !(e.name.starts_with("runs-test-") || e.name.starts_with("runs-fresh-")) { continue }
+        let .Ok(m) = try std.sys.Fs.stat("$home/${e.name}") else { continue }
+        if m.modified.ns + 21600000000000 < std.time.wall_ns() { let _ = try std.sys.Fs.remove_tree("$home/${e.name}") }
+    }
+}
+
+/// Runs a build with these examples to its end. Gives back what came out last, and why it broke if it did.
+priv fn run_with(f: workshop.Flow, put: str, shelf: Vec<Shelved>, root: str, dir: str, set: Settings, by: Ways) -> (Option<workshop.Told>, str) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { rl.Thrown } {
+    let (g, _) = workshop.with_examples(f, rl.V.of(put))?
+    let gaps: Vec<(u64, u64, str)> = g.gaps()
+    if !gaps.is_empty() { fail thrown("brick ${gaps[0].0}: ${gaps[0].2}") }
+    let r: Ready = ready_flow(g, shelf, dir, set.github_token, made_box(set.shelf))?
+    if !r.missing.is_empty() { fail thrown("its parts need ${std.text.join(r.missing, ", ")}, and packages aren't there in a test") }
+    let last: u64 = g.bricks.len()
+    let run: Running = start_flow(r, g, How {}, by)?
+    let end: Option<workshop.Told> = .None
+    let broke: str = ""
+    let on: bool = true
+    while on {
+        for t in run.more() {
+            if t.done {
+                on = false
+                if !t.how.is_empty() { broke = if t.why.is_empty() { "nobody knows why" } else { t.why.clone() } }
+            } else if t.at == last && t.how == "+" {
+                end = .Some(t.clone())
+            } else if !t.how.is_empty() && t.how != "+" && broke.is_empty() {
+                broke = t.why.clone()
+            }
+        }
+    }
+    run.stop()
+    (end, broke)
+}
+
+/// Runs every test and marks it. The order counts, because a test may compare with one before or after it: those that
+/// compare come last.
+pub fn run_cases(m: workshop.Made, cases: Vec<workshop.Case>, set: Settings, shelf: Vec<Shelved>, by: Ways, on: (HardStep) -> bool) -> Option<Vec<workshop.Case>> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { rl.Thrown } {
+    let out: Vec<workshop.Case> = cases.clone()
+    let came: Map<str, str> = Map.new()
+    let (done, held): (u64, u64) = (0, 0)
+    for turn in 0..2 {
+        for i in 0..out.len() {
+            let compares: bool = false
+            for c in out[i].checks { compares = compares || c.kind == "same" }
+            if compares != (turn == 1) { continue }
+            if !on(.Running { done, all: out.len(), held }) { return .None }
+            let (end, broke) = run_with(m.flow, out[i].put, shelf, test_room(set.shelf), test_room(set.shelf), set, by)?
+            if end is .Some(t) && broke.is_empty() { came.insert(out[i].name.clone(), workshop.plain_result(t)) }
+            out[i].mark(end, broke, came)
+            done += 1
+            if out[i].held { held += 1 }
+        }
+    }
+    if !on(.Running { done, all: out.len(), held }) { return .None }
+    .Some(out)
+}
+
+/// For each part from the shelf, whether anything changes when it only passes on what it gets. A part that changes
+/// nothing in any test is only there for show. None when it was stopped.
+priv fn weigh(m: workshop.Made, cases: Vec<workshop.Case>, set: Settings, shelf: Vec<Shelved>, by: Ways, on: (HardStep) -> bool) -> Option<Vec<(str, bool)>> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { rl.Thrown } {
+    let out: Vec<(str, bool)> = []
+    // When it broke every time, taking something away shows nothing.
+    let some: bool = false
+    for c in cases { some = some || (c.ran && !c.got.is_empty()) }
+    if !some { return .Some(out) }
+    for b in m.flow.bricks {
+        if b.kind == .Plain || m.flow.unseen(b.id) { continue }
+        let .Some(g) = workshop.without_brick(m.flow, b.id) else { continue }
+        if !on(.Weighing { part: b.name.clone() }) { return .None }
+        let needed: bool = false
+        for c in cases {
+            if needed || !c.ran || c.got.is_empty() { continue }
+            let (end, broke) = run_with(g, c.put, shelf, test_room(set.shelf), test_room(set.shelf), set, by)?
+            needed = !broke.is_empty() || (if end is .Some(t) { workshop.plain_result(t) != c.full } else { true })
+        }
+        out.push((b.name.clone(), needed))
+    }
+    .Some(out)
+}
+
+/// Whether every test that held gives exactly the same in a folder where everything is fetched and put in place anew.
+/// A result that was too long to be handed over whole can't show that.
+priv fn same_again(m: workshop.Made, cases: Vec<workshop.Case>, set: Settings, shelf: Vec<Shelved>, by: Ways) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { rl.Thrown } {
+    let fresh: str = "${test_room(set.shelf)}-fresh"
+    defer { let _ = try std.sys.Fs.remove_tree(fresh) }
+    let n: u64 = 0
+    for c in cases {
+        if !c.held { continue }
+        n += 1
+        let (end, broke) = run_with(m.flow, c.put, shelf, fresh, fresh, set, by)?
+        let .Some(t) = end else { return false }
+        if !broke.is_empty() || t.cut || workshop.plain_result(t) != c.full { return false }
+    }
+    n > 0
+}
+
+/// The whole of it. None when it was stopped. `cases` are tests from before, to run them once more without Claude.
+pub fn test_hard(ai: Ai, m: workshop.Made, cases: Vec<workshop.Case>, by_whom: str, set: Settings, by: Ways, on: (HardStep) -> bool) -> Option<workshop.HardTest> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { rl.Thrown } {
+    let fed: bool = false
+    for b in m.flow.bricks { fed = fed || b.fed() }
+    if !fed { fail thrown("nothing goes into “${m.flow.name}” from outside, so there's nothing to test it with") }
+    drop_old_rooms(set.shelf)
+    defer { let _ = try std.sys.Fs.remove_tree(test_room(set.shelf)) }
+    let bad: Vec<str> = []
+    let shelf: Vec<Shelved> = read_shelf(set.shelf, mut bad)
+    let mine: Vec<workshop.Case> = cases.clone()
+    let who: str = by_whom.clone()
+    let spec_opt: Option<spec.SpecSuite> = read_spec(set.shelf, idea_of(set.shelf, m))
+    if mine.is_empty() {
+        // Generate acceptance tests from original spec requirements & evidence BEFORE exposing implementation!
+        let prompt: str = if spec_opt is .Some(suite) { workshop.examiner_words_from_spec(m, suite) } else { workshop.examiner_words(m) }
+        let .Some(r) = ask_alone(ai, workshop.EXAMINER, prompt, HARD_MINUTES, "${hard_dir(set.shelf)}/room", "medium", || on(.Writing))? else { return .None }
+        let (got, _) = workshop.cases_from(r.text, m.flow)?
+        if got.len() < workshop.FEWEST_CASES { fail thrown("only ${workshop.count(got.len(), "test")} of what ${ai.name()} wrote could be used. Try again") }
+        mine = got
+        who = r.model.clone()
+    }
+    let t0_ns: u64 = std.num.max(std.time.wall_ns(), 0).to_u64()
+    let .Some(done) = run_cases(m, mine, set, shelf, by, on)? else { return .None }
+    let t1_ns: u64 = std.num.max(std.time.wall_ns(), 0).to_u64()
+    let elapsed_ms: u64 = if t1_ns > t0_ns { (t1_ns - t0_ns) / 1000000 } else { 0 }
+    let t = workshop.HardTest {
+        of: flow_mark(m.flow), at: (t1_ns / 1000000000), by: who, cases: done,
+        latency_ms: elapsed_ms, hardware: host_hardware_label(),
+        spec_id: if spec_opt is .Some(s) { s.id.clone() } else { "" },
+    }
+    let .Some(weight) = weigh(m, t.cases, set, shelf, by, on)? else { return .None }
+    t.weight = weight
+    if !on(.Again) { return .None }
+    if t.held() > 0 { t.again = .Some(same_again(m, t.cases, set, shelf, by)?) }
+    if spec_opt is .Some(suite) {
+        let updated: spec.SpecSuite = suite.clone()
+        workshop.record_results_to_spec(t, mut updated, t.at)
+        let _ = try keep_spec(set.shelf, updated)
+    }
+    .Some(t)
+}
+
+priv fn sysctl_val(key: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/sbin/sysctl")
+    std.sys.arg(mut cmd, "-n")
+    std.sys.arg(mut cmd, key)
+    let o = std.sys.Process.run(cmd) catch { _ => return "" }
+    match o.status { .Code { code: 0 } => (std.bytes.to_str(o.stdout) ?? "").trim().clone(), _ => "" }
+}
+
+/// Detect actual host hardware honestly via sysctl on macOS (never fabricates target M4 Air).
+pub fn host_hardware_label() -> str needs { std.sys.Process } {
+    let model: str = sysctl_val("hw.model")
+    let chip: str = sysctl_val("machdep.cpu.brand_string")
+    let mem_bytes: u64 = std.num.parse_u64(sysctl_val("hw.memsize")) ?? 0
+    let mem_gb: u64 = mem_bytes / 1073741824
+    if chip.is_empty() && model.is_empty() { return "local host" }
+    let base: str = if !chip.is_empty() && !model.is_empty() { "$chip ($model)" } else if !chip.is_empty() { chip } else { model }
+    if mem_gb > 0 { "$base, ${mem_gb} GB unified memory" } else { base }
+}
+
+/// `repolen hard <idea>`: tests one of the ideas from "What can I make?". With `--again` the same tests are run once
+/// more, without Claude.
+/// Versions that were replaced by a repair. Nothing here is ever deleted.
+priv fn old_dir(shelf: str) -> str { "${made_dir(shelf)}/before" }
+
+/// Repairs an idea that fell: Claude rewrites the code that was written for it and sees half of what fell. If the old tests
+/// speak for the new version, another Claude that knows only the promise writes new ones, and both versions do those.
+/// Gives back the version that stays, and its test. None when it was stopped.
+pub fn mend(ai: Ai, m: workshop.Made, t: workshop.HardTest, set: Settings, by: Ways, on: (HardStep) -> bool) -> Option<(workshop.Made, workshop.HardTest, workshop.Mending, str)> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { rl.Thrown } {
+    // A repair is a build as well.
+    let trial: bool = need_permit(set.shelf, idea_of(set.shelf, m))?
+    if t.of != flow_mark(m.flow) { fail thrown("the build changed since that test. Test it hard again first") }
+    if t.held() == t.cases.len() { fail thrown("it held every test, so there's nothing to repair") }
+    if workshop.own_pieces(m.flow).is_empty() { fail thrown("it's made of borrowed parts only, and those stay as they are. Swap one on the bench instead") }
+    drop_old_rooms(set.shelf)
+    defer { let _ = try std.sys.Fs.remove_tree(test_room(set.shelf)) }
+    let bad: Vec<str> = []
+    let shelf: Vec<Shelved> = read_shelf(set.shelf, mut bad)
+    let (shown, hidden) = workshop.split_fallen(t)
+    let .Some(r) = ask_alone(ai, workshop.MENDER, workshop.mender_words(m, t, shown), HARD_MINUTES, "${hard_dir(set.shelf)}/room", "medium", || on(.Mending))? else { return .None }
+    let fixed: workshop.Mended = workshop.mended_from(r.text, m.flow)?
+    let new: workshop.Made = m.clone()
+    new.flow = fixed.flow.clone()
+    new.trial = trial
+    new.tested = .None
+    let .Some(second) = run_cases(new, t.cases, set, shelf, by, on)? else { return .None }
+    let how: workshop.Mending = workshop.compare_runs(t, second, hidden)
+    // The example it was shown with has to work, too, and what comes out of it is what the card shows from then on.
+    new.came = ""
+    new.text = ""
+    if m.example() is .Some(put) {
+        let (end, broke) = run_with(new.flow, put, shelf, test_room(set.shelf), test_room(set.shelf), set, by)?
+        if end is .Some(x) && broke.is_empty() { new.gave(x) } else { how.lost += 1 }
+    }
+    if !how.promising() { return .Some((m.clone(), t.clone(), how, fixed.why)) }
+
+    let .Some(e) = ask_alone(ai, workshop.EXAMINER, workshop.examiner_words(m), HARD_MINUTES, "${hard_dir(set.shelf)}/room", "medium", || on(.Writing))? else { return .None }
+    let (fresh, _) = workshop.cases_from(e.text, m.flow)?
+    if fresh.len() < workshop.FEWEST_CASES { fail thrown("only ${workshop.count(fresh.len(), "new test")} could be used, too few to tell whether the repair is better. Nothing was changed") }
+    let .Some(was) = run_cases(m, fresh, set, shelf, by, on)? else { return .None }
+    let .Some(is_now) = run_cases(new, fresh, set, shelf, by, on)? else { return .None }
+    how.fresh = fresh.len()
+    for c in was { if c.held { how.fresh_old += 1 } }
+    for c in is_now { if c.held { how.fresh_new += 1 } }
+    if !how.kept() { return .Some((m.clone(), t.clone(), how, fixed.why)) }
+
+    let exam = workshop.HardTest { of: flow_mark(new.flow), at: (std.time.wall_ns() / 1000000000).to_u64(), by: e.model.clone(), cases: is_now }
+    let .Some(weight) = weigh(new, exam.cases, set, shelf, by, on)? else { return .None }
+    exam.weight = weight
+    if !on(.Again) { return .None }
+    exam.again = .Some(same_again(new, exam.cases, set, shelf, by)?)
+    .Some((new, exam, how, fixed.why))
+}
+
+/// Puts a repaired version in the place of the old one, which is kept next to it with its test.
+pub fn keep_mended(shelf: str, old: workshop.Made, old_test: workshop.HardTest, new: workshop.Made, exam: workshop.HardTest) needs { std.sys.Fs } fails { rl.Thrown } {
+    let at: str = "${old_dir(shelf)}/${old.id}-${old_test.of[0..std.num.min(old_test.of.len(), 12)]}"
+    try {
+        std.sys.Fs.make_dir_all(old_dir(shelf))?
+        std.sys.Fs.write_atomic("$at.json", std.bytes.of_str("${workshop.made_json(old)}\n"))?
+        std.sys.Fs.write_atomic("$at-test.json", std.bytes.of_str("${workshop.hard_json(old_test)}\n"))?
+    } catch { e => fail thrown("could not keep the old version, so nothing was changed: ${e.kind.message()}") }
+    keep_hard(shelf, new.id, exam)?
+    keep_made(shelf, new)?
+}
+
+pub fn hard_command(args: Vec<str>, words: Vec<str>, set: Settings) -> str needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { rl.Thrown } {
+    let bad: Vec<str> = []
+    let parts: Vec<workshop.Part> = all_parts(read_shelf(set.shelf, mut bad))
+    let all: Vec<workshop.Made> = read_mades(set.shelf, parts)
+    if words.is_empty() {
+        if all.is_empty() { fail thrown("there's no idea to test yet. Press “What can I make?” in the app first") }
+        let o: str = "\n  Which one? repolen hard <number or name>\n\n"
+        for m in all { o.push("  ${m.id}  ${m.flow.name}${if read_hard(set.shelf, m.id) is .Some(t) && t.of == flow_mark(m.flow) { "   ${t.score()}" } else { "" }}\n") }
+        o.push("\n")
+        return o
+    }
+    let name: str = std.text.join(words, " ")
+    let found: Option<workshop.Made> = .None
+    for m in all { if m.id == name || std.text.ascii_lower_str(m.flow.name) == std.text.ascii_lower_str(name) { found = .Some(m.clone()) } }
+    let .Some(m) = found else { fail thrown("there's no idea called $name. See them with: repolen hard") }
+    let old: Vec<workshop.Case> = []
+    let who: str = ""
+    // Old tests are only run again: nobody has to be asked for that.
+    let ai: Ai = if args.contains("--again") { any_ai() ?? Ai { brain: .Claude } } else { the_ai()? }
+    if args.contains("--again") {
+        let .Some(t) = read_hard(set.shelf, m.id) else { fail thrown("it wasn't tested yet, so there are no tests to run again") }
+        old = t.cases.clone()
+        who = t.by.clone()
+    } else {
+        if m.own { std.sys.Stdio.eprintln("repolen: ${m.goes(ai.name())}") }
+        if !args.contains("--fix") { std.sys.Stdio.eprintln("repolen: ${ai.name()} writes the tests. It gets what the idea promises and nothing else ...") }
+    }
+    if args.contains("--fix") {
+        let .Some(t) = read_hard(set.shelf, m.id) else { fail thrown("it wasn't tested yet. First: repolen hard ${m.id}") }
+        std.sys.Stdio.eprintln("repolen: ${ai.name()} repairs what was written for it, then somebody else writes new tests for both versions ...")
+        if args.contains("--anyway") { give_leave(set.shelf, idea_of(set.shelf, m), now_secs())? } else if permit_for(set.shelf, idea_of(set.shelf, m)) is .No { why } { fail thrown("not repaired: $why See what's there with: repolen research ${idea_of(set.shelf, m)}\nTo repair it all the same, as an experiment: add --anyway") }
+        let .Some(r) = mend(ai, m, t, set, ways(), { s => true })? else { fail thrown("stopped") }
+        let (new, exam, how, why) = r
+        if how.kept() {
+            keep_mended(set.shelf, m, t, new, exam)?
+            let _ = note_event(set.shelf, workshop.Event { id: "", at: 0, kind: if exam.held() == exam.cases.len() { "held" } else { "fell" }, name: m.flow.name.clone(), made: m.id.clone(), parts: m.parts(), why: exam.score(), own: m.own })?
+        }
+        return "\n  ${m.flow.name}\n\n  ${if why.is_empty() { "" } else { "What was wrong: $why\n  " }}${how.words()}\n${if how.kept() { workshop.hard_text(exam, m.flow.name) } else { "\n" }}"
+    }
+    let said: u64 = 0
+    let .Some(t) = test_hard(ai, m, old, who, set, ways(), { s => true })? else { fail thrown("stopped") }
+    keep_hard(set.shelf, m.id, t)?
+    let all_held: bool = t.held() == t.cases.len()
+    let _ = note_event(set.shelf, workshop.Event { id: "", at: 0, kind: if all_held { "held" } else { "fell" }, name: m.flow.name.clone(), made: m.id.clone(), parts: m.parts(), why: t.score(), own: m.own })?
+    if args.contains("--json") { return "${workshop.hard_json(t)}\n" }
+    let rep: workshop.VerificationReport = workshop.verification_summary(t, read_spec(set.shelf, idea_of(set.shelf, m)))
+    "${workshop.hard_text(t, m.flow.name)}  ${workshop.proven_words(.Some(t), flow_mark(m.flow))}\n\n${workshop.verification_text(rep)}\n"
+}

@@ -1,0 +1,57 @@
+namespace workshop
+
+test "Go takes a file on this Mac, or it doesn't" {
+    for p in ["a/x.go", "a/x_darwin.go", "a/x_arm64.go", "a/x_darwin_arm64.go", "a/linux.go", "a/x_unix.go"] { assert go_counts(p, "package a\n") }
+    for p in ["a/x_test.go", "a/x_linux.go", "a/x_amd64.go", "a/x_darwin_amd64.go", "a/x_windows_arm64.go"] { assert !go_counts(p, "package a\n") }
+    for t in ["darwin", "unix && !cgo", "(linux || darwin) && !amd64", "go1.21", "!windows", "purego || !amd64"] { assert go_counts("a/x.go", "// Copyright\n\n//go:build $t\n\npackage a\n") }
+    for t in ["linux", "ignore", "cgo", "amd64 && !purego", "!(darwin || linux)", "goexperiment.simd"] { assert !go_counts("a/x.go", "//go:build $t\n\npackage a\n") }
+    assert go_counts("a/x.go", "// +build linux darwin\n// +build !cgo\n\npackage a\n") && !go_counts("a/x.go", "// +build darwin,cgo\n\npackage a\n")
+    // Behind `package` it's a remark like any other.
+    assert go_counts("a/x.go", "package a\n\n//go:build linux\n")
+}
+
+test "open types are filled in with what a build can hand over" {
+    assert go_kinds("") == [""]
+    assert go_kinds("T any") == ["[any]", "[string]", "[float64]", "[int]"]
+    assert go_kinds("S ~[]E, E int | float64").contains("[[]int, int]")
+    assert go_kinds("K comparable, V any").contains("[string, any]") && !go_kinds("K comparable, V any").contains("[int, float64]")
+    let f: FileFacts = read_file("a/x.go", "package a\n\nfunc Keep[T any, S ~[]T](all S, more ...T) S { return all }\n", .Go, Tables.new())
+    assert f.gives[0].takes[0].ty == "[]T" && f.gives[0].takes[1].ty.contains("T") && f.gives[0].gives.ty == "[]T"
+}
+
+test "why Go or Java wouldn't take a part is said in plain words" {
+    assert go_refused("go/main.go:17:30: cannot use a\nparts/a/x.go:3:1: no\ngo/main.go:17:44: again\ngo/main.go:20:2: b\n") == [17, 20]
+    assert go_away([GoPack { path: "p0/a", files: ["x.go"], away: ["golang.org/x/sys/unix"] }]) == "needs the package golang.org/x/sys/unix; ReapoLens can't get packages for Go yet"
+    assert go_away([GoPack { path: "p0/a", files: ["x.go"], away: ["C"] }]).starts_with("uses C from its Go") && go_away([GoPack { path: "p0/a" }]).starts_with("only runs on other systems") && go_away([GoPack { path: "p0/a", files: ["x.go"] }]) == ""
+    assert go_trouble("parts/a/x.go:3:6: missing function body\n").contains("assembly") && go_trouble("parts/a/x.go:9:2: undefined: lost\n") == "x.go doesn't compile outside its project: undefined: lost"
+    let plan: str = go_plan([GoPack { path: "p0/k", files: ["a.go"], age: "1.21", maps: [("k/w", "p0/k/w")], std: ["io"], away: ["C"] }])
+    assert go_plan(go_plan_from(rl.V.of(rl.json_parse(plan)?))) == plan
+    assert java_trouble("X.java:4: error: package android.content does not exist\nimport android.content.Context;\n").0
+}
+
+test "Java's packages start where the folder says" {
+    assert java_root("app/src/main/java/org/kit/A.java", "org.kit") == .Some("app/src/main/java")
+    assert java_root("org/kit/A.java", "org.kit") == .Some("") && java_root("a/A.java", "") == .Some("a") && java_root("odd/A.java", "org.kit") == .None
+    let plan: str = java_plan([JavaUnit { name: "p0", roots: ["parts/a"], files: ["parts/a/A.java"] }])
+    assert java_plan(java_plan_from(rl.V.of(rl.json_parse(plan)?))) == plan
+}
+
+test "Java and Go are tried with input of the kind they ask for" {
+    let java: Lang = tongue_named("Java") ?? .Js
+    assert example_of(java, "n", "int", 0) == "3" && example_of(java, "on", "Boolean", 0) == "true" && example_of(java, "out", "OutputStream", 0) == "null"
+    assert example_of(java, "rows", "List<Integer>", 0).starts_with("[") && example_of(.Go, "in", "[]float64", 0).starts_with("[") && example_of(.Go, "m", "map[string]int", 0).starts_with("{")
+    assert example_of(.Go, "err", "error", 0) == "null" && example_of(.Go, "x", "float64", 0) == "0.5"
+}
+
+test "which languages run, and what their side is called" {
+    let java: Lang = tongue_named("Java") ?? .Js
+    assert java.is_java() && java.compiled() && Lang.Go.compiled() && Lang.Cpp.compiled() && !Lang.Rust.compiled() && !(tongue_named("Kotlin") ?? .Js).compiled()
+    assert side_name(java) == "java" && side_name(.Go) == "go" && side_name(.C) == "native" && side_name(.Python) == "python" && side_name(.Js) == ""
+    // Every language that's said to run does.
+    for l in [java, Lang.Go, .C, .Cpp, .Js, .Python] { assert WHAT_RUNS.contains(l.label()) }
+}
+
+test "notes like @Nullable get a stand-in, since running the code doesn't need them" {
+    let n: Vec<Source> = java_notes("package a;\nimport androidx.annotation.Nullable;\nimport static androidx.annotation.RestrictTo.Scope.LIBRARY;\nimport android.content.Context;\nimport androidx.annotation.*;\nimport javax.annotation.processing.Processor;\nimport androidx.annotation.IntRange;\nclass A {\nimport androidx.annotation.Size;\n")
+    assert n.len() == 2 && n[0].path == "java/stand/androidx/annotation/Nullable.java" && n[0].text.contains("public @interface Nullable {") && n[1].text.contains("long from()")
+}

@@ -1,0 +1,303 @@
+namespace workshop
+
+// Objective-C, and what all the languages of tongues.blood have in common once a file is read: the names it uses, what
+// it reaches, and what kind of thing its types are.
+
+/// Reads a file in one of the languages of the table.
+fn read_tongue(c: Code, t: Tongue, mut f: FileFacts) {
+    for p in c.pulls { bring_in(mut f, p.path, [], true, false) }
+    match t.how {
+        .Words | .Types => if t.name.starts_with("Objective-C") { objc_facts(c, t, mut f) } else { read_braces(c, t, mut f) },
+        .Lines => read_lines(c, t, mut f),
+        .Sums => read_sums(c, t, mut f),
+        .Lisp => read_lisp(c, t, mut f),
+        .Shell => read_shell(c, t, mut f),
+        .Pages | .Notes => {},
+    }
+    // Zig brings a file in wherever it needs one.
+    if t.name == "Zig" { for i in 0..c.toks.len() { if c.sym(i, 64) && c.word(i + 1, "import") && c.is_str(i + 3) { bring_in(mut f, c.text(i + 3), [], true, false) } } }
+    if t.name == "Perl" { perl_class(c, mut f) }
+    f.uses = names_in(c, t)
+    for g in mut f.gives {
+        for p in mut g.takes { p.shape = foreign_shape(p.ty, t) }
+        g.gives.shape = foreign_shape(g.gives.ty, t)
+        for w in mut g.ways {
+            for p in mut w.takes { p.shape = foreign_shape(p.ty, t) }
+            w.gives.shape = foreign_shape(w.gives.ty, t)
+        }
+    }
+    foreign_touches(c, t, mut f)
+}
+
+/// A Perl package whose functions begin with `$$self` is a class. What its functions do is often said far below them.
+priv fn perl_class(c: Code, mut f: FileFacts) {
+    let (own, all): (u64, u64) = (0, 0)
+    for i in 0..c.toks.len() {
+        if !c.word(i, "sub") || !c.is_word(i + 1) { continue }
+        all += 1
+        for x in i + 2..std.num.min(i + 9, c.toks.len()) { if c.word(x, r"$self") || c.word(x, r"$class") {
+            own += 1
+            break
+        } }
+    }
+    f.gives.retain { g => !(g.kind == "function" && g.name.len() > 2 && std.text.ascii_upper_str(g.name) == g.name) }
+    let said: Vec<(str, str)> = []
+    for n in c.notes { if n.text.starts_with("=pod ") {
+        let e: u64 = n.text.find("\n") ?? n.text.len()
+        said.push((n.text[5..e].clone(), n.text[e..n.text.len()].trim().clone()))
+    } }
+    for g in mut f.gives { if g.doc.is_empty() { for s in said { if s.0 == g.name { g.doc = s.1.clone() } } } }
+    if f.space.is_empty() || own * 2 < all || own == 0 { return }
+    let k: Give = give(last_name(f.space), last_name(f.space), "class", "package ${f.space.replace(".", "::")}", 1, "")
+    k.gives.ty = k.name.clone()
+    for g in f.gives {
+        if g.kind != "function" { continue }
+        if g.name == "new" { k.takes = g.takes.clone() } else if g.name != "import" && k.ways.len() < 24 { k.ways.push(Way { name: g.name.clone(), takes: g.takes.clone(), gives: g.gives.clone() }) }
+    }
+    f.gives.retain { g => g.kind != "function" }
+    f.gives.insert(0, k) ?? {}
+}
+
+// ---- Objective-C ----
+
+priv fn objc_facts(c: Code, t: Tongue, mut f: FileFacts) {
+    let n: u64 = c.toks.len()
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < n {
+        if !(c.sym(i, 64) && c.toks[i].first) {
+            i += 1
+            continue
+        }
+        let word: str = c.text(i + 1)
+        if !one_of(word, ["interface", "protocol", "implementation", "import", "class", "end", "synthesize", "dynamic"]) {
+            i += 1
+            continue
+        }
+        if from < i { braces(c, t, from, i, Within {}, 0, mut f) }
+        let e: u64 = i + 2
+        if word == "import" {
+            bring_in(mut f, "<${c.text(i + 2)}/>", [], true, false)
+            while e < n && !c.sym(e, 59) { e += 1 }
+            i = e + 1
+            from = i
+            continue
+        }
+        // `@class Foo;`, `@protocol Foo;`
+        let one: bool = word == "class"
+        if word == "protocol" {
+            let q: u64 = i + 3
+            while c.sym(q, 44) { q += 2 }
+            one = c.sym(q, 59)
+        }
+        if one || word == "end" {
+            while one && e < n && !c.sym(e, 59) { e += 1 }
+            i = if one { e + 1 } else { e }
+            from = i
+            continue
+        }
+        while e < n && !(c.sym(e, 64) && c.word(e + 1, "end")) { e += 1 }
+        let name: str = c.text(i + 2)
+        if word == "implementation" {
+            f.defines.push(name.clone())
+            // What it says about its methods, for the header.
+            for k in i + 3..e { if c.toks[k].first && c.toks[k].col < 2 && (c.sym(k, 45) || c.sym(k, 43)) && c.sym(k + 1, 40) { f.said.push(("$name.${c.text(c.past(k + 1))}", c.doc(k), c.toks[k].line)) } }
+        } else { objc_type(c, t, i, e, name, word == "protocol", mut f) }
+        i = std.num.min(e + 2, n)
+        from = i
+    }
+    if from < n { braces(c, t, from, n, Within {}, 0, mut f) }
+    // `int main(int argc, …)`, and the functions a header only promises stay: their code is in the file next to it.
+}
+
+priv fn objc_type(c: Code, t: Tongue, i: u64, end: u64, name: str, shape: bool, mut f: FileFacts) {
+    let j: u64 = i + 3
+    if c.sym(j, 60) && !shape { j = std.num.max(past_angles(c, j), j + 1) }
+    let owner: str = name.clone()
+    let more: bool = c.sym(j, 40)
+    // `@interface Foo ()`: what a class keeps to itself.
+    if more && c.sym(j + 1, 41) { return }
+    if !more {
+        f.defines.push(name.clone())
+        if c.sym(j, 58) && c.is_word(j + 1) && !c.word(j + 1, "NSObject") { f.known.push((name.clone(), c.text(j + 1))) }
+        let k: u64 = j
+        while k < end && !c.toks[k].first && !c.sym(k, 123) { k += 1 }
+        let g: Give = give(name, name, if shape { "type" } else { "class" }, "@${c.text(i + 1)} ${c.slice(i + 2, k)}", c.toks[i].line, c.doc(i))
+        g.gives.ty = name.clone()
+        f.gives.push(move g)
+    }
+    let k: u64 = j
+    while k < end {
+        if c.sym(k, 64) && c.word(k + 1, "property") {
+            let e: u64 = k + 2
+            let only: bool = false
+            if c.sym(e, 40) {
+                for x in e..c.past(e) { only = only || c.word(x, "class") }
+                e = c.past(e)
+            }
+            let z: u64 = e
+            while z < end && !c.sym(z, 59) { z = if c.sym(z, 40) { c.past(z) } else { z + 1 } }
+            let w: u64 = z
+            while w > e && !c.is_word(w - 1) { w -= 1 }
+            // `NS_SWIFT_NAME(x)` and the like stand behind the name.
+            while w > e + 1 && (c.text(w - 1).starts_with("NS_") || c.text(w - 1).starts_with("API_") || c.text(w - 1).starts_with("__")) { w -= 1 }
+            if w > e && !more { for g in mut f.gives { if g.name == owner && g.ways.len() < 24 && !has_way(g, c.text(w - 1)) { g.ways.push(Way { name: c.text(w - 1), takes: [], gives: Port.of("", c.slice(e, w - 1)), field: true, direct: only }) } } }
+            k = z + 1
+            continue
+        }
+        if !((c.sym(k, 45) || c.sym(k, 43)) && c.sym(k + 1, 40) && c.toks[k].first) {
+            k = if c.sym(k, 123) { c.past(k) } else { k + 1 }
+            continue
+        }
+        // `- (BOOL)push:(int)x at:(NSUInteger)i;`
+        let fixed: bool = c.sym(k, 43)
+        let e: u64 = c.past(k + 1)
+        let ty: str = c.slice(k + 2, e - 1)
+        let z: u64 = e
+        while z < end && !c.sym(z, 59) && !c.sym(z, 123) { z = if c.sym(z, 40) { c.past(z) } else { z + 1 } }
+        let called: str = c.text(e)
+        let takes: Vec<Port> = []
+        let x: u64 = e
+        while x < z {
+            if c.sym(x, 58) && c.sym(x + 1, 40) {
+                let q: u64 = c.past(x + 1)
+                takes.push(Port.of(c.text(q), c.slice(x + 2, q - 1)))
+                x = q + 1
+            } else { x += 1 }
+        }
+        if !has(EVERY, called) {
+            if called.starts_with("init") && !fixed { built_from(mut f, owner, takes) } else {
+                let g: Give = give(called, called, "function", c.slice(k, z), c.toks[k].line, c.doc(k))
+                g.takes = move takes
+                g.gives.ty = if one_of(ty, ["instancetype", "id"]) && fixed { owner.clone() } else { ty }
+                put_fn(mut f, Within { owner: owner.clone(), kind: if more && !type_here(f, owner) { "more" } else { "class" } }, g, !c.text(e).starts_with("_"), fixed)
+            }
+        }
+        k = z + 1
+    }
+    let _ = t
+}
+
+priv fn type_here(f: FileFacts, name: str) -> bool {
+    for g in f.gives { if g.name == name && g.kind != "function" { return true } }
+    false
+}
+
+// ---- The names a file uses ----
+
+/// Types by their capital, functions where they're called, and longer names in one piece: `Http.Client`.
+fn names_in(c: Code, t: Tongue) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    // Where a call has no brackets around what it takes, every word could be one.
+    let all: bool = t.how == .Lisp || t.how == .Shell || t.how == .Sums || one_of(t.name, ["Verilog", "VHDL", "SQL", "Fortran", "Ada", "Tcl", "Nim"])
+    for i in 0..c.toks.len() {
+        if !c.is_word(i) { continue }
+        if i > 0 && (c.sym(i - 1, 46) || (i > 1 && t.name == "PHP" && c.sym(i - 1, 62) && c.arrow(i - 2, 45)) || (i > 2 && c.sym(i - 1, 58) && c.sym(i - 2, 58) && c.toks[i - 3].b == c.toks[i - 2].a && c.is_word(i - 3))) && !c.toks[i].first { continue }
+        let name: str = c.text(i)
+        if name.starts_with("$") || (name.byte(0) >= 48 && name.byte(0) <= 57) { continue }
+        if t.free { name = std.text.ascii_lower_str(name) }
+        if all || is_upper(name) || t.free || c.sym(i + 1, 40) { let _ = seen.insert(name.clone()) }
+        let j: u64 = i + 1
+        for _ in 0..7u64 {
+            let step: u64 = if c.sym(j, 46) || c.sym(j, 92) { 1 } else if c.sym(j, 58) && c.sym(j + 1, 58) { 2 } else { break }
+            if !c.is_word(j + step) || c.toks[j + step].first || c.toks[j - 1].b != c.toks[j].a { break }
+            name.push(".")
+            name.push(if t.free { std.text.ascii_lower_str(c.text(j + step)) } else { c.text(j + step) })
+            let _ = seen.insert(name.clone())
+            j += step + 1
+        }
+    }
+    let out: Vec<str> = []
+    for x in seen.items_view() { out.push(x.clone()) }
+    out.sort()
+    out
+}
+
+// ---- What its types are ----
+
+const FOREIGN: str = """
+text: nsstring nsmutablestring nsattributedstring attributedstring charsequence stringbuilder stringbuffer substring character unichar varchar rune staticstring cstring bytestring_text chars bitstring symbol tstring fstring
+bytes: nsdata nsmutabledata bytebuffer bytearray uint8list bytestring unsafemutablebufferpointer unsaferawbufferpointer unsafebufferpointer iodata iolist binary readonlymemory bytebuf
+number: integer long short byte sbyte ushort ulong cgfloat nsinteger nsuinteger nsnumber biginteger bigdecimal nat natural word word8 word16 word32 word64 int128 uint128 uint256 int256 uint160 numeric real fixed cint csize cdouble cfloat half float2 float3 float4 float4x4 vec2 vec3 vec4 mat3 mat4 vec2f vec3f vec4f simd_float3 simd_float4 int_t
+yes/no: boolean nsbool logical
+list: arraylist linkedlist mutablelist immutablelist ienumerable icollection ilist ireadonlylist ireadonlycollection iqueryable nsarray nsmutablearray nsset nsmutableset nsorderedset seq indexedseq listbuffer arraybuffer_list sortedset linkedhashset treeset mutableset hashset immutablehashset immutablearray queue stack arraydeque arrayslice contiguousarray enumerable indexset linkedset mapset vectorf chunk packedstringarray packedbytearray
+table: linkedhashmap treemap sortedmap mutablemap immutablemap concurrenthashmap concurrentmap nsdictionary nsmutabledictionary idictionary ireadonlydictionary concurrentdictionary hash hashtbl hashtable dictionary keyword properties jsonelement jsonnode jsondocument jobject jtoken jarray orderedmap dataframe data.frame tibble assoc
+function: runnable consumer supplier bifunction biconsumer unaryoperator binaryoperator action action0 action1 closure proc block selector lambda voidcallback valuechanged valuesetter widgetbuilder eventhandler completionhandler function0 function1 function2 thunk
+stream: inputstream outputstream filestream memorystream iasyncenumerable flow stateflow sharedflow mutablestateflow asyncstream asyncthrowingstream publisher anypublisher passthroughsubject filehandle channel receivechannel bufferedreader bufferedwriter printstream printwriter textwriter textreader streamreader streamwriter networkstream bufferedsource bufferedsink ioref lazylist livedata
+page element: view uiview nsview widget uiviewcontroller nsviewcontroller statelesswidget statefulwidget preferredsizewidget anyview composable jcomponent jpanel control node2d node3d html textview imageview recyclerview viewgroup uibutton uilabel uitableviewcell uicollectionviewcell
+image: uiimage nsimage cgimage cgimageref ciimage bufferedimage bitmap drawable texture texture2d sampler2d mtltexture cvpixelbuffer cvpixelbufferref cmsamplebuffer imagebitmap imageprovider imagevector
+sound: avaudiopcmbuffer avaudiofile avaudioplayer audioclip audiostream audiobufferlist
+drawing surface: cgcontext cgcontextref graphics graphics2d canvas mtlcommandbuffer mtldevice mtlrendercommandencoder mtkview skcanvas
+time: timeinterval nstimeinterval cmtime localdate localdatetime localtime zoneddatetime offsetdatetime timespan dateonly timeonly datetimeoffset nsdate calendar naivedatetime utctime nominaldifftime difftime posixct
+address: file nsurl filepath directoryinfo fileinfo pathname uribuilder resourcelocation
+web request: urlrequest nsurlrequest nsmutableurlrequest urlresponse httpurlresponse nshttpurlresponse httprequestmessage httpresponsemessage httpservletrequest httpservletresponse httpcontext httprequest httpresponse serverhttprequest okhttpclient requestbody
+settings: sharedpreferences userdefaults nsuserdefaults iconfiguration
+unknown: id anyobject nsobject instancetype dynamic mixed object var type void_ptr typename decltype variant sexp
+"""
+
+/// What kind of thing a type of one of these languages is, where its name isn't one the others know. Unknown leaves the
+/// answer to the list they share.
+fn foreign_shape(ty: str, t: Tongue) -> Shape {
+    let s: str = ty.trim().clone()
+    if s.is_empty() { return .Unknown }
+    for p in ["some ", "any ", "__kindof ", "nullable ", "nonnull ", "_Nullable ", "_Nonnull ", "NSMutable"] { if s.starts_with(p) && p.ends_with(" ") { s = s[p.len()..s.len()].trim().clone() } }
+    if s.ends_with("!") { s = s[0..s.len() - 1].clone() }
+    if s.contains("->") || s.contains("=>") || s.contains("(^") { return .Function }
+    let low: str = std.text.ascii_lower_str(s.replace(" ", ""))
+    if one_of(low, ["byte[]", "[uint8]", "array[byte]", "uint8[]", "sbyte[]", "[]u8", "[]constu8", "array<uint8>", "list<byte>", "span<byte>", "readonlyspan<byte>", "memory<byte>", "readonlymemory<byte>", "unsignedchar*", "constunsignedchar*", "uint8_t*", "constuint8_t*", "[word8]"]) { return .Bytes }
+    // Swift: `[String: Int]`.
+    if low.starts_with("[") && t.kin == "apple" { return if low.contains(":") { .Table } else { .List } }
+    if t.kin == "apple" && (low == "data" || low == "data?") { return .Bytes }
+    if one_of(t.name, ["Kotlin", "Scala", "OCaml", "F#", "ReScript", "Standard ML", "PureScript"]) && low == "unit" { return .Nothing }
+    if t.name == "Haskell" && one_of(low, ["text", "string"]) { return .Text }
+    if t.name == "Perl" || t.how == .Shell { return .Unknown }
+    let end: u64 = 0
+    while end < s.len() && (is_word_byte(s.byte(end)) || s.byte(end) == 46 || s.byte(end) == 92) { end += 1 }
+    let head: str = std.text.ascii_lower_str(last_name(s[0..end].clone().replace("\\", ".")))
+    if head.is_empty() { return .Unknown }
+    for r in FOREIGN.lines() {
+        if !r.contains(" $head ") && !r.ends_with(" $head") { continue }
+        return shape_named(r[0..r.find(":") ?? 0].clone())
+    }
+    .Unknown
+}
+
+// ---- What it reaches ----
+
+/// By what it brings in, or by the word it uses.
+const FOREIGN_TOUCHES: str = """
+network: java.net. java.net.http okhttp3 retrofit2 io.ktor org.apache.http io.netty Alamofire Network Moya System.Net dart:io.HttpClient package:http package:dio package:web_socket_channel net/http open-uri faraday httparty socket.http luasocket http.client Network. Network.HTTP Net:: LWP HTTP::Tiny Guzzle GuzzleHttp HTTPoison Finch Tesla Req Mint HTTP httr curl std/httpclient std/asynchttpserver httpclient asyncnet std.net sys.net clj-http aleph hackney gun cowboy URLSession NSURLSession NSURLConnection HttpClient WebClient HttpURLConnection HTTPClient TcpClient UdpClient curl_init curl_exec fsockopen TCPSocket UnityWebRequest StreamPeerTCP Invoke-WebRequest Invoke-RestMethod
+files: java.io.File java.nio.file System.IO kotlin.io.path fileutils pathname System.Directory File.open path_provider FileManager NSFileManager FileInputStream FileOutputStream FileReader FileWriter StreamReader StreamWriter file_get_contents file_put_contents fopen FileAccess DirAccess io.open std/os std.file System.FilePath readFile writeFile readRDS read.csv Get-Content Set-Content
+database: java.sql javax.sql androidx.room org.hibernate jakarta.persistence CoreData SQLite GRDB RealmSwift System.Data Microsoft.EntityFrameworkCore Dapper package:sqflite package:drift active_record sequel Ecto DBI Database. PDO mysqli Illuminate.Database Doctrine clojure.java.jdbc next.jdbc sqlite3
+window: UIKit SwiftUI AppKit Cocoa android.view android.widget androidx.compose androidx.fragment package:flutter javax.swing java.awt javafx System.Windows Microsoft.UI Avalonia Gtk Qt org.lwjgl raylib vcl fmx
+graphics card: Metal MetalKit MetalPerformanceShaders RealityKit SceneKit GLKit android.opengl org.lwjgl.opengl UnityEngine.Rendering SharpDX Silk.NET CUDA CUDAnative
+sound: AVFoundation AVFAudio AudioToolbox CoreAudio android.media javax.sound.sampled NAudio package:just_audio AudioStreamPlayer
+camera: AVCaptureSession android.hardware.camera2 androidx.camera Vision ARKit
+other programs: java.lang.Process ProcessBuilder System.Diagnostics.Process NSTask open3 System.Process Process.Start shell_exec proc_open std/osproc sh.
+background threads: java.util.concurrent kotlinx.coroutines Dispatch System.Threading DispatchQueue dispatch_async Control.Concurrent GenServer
+randomness: java.util.Random java.security.SecureRandom kotlin.random System.Random securerandom SystemRandomNumberGenerator arc4random
+clock: java.time System.Diagnostics.Stopwatch CFAbsoluteTimeGetCurrent CACurrentMediaTime Data.Time
+Unity: UnityEngine UnityEditor
+Godot: extends Node Node2D Node3D CharacterBody2D CharacterBody3D
+"""
+
+priv fn foreign_touches(c: Code, t: Tongue, mut f: FileFacts) {
+    if one_of(t.name, ["GLSL", "HLSL", "Metal", "OpenCL", "CUDA", "WGSL"]) { touch(mut f, "graphics card") }
+    let used: Set<str> = Set.new()
+    for u in f.uses { let _ = used.insert(u.clone()) }
+    for r in table_rows(FOREIGN_TOUCHES) {
+        if f.touches.contains(r.0) || r.0 == "Godot" && t.name != "GDScript" || r.0 == "Unity" && t.name != "C#" { continue }
+        let w: str = r.1.clone()
+        if used.contains(w) && w.len() > 4 && !one_of(w, ["Network", "Vision", "Metal"]) {
+            touch(mut f, r.0)
+            continue
+        }
+        for m in f.imports {
+            let s: str = m.spec.replace("<", "")
+            if s == w || (s.starts_with(w) && (w.ends_with(".") || w.ends_with(":") || !is_word_byte(at(s, w.len())))) {
+                touch(mut f, r.0)
+                break
+            }
+        }
+    }
+}

@@ -1,0 +1,148 @@
+namespace repolen
+
+const GATE_REPO: [(str, str); 6] = [
+    ("LICENSE", "BSD 3-Clause License\n\nCopyright (c) 2020, Gate People\n\nRedistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met.\n"),
+    ("CMakeLists.txt", "project(gate)\nadd_library(gate src/gate.cpp)\n"),
+    ("src/gate.h", "// Copyright (c) 2020 Gate People. All rights reserved.\n#pragma once\n#include <cstdint>\n\n/** Hysteresis of a boolean value. */\nclass Gate\n{\npublic:\n\texplicit Gate(bool initial);\n\tvoid set_time_from(bool from, uint64_t time_us);\n\tvoid set_and_update(bool state, uint64_t now_us);\n\tbool get() const { return _state; }\nprivate:\n\tbool _state;\n\tbool _asked;\n\tuint64_t _since{0};\n\tuint64_t _from_true{0};\n\tuint64_t _from_false{0};\n};\n"),
+    ("src/gate.cpp", "#include \"gate.h\"\n\nGate::Gate(bool initial) { _state = _asked = initial; }\n\nvoid Gate::set_time_from(bool from, uint64_t time_us)\n{\n\tif (from) { _from_true = time_us; } else { _from_false = time_us; }\n}\n\nvoid Gate::set_and_update(bool state, uint64_t now_us)\n{\n\tif (state != _state) {\n\t\tif (state != _asked) { _asked = state; _since = now_us; }\n\t} else {\n\t\t_asked = _state;\n\t}\n\tif (_asked != _state && now_us >= _since + (_state ? _from_true : _from_false)) { _state = _asked; }\n}\n"),
+    ("test/GateTest.cpp", "#include <gtest/gtest.h>\n#include \"../src/gate.h\"\n\nTEST(Gate, AfterTime)\n{\n\tGate gate(false);\n\tgate.set_time_from(false, 5000);\n\tgate.set_and_update(true, 0);\n\tEXPECT_FALSE(gate.get());\n\tgate.set_and_update(true, 4000);\n\tEXPECT_FALSE(gate.get());\n\tgate.set_and_update(true, 6000);\n\tEXPECT_TRUE(gate.get());\n}\n"),
+    ("secret/diary.txt", "nobody reads this\n"),
+]
+
+const GATE_JS: str = r#"export default function debounceSignal(samples, riseAfter = 0, fallAfter = 0) {
+  let state = false;
+  let asked = false;
+  let since = 0;
+  return samples.map(({ at, on }) => {
+    if (on !== state) {
+      if (on !== asked) {
+        asked = on;
+        since = at;
+      }
+    } else asked = state;
+    if (asked !== state && at >= since + (state ? fallAfter : riseAfter)) state = asked;
+    return state;
+  });
+}
+"#
+
+const GATE_PY: str = r#"def debounce_signal(samples, riseAfter=0, fallAfter=0):
+    state = asked = False
+    since = 0
+    out = []
+    for s in samples:
+        if s["on"] != state:
+            if s["on"] != asked:
+                asked, since = s["on"], s["at"]
+        else:
+            asked = state
+        if asked != state and s["at"] >= since + (fallAfter if state else riseAfter):
+            state = asked
+        out.append(state)
+    return out
+"#
+
+const GATE_CHECKS: str = r#"{"in":{"samples":[{"at":0,"on":true},{"at":4000,"on":true},{"at":6000,"on":true}],"riseAfter":5000},"out":[false,false,true],"from":{"file":"test/GateTest.cpp","lines":"gate.set_and_update(true, 4000);\n  EXPECT_FALSE(gate.get());\n  gate.set_and_update(true, 6000);\n  EXPECT_TRUE(gate.get());"}},
+{"in":{"samples":[]},"out":[]},
+{"in":{"samples":[{"at":0,"on":true},{"at":10,"on":false},{"at":20,"on":false}],"fallAfter":10},"out":[true,true,false]}"#
+
+priv fn gate_brick(code: str, checks: str = GATE_CHECKS, py: bool = false) -> str {
+    "{\"language\":\"${if py { "Python" } else { "JavaScript" }}\",\"name\":\"${if py { "debounce_signal" } else { "debounceSignal" }}\",\"about\":\"Ignores a yes/no signal that flickers until it has been steady for a while.\",\"takes\":\"samples:list, riseAfter:number?=0, fallAfter:number?=0\",\"gives\":\"list\",\"code\":${rl.jstr(code)},\"checks\":[$checks]}"
+}
+
+priv fn ask_maker(set: Settings, tool: str, args: str, part: str, round: str = "100") -> str needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match try maker_tool(tool, rl.V.of(args), set, ChatRules { said: "", home: "", projects: "", ways: ways() }, round, part) { .Ok(s) => s, .Err(e) => "NO: ${e.msg}" }
+}
+
+test "a C++ part becomes a brick only when it gives the right answers, and builds can run it then" {
+    provide { std.sys.Host, http.DnsLookup, http.Client.Live, std.tasks.PoolTasks } {
+        if find_program("node", ways()).is_none() || find_program("python3", ways()).is_none() || std.os.target() != .MacOs { return }
+        let home: str = "${std.sys.Fs.resolve("/tmp") ?? ""}/repolen-brick-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        for f in GATE_REPO {
+            std.sys.Fs.make_dir_all(workshop.folder_of("$home/gate/${f.0}"))?
+            std.sys.write_text("$home/gate/${f.0}", f.1)?
+        }
+        let shelf: str = "$home/shelf"
+        let _ = shelve("$home/gate", shelf, "", false)?
+        let bad: Vec<str> = []
+        let parts: Vec<workshop.Part> = all_parts(read_shelf(shelf, mut bad))
+        assert parts.len() == 1 && parts[0].lang == .Cpp && parts[0].tests == ["test/GateTest.cpp"] && workshop.bricks_of(parts[0]).is_empty()
+        let id: str = parts[0].id.clone()
+        let set = Settings { github_token: "", provider: "", keys: [], models: [], model_timeout_ms: 1000, report_dir: "", chosen_dir: false, open_reports: false, shelf: shelf.clone(), me: [] }
+
+        // It gets to read the part and its tests, and nothing else in the folder.
+        let seen: str = ask_maker(set, "read_original", "{}", id)
+        assert seen.contains("Gate::set_and_update") && seen.contains("EXPECT_TRUE") && seen.contains("\"is\":\"test\"")
+        assert ask_maker(set, "read_original", "{\"file\":\"secret/diary.txt\"}", id).starts_with("NO:")
+
+        // Wrong ones aren't kept, and it's told what came out.
+        let off: str = ask_maker(set, "make_brick", gate_brick(GATE_JS.replace("at >= since", "at > since")), id)
+        assert off.contains("\"kept\":false") && off.contains("check 3: should give [true,true,false], but gave [") && off.contains("\"triesLeft\":7")
+        assert ask_maker(set, "make_brick", gate_brick("export default function debounceSignal(samples) {\n  while (samples.length === 0) {}\n  return samples.map((s) => s.at > 5000);\n}\n"), id).contains("check 2: it never ends")
+        assert ask_maker(set, "make_brick", gate_brick("export default function debounceSignal(samples) {\n  return samples.reverse().map(() => Math.random());\n}\n"), id).contains("second time")
+        assert ask_maker(set, "make_brick", gate_brick("export default function debounceSignal(samples) {\n  process.exit(0);\n}\n"), id).contains("tried to end the program")
+        assert ask_maker(set, "make_brick", gate_brick("export default function debounceSignal(samples {\n"), id).contains("doesn't load")
+        // Made-up tests aren't even run.
+        assert ask_maker(set, "make_brick", gate_brick(GATE_JS, GATE_CHECKS.replace("(true, 4000)", "(true, 4500)")), id).contains("those lines aren't in test/GateTest.cpp")
+        assert read_rewrites(shelf).is_empty() && workshop.bricks_of(all_parts(read_shelf(shelf, mut bad))[0]).is_empty()
+
+        let good: str = ask_maker(set, "make_brick", gate_brick(GATE_JS), id)
+        assert good.contains("\"kept\":true") && good.contains("\"checks\":3") && good.contains("\"fromItsTests\":1")
+        let now: Vec<workshop.Part> = all_parts(read_shelf(shelf, mut bad))
+        assert now[0].bricks.len() == 1 && now[0].runs() && now[0].bricks[0].paper.contains("Copyright (c) 2020 Gate People") && now[0].bricks[0].paper.contains("Redistribution and use")
+        assert !ask_maker(set, "make_brick", gate_brick(GATE_JS), id).contains("takes the place")
+        assert ask_maker(set, "make_brick", gate_brick(GATE_JS).replace("debounceSignal", "steadySignal"), id, "300").contains("takes the place of “debounceSignal”")
+        assert ask_maker(set, "make_brick", gate_brick(GATE_JS), id, "300").contains("takes the place of “steadySignal”")
+        // The same job in Python goes next to it.
+        assert ask_maker(set, "make_brick", gate_brick(GATE_PY, GATE_CHECKS, true), id).contains("\"kept\":true")
+        assert ask_maker(set, "make_brick", gate_brick(GATE_PY.replace("return out", "samples.clear()\n    return out"), GATE_CHECKS, true), id, "200").contains("changes what's put in")
+        let both: Vec<workshop.Part> = all_parts(read_shelf(shelf, mut bad))
+        assert both[0].bricks.len() == 2 && both[0].bricks[0].lang == .Js && both[0].bricks[1].lang == .Python
+
+        // A build runs it, in either language, without the shelf.
+        for py in [false, true] {
+            let start: str = if py { "{\"id\":1,\"own\":\"samples\",\"name\":\"samples\",\"language\":\"Python\",\"takes\":\"\",\"gives\":\"list\",\"code\":\"def samples():\\n    return [{'at': 0, 'on': True}, {'at': 9, 'on': True}]\\n\"}" } else { "{\"id\":1,\"own\":\"samples\",\"takes\":\"\",\"gives\":\"list\",\"code\":\"export default () => [{ at: 0, on: true }, { at: 9, on: true }];\\n\"}" }
+            let f: workshop.Flow = workshop.flow_from(rl.V.of("{\"name\":\"Steady\",\"bricks\":[$start,{\"id\":2,\"brick\":\"$id\",\"in\":{\"samples\":{\"from\":1},\"riseAfter\":\"5\"}}]}"), both)?
+            assert f.lang() == .Some(if py { workshop.Lang.Python } else { workshop.Lang.Js }) && f.parts().is_empty()
+            let r: Ready = ready_flow(f, [], runs_dir(shelf), "")?
+            let papers: str = std.sys.Fs.read_text("${r.dir}/${if py { "wiring" } else { "src" }}/bricks/NOTICE.md") ?? ""
+            let run: Running = start_flow(r, f, How {}, ways())?
+            let last: str = ""
+            let on: bool = true
+            while on { for t in run.more() { if t.done { on = false } else if t.at == 2 && t.how == "+" { last = t.text.clone() } } }
+            run.stop()
+            assert last.replace("\n", "").replace(" ", "") == "[false,true]"
+            assert papers.contains("Copyright (c) 2020 Gate People")
+        }
+
+        // Taking the repo apart again doesn't lose it.
+        let _ = recut_command("", shelf, "")?
+        assert all_parts(read_shelf(shelf, mut bad))[0].bricks.len() == 2
+    }
+}
+
+test "the tries of one press run out, and giving up says why" {
+    provide { std.sys.Host, http.DnsLookup, http.Client.Live, std.tasks.PoolTasks } {
+        let home: str = "${std.sys.Fs.resolve("/tmp") ?? ""}/repolen-giveup-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let shelf: str = "$home/shelf"
+        std.sys.Fs.make_dir_all("$home/bricks")?
+        std.sys.write_text("$home/bricks/tries", "100 7\n")?
+        assert one_more_brick(shelf, "100")? == 0
+        let more = try one_more_brick(shelf, "100")
+        assert more is .Err(e) && e.msg.contains("all 8 tries")
+        assert one_more_brick(shelf, "101")? == 7
+        let set = Settings { github_token: "", provider: "", keys: [], models: [], model_timeout_ms: 1000, report_dir: "", chosen_dir: false, open_reports: false, shelf: shelf.clone(), me: [] }
+        assert ask_maker(set, "give_up", "{\"why\":\"It draws on the screen, and a brick can't.\"}", "a/b#c").contains("It draws on the screen")
+        assert ask_maker(set, "give_up", "{}", "a/b#c").starts_with("NO:") && ask_maker(set, "make_build", "{}", "a/b#c").contains("Unknown tool") && ask_maker(set, "make_brick", "{}", "a/b#c").contains("isn't on the shelf") && ask_maker(set, "read_original", "{}", "a/b#c", "../x").starts_with("NO:")
+    }
+}
+
+test "the maker has three tools, and the chat one of them" {
+    let names: Vec<str> = []
+    for t in rl.V.of(maker_tools()).list() { names.push(t.get("name").text()) }
+    assert names == ["read_original", "make_brick", "give_up"]
+    let c = rl.V.of(chat_brick_tool())
+    assert c.get("name").text() == "make_brick" && c.get("inputSchema").get("properties").get("part").is_obj() && c.get("inputSchema").get("required").strs().contains("part") && c.get("inputSchema").get("properties").get("checks").get("items").is_obj()
+}

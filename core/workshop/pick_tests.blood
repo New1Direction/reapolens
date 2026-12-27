@@ -1,0 +1,72 @@
+namespace workshop
+
+priv fn said(id: str, about: str, kind: str) -> Part {
+    let p: Part = toy(id, kind, "string", "string", "MIT", .Js, "text", "")
+    p.about = about.clone()
+    p
+}
+
+test "a search wants most of what was asked, and rather finds nothing than one shared word" {
+    let shelf: Vec<Part> = [
+        said("a/b#RequestFailed", "A request that failed.", "class"),
+        said("a/b#withBackoff", "Tries a request again when it failed, waiting longer each time.", "function"),
+        said("a/b#sortNames", "Sorts names.", "function"),
+        said("a/b#redactSecretLike", "`value` with tokens and keys replaced.", "function"),
+        said("a/b#sizeLimit", "The size limit.", "function"),
+        said("a/b#LruCache", "Values by key, within a size limit.", "class"),
+    ]
+    assert search(shelf, "retry a request that failed", 9)[0] == 1
+    assert search(shelf, "remove secrets from text", 9)[0] == 3
+    assert search(shelf, "keep a cache with a size limit", 9)[0] == 5
+    assert search(shelf, "turn markdown into html", 9).is_empty()
+    assert search([said("a/b#clip-at-word", "At most so many characters, cut at the last word break.", "function")], "shorten text to fit", 9) == [0]
+    // A word that no part has: these only come closest, and that's said.
+    assert look_up(shelf, "retry a request that failed", 9).1
+    assert !look_up(shelf, "sort names by birthday", 9).1 && look_up(shelf, "sort names by birthday", 9).0 == [2]
+    assert search(shelf, "the of and", 9).is_empty()
+    // When nothing fits, the few that come closest are shown, never the whole shelf.
+    let many: Vec<Part> = []
+    for i in 0..20 { many.push(said("a/b#sort$i", "Sorts names.", "function")) }
+    assert look_up(many, "sort names by birthday", 12).0.len() == 6
+    // ReapoLens's own words about a part aren't an answer.
+    assert search([said("a/b#pack", "Pack: turns a list into text. Keeps the order.", "function")], "list", 9).is_empty()
+    // What has been seen running comes first when both fit.
+    let two: Vec<Part> = [said("a/b#mergeLists", "Merges lists.", "function"), said("c/d#mergeLists", "Merges lists.", "function")]
+    two[1].fared = .Some(.Works)
+    assert search(two, "merge lists", 9) == [1, 0]
+}
+
+test "endings don't matter to a search, and short words stay whole" {
+    for x in [("merging", "merg"), ("merges", "merg"), ("merged", "merg"), ("retries", "retry"), ("stopped", "stop"), ("process", "process"), ("news", "news"), ("url", "url"), ("Größe", "Größ")] {
+        assert word_root(x.0) == x.1
+    }
+}
+
+test "a part is described by what it does, not by a side note" {
+    // The second sentence says more than the first.
+    assert sentence_about("/** Undefined means no host is available. Picks the host for a theme. */", "pickThemeHost", "function") == "Picks the host for a theme."
+    // Nothing but a side note: the name says more.
+    assert sentence_about("// Assumes the row is pure.", "resolveRow", "function") == ""
+    assert sentence_about("/** The bytes of a base64 text. */", "decode_base64", "function") == "The bytes of a base64 text."
+    let g = Give { name: "blend", slot: "blend", kind: "function", sig: "", line: 1, doc: "", takes: [Port { name: "a", ty: "string[]", shape: .List, guess: false }], gives: Port { name: "", ty: "string", shape: .Text, guess: false }, ways: [] }
+    assert said_by_plugs(g, false) == "Blend: turns a list into text"
+    // A warning only makes sense behind what it's about; a sentence that says what it is stands alone.
+    assert told_first("Blank rows count as one.", g, false) == "Blend: turns a list into text. Blank rows count as one."
+    assert told_first("The rows as one text.", g, false) == "The rows as one text." && told_first("Blend of rows.", g, false) == "Blend of rows."
+    assert told_first("", g, false) == "Blend: turns a list into text"
+    g.kind = "class"
+    g.name = "DiskCache"
+    for w in ["with_region", "read_all", "save"] { g.ways.push(Way { name: w.clone(), takes: [], gives: Port.of("", "") }) }
+    assert said_by_plugs(g, false) == "Disk cache that can read all and save"
+}
+
+test "tests written into a Rust file aren't what the file needs" {
+    let y: Yard = yard([
+        ("src/lib.rs", "pub mod lru;\npub mod server;\npub mod inner;"),
+        ("src/lru.rs", "pub struct Lru { a: u64 }\nimpl Lru { pub fn get(&self) -> u64 { self.a } }\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use crate::server::Server;\n    #[test]\n    fn works() { crate::server::start(); }\n}\n"),
+        ("src/server.rs", "pub struct Server;\npub fn start() {}"),
+        ("src/inner.rs", "pub mod deep { pub fn go() { super::up() } }\npub fn up() { crate::server::start() }"),
+    ], [("Cargo.toml", "[package]\nname = \"me\"")])
+    assert wants(y, "src/lru.rs") == ""
+    assert wants(y, "src/inner.rs") == "src/server.rs"
+}

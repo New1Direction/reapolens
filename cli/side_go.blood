@@ -1,0 +1,1430 @@
+namespace repolen
+
+// The Go that runs next to a build. What the parts offer is written down in `main.go`, by go.blood in the core.
+
+const SIDE_GO: str = r#"
+// Package side runs the Go parts of a build, by ReapoLens. The rest of it runs in another program and asks for one thing after
+// the other, a line each. Plain data goes over as it is; everything else stays here, and what goes over is a copy to look at.
+package side
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"math/big"
+	"os"
+	"reflect"
+	"regexp"
+	"runtime"
+	"runtime/debug"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+	"unicode/utf8"
+)
+
+// Something doesn't fit, said in words for whoever put it there.
+type wrong string
+
+func no(format string, a ...any) { panic(wrong(fmt.Sprintf(format, a...))) }
+
+type (
+	// A function of the rest of the build.
+	back int64
+	// One of the parts here, handed over by its name.
+	brick [2]string
+	// Whatever is of the right kind. Only the tryouts ask for that.
+	anything struct{}
+	entry    struct {
+		v reflect.Value
+		t reflect.Type
+	}
+)
+
+var (
+	parts   = map[brick][]entry{}
+	makers  = map[brick][]reflect.Value{}
+	madeBy  = map[reflect.Type]reflect.Value{}
+	things  = map[int64]reflect.Value{}
+	made    int64
+	asked   *bufio.Reader
+	answers *os.File
+)
+
+// Put says what a part offers. Something with open types comes several times, once for each kind it can be.
+func Put(home, key string, v any) {
+	parts[brick{home, key}] = append(parts[brick{home, key}], entry{v: reflect.ValueOf(v)})
+}
+
+func Type[T any](home, key string) {
+	parts[brick{home, key}] = append(parts[brick{home, key}], entry{t: reflect.TypeFor[T]()})
+}
+
+// Make says which function makes one of the types.
+func Make(home, key string, f any) {
+	v := reflect.ValueOf(f)
+	makers[brick{home, key}] = append(makers[brick{home, key}], v)
+	for i := 0; i < v.Type().NumOut(); i++ {
+		if t := v.Type().Out(i); t != isError {
+			for t.Kind() == reflect.Pointer {
+				t = t.Elem()
+			}
+			madeBy[t] = v
+		}
+	}
+}
+
+func Run() {
+	in, _ := syscall.Dup(0)
+	out, _ := syscall.Dup(1)
+	from := os.NewFile(uintptr(in), "asked")
+	if len(os.Args) > 1 {
+		from, _ = os.Open(os.Args[1])
+	}
+	asked, answers = bufio.NewReaderSize(from, 1<<16), os.NewFile(uintptr(out), "answers")
+	// What the parts print is no answer, so it goes where the errors go.
+	if null, err := syscall.Open("/dev/null", syscall.O_RDONLY, 0); err == nil {
+		syscall.Dup2(null, 0)
+	}
+	syscall.Dup2(2, 1)
+	runtime.GOMAXPROCS(min(4, runtime.NumCPU()))
+	debug.SetMaxStack(64 << 20)
+	debug.SetMemoryLimit(600 << 20)
+	for {
+		said, ok := hear()
+		if !ok {
+			os.Exit(0)
+		}
+		serve(said)
+	}
+}
+
+func hear() (map[string]any, bool) {
+	line, err := asked.ReadBytes('\n')
+	if err != nil && len(bytes.TrimSpace(line)) == 0 {
+		return nil, false
+	}
+	return object(read(line)), true
+}
+
+func read(line []byte) any {
+	d := json.NewDecoder(bytes.NewReader(line))
+	d.UseNumber()
+	var v any
+	if d.Decode(&v) != nil {
+		no("this isn't JSON")
+	}
+	return v
+}
+
+func object(v any) map[string]any {
+	m, ok := v.(map[string]any)
+	if !ok {
+		no("this isn't JSON")
+	}
+	return m
+}
+
+func say(what string) { answers.WriteString(what + "\n") }
+
+func serve(said map[string]any) {
+	defer func() {
+		if e := recover(); e != nil {
+			say(`{"how":"x","why":` + quoted(why(e)) + "}")
+		}
+	}()
+	say(`{"ok":` + answer(said) + "}")
+}
+
+func why(e any) string {
+	switch x := e.(type) {
+	case wrong:
+		return string(x)
+	case runtime.Error:
+		return "it says: " + strings.TrimPrefix(x.Error(), "runtime error: ")
+	case error:
+		return "it says: " + first(x.Error())
+	}
+	return "it says: " + first(fmt.Sprint(e))
+}
+
+func first(s string) string {
+	s, _, _ = strings.Cut(strings.TrimSpace(s), "\n")
+	return s
+}
+
+// ---- What's asked ----
+
+func answer(said map[string]any) string {
+	if gone, ok := said["gone"].([]any); ok {
+		for _, n := range gone {
+			delete(things, whole(n))
+		}
+	}
+	var args []any
+	if all, ok := said["args"].([]any); ok {
+		for _, one := range all {
+			args = append(args, unwrap(one))
+		}
+	}
+	if ref, ok := said["value"]; ok {
+		b, _ := unwrap(ref).(brick)
+		all := find(b)
+		if !all[0].v.IsValid() {
+			no("there is nothing to read in %s", b[1])
+		}
+		if all[0].v.Kind() == reflect.Pointer {
+			return wrap(all[0].v.Elem())
+		}
+		return wrap(all[0].v)
+	}
+	if at, ok := said["call"].([]any); ok && len(at) == 2 {
+		return call(brick{text(at[0]), text(at[1])}, args)
+	}
+	switch on := unwrap(said["on"]).(type) {
+	case brick:
+		return call(on, args)
+	case reflect.Value:
+		if name, ok := said["field"].(string); ok {
+			return wrap(field(on, name))
+		}
+		if name, ok := said["way"].(string); ok {
+			m := on.MethodByName(name)
+			if !m.IsValid() {
+				no("there is no %s to call on %s", name, a(on.Type()))
+			}
+			return fit(m, name, args).run()
+		}
+		if on.Kind() == reflect.Func {
+			return fit(on, "this", args).run()
+		}
+		no("there is nothing to call on %s", a(on.Type()))
+	}
+	no("it takes something of the project's own, and this is %s", kind(unwrap(said["on"])))
+	return ""
+}
+
+func text(v any) string { s, _ := v.(string); return s }
+
+func whole(v any) int64 {
+	n, _ := v.(json.Number)
+	i, _ := n.Int64()
+	return i
+}
+
+func find(b brick) []entry {
+	all := parts[b]
+	if len(all) == 0 {
+		no("there is no %s to call", b[1])
+	}
+	return all
+}
+
+func field(on reflect.Value, name string) reflect.Value {
+	for on.Kind() == reflect.Pointer && !on.IsNil() {
+		on = on.Elem()
+	}
+	if on.Kind() == reflect.Struct {
+		if f := on.FieldByName(name); f.IsValid() && f.CanInterface() {
+			return f
+		}
+	}
+	no("there is no %s in %s", name, a(on.Type()))
+	return on
+}
+
+// One way to call something, with everything in the shape it wants.
+type fitted struct {
+	f    reflect.Value
+	with []reflect.Value
+	bent int
+	// Lists and places for text that were made for this call: what's in them afterwards is part of the answer.
+	rooms []func() (string, bool)
+	// The same for what was written somewhere, which counts also when something is given back.
+	written []func() (string, bool)
+}
+
+func call(b brick, args []any) string {
+	all := find(b)
+	if all[0].t != nil {
+		return build(b, all[0].t, args)
+	}
+	var ways []reflect.Value
+	for _, one := range all {
+		if one.v.Kind() != reflect.Func {
+			no("there is nothing to call in %s", b[1])
+		}
+		ways = append(ways, one.v)
+	}
+	best, sad := closest(ways, b[1], args)
+	if best == nil {
+		panic(sad)
+	}
+	return best.run()
+}
+
+// The one that has to be bent least for what goes in, or why none of them takes it.
+func closest(ways []reflect.Value, name string, args []any) (best *fitted, sad any) {
+	for _, one := range ways {
+		func() {
+			defer func() {
+				if e := recover(); e != nil {
+					if _, ok := e.(wrong); !ok {
+						panic(e)
+					}
+					if sad == nil {
+						sad = e
+					}
+				}
+			}()
+			if f := fit(one, name, args); best == nil || f.bent < best.bent {
+				best = f
+			}
+		}()
+	}
+	return best, sad
+}
+
+// A thing of the project's own: by the function that makes it, from a table, or with nothing in it yet.
+func build(b brick, t reflect.Type, args []any) string {
+	best, sad := closest(makers[b], b[1], args)
+	if best != nil {
+		return best.run()
+	}
+	for len(args) > 0 && args[len(args)-1] == nil {
+		args = args[:len(args)-1]
+	}
+	out := reflect.New(t)
+	if len(args) == 1 {
+		if _, ok := args[0].(map[string]any); ok && t.Kind() == reflect.Struct {
+			out.Elem().Set((&fitted{}).to(args[0], t))
+			return wrap(out)
+		}
+	}
+	if len(args) > 0 {
+		if sad == nil {
+			no("%s takes a table, or nothing at all", b[1])
+		}
+		panic(sad)
+	}
+	return wrap(out)
+}
+
+func fit(f reflect.Value, name string, args []any) *fitted {
+	t, out := f.Type(), &fitted{f: f}
+	fixed := t.NumIn()
+	if t.IsVariadic() {
+		fixed--
+	}
+	if len(args) < fixed {
+		no("%s takes %d things and got %d", name, fixed, len(args))
+	}
+	for i := 0; i < fixed; i++ {
+		out.with = append(out.with, out.to(args[i], t.In(i)))
+	}
+	if t.IsVariadic() {
+		rest := args[fixed:]
+		if len(rest) == 1 {
+			if all, ok := rest[0].([]any); ok && t.In(fixed).Elem().Kind() != reflect.Slice {
+				rest = all
+			}
+		}
+		for _, one := range rest {
+			out.with = append(out.with, out.to(one, t.In(fixed).Elem()))
+		}
+	} else {
+		// JavaScript often gives a function more than it asked for.
+		out.bent += 20 * (len(args) - fixed)
+	}
+	return out
+}
+
+var isError = reflect.TypeFor[error]()
+
+func (f *fitted) run() string {
+	got := f.f.Call(f.with)
+	// An error at the end isn't an answer: it's either nothing, or what went wrong.
+	if n := len(got); n > 0 && got[n-1].Type() == isError {
+		if !got[n-1].IsNil() {
+			panic(got[n-1].Interface())
+		}
+		got = got[:n-1]
+	}
+	// `value, ok`: without the ok there is no value.
+	if len(got) == 2 && got[1].Kind() == reflect.Bool && got[0].Kind() != reflect.Bool {
+		if !got[1].Bool() {
+			return "null"
+		}
+		got = got[:1]
+	}
+	var out []string
+	for _, v := range got {
+		out = append(out, wrap(v))
+	}
+	rooms := f.written
+	if len(out) == 0 {
+		rooms = append(rooms, f.rooms...)
+	}
+	for _, r := range rooms {
+		if s, ok := r(); ok {
+			out = append(out, s)
+		}
+	}
+	if len(out) == 0 {
+		return "null"
+	}
+	if len(out) == 1 {
+		return out[0]
+	}
+	return "[" + strings.Join(out, ",") + "]"
+}
+
+// ---- What goes in ----
+
+func unwrap(v any) any {
+	switch x := v.(type) {
+	case []any:
+		out := make([]any, len(x))
+		for i := range x {
+			out[i] = unwrap(x[i])
+		}
+		return out
+	case map[string]any:
+		what, ok := x["$"].(string)
+		if !ok {
+			out := make(map[string]any, len(x))
+			for k, one := range x {
+				out[k] = unwrap(one)
+			}
+			return out
+		}
+		switch what {
+		case "number":
+			return json.Number(text(x["v"]))
+		case "bytes":
+			b, _ := base64.StdEncoding.DecodeString(text(x["v"]))
+			return b
+		case "time":
+			return when(text(x["v"]))
+		case "table":
+			out := map[string]any{}
+			rows, _ := x["v"].([]any)
+			for _, r := range rows {
+				if one, ok := r.([]any); ok && len(one) == 2 {
+					out[text(one[0])] = unwrap(one[1])
+				}
+			}
+			return out
+		case "call":
+			return back(whole(x["v"]))
+		case "brick":
+			if at, ok := x["v"].([]any); ok && len(at) == 2 {
+				return brick{text(at[0]), text(at[1])}
+			}
+			no("this isn't a brick")
+		case "any":
+			return anything{}
+		}
+		n := whole(x["v"])
+		if n == 0 {
+			// The number 0 is whatever was made last.
+			n = made
+		}
+		thing, ok := things[n]
+		if !ok {
+			no("it isn't there any more")
+		}
+		return thing
+	}
+	return v
+}
+
+func when(s string) time.Time {
+	for _, form := range []string{time.RFC3339Nano, "2006-01-02T15:04:05.999999999", "2006-01-02 15:04:05", "2006-01-02"} {
+		if t, err := time.Parse(form, s); err == nil {
+			return t
+		}
+	}
+	no("it takes a time, and this text isn't one: %s", cut(s, 40))
+	return time.Time{}
+}
+
+func cut(s string, most int) string {
+	if r := []rune(s); len(r) > most {
+		return string(r[:most]) + "…"
+	}
+	return s
+}
+
+func kind(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return "nothing"
+	case string:
+		return "text"
+	case bool:
+		return "yes or no"
+	case json.Number:
+		return "a number"
+	case []any:
+		return "a list"
+	case map[string]any:
+		return "a table"
+	case []byte:
+		return "bytes"
+	case time.Time:
+		return "a time"
+	case back, brick:
+		return "a function"
+	case reflect.Value:
+		return a(x.Type())
+	}
+	return "something else"
+}
+
+func name(t reflect.Type) string {
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	s := t.String()
+	if t.Name() != "" {
+		s = s[strings.LastIndex(s[:len(s)-len(s[strings.IndexByte(s+"[", '['):])], ".")+1:]
+	}
+	return s
+}
+
+func a(t reflect.Type) string {
+	n := name(t)
+	if strings.ContainsRune("AEIOUaeiou", rune(n[0])) {
+		return "an " + n
+	}
+	return "a " + n
+}
+
+var (
+	digits    = regexp.MustCompile(`^-?\d{1,18}$`)
+	numeral   = regexp.MustCompile(`^-?\d+(\.\d+)?$`)
+	isContext = reflect.TypeFor[context.Context]()
+	isTime    = reflect.TypeFor[time.Time]()
+	isLength  = reflect.TypeFor[time.Duration]()
+	isBig     = reflect.TypeFor[big.Int]()
+	isReader  = reflect.TypeFor[io.Reader]()
+	isBytes   = reflect.TypeFor[[]byte]()
+	fromText  = reflect.TypeFor[encoding.TextUnmarshaler]()
+)
+
+func (f *fitted) to(v any, t reflect.Type) reflect.Value {
+	out := reflect.New(t).Elem()
+	if _, ok := v.(anything); ok {
+		return some(t, 0)
+	}
+	if thing, ok := v.(reflect.Value); ok {
+		if thing.Type().AssignableTo(t) {
+			return thing
+		}
+		if thing.Kind() == reflect.Pointer && thing.Type().Elem().AssignableTo(t) && !thing.IsNil() {
+			return thing.Elem()
+		}
+		if thing.CanConvert(t) && thing.Kind() == t.Kind() {
+			return thing.Convert(t)
+		}
+		no("it takes %s, and this is %s", a(t), a(thing.Type()))
+	}
+	switch t {
+	case isContext:
+		return reflect.ValueOf(context.Background())
+	case isTime:
+		switch x := v.(type) {
+		case time.Time:
+			out.Set(reflect.ValueOf(x))
+			return out
+		case string:
+			out.Set(reflect.ValueOf(when(x)))
+			return out
+		}
+		no("it takes a time, and this is %s", kind(v))
+	case isLength:
+		if s, ok := v.(string); ok {
+			d, err := time.ParseDuration(s)
+			if err != nil {
+				no("it takes a length of time such as 1m30s, and this text isn't one: %s", cut(s, 40))
+			}
+			return reflect.ValueOf(d)
+		}
+		// Seconds, as everywhere in a build.
+		if n, ok := v.(json.Number); ok {
+			s, _ := n.Float64()
+			return reflect.ValueOf(time.Duration(s * float64(time.Second)))
+		}
+		no("it takes a length of time, and this is %s", kind(v))
+	case isBig:
+		if n, ok := v.(json.Number); ok {
+			if i, ok := new(big.Int).SetString(n.String(), 10); ok {
+				return reflect.ValueOf(*i)
+			}
+		}
+		no("it takes a whole number, and this is %s", kind(v))
+	}
+	switch t.Kind() {
+	case reflect.Interface:
+		return f.face(v, t)
+	case reflect.Pointer:
+		if v == nil {
+			return out
+		}
+		if at := f.stream(v, t); at.IsValid() {
+			return at
+		}
+		at := reflect.New(t.Elem())
+		at.Elem().Set(f.to(v, t.Elem()))
+		if t.Elem().Kind() != reflect.Struct {
+			f.rooms = append(f.rooms, changes(at.Elem()))
+		}
+		return at
+	case reflect.Bool:
+		x, ok := v.(bool)
+		if !ok {
+			no("it takes yes or no, and this is %s", kind(v))
+		}
+		out.SetBool(x)
+	case reflect.String:
+		switch x := v.(type) {
+		case string:
+			out.SetString(x)
+		case []byte:
+			f.bent += 5
+			out.SetString(string(x))
+		default:
+			no("it takes text, and this is %s", kind(v))
+		}
+	case reflect.Float32, reflect.Float64:
+		if s, ok := v.(string); ok && numeral.MatchString(s) {
+			f.bent += 6
+			v = json.Number(s)
+		}
+		n, ok := v.(json.Number)
+		if !ok {
+			no("it takes a number, and this is %s", kind(v))
+		}
+		x, _ := n.Float64()
+		if digits.MatchString(n.String()) {
+			f.bent += 2
+		}
+		if t.Kind() == reflect.Float32 {
+			f.bent++
+		}
+		out.SetFloat(x)
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64, reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		if s, ok := v.(string); ok && t.Kind() == reflect.Int32 && utf8.RuneCountInString(s) == 1 {
+			r, _ := utf8.DecodeRuneInString(s)
+			out.SetInt(int64(r))
+			return out
+		}
+		if s, ok := v.(string); ok && digits.MatchString(s) {
+			f.bent += 6
+			v = json.Number(s)
+		}
+		n, ok := v.(json.Number)
+		if !ok {
+			no("it takes a whole number, and this is %s", kind(v))
+		}
+		x, ok := new(big.Int).SetString(n.String(), 10)
+		if !ok {
+			d, _ := n.Float64()
+			if d != math.Trunc(d) || math.IsInf(d, 0) || math.IsNaN(d) {
+				no("%s doesn't fit: this takes whole numbers", n)
+			}
+			x, _ = big.NewFloat(d).Int(nil)
+		}
+		if out.CanInt() {
+			if !x.IsInt64() || out.OverflowInt(x.Int64()) {
+				no("%s doesn't fit: this takes numbers of %d bits", n, t.Bits())
+			}
+			out.SetInt(x.Int64())
+		} else {
+			if !x.IsUint64() || out.OverflowUint(x.Uint64()) {
+				no("%s doesn't fit: this takes 0 and up, in %d bits", n, t.Bits())
+			}
+			out.SetUint(x.Uint64())
+		}
+	case reflect.Slice, reflect.Array:
+		return f.row(v, t)
+	case reflect.Map:
+		if v == nil {
+			return out
+		}
+		m, ok := v.(map[string]any)
+		if !ok {
+			no("it takes a table, and this is %s", kind(v))
+		}
+		out.Set(reflect.MakeMapWithSize(t, len(m)))
+		for k, one := range m {
+			var key any = k
+			if numeral.MatchString(k) && t.Key().Kind() != reflect.String && t.Key().Kind() != reflect.Interface {
+				key = json.Number(k)
+			}
+			out.SetMapIndex(f.to(key, t.Key()), f.to(one, t.Elem()))
+		}
+		f.rooms = append(f.rooms, changes(out))
+	case reflect.Func:
+		if v == nil {
+			return out
+		}
+		return function(v, t)
+	case reflect.Chan:
+		all, ok := v.([]any)
+		if !ok || t.ChanDir()&reflect.RecvDir == 0 {
+			no("it takes a channel, and this is %s", kind(v))
+		}
+		c := reflect.MakeChan(reflect.ChanOf(reflect.BothDir, t.Elem()), len(all))
+		for _, one := range all {
+			c.Send(f.to(one, t.Elem()))
+		}
+		c.Close()
+		return c.Convert(t)
+	case reflect.Struct:
+		if s, ok := v.(string); ok && reflect.PointerTo(t).Implements(fromText) {
+			if err := out.Addr().Interface().(encoding.TextUnmarshaler).UnmarshalText([]byte(s)); err != nil {
+				no("it takes %s, and this text isn't one: %s", a(t), cut(s, 40))
+			}
+			return out
+		}
+		m, ok := v.(map[string]any)
+		if !ok {
+			no("it takes %s, and this is %s", a(t), kind(v))
+		}
+		f.bent += 8
+		for k, one := range m {
+			at, ok := t.FieldByNameFunc(func(n string) bool { return strings.EqualFold(n, k) })
+			for i := 0; !ok && i < t.NumField(); i++ {
+				tag, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
+				if tag == k {
+					at, ok = t.Field(i), true
+				}
+			}
+			if !ok || !at.IsExported() {
+				no("%s has no %s", a(t), k)
+			}
+			out.FieldByIndex(at.Index).Set(f.to(one, at.Type))
+		}
+	default:
+		no("it takes %s, and a build has none to give", a(t))
+	}
+	return out
+}
+
+func changes(v reflect.Value) func() (string, bool) {
+	was := wrap(v)
+	return func() (string, bool) { now := wrap(v); return now, now != was }
+}
+
+func (f *fitted) row(v any, t reflect.Type) reflect.Value {
+	out := reflect.New(t).Elem()
+	if v == nil && t.Kind() == reflect.Slice {
+		return out
+	}
+	if t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8 {
+		switch x := v.(type) {
+		case string:
+			f.bent += 5
+			out.SetBytes([]byte(x))
+			f.rooms = append(f.rooms, changes(out))
+			return out
+		case []byte:
+			out.SetBytes(append([]byte{}, x...))
+			f.rooms = append(f.rooms, changes(out))
+			return out
+		}
+	}
+	if s, ok := v.(string); ok && t.Elem().Kind() == reflect.Int32 && t.Kind() == reflect.Slice {
+		f.bent += 4
+		return reflect.ValueOf([]rune(s)).Convert(t)
+	}
+	if b, ok := v.([]byte); ok {
+		all := make([]any, len(b))
+		for i := range b {
+			all[i] = json.Number(strconv.Itoa(int(b[i])))
+		}
+		v = all
+	}
+	all, ok := v.([]any)
+	if !ok {
+		no("it takes a list, and this is %s", kind(v))
+	}
+	if t.Kind() == reflect.Slice {
+		out.Set(reflect.MakeSlice(t, len(all), len(all)))
+	} else if len(all) != t.Len() {
+		no("it takes a list of %d, and this has %d", t.Len(), len(all))
+	}
+	for i := range all {
+		out.Index(i).Set(f.to(all[i], t.Elem()))
+	}
+	if t.Kind() == reflect.Slice {
+		f.rooms = append(f.rooms, changes(out))
+	}
+	return out
+}
+
+// Text or bytes where something to read from is wanted, and a place to write to where nobody gave one.
+func (f *fitted) stream(v any, t reflect.Type) reflect.Value {
+	var all []byte
+	switch x := v.(type) {
+	case string:
+		all = []byte(x)
+	case []byte:
+		all = x
+	default:
+		return reflect.Value{}
+	}
+	for _, one := range []any{bytes.NewReader(all), bytes.NewBuffer(append([]byte{}, all...)), strings.NewReader(string(all)), bufio.NewReader(bytes.NewReader(all)), io.NopCloser(bytes.NewReader(all)), bufio.NewScanner(bytes.NewReader(all))} {
+		if reflect.TypeOf(one).AssignableTo(t) {
+			f.bent += 3
+			return reflect.ValueOf(one)
+		}
+	}
+	return reflect.Value{}
+}
+
+type closing struct{ *bytes.Buffer }
+
+func (closing) Close() error { return nil }
+
+func (f *fitted) face(v any, t reflect.Type) reflect.Value {
+	out := reflect.New(t).Elem()
+	if t.NumMethod() == 0 {
+		f.bent += 4
+		if n := natural(v); n != nil {
+			out.Set(reflect.ValueOf(n))
+		}
+		return out
+	}
+	if t == isError {
+		if v != nil {
+			out.Set(reflect.ValueOf(errors.New(fmt.Sprint(v))))
+		}
+		return out
+	}
+	if v == nil {
+		room := &bytes.Buffer{}
+		for _, one := range []any{room, closing{room}} {
+			if reflect.TypeOf(one).Implements(t) && !isReader.Implements(t) && !t.Implements(isReader) {
+				f.written = append(f.written, func() (string, bool) {
+					if utf8.Valid(room.Bytes()) {
+						return quoted(room.String()), room.Len() > 0
+					}
+					return wrap(reflect.ValueOf(room.Bytes())), true
+				})
+				out.Set(reflect.ValueOf(one))
+				return out
+			}
+		}
+		return out
+	}
+	if at := f.stream(v, t); at.IsValid() {
+		out.Set(at)
+		return out
+	}
+	if x, ok := v.(time.Time); ok && isTime.Implements(t) {
+		out.Set(reflect.ValueOf(x))
+		return out
+	}
+	no("it takes %s, and this is %s", a(t), kind(v))
+	return out
+}
+
+// What a value is where any kind will do.
+func natural(v any) any {
+	switch x := v.(type) {
+	case json.Number:
+		if i, err := strconv.Atoi(x.String()); err == nil {
+			return i
+		}
+		n, _ := x.Float64()
+		return n
+	case []any:
+		out := make([]any, len(x))
+		for i := range x {
+			out[i] = natural(x[i])
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k := range x {
+			out[k] = natural(x[k])
+		}
+		return out
+	case reflect.Value:
+		return x.Interface()
+	case back, brick:
+		no("it takes plain data, and this is a function")
+	}
+	return v
+}
+
+// Parts may call back from several goroutines at once, and there's only one line to the rest of the build. Whoever has it
+// keeps it until its answer is there, also for whatever that answer needs.
+var (
+	turn sync.Mutex
+	has  atomic.Int64
+)
+
+func mine() func() {
+	var b [40]byte
+	// "goroutine 12 [running]:"
+	id := int64(0)
+	for _, c := range b[len("goroutine "):runtime.Stack(b[:], false)] {
+		if c < '0' || c > '9' {
+			break
+		}
+		id = id*10 + int64(c-'0')
+	}
+	if has.Load() == id {
+		return func() {}
+	}
+	turn.Lock()
+	has.Store(id)
+	return func() {
+		has.Store(0)
+		turn.Unlock()
+	}
+}
+
+// A function of the build, or another part, as a function of the kind that's wanted.
+func function(v any, t reflect.Type) reflect.Value {
+	switch v.(type) {
+	case back, brick:
+	default:
+		no("it takes a function, and this is %s", kind(v))
+	}
+	return reflect.MakeFunc(t, func(args []reflect.Value) []reflect.Value {
+		defer mine()()
+		var given []string
+		for i, x := range args {
+			if t.IsVariadic() && i == len(args)-1 {
+				for k := 0; k < x.Len(); k++ {
+					given = append(given, wrap(x.Index(k)))
+				}
+				continue
+			}
+			given = append(given, wrap(x))
+		}
+		var got any
+		var failed any
+		if b, ok := v.(brick); ok {
+			func() {
+				defer func() { failed = recover() }()
+				var all []any
+				for _, g := range given {
+					all = append(all, unwrap(read([]byte(g))))
+				}
+				got = unwrap(read([]byte(call(b, all))))
+			}()
+		} else {
+			say(fmt.Sprintf(`{"back":%d,"args":[%s]}`, v.(back), strings.Join(given, ",")))
+			for {
+				said, ok := hear()
+				if !ok {
+					os.Exit(0)
+				}
+				if is, ok := said["ok"]; ok {
+					got = unwrap(is)
+					break
+				}
+				if is, ok := said["why"]; ok {
+					failed = wrong(text(is))
+					break
+				}
+				serve(said)
+			}
+		}
+		out := make([]reflect.Value, t.NumOut())
+		for i := range out {
+			out[i] = reflect.Zero(t.Out(i))
+		}
+		n := len(out)
+		if n > 0 && t.Out(n-1) == isError {
+			n--
+			if failed != nil {
+				out[n] = reflect.ValueOf(errors.New(why(failed))).Convert(isError)
+				return out
+			}
+		}
+		if failed != nil {
+			panic(failed)
+		}
+		f := &fitted{}
+		if n == 1 {
+			if got == nil && t.Out(0).Kind() < reflect.Array {
+				no("the function it was given has to give something back")
+			}
+			out[0] = f.to(got, t.Out(0)).Convert(t.Out(0))
+		} else if all, ok := got.([]any); ok && len(all) == n {
+			for i := range all {
+				out[i] = f.to(all[i], t.Out(i)).Convert(t.Out(i))
+			}
+		} else if n > 1 {
+			no("the function it was given has to give %d things back, in a list", n)
+		}
+		return out
+	})
+}
+
+// Something of the right kind to try things out with: what was made here last, or the simplest there is.
+func some(t reflect.Type, deep int) reflect.Value {
+	if t.Kind() != reflect.Interface || t.NumMethod() > 0 && t != isError && t != isContext {
+		for n := made; n > 0 && n > made-1000; n-- {
+			thing, ok := things[n]
+			if ok && thing.Type().AssignableTo(t) {
+				return thing
+			}
+			if ok && thing.Kind() == reflect.Pointer && thing.Type().Elem() == t && !thing.IsNil() {
+				return thing.Elem()
+			}
+		}
+	}
+	f := &fitted{}
+	if deep > 4 {
+		return reflect.Zero(t)
+	}
+	if thing, ok := fresh(t, deep); ok {
+		return thing
+	}
+	switch t {
+	case isTime:
+		return reflect.ValueOf(time.Unix(1767323045, 0).UTC())
+	case isLength:
+		return reflect.ValueOf(time.Second)
+	case isContext, isError:
+		return f.to("no luck", t)
+	}
+	switch t.Kind() {
+	case reflect.Bool:
+		return f.to(true, t)
+	case reflect.String:
+		return f.to("Hello", t)
+	case reflect.Slice, reflect.Array:
+		out := reflect.New(t).Elem()
+		if t.Kind() == reflect.Slice {
+			out.Set(reflect.MakeSlice(t, 1, 1))
+		}
+		for i := 0; i < out.Len() && i < 64; i++ {
+			out.Index(i).Set(some(t.Elem(), deep+1))
+		}
+		return out
+	case reflect.Map:
+		out := reflect.MakeMap(t)
+		out.SetMapIndex(some(t.Key(), deep+1), some(t.Elem(), deep+1))
+		return out
+	case reflect.Pointer:
+		out := reflect.New(t.Elem())
+		if t.Elem().Kind() != reflect.Struct {
+			out.Elem().Set(some(t.Elem(), deep+1))
+		}
+		return out
+	case reflect.Struct:
+		return reflect.Zero(t)
+	case reflect.Chan:
+		if t.ChanDir()&reflect.RecvDir != 0 {
+			c := reflect.MakeChan(reflect.ChanOf(reflect.BothDir, t.Elem()), 1)
+			c.Send(some(t.Elem(), deep+1))
+			c.Close()
+			return c.Convert(t)
+		}
+	case reflect.Func:
+		return reflect.MakeFunc(t, func(args []reflect.Value) []reflect.Value {
+			out := make([]reflect.Value, t.NumOut())
+			for i := range out {
+				if t.Out(i) == isError {
+					out[i] = reflect.Zero(isError)
+					continue
+				}
+				// What goes in comes out, where that fits.
+				if i < len(args) && args[i].Type().AssignableTo(t.Out(i)) {
+					out[i] = args[i]
+				} else {
+					out[i] = some(t.Out(i), deep+1).Convert(t.Out(i))
+				}
+			}
+			return out
+		})
+	case reflect.Interface:
+		if t.NumMethod() == 0 {
+			return f.to("Hello", t)
+		}
+		if at := f.stream("Hello world", t); at.IsValid() {
+			return at
+		}
+		if at := f.face(nil, t); !at.IsNil() {
+			return at
+		}
+		no("it takes %s, and this part has none", a(t))
+	default:
+		if t.Kind() <= reflect.Float64 {
+			return f.to(json.Number("1"), t)
+		}
+	}
+	no("it takes %s, which can't be made up", a(t))
+	return reflect.Value{}
+}
+
+// The project's own way of making one, when that works with made-up things.
+func fresh(t reflect.Type, deep int) (out reflect.Value, ok bool) {
+	of := t
+	if t.Kind() == reflect.Pointer {
+		of = t.Elem()
+	}
+	by, has := madeBy[of]
+	if !has {
+		return
+	}
+	defer func() {
+		if recover() != nil {
+			ok = false
+		}
+	}()
+	var with []reflect.Value
+	n := by.Type().NumIn()
+	if by.Type().IsVariadic() {
+		n--
+	}
+	for i := 0; i < n; i++ {
+		with = append(with, some(by.Type().In(i), deep+1))
+	}
+	for _, v := range by.Call(with) {
+		switch {
+		case v.Type() == isError && !v.IsNil():
+			return out, false
+		case v.Type() == t:
+			out, ok = v, true
+		case v.Type() == of:
+			out, ok = reflect.New(of), true
+			out.Elem().Set(v)
+		case v.Kind() == reflect.Pointer && v.Type().Elem() == t && !v.IsNil():
+			out, ok = v.Elem(), true
+		}
+	}
+	return
+}
+
+// ---- What comes out ----
+
+const most = 100_000
+
+func quoted(s string) string {
+	b := &bytes.Buffer{}
+	e := json.NewEncoder(b)
+	e.SetEscapeHTML(false)
+	e.Encode(s)
+	return strings.TrimSpace(b.String())
+}
+
+func marked(what, is string) string { return `{"$":"` + what + `","v":` + is + "}" }
+
+type show struct {
+	n int
+	// What this is inside of.
+	in []uintptr
+}
+
+func wrap(v reflect.Value) string { return (&show{}).wrap(v) }
+
+func number(d float64, bits int) string {
+	if math.IsNaN(d) {
+		return marked("number", `"NaN"`)
+	}
+	if math.IsInf(d, 1) {
+		return marked("number", `"Infinity"`)
+	}
+	if math.IsInf(d, -1) {
+		return marked("number", `"-Infinity"`)
+	}
+	if d == math.Trunc(d) && math.Abs(d) < 1e15 {
+		return strconv.FormatFloat(d, 'f', 0, 64)
+	}
+	return strconv.FormatFloat(d, 'g', -1, bits)
+}
+
+func (s *show) wrap(v reflect.Value) string {
+	if s.n++; s.n > most {
+		no("it gives more than a build can take at once")
+	}
+	if !v.IsValid() {
+		return "null"
+	}
+	t := v.Type()
+	if t == isTime && v.CanInterface() {
+		return keep(v, "", marked("time", quoted(v.Interface().(time.Time).Format(time.RFC3339Nano))))
+	}
+	if t == isLength {
+		return quoted(time.Duration(v.Int()).String())
+	}
+	switch v.Kind() {
+	case reflect.Interface:
+		if v.IsNil() {
+			return "null"
+		}
+		if e, ok := v.Interface().(error); ok && t == isError {
+			return quoted(e.Error())
+		}
+		return s.wrap(v.Elem())
+	case reflect.Bool:
+		return strconv.FormatBool(v.Bool())
+	case reflect.String:
+		return quoted(v.String())
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		if n := v.Int(); n > 1<<53 || n < -1<<53 {
+			return marked("number", quoted(strconv.FormatInt(n, 10)))
+		}
+		return strconv.FormatInt(v.Int(), 10)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		if n := v.Uint(); n > 1<<53 {
+			return marked("number", quoted(strconv.FormatUint(n, 10)))
+		}
+		return strconv.FormatUint(v.Uint(), 10)
+	case reflect.Float32, reflect.Float64:
+		return number(v.Float(), t.Bits())
+	case reflect.Complex64, reflect.Complex128:
+		return "[" + number(real(v.Complex()), 64) + "," + number(imag(v.Complex()), 64) + "]"
+	case reflect.Slice:
+		if v.IsNil() {
+			// Nothing in it yet: to everybody else that's an empty list.
+			return map[bool]string{true: marked("bytes", `""`), false: "[]"}[t.Elem().Kind() == reflect.Uint8]
+		}
+		if t.Elem().Kind() == reflect.Uint8 {
+			if x, ok := v.Interface().(fmt.Stringer); ok && v.CanInterface() {
+				return quoted(x.String())
+			}
+			return marked("bytes", quoted(base64.StdEncoding.EncodeToString(v.Bytes())))
+		}
+		return s.around(v.Pointer(), func() string { return s.list(v) })
+	case reflect.Array:
+		if x, ok := v.Interface().(fmt.Stringer); ok && t.Elem().Kind() == reflect.Uint8 {
+			return quoted(x.String())
+		}
+		if t.Elem().Kind() == reflect.Uint8 {
+			b := make([]byte, v.Len())
+			reflect.Copy(reflect.ValueOf(b), v)
+			return marked("bytes", quoted(base64.StdEncoding.EncodeToString(b)))
+		}
+		return s.list(v)
+	case reflect.Map:
+		return s.around(v.Pointer(), func() string { return s.table(v, s.wrap) })
+	case reflect.Func:
+		if v.IsNil() {
+			return "null"
+		}
+		if all, ok := s.run(v); ok {
+			return all
+		}
+		made++
+		things[made] = v
+		return marked("call", strconv.FormatInt(made, 10))
+	case reflect.Chan:
+		if v.IsNil() || t.ChanDir()&reflect.RecvDir == 0 {
+			return "null"
+		}
+		var out []string
+		late := time.After(5 * time.Second)
+		for len(out) < 10000 {
+			n, x, ok := reflect.Select([]reflect.SelectCase{{Dir: reflect.SelectRecv, Chan: v}, {Dir: reflect.SelectRecv, Chan: reflect.ValueOf(late)}})
+			if n == 1 || !ok {
+				break
+			}
+			out = append(out, s.wrap(x))
+		}
+		return "[" + strings.Join(out, ",") + "]"
+	case reflect.Pointer:
+		if v.IsNil() {
+			return "null"
+		}
+		if t.Elem() == isBig {
+			return s.big(v.Interface().(*big.Int))
+		}
+		if t.Elem().Kind() != reflect.Struct {
+			return s.wrap(v.Elem())
+		}
+		return keep(v, name(t), (&show{}).look(v.Elem()))
+	case reflect.Struct:
+		if t == isBig {
+			x := v.Interface().(big.Int)
+			return s.big(&x)
+		}
+		at := reflect.New(t)
+		at.Elem().Set(v)
+		return keep(at, name(t), (&show{}).look(at.Elem()))
+	}
+	return quoted(cut(fmt.Sprint(v), 200))
+}
+
+func (s *show) big(n *big.Int) string {
+	if n.BitLen() < 53 {
+		return n.String()
+	}
+	return marked("number", quoted(n.String()))
+}
+
+func (s *show) around(at uintptr, then func() string) string {
+	for _, x := range s.in {
+		if x == at && at != 0 {
+			return quoted("…")
+		}
+	}
+	if len(s.in) > 40 {
+		no("what it gives goes too deep")
+	}
+	s.in = append(s.in, at)
+	defer func() { s.in = s.in[:len(s.in)-1] }()
+	return then()
+}
+
+func (s *show) list(v reflect.Value) string {
+	out := make([]string, v.Len())
+	for i := range out {
+		out[i] = s.wrap(v.Index(i))
+	}
+	return "[" + strings.Join(out, ",") + "]"
+}
+
+func (s *show) table(v reflect.Value, one func(reflect.Value) string) string {
+	rows := map[string]string{}
+	for i := v.MapRange(); i.Next(); {
+		rows[fmt.Sprint(i.Key())] = one(i.Value())
+	}
+	names := make([]string, 0, len(rows))
+	for k := range rows {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	return table(names, rows)
+}
+
+func table(names []string, rows map[string]string) string {
+	odd := false
+	for _, k := range names {
+		odd = odd || k == "$" || k == "__proto__"
+	}
+	var out []string
+	for _, k := range names {
+		if odd {
+			out = append(out, "["+quoted(k)+","+rows[k]+"]")
+		} else {
+			out = append(out, quoted(k)+":"+rows[k])
+		}
+	}
+	if odd {
+		return marked("table", "["+strings.Join(out, ",")+"]")
+	}
+	return "{" + strings.Join(out, ",") + "}"
+}
+
+// A function that hands over one thing after the other, as `for x := range` takes it, is a list to everybody else.
+func (s *show) run(v reflect.Value) (string, bool) {
+	t := v.Type()
+	if t.NumIn() != 1 || t.NumOut() != 0 || t.In(0).Kind() != reflect.Func || t.In(0).NumOut() != 1 || t.In(0).Out(0).Kind() != reflect.Bool || t.In(0).NumIn() == 0 || t.In(0).NumIn() > 2 {
+		return "", false
+	}
+	var out []string
+	v.Call([]reflect.Value{reflect.MakeFunc(t.In(0), func(args []reflect.Value) []reflect.Value {
+		row := s.wrap(args[0])
+		if len(args) == 2 {
+			row = "[" + row + "," + s.wrap(args[1]) + "]"
+		}
+		out = append(out, row)
+		return []reflect.Value{reflect.ValueOf(len(out) < 10000).Convert(t.In(0).Out(0))}
+	})})
+	return "[" + strings.Join(out, ",") + "]", true
+}
+
+// It stays here under a number, and a copy to look at goes over.
+func keep(v reflect.Value, name, show string) string {
+	made++
+	things[made] = v
+	return fmt.Sprintf(`{"$":"thing","v":%d,"made":%s,"show":%s}`, made, quoted(name), show)
+}
+
+// What there is to see of a struct: the fields it shows, or how it reads.
+func (s *show) look(v reflect.Value) string {
+	if v.CanAddr() && len(s.in) > 5 {
+		return quoted("…")
+	}
+	at := uintptr(0)
+	if v.CanAddr() {
+		at = v.Addr().Pointer()
+	}
+	return s.around(at, func() string {
+		var names []string
+		rows := map[string]string{}
+		for i := 0; i < v.NumField(); i++ {
+			if t := v.Type().Field(i); t.IsExported() {
+				names = append(names, t.Name)
+				rows[t.Name] = s.seen(v.Field(i))
+			}
+		}
+		if len(names) == 0 {
+			return `{"text":` + quoted(cut(first(words(v)), 2000)) + "}"
+		}
+		return table(names, rows)
+	})
+}
+
+func words(v reflect.Value) (s string) {
+	defer func() {
+		if recover() != nil {
+			s = a(v.Type())
+		}
+	}()
+	if v.CanAddr() && v.Addr().CanInterface() {
+		if x, ok := v.Addr().Interface().(fmt.Stringer); ok {
+			return x.String()
+		}
+	}
+	return a(v.Type())
+}
+
+// Something inside a thing. Only a look at it: it isn't handed over, so it gets no number.
+func (s *show) seen(v reflect.Value) string {
+	if s.n++; s.n > 5000 {
+		return quoted("…")
+	}
+	switch v.Kind() {
+	case reflect.Interface, reflect.Pointer:
+		if v.IsNil() {
+			return "null"
+		}
+		if v.Kind() == reflect.Pointer && v.Type().Elem() == isBig {
+			return s.big(v.Interface().(*big.Int))
+		}
+		return s.seen(v.Elem())
+	case reflect.Struct:
+		if v.Type() == isTime {
+			return quoted(v.Interface().(time.Time).Format(time.RFC3339Nano))
+		}
+		return s.look(v)
+	case reflect.Slice, reflect.Array:
+		if v.Type().Elem().Kind() == reflect.Uint8 {
+			return s.wrap(v)
+		}
+		var out []string
+		for i := 0; i < v.Len() && i < 1000; i++ {
+			out = append(out, s.seen(v.Index(i)))
+		}
+		return "[" + strings.Join(out, ",") + "]"
+	case reflect.Map:
+		return s.around(v.Pointer(), func() string { return s.table(v, s.seen) })
+	case reflect.Func, reflect.Chan, reflect.UnsafePointer:
+		return map[bool]string{true: "null", false: quoted("a function")}[v.IsZero()]
+	}
+	return s.wrap(v)
+}
+"#

@@ -1,0 +1,696 @@
+namespace rl
+
+// The analysis page (output-tab.js), part one: header, verdict, the plain tabs, decisions and the
+// command palette's entries. The lens tabs are in output_lenses.blood.
+
+pub fn output_tab_call(f: str, a: V) -> Option<str> {
+    let d: V = a.at(0)
+    if f == "quick" {
+        return .Some(as_text(quick_verdict(d)))
+    }
+    if f == "phrases" {
+        return .Some(if d.is("thinking") {
+            json_list(["Asking ${a.at(1).or("the model")} to read this…", "Mapping the architecture…", "Reading between the lines…", "Weighing the trade-offs…", "Sizing up the ecosystem…", "Scanning for red flags…", "Finding the entry points…", "Checking the health signals…", "Building your breakdown…", "Almost there…"])
+        } else {
+            json_list(["Pulling the README…", "Grabbing the metadata…"])
+        })
+    }
+    if f == "header" {
+        return .Some(page_header(d))
+    }
+    if f == "tabs" {
+        return .Some(plain_tabs(d))
+    }
+    if f == "alternatives" {
+        return .Some(as_text(alt_rows(d, id_set(a.at(1)))))
+    }
+    if f == "highlights" {
+        return .Some(worth_noting(d))
+    }
+    if f == "cacheBanner" {
+        return .Some(cache_banner(d, a.at(1).num0()))
+    }
+    if f == "badge" {
+        return .Some(decision_badge(d))
+    }
+    if f == "decision" {
+        return .Some(as_text(decision_preview(d, a.at(1).num0())))
+    }
+    if f == "decisionControl" {
+        return .Some(as_text(decision_control(d)))
+    }
+    if f == "similar" {
+        return .Some(as_text(match a.at(2).show() {
+            "tab" => similar_tab(d, a.at(1)),
+            "chips" => similar_chips(d),
+            _ => similar_block(d),
+        }))
+    }
+    if f == "boards" {
+        return .Some(as_text(output_boards(d, a.at(1))))
+    }
+    if f == "commands" {
+        return .Some(output_commands(d, a.at(1)))
+    }
+    if f == "errorHint" {
+        return .Some(as_text(match d.show() {
+            "none" => "Add an API key in Settings → it only takes 30 seconds.",
+            "auth" => "The provider rejected your credential. For a ChatGPT or xAI sign-in, reconnect it in Settings; for an API key, regenerate it from the provider's console.",
+            "rate_limit" => "You've hit the rate limit. Wait a minute and retry — or switch to a different provider in Settings.",
+            "not_found" => "The model name is unrecognised. Open Settings and pick a valid model from the dropdown.",
+            "network" => "Can't reach the provider. Check your internet connection, then retry.",
+            "server" => "The provider is temporarily down. Retry in a few seconds.",
+            "timeout" => "The provider took too long. Retry, or pick a faster model/provider in Settings.",
+            _ => "",
+        }))
+    }
+    if f == "tip" {
+        let x: V = V.of(EXPLAINERS).get(d.show())
+        if !x.truthy() {
+            return .Some("\"\"")
+        }
+        return .Some(as_text("""
+<div class="st-title">${esv(x.get("title"))}</div><dl>
+      <dt>BEST FOR</dt><dd>${esv(x.get("bestFor"))}</dd>
+      <dt>SKIP IF</dt><dd>${esv(x.get("skipIf"))}</dd>
+      <dt>COST</dt><dd>${esv(x.get("cost"))}</dd></dl>
+"""
+        ))
+    }
+    if f == "guide" {
+        let all: V = V.of(EXPLAINERS)
+        let html: str = ""
+        for k in by_number(all.keys()) {
+            let x: V = all.get(k)
+            html.push("""
+<div class="g-lens"><b>${esv(x.get("title"))}</b><span>${esv(x.get("bestFor"))}</span><span class="g-cost">${esv(x.get("cost"))}</span></div>
+"""
+            )
+        }
+        return .Some(as_text(html))
+    }
+    if output_verdict_call(f, a) is .Some(out) {
+        return .Some(out)
+    }
+    output_lens_call(f, a)
+}
+
+/// `esc(v)`
+pub fn esv(v: V) -> str { esc(v.text()) }
+
+/// One <li> per entry.
+pub fn list_items(v: V) -> str {
+    let out: str = ""
+    for x in v.list() {
+        out.push("<li>${esv(x)}</li>")
+    }
+    out
+}
+
+/// JS puts an object's number keys in ascending order.
+priv fn by_number(keys: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in keys {
+        out.push(k.clone())
+    }
+    out.sort_by { x, y => desc(std.num.parse_f64(y) ?? 0.0, std.num.parse_f64(x) ?? 0.0) }
+    out
+}
+
+const MORE_LANG_COLORS: str = """
+{"Scala":"#c22d40","Objective-C":"#438eff","Lua":"#000080","Elixir":"#6e4a7e","Haskell":"#5e5086"}
+"""
+
+pub fn lang_color(name: V) -> str {
+    let n: str = name.show()
+    V.of(LANG_COLORS).get(n).or(V.of(MORE_LANG_COLORS).get(n).or("#64748b"))
+}
+
+/// "today", "yesterday" or the given wording.
+pub fn day_word(days: f64, other: str) -> str {
+    if days == 0.0 { "today" } else if days == 1.0 { "yesterday" } else { other.clone() }
+}
+
+priv fn quick_verdict(q: V) -> str {
+    let pills: str = ""
+    if q.get("language").truthy() {
+        pills.push(quick_pill(esv(q.get("language"))))
+    }
+    if q.get("stars").truthy() {
+        let n: f64 = q.get("stars").num0()
+        let s: str = if n >= 1000000.0 { "${to_fixed(n / 1000000.0, 1)}M" } else if n >= 1000.0 { "${to_fixed(n / 1000.0, 1)}k" } else { esv(q.get("stars")) }
+        pills.push(quick_pill("$s ★"))
+    }
+    if q.get("license").truthy() && !q.get("license").is("Unknown") {
+        pills.push(quick_pill(esv(q.get("license"))))
+    }
+    """
+
+    <div style="font:700 10px/1 ui-monospace,monospace;letter-spacing:1px;text-transform:uppercase;color:var(--text-faint);margin-bottom:8px">Quick Info</div>
+    <div style="font:700 13px var(--font);color:var(--text);margin-bottom:4px">${esv(q.get("repoId"))}</div>
+    ${if q.get("description").truthy() { "<div style=\"font:400 12px var(--font);color:var(--text-sub);line-height:1.5;margin-bottom:10px\">${esv(q.get("description"))}</div>" } else { "" }}
+    ${if pills.is_empty() { "" } else { "<div style=\"display:flex;gap:6px;flex-wrap:wrap\">$pills</div>" }}
+    <div style="margin-top:10px;font:400 11px var(--font);color:var(--text-faint)">Full analysis is running…</div>
+"""
+}
+
+priv fn quick_pill(html: str) -> str {
+    "<span style=\"font:600 10px ui-monospace,monospace;background:var(--surface-alt);border:1px solid var(--border);border-radius:20px;padding:2px 8px;color:var(--text-sub)\">$html</span>"
+}
+
+/// { name, url, desc, score, width, level, fit, pills, title }
+priv fn page_header(d: V) -> str {
+    let score: V = d.get("health").get("score")
+    let fit = derive_fit(d.c)
+    let pills: str = ""
+    let stars: str = if format_stars(d.get("stars").c) is .Some(s) { "$s ★" } else { "" }
+    for p in [d.get("language").text(), stars, d.get("license").text(), d.get("platform").text()] {
+        if !p.is_empty() && p != "Unknown" {
+            pills.push("<span class=\"pill\">${esc(p)}</span>")
+        }
+    }
+    let o = Obj.new()
+    o.text("name", d.get("repoId").text())
+    o.text("url", source_url(d.get("platform").text(), d.get("repoId").show()))
+    o.text("desc", d.get("description").text())
+    o.text("score", if score.nullish() { "—" } else { score.show() })
+    o.text("width", if score.nullish() { "0%" } else { "${score.show()}%" })
+    o.text("level", fit.level)
+    o.text("fit", fit.label)
+    o.text("pills", pills)
+    let mark: str = match fit.level {
+        "strong" => "✅",
+        "solid" => "✓",
+        "care" => "⚠️",
+        "risky" => "🔴",
+        _ => "",
+    }
+    o.text("title", "$mark ${d.get("repoId").show()} — RepoLens")
+    o.done()
+}
+
+/// The tabs filled by the scan itself: { "<tab id>": html }.
+priv fn plain_tabs(d: V) -> str {
+    let o = Obj.new()
+    let analogies: str = ""
+    for x in d.get("analogies").list() {
+        analogies.push("<div class=\"analogy\">${esv(x)}</div>")
+    }
+    if !analogies.is_empty() {
+        analogies = "<div class=\"section-title\" style=\"margin-top:24px\">Think of it like…</div>$analogies"
+    }
+    o.text("0", "${paras(d.get("eli5").text(), "big-text")}$analogies<div id=\"library-block\"></div>")
+    o.text("1", "${paras(d.get("technical").text(), "body-text")}${repo_models(d)}")
+    let u: V = d.get("use_cases")
+    o.text("2", """
+<div class="use-grid">
+    ${use_card("#818cf8", "CORE FIT", u.get("core_fit"))}
+    ${use_card("#818cf8", "GOOD FIT", u.get("good_fit"))}
+    ${use_card("#4ade80", "WORKS WELL", u.get("works_well"))}
+    ${use_card("#4ade80", "LONG TERM", u.get("long_term"))}
+  </div>
+"""
+    )
+    let s: V = d.get("skip_if")
+    o.text("3", """
+<div class="use-grid">
+    ${use_card("#f87171", "OVERKILL", s.get("overkill"))}
+    ${use_card("#f87171", "WRONG TOOL", s.get("wrong_tool"))}
+    ${use_card("#fbbf24", "NEEDS CARE", s.get("needs_care"))}
+    ${use_card("#fbbf24", "CONSIDER", s.get("consider"))}
+  </div>
+"""
+    )
+    o.text("4", paras(d.get("enables").text(), "body-text"))
+    o.text("5", """
+<div class="pro-con">
+    <div class="pro-col"><div class="pro-con-title" style="color:#16a34a">PROS</div><ul>
+      ${list_items(d.get("pros"))}
+    </ul></div>
+    <div class="con-col"><div class="pro-con-title" style="color:#dc2626">CONS</div><ul>
+      ${list_items(d.get("cons"))}
+    </ul></div>
+  </div>
+"""
+    )
+    o.text("7", health_tab(d.get("health")))
+    let flags: str = ""
+    for x in d.get("red_flags").list() {
+        let ok: bool = x.get("severity").is("ok")
+        flags.push("""
+
+    <div class="flag ${if ok { "ok" } else { "" }}">
+      <div class="flag-icon">${if ok { "✅" } else { "⚠️" }}</div>
+      <div><div class="flag-title">${esv(x.get("title"))}</div><div class="flag-text">${esv(x.get("text"))}</div></div>
+    </div>
+  
+"""
+        )
+    }
+    o.text("8", "$flags${risk_panel(d)}")
+    o.text("9", verdict_tab(d))
+    o.done()
+}
+
+priv fn use_card(color: str, label: str, text: V) -> str {
+    """
+<div class="use-card">
+    <div class="use-card-label" style="color:${color}">${label}</div>
+    <div class="use-card-text">${esv(text)}</div>
+  </div>
+"""
+}
+
+priv fn pct_of(v: V) -> str { if v.nullish() { "0" } else { esc(v.show()) } }
+
+priv fn health_tab(h: V) -> str {
+    let bars: str = ""
+    for b in [("commit_activity", "Commit activity"), ("issue_response", "Issue response"), ("pr_merge_rate", "PR merge rate"), ("maintainer_count", "Maintainers")] {
+        bars.push("""
+<div class="curve-row">
+        <div class="curve-label">${b.1}</div>
+        <div class="curve-track"><div class="curve-fill" style="width:${style_pct(h.get(b.0))}%;background:#16a34a"></div></div>
+        <span style="font-size:11px;color:#4ade80;min-width:30px">${pct_of(h.get(b.0))}%</span>
+      </div>
+"""
+        )
+    }
+    """
+
+    <div style="margin-bottom:20px">
+      <div class="curve-row">
+        <div class="curve-label" style="color:#94a3b8">Overall score</div>
+        <div class="curve-track"><div class="curve-fill" style="width:${style_pct(h.get("score"))}%;background:linear-gradient(90deg,#6d28d9,#2563eb)"></div></div>
+        <span style="font-size:11px;color:#818cf8;min-width:30px">${pct_of(h.get("score"))}%</span>
+      </div>
+      ${bars}
+    </div>
+    <p class="body-text" style="font-size:12px">${esv(h.get("summary"))}</p>
+  
+"""
+}
+
+priv fn fact_cell(label: str, there: bool) -> str {
+    "<div class=\"v-fact\"><div class=\"v-k\">$label</div><div class=\"v-v ${if there { "v-ok" } else { "v-no" }}\">${if there { "✓ present" } else { "— none" }}</div></div>"
+}
+
+priv fn jump(tab: str, label: str) -> str { "<button class=\"v-jump\" data-jump=\"$tab\">$label <span class=\"arr\">→</span></button>" }
+
+priv fn verdict_tab(d: V) -> str {
+    let fit = derive_fit(d.c)
+    let score_v: V = d.get("health").get("score")
+    let score: f64 = score_v.num0()
+
+    let langs: Vec<str> = []
+    for l in d.get("languages").list() {
+        if langs.len() < 4 {
+            langs.push("<span class=\"v-lchip\" style=\"background:${lang_color(l.get("name"))}\">${esv(l.get("name"))} ${esc(l.get("pct").show())}%</span>")
+        }
+    }
+    let key_deps: u64 = d.get("tech_stack").get("key_dependencies").len()
+    let deps: u64 = if key_deps > 0 { key_deps } else { d.get("dependencies").len() }
+    let facts: V = d.get("deepDive").get("facts")
+    let word: str = if score >= 85.0 { "Excellent" } else if score >= 70.0 { "Healthy" } else if score > 0.0 { "Mixed" } else { "—" }
+    let cells: str = "<div class=\"v-fact\"><div class=\"v-k\">Health</div><div class=\"v-v\"><span class=\"v-ring\" style=\"--p:${style_pct(score_v)}\"><i>${pct_of(score_v)}</i></span>$word</div></div>"
+    if deps > 0 {
+        cells.push("<div class=\"v-fact\"><div class=\"v-k\">Key deps</div><div class=\"v-v\">$deps listed</div></div>")
+    }
+    if !langs.is_empty() {
+        cells.push("<div class=\"v-fact wide\"><div class=\"v-k\">Languages</div><div class=\"v-v\">${std.text.join(langs, " ")}</div></div>")
+    }
+    if facts.truthy() {
+        cells.push(fact_cell("Tests", facts.get("tests").get("present").truthy()))
+        cells.push(fact_cell("CI", facts.get("ci").get("present").truthy()))
+    }
+    if d.get("inputTokensEstimate").truthy() {
+        cells.push("""
+<div class="v-fact" title="Estimated input tokens sent for the core scan — multiply by your provider's rate for cost"><div class="v-k">Scan size</div><div class="v-v">~${esc(format_tokens(d.get("inputTokensEstimate").c))} tok in</div></div>
+"""
+        )
+    }
+
+    let warns: Vec<V> = []
+    let oks: Vec<V> = []
+    for x in d.get("red_flags").list() {
+        if !x.truthy() {
+            continue
+        }
+        if x.get("severity").is("ok") {
+            if oks.len() < 2 { oks.push(x.clone()) }
+        } else if warns.len() < 3 {
+            warns.push(x.clone())
+        }
+    }
+    let flags: str = ""
+    for x in (if warns.is_empty() { oks } else { warns }) {
+        flags.push("<div class=\"v-flag\"><span class=\"v-fi\">${if x.get("severity").is("ok") { "✅" } else { "⚠️" }}</span><span><b>${esv(x.get("title"))}</b> — ${esv(x.get("text"))}</span></div>")
+    }
+    if !flags.is_empty() {
+        flags = "<div class=\"v-sec\">Top flags</div>$flags"
+    }
+
+    let entries: str = ""
+    for x in d.get("start_here").list() {
+        entries.push("""
+<div class="entry-card"><div class="entry-icon">${esv(x.get("icon"))}</div><div><div class="entry-title">${esv(x.get("title"))}</div><div class="entry-desc">${esv(x.get("desc"))}</div><span class="entry-tag">${esv(x.get("tag"))}</span></div></div>
+"""
+        )
+    }
+    if !entries.is_empty() {
+        entries = "<div class=\"v-sec\">Where to start</div>$entries"
+    }
+
+    let what: str = d.get("description").or(first_sentence(d.get("eli5").c))
+    let line: str = if d.get("bottom_line").truthy() { "<div class=\"v-line\"><span class=\"ai\">AI BOTTOM LINE</span>${esv(d.get("bottom_line"))}</div>" } else { "" }
+    let jumps: str = "<div class=\"v-jumps\">${jump("7", if score >= 70.0 { "Why it's healthy" } else { "Why it's mixed" })}${jump("8", "What to watch")}${jump("15", "Tech Stack")}${jump("6", "Alternatives")}${jump("10", "Deep Dive")}</div>"
+    let advice: (str, str, str, str) = verdict_advice(d, fit.level)
+    """
+
+    <div class="v-top"><button class="v-copy" id="v-copy" title="Copy a text summary of this verdict">⧉ Copy</button><button class="v-share" id="v-share" title="Open a shareable verdict card">⤴ Share</button></div>
+    <div id="vd-decision-preview"></div>
+    <p class="v-what">${esc(if what.is_empty() { "A software project." } else { what })}</p>
+    <div class="v-fit fit-${fit.level}"><span class="v-chip">${esc(fit.label)}</span><span class="v-why">${esc(fit.why)}</span></div>
+    ${line}
+    ${advice.0}
+    ${advice.1}
+    <div id="vd-decision-anchor"></div>
+    <div class="v-facts">${cells}</div>
+    ${advice.2}
+    ${flags}
+    ${advice.3}
+    ${entries}
+    ${diff_callout(d.get("diff"))}
+    ${jumps}
+    <div class="v-ask-cta"><span>Have a specific question?</span><button class="v-jump" data-jump="26">Ask This Repo <span class="arr">→</span></button></div>
+"""
+}
+
+/// One line on the verdict when the last scan looked different.
+priv fn diff_callout(diff: V) -> str {
+    let changes: Vec<str> = []
+    let fit: V = diff.get("fit_delta")
+    if fit.get("changed").truthy() {
+        changes.push(esc("fit shifted ${if fit.get("direction").is("up") { "↑" } else { "↓" }} (${fit.get("before").show()} → ${fit.get("after").show()})"))
+    }
+    let new: u64 = diff.get("new_flags").len()
+    if new > 0 {
+        changes.push("$new new flag${if new > 1 { "s" } else { "" }}")
+    }
+    let health: V = diff.get("health_delta")
+    if std.f64.abs(health.get("delta").num0()) >= 5.0 {
+        changes.push(esc("health ${if health.get("direction").is("up") { "+" } else { "" }}${health.get("delta").show()}"))
+    }
+    if changes.is_empty() {
+        return ""
+    }
+    let days: V = diff.get("days_since_prev")
+    let label: str = if days.nullish() { "Since last scan" } else { "Since your last scan (${day_word(days.num0(), "${days.show()}d ago")})" }
+    """
+<div class="v-diff-callout">
+      <span class="v-diff-label">${esc(label)}:</span>
+      <span class="v-diff-items">${std.text.join(changes, " · ")}</span>
+      <button class="v-jump" data-jump="24" style="margin-left:auto">Full diff <span class="arr">→</span></button>
+    </div>
+"""
+}
+
+priv fn alt_rows(alts: V, mine: Map<str, bool>) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    for x in alts.list() {
+        let url: str = source_url("github", x.get("name").show())
+        let badge: str = if mine.contains(x.get("name").text()) {
+            "<span class=\"alt-in-lib\">In library</span>"
+        } else if detect_platform(url) is .Some(_) {
+            "<button class=\"alt-scan-btn\" data-idx=\"$i\">Scan →</button>"
+        } else {
+            "<a class=\"alt-scan-link\" href=\"${esc(url)}\" target=\"_blank\" rel=\"noopener\">↗ View</a>"
+        }
+        out.push("""
+<div class="alt-row">
+        <div class="alt-name">${esv(x.get("name"))}${badge}</div>
+        <div class="alt-when">${esv(x.get("when"))}</div>
+      </div>
+"""
+        )
+        i += 1
+    }
+    out
+}
+
+/// The tab a highlight points to, and its name.
+priv fn highlight_tab(key: str) -> (str, str) {
+    match key {
+        "eli5" => ("0", "ELI5"),
+        "technical" => ("1", "Technical"),
+        "use_cases" => ("2", "Use Cases"),
+        "skip_if" => ("3", "Skip If"),
+        "enables" => ("4", "Enables"),
+        "pros" => ("5", "Pros / Cons"),
+        "cons" => ("5", "Pros / Cons"),
+        "alternatives" => ("6", "Alternatives"),
+        "health" => ("7", "Health"),
+        "red_flags" => ("8", "Red Flags"),
+        "start_here" => ("9", "Verdict"),
+        "tech_stack" => ("15", "Tech Stack"),
+        _ => ("", ""),
+    }
+}
+
+/// { html, tabs }: the "Worth noting" box, and the tabs that get a dot.
+priv fn worth_noting(items: V) -> str {
+    let rows: str = ""
+    let tabs: Vec<str> = []
+    for h in items.list() {
+        let to: (str, str) = highlight_tab(h.get("tab").text())
+        let link: bool = !to.0.is_empty()
+        if link && !tabs.contains(to.0) {
+            tabs.push(to.0.clone())
+        }
+        let kind: str = h.get("severity").show()
+        rows.push("""
+<div class="hl-row ${"hl-${esc(kind)}${if link { " clickable" } else { "" }}"}"${if link { " data-jump=\"${to.0}\"" } else { "" }}>
+      <span class="hl-glyph">${match kind { "risk" => "⚠", "opportunity" => "➤", _ => "◆" }}</span>
+      <span><span class="hl-text">${esv(h.get("text"))}</span>${if h.get("why").truthy() { " <span class=\"hl-why\">${esv(h.get("why"))}</span>" } else { "" }}</span>
+      ${if link { "<span class=\"hl-jump\">${to.1} →</span>" } else { "" }}
+    </div>
+"""
+        )
+    }
+    let html: str = if rows.is_empty() { "" } else { "<div class=\"hl-callout\"><div class=\"hl-head\">✨ WORTH NOTING</div>$rows</div>" }
+    "{\"html\":${jstr(html)},\"tabs\":[${std.text.join(tabs, ",")}]}"
+}
+
+/// { text, stale } for a cached analysis.
+priv fn cache_banner(saved: V, now: f64) -> str {
+    if !saved.truthy() {
+        return "{\"text\":\"⚡ Loaded from cache — analysis reused, no AI call.\",\"stale\":null}"
+    }
+    let days: Option<f64> = if age(saved, now) is .Some(ms) { .Some(std.f64.floor(ms / 86400000.0)) } else { .None }
+    let when: str = if days is .Some(n) { day_word(n, "${num_str(n)} days ago") } else { "NaN days ago" }
+    let stale: bool = (days ?? 0.0) >= 7.0
+    let text: str = if stale { "⚠ Cached analysis from $when — repo may have changed" } else { "⚡ Loaded from cache · scanned $when" }
+    "{\"text\":${jstr(text)},\"stale\":${jbool(stale)}}"
+}
+
+/// The header chip for a decision: { text, style, title }, or null.
+priv fn decision_badge(d: V) -> str {
+    let meta: V = V.of(DECISION_META).get(d.get("decision").show())
+    if !meta.truthy() {
+        return "null"
+    }
+    let label: str = meta.get("label").text()
+    let o = Obj.new()
+    o.text("text", label)
+    o.text("style", "color:${meta.get("color").text()};background:${meta.get("bg").text()};border-color:${meta.get("border").text()}")
+    o.text("title", if d.get("note").truthy() { "Decision: $label — ${d.get("note").show()}" } else { "Decision: $label" })
+    o.done()
+}
+
+priv fn decision_preview(d: V, now: f64) -> str {
+    let key: str = d.get("decision").show()
+    let meta: V = V.of(DECISION_META).get(key)
+    if !meta.truthy() {
+        return ""
+    }
+    // The Library stamps its decisions `savedAt`, this page `timestamp`.
+    let at: V = if d.get("timestamp").truthy() { d.get("timestamp") } else { d.get("savedAt") }
+    let when: str = ""
+    if age(at, now) is .Some(ms) {
+        let days: f64 = std.f64.floor(ms / 86400000.0)
+        let months: f64 = std.f64.floor(days / 30.0)
+        when = day_word(days, if days < 30.0 { "${num_str(days)}d ago" } else if months == 1.0 { "1 month ago" } else { "${num_str(months)} months ago" })
+    }
+    let icon: str = match key {
+        "adopt" => "✅",
+        "trial" => "🔬",
+        "hold" => "⏸",
+        _ => "🚫",
+    }
+    """
+<div class="vd-banner vd-${key}">
+    <span class="vd-bicon">${icon}</span>
+    <span class="vd-blabel">Your decision: <strong>${esv(meta.get("label"))}</strong>${if d.get("note").truthy() { " — <em>${esv(d.get("note"))}</em>" } else { "" }}</span>
+    ${if when.is_empty() { "" } else { "<span class=\"vd-btime\">${esc(when)}</span>" }}
+  </div>
+"""
+}
+
+priv fn decision_control(d: V) -> str {
+    let buttons: str = ""
+    for key in DECISION_KEYS {
+        buttons.push("<button class=\"dl-btn${if d.get("decision").is(key) { " selected-$key" } else { "" }}\" data-dl=\"$key\">${esc(decision_name(key))}</button>")
+    }
+    """
+
+    <div class="dl-label">My Decision</div>
+    <div class="dl-choices">${buttons}</div>
+    <textarea class="dl-note" id="dl-note" placeholder="Add a note (optional)…" rows="2">${esv(d.get("note"))}</textarea>
+    <div class="dl-actions">
+      <button class="dl-save" id="dl-save">Save</button>
+      ${if d.truthy() { "<button class=\"dl-clear\" id=\"dl-clear\">Clear</button>" } else { "" }}
+      <span class="dl-saved-msg" id="dl-saved-msg"></span>
+    </div>
+  
+"""
+}
+
+priv fn similar_tab(rows: V, id: V) -> str {
+    let out: str = ""
+    for s in rows.list() {
+        out.push("""
+<div class="idea-card">
+    <div class="head"><span class="title">${esv(s.get("repoId"))}</span></div>
+    ${if s.get("eli5").truthy() { "<div class=\"body\">${esv(s.get("eli5"))}</div>" } else { "" }}
+    ${if s.get("compare_hooks").truthy() { "<div class=\"body\" style=\"color:var(--text-muted);font-style:italic\">${esv(s.get("compare_hooks"))}</div>" } else { "" }}
+  </div>
+"""
+        )
+    }
+    if out.is_empty() {
+        return """
+<div class="dd-cta"><h3>Similar Repos</h3><p>Repos you've already analysed that are close to <b>${esv(id)}</b> — by language and category, pulled from your library — show up here. Analyse a few more and they'll appear.</p></div>
+"""
+    }
+    "<div class=\"dd-section-title first\">From your library</div>$out"
+}
+
+priv fn similar_chips(rows: V) -> str {
+    let out: str = ""
+    for s in rows.list() {
+        out.push("<span class=\"vs-chip\" data-repo=\"${esv(s.get("repoId"))}\">${esv(s.get("repoId"))}</span>")
+    }
+    if out.is_empty() { "" } else { "<span style=\"color:var(--text-muted);font-size:11px;align-self:center\">from your library:</span>$out" }
+}
+
+priv fn similar_block(rows: V) -> str {
+    let out: str = ""
+    for s in rows.list() {
+        out.push("""
+
+        <div class="veles-row">
+          <div class="veles-name">${esv(s.get("repoId"))}</div>
+          <div class="veles-diff">${esc(s.get("compare_hooks").or(slice16(s.get("eli5").text(), 100)))}</div>
+        </div>
+      
+"""
+        )
+    }
+    if out.is_empty() {
+        return ""
+    }
+    """
+
+    <div class="veles-box">
+      <div class="veles-header"><div class="veles-dot"></div><div class="veles-title">From your library</div></div>
+      ${out}
+    </div>
+"""
+}
+
+priv fn output_boards(cols: V, id: V) -> str {
+    let out: str = ""
+    for c in cols.list() {
+        out.push("<button class=\"bp-row\" data-id=\"${esv(c.get("id"))}\"><span class=\"bp-check\">${if col_has(c, id) { "✓" } else { "" }}</span><span class=\"coll-dot\" style=\"background:${safe_color(c.get("color"))}\"></span><span class=\"bp-name\">${esv(c.get("name"))}</span></button>")
+    }
+    if out.is_empty() {
+        out = "<div class=\"bp-empty\">No boards yet — create one in the Library.</div>"
+    }
+    "$out<button class=\"bp-row bp-new\" id=\"bp-open-lib\">＋ Manage Boards…</button>"
+}
+
+/// The command palette's entries. output-tab.js maps `run` to what it does.
+const OUTPUT_COMMANDS: str = """
+{"section":"Navigation","name":"Verdict","description":"Overall fit + score","shortcut":"V","run":"show","arg":9},
+{"name":"ELI5","description":"Plain-English summary","shortcut":"E","run":"show","arg":0},
+{"name":"Technical","description":"Architecture & internals","run":"show","arg":1},
+{"name":"Use Cases","description":"Who it's for","run":"show","arg":2},
+{"name":"Skip If","description":"When to avoid it","run":"show","arg":3},
+{"name":"Enables","description":"What it unlocks","run":"show","arg":4},
+{"name":"Pros / Cons","description":"Trade-off breakdown","run":"show","arg":5},
+{"name":"Alternatives","description":"Comparable tools","run":"show","arg":6},
+{"name":"Health","description":"Repo vitality signals","shortcut":"H","run":"show","arg":7},
+{"name":"Red Flags","description":"Risks and warnings","run":"show","arg":8},
+{"name":"Tech Stack","description":"Dependencies & languages","run":"show","arg":15},
+{"name":"Similar","description":"From your library","run":"show","arg":16},
+{"name":"Synergies","description":"Works-well-with analysis","run":"show","arg":18},
+{"name":"Versus","description":"Side-by-side comparison","run":"show","arg":17},
+{"name":"Connections","description":"Dependency graph","run":"show","arg":19},
+{"name":"Combine","description":"What you can build together","run":"show","arg":20},
+{"section":"Lenses","name":"Run Deep Dive","description":"Full strategic analysis","run":"lens","arg":"deepDive"},
+{"name":"Run Docs Quality","description":"Documentation score","run":"lens","arg":"docsQuality"},
+{"name":"Run Maintenance","description":"Long-term upkeep signal","run":"lens","arg":"maintenance"},
+{"name":"Run License Check","description":"License compatibility","run":"show","arg":23},
+{"name":"Run Since Last Scan","description":"What changed since you last looked","run":"show","arg":24},
+{"name":"Run Fits MY Stack?","description":"Match against your tech stack","run":"lens","arg":"fitsStack"},
+{"name":"Ask This Repo","description":"Ask a specific question about this repo","run":"show","arg":26},
+{"name":"Run All Lenses","description":"Fire every on-demand lens","run":"runAll"},
+{"section":"Actions","name":"Add to Board","description":"Save this repo to a collection","run":"click","arg":"add-to-board"},
+{"name":"Open Library","description":"Browse your saved repos","run":"page","arg":"library.html"},
+{"name":"Batch Scan","description":"Scan multiple repos at once","run":"page","arg":"batch.html"},
+{"name":"Run Fresh Scan","description":"Bypass cache and re-analyse this repo","shortcut":"F","run":"click","arg":"rerun-fresh"},
+{"name":"Open Repo Source","description":"Open the GitHub / npm / PyPI page","shortcut":"O","run":"source"},
+{"name":"Share Verdict Card","description":"Generate a shareable verdict card","run":"click","arg":"v-share"},
+{"name":"Copy URL","description":"Copy the repo source URL","shortcut":"U","run":"click","arg":"copy-url"},
+{"name":"Copy Markdown","description":"Copy this analysis as MD","shortcut":"M","run":"click","arg":"copy-md"},
+{"name":"Copy Slack Post","description":"Copy compact summary for Slack/Discord","run":"click","arg":"copy-slack"},
+{"name":"Export Scaffold","description":"Download CLAUDE.md scaffold","run":"click","arg":"export-scaffold"},
+{"name":"Export HTML","description":"Download self-contained report","run":"click","arg":"export-html"},
+{"name":"Open Settings","description":"Configure API keys and providers","run":"settings"},
+{"name":"Open Guide","description":"Feature overview and keyboard shortcuts","run":"click","arg":"open-guide"},
+{"name":"What's New","description":"Release notes and recent features","run":"page","arg":"whats-new.html"}
+"""
+
+/// `rows` are the saved repos; the eight newest become jump targets.
+priv fn output_commands(rows: V, id: V) -> str {
+    let recent: Vec<(f64, V)> = []
+    for r in rows.list() {
+        recent.push((parse_iso(r.get("saved_at").text()) ?? 0.0, r))
+    }
+    recent.sort_by { x, y => desc(x.0, y.0) }
+    let out: str = OUTPUT_COMMANDS
+    let first: bool = true
+    let seen: u64 = 0
+    for r in recent {
+        seen += 1
+        let name: str = r.1.get("repoId").text()
+        if seen > 8 {
+            break
+        }
+        if name == id.text() {
+            continue
+        }
+        let o = Obj.new()
+        if first {
+            o.text("section", "Recent repos")
+        }
+        first = false
+        o.text("name", name)
+        o.text("description", r.1.get("description").or(r.1.get("category").or("Open in library")))
+        o.text("run", "page")
+        o.text("arg", "library.html#search=${encode_uri(name)}")
+        out.push(",")
+        out.push(o.done())
+    }
+    "[$out]"
+}

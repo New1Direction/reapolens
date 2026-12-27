@@ -1,0 +1,120 @@
+namespace workshop
+
+// Which parts are about the same thing, going by the words of their names, their descriptions and their own code. One
+// word in common says nothing: `wait` is in an auction bot and in a trainer. So a part is the whole of its words, each
+// counting more the fewer parts use it, and two parts are alike when most of that weight is in the same words.
+
+/// Two parts, how alike they are up to 100, and the words that say so, the strongest first.
+pub struct Alike { pub a: u64, pub b: u64, pub sure: u64, pub words: Vec<str> }
+
+/// From here on two parts are likely to do the same thing. Below it they're only about the same things.
+pub const TWINS: u64 = 40
+pub const KIN: u64 = 34
+/// Fewer words in common than this can be chance.
+const LEAST_WORDS: u64 = 3
+
+/// Words our own descriptions of parts without one are full of.
+const OURS: [str; 14] = ["bring", "form", "meaning", "string", "object", "function", "data", "type", "code", "helper", "util", "main", "test", "index"]
+
+/// Every pair of parts from different projects that's at least `least` alike, the surest first.
+pub fn alike_pairs(parts: Vec<Part>, f: Facts, least: u64) -> Vec<Alike> {
+    let id_of: Map<str, u64> = Map.new()
+    let names: Vec<str> = []
+    let seen: Vec<u64> = []
+    let last: Vec<u64> = []
+    let repos: Vec<u64> = []
+    let rows: Vec<Vec<(u64, f64)>> = []
+    for i in 0..parts.len() {
+        let mine: Map<u64, f64> = Map.new()
+        let p: view Part = parts[i]
+        let some: Vec<(str, f64)> = []
+        // Code that a tool wrote is alike everywhere, and nobody built it.
+        if one_of("wbg", p.telling) || one_of("wbindgen", p.telling) { rows.push([]); continue }
+        for w in words_of(p.name) { some.push((w.clone(), 2.6)) }
+        for w in words_of(p.about) { some.push((w.clone(), 1.4)) }
+        for w in p.telling { some.push((w.clone(), 1.0)) }
+        for x in some {
+            if x.0.len() < 3 || one_of(x.0, FILLER) { continue }
+            let r: str = word_root(x.0)
+            if one_of(r, FILLER) || one_of(r, OURS) { continue }
+            let k: u64 = id_of.lookup(r) ?? names.len()
+            if k == names.len() { id_of.insert(r.clone(), k); names.push(r); seen.push(0); last.push(NO_REPO); repos.push(0) }
+            if mine.lookup(k) is .Some(had) { if had < x.1 { mine.insert(k, x.1) }; continue }
+            mine.insert(k, x.1)
+            seen[k] += 1
+            if last[k] != f.rows[i].repo { last[k] = f.rows[i].repo; repos[k] += 1 }
+        }
+        let row: Vec<(u64, f64)> = mine.entries()
+        row.sort_by { a, b => a.0.cmp(b.0) }
+        rows.push(row)
+    }
+    // How much each word weighs in each part, so that a part's weights together have length one.
+    let n: f64 = std.num.max(parts.len(), 2).to_f64()
+    let holds: Vec<Vec<(u64, f64)>> = []
+    for _ in names { holds.push([]) }
+    // The cap keeps a shelf of a hundred thousand parts from comparing everybody with everybody.
+    let crowd: u64 = std.num.clamp(parts.len() / 12, 6, 150)
+    for i in 0..rows.len() {
+        let sum: f64 = 0.0
+        for x in rows[i] { let v: f64 = x.1 * (n / seen[x.0].to_f64()).log2(); sum += v * v }
+        let len: f64 = if sum > 0.0 { sum.sqrt() } else { 1.0 }
+        // A word that's everywhere, or in one project only, joins nobody. It still counts in the length.
+        for x in rows[i] { if repos[x.0] > 1 && seen[x.0] <= crowd { holds[x.0].push((i, x.1 * (n / seen[x.0].to_f64()).log2() / len)) } }
+    }
+    let sums: Map<u64, (f64, u64)> = Map.new()
+    for h in holds {
+        for i in 0..h.len() {
+            for j in i + 1..h.len() {
+                if f.rows[h[i].0].repo == f.rows[h[j].0].repo { continue }
+                let key: u64 = h[i].0 << 32 | h[j].0
+                let had: (f64, u64) = sums.lookup(key) ?? (0.0, 0)
+                sums.insert(key, (had.0 + h[i].1 * h[j].1, had.1 + 1))
+            }
+        }
+    }
+    let out: Vec<Alike> = []
+    for x in sums.entries() {
+        let sure: u64 = (x.1.0 * 100.0).to_u64()
+        if sure < least || x.1.1 < LEAST_WORDS { continue }
+        let (a, b): (u64, u64) = (x.0 >> 32, x.0 & 0xffffffff)
+        let both: Vec<(f64, u64)> = []
+        for r in rows[a] { for q in rows[b] { if r.0 == q.0 && repos[r.0] > 1 && seen[r.0] <= crowd { both.push((r.1 * q.1 * (n / seen[r.0].to_f64()).log2(), r.0)) } } }
+        both.sort_by { p, q => if p.0 > q.0 { .Less } else if p.0 < q.0 { .Greater } else { p.1.cmp(q.1) } }
+        let words: Vec<str> = []
+        for k in 0..std.num.min(both.len(), 6) { words.push(names[both[k].1].clone()) }
+        out.push(Alike { a, b, sure: std.num.min(sure, 100), words })
+    }
+    out.sort_by { p, q => if p.sure != q.sure { q.sure.cmp(p.sure) } else if p.a != q.a { p.a.cmp(q.a) } else { p.b.cmp(q.b) } }
+    out
+}
+
+/// Combinations that lie in the pairs themselves: what several projects each built (`twins`), and two parts that aren't
+/// alike but are both like a third from somewhere else (`middle`), with that one between them.
+pub fn from_pairs(what: str, pairs: Vec<Alike>, f: Facts) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    if what == "twins" {
+        for x in pairs { if x.sure >= TWINS { out.push([x.a, x.b]) } }
+        return out
+    }
+    let near: Map<u64, Vec<u64>> = Map.new()
+    let known: Set<u64> = Set.new()
+    for x in pairs {
+        known.insert(x.a << 32 | x.b)
+        for y in [(x.a, x.b), (x.b, x.a)] {
+            let had: Vec<u64> = near.lookup(y.0) ?? []
+            had.push(y.1)
+            near.insert(y.0, had)
+        }
+    }
+    for x in near.entries() {
+        for i in 0..x.1.len() {
+            for j in i + 1..x.1.len() {
+                let (a, c): (u64, u64) = (std.num.min(x.1[i], x.1[j]), std.num.max(x.1[i], x.1[j]))
+                if f.rows[a].repo == f.rows[c].repo || known.contains(a << 32 | c) { continue }
+                out.push([a, x.0, c])
+            }
+        }
+    }
+    out.sort_by { p, q => if p[1] != q[1] { p[1].cmp(q[1]) } else if p[0] != q[0] { p[0].cmp(q[0]) } else { p[2].cmp(q[2]) } }
+    out
+}

@@ -1,0 +1,134 @@
+namespace repolen
+
+// Compiles the Go parts of a build with the Go that's on this Mac. The `go` command itself only gets to prepare Go's own
+// library, once, into a folder of ReapoLens's. The parts go straight to the compiler and the linker, each a single program in
+// a sandbox like the build's, in which it may write to the build's folder and nowhere else.
+
+pub const NO_GO: str = "Go isn't on this Mac (1.22 or newer), and Go parts need it to run"
+
+/// Where Go is, how old, "1.27.5", and where its compiler and linker are.
+pub struct GoHome { root: str, age: str, tools: str }
+
+/// `1.27.5` -> 1027.
+priv fn go_age(v: str) -> u64 {
+    let bits: Vec<str> = v.split(".")
+    if bits.len() < 2 { return 0 }
+    // `1.28rc1` is on its way to 1.28.
+    let n: u64 = 0
+    while n < bits[1].len() && bits[1].byte(n) >= 48 && bits[1].byte(n) <= 57 { n += 1 }
+    (std.num.parse_u64(bits[0].trim()) ?? 0) * 1000 + (std.num.parse_u64(bits[1][0..n]) ?? 0)
+}
+
+/// The newest Go on this Mac.
+pub fn find_go(by: Ways) -> Option<GoHome> needs { std.sys.Fs } {
+    let places: Vec<str> = ["/usr/local/go", "/opt/homebrew/opt/go/libexec", "/usr/local/opt/go/libexec"]
+    if by.home.starts_with("/") {
+        for at in ["${by.home}/sdk", "${by.home}/.goenv/versions", "${by.home}/.gvm/gos"] { for e in std.sys.Fs.list(at) ?? [] { places.push("$at/${e.name}") } }
+        places.push("${by.home}/.local/go")
+        places.push("${by.home}/go-sdk")
+    }
+    let best: Option<GoHome> = .None
+    let age: u64 = 1021
+    for p in places {
+        let said: str = std.sys.Fs.read_text("$p/VERSION") ?? continue
+        let chip: str = if std.sys.Fs.exists("$p/pkg/tool/darwin_arm64/compile") ?? false { "darwin_arm64" } else { "darwin_amd64" }
+        if !said.starts_with("go") || !(std.sys.Fs.exists("$p/bin/go") ?? false) || !(std.sys.Fs.exists("$p/pkg/tool/$chip/compile") ?? false) { continue }
+        let first: str = said.lines()[0].trim().clone()
+        let v: str = first[2..first.len()].clone()
+        if go_age(v) <= age { continue }
+        age = go_age(v)
+        let root: str = std.sys.Fs.resolve(p) ?? p.clone()
+        best = .Some(GoHome { tools: "$root/pkg/tool/$chip", root, age: v })
+    }
+    best
+}
+
+/// Where Go's own library is kept once it's compiled. It's the same for every build, and can be thrown away.
+priv fn go_store(go: GoHome, dir: str, by: Ways) -> str needs { std.sys.Fs } fails { rl.Thrown } { make_folder(if by.home.starts_with("/") { "${by.home}/Library/Caches/RepoLen/go-${go.age}" } else { "$dir/go/store" })? }
+
+/// What ReapoLens's own half imports.
+const SIDE_USES: str = "bufio bytes context encoding encoding/base64 encoding/json errors fmt io math math/big os reflect regexp runtime runtime/debug sort strconv strings sync sync/atomic syscall time unicode/utf8"
+
+/// Compiles these folders of Go's own library and everything they need, and says where each one is. Only what's really
+/// there is asked for: the names come out of the parts' files.
+priv fn go_library(go: GoHome, store: str, names: Vec<str>, by: Ways) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    let rules: str = "(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (literal \"/dev/null\") (subpath ${quoted(store)?}))"
+    make_folder("$store/empty")?
+    let args: Vec<str> = ["-i", "PATH=/usr/bin:/bin", "HOME=/var/empty", "TMPDIR=$store", "GOROOT=${go.root}", "GOCACHE=$store", "GOPROXY=off", "GOTOOLCHAIN=local", "GOENV=off", "GO111MODULE=off", "CGO_ENABLED=0", "GOTELEMETRY=off"]
+    for x in ["/usr/bin/sandbox-exec", "-p", rules, "${go.root}/bin/go", "list", "-export", "-deps", "-f", "packagefile {{.ImportPath}}={{.Export}}"] { args.push(x.clone()) }
+    for n in names { args.push(n.clone()) }
+    // The first time takes a few seconds, on a slow day more.
+    let r: Ran = run_short("/usr/bin/env", args, "$store/empty", 120)?
+    if r.late { fail thrown("getting Go's own library ready took too long") }
+    let out: str = ""
+    for l in r.out.lines() { if l.starts_with("packagefile ") && !l.ends_with("=") { out.push("$l\n") } }
+    if out.is_empty() { fail thrown("Go's own library isn't ready: ${rl.one_line(r.err, 200)}") }
+    out
+}
+
+/// One of Go's own tools in the sandbox: gives back what it complained about.
+priv fn go_tool(go: GoHome, store: str, dir: str, by: Ways, tool: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    let rules: str = "${cage(dir, go.root, by.home)?}(allow file-read-data (subpath ${quoted(store)?}) (subpath ${quoted(go.tools)?}))(allow file-write* (subpath ${quoted(dir)?}))"
+    let all: Vec<str> = ["-i", "PATH=/usr/bin:/bin", "HOME=/var/empty", "TMPDIR=$dir/go/out", "GOROOT=${go.root}", "/usr/bin/sandbox-exec", "-p", rules, "${go.tools}/$tool"]
+    for a in args { all.push(a.clone()) }
+    let r: Ran = run_short("/usr/bin/env", all, dir, 60)?
+    if r.late { fail thrown("compiling took too long") }
+    "${r.out}${r.err}"
+}
+
+/// Makes `go/side` when it isn't there yet. Gives back why the parts can't be compiled, when they can't.
+pub fn make_go(dir: str, by: Ways, ready: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    if std.sys.Fs.exists("$dir/go/side") ?? false { return .None }
+    let go: GoHome = find_go(by) ?? fail thrown(NO_GO)
+    let text: str = std.sys.Fs.read_text("$dir/go/plan.json") ?? fail thrown("the plan for Go's compiler is missing")
+    let packs: Vec<workshop.GoPack> = workshop.go_plan_from(rl.V.of(rl.json_parse(text)?))
+    let away: str = workshop.go_away(packs)
+    if !away.is_empty() { return .Some(away) }
+    let names: Vec<str> = SIDE_USES.split(" ")
+    for p in packs { for s in p.std {
+        if names.contains(s) { continue }
+        if !workshop.safe_path(s) || s.starts_with("-") || !(std.sys.Fs.exists("${go.root}/src/$s") ?? false) { return .Some("needs $s, which this Go doesn't have") }
+        names.push(s.clone())
+    } }
+    let store: str = go_store(go, dir, by)?
+    let library: str = go_library(go, store, names, by)?
+    make_folder("$dir/go/out")?
+    write_below(dir, "go/out/library", std.bytes.of_str(library))?
+    let own: str = library.clone()
+    for i in 0..packs.len() {
+        let p: view workshop.GoPack = packs[i]
+        let cfg: str = own.clone()
+        for m in p.maps { if m.0 != m.1 { cfg.push("importmap ${m.0}=${m.1}\n") } }
+        write_below(dir, "go/out/cfg", std.bytes.of_str(cfg))?
+        let args: Vec<str> = ["-p", p.path.clone(), "-importcfg", "go/out/cfg", "-pack", "-complete", "-e", "-o", "go/out/$i.a"]
+        if go_age(p.age) > 0 && go_age(p.age) <= go_age(go.age) { args.push("-lang=go${go_age(p.age) / 1000}.${go_age(p.age) % 1000}") }
+        for f in p.files { args.push(f.clone()) }
+        let said: str = go_tool(go, store, dir, by, "compile", args)?
+        if !(std.sys.Fs.exists("$dir/go/out/$i.a") ?? false) { return .Some(workshop.go_trouble(said.replace("$dir/", ""))) }
+        own.push("packagefile ${p.path}=$dir/go/out/$i.a\n")
+    }
+    // ReapoLens's own half, once for all parts of a tryout.
+    let half: str = if ready.is_empty() { "$dir/go/out/side.a" } else { "$ready.a" }
+    if !(std.sys.Fs.exists(half) ?? false) {
+        write_below(dir, "go/side.go", std.bytes.of_str(SIDE_GO.trim_start()))?
+        let said: str = go_tool(go, store, dir, by, "compile", ["-p", "repolen/side", "-importcfg", "go/out/library", "-pack", "-complete", "-o", "go/out/side.a", "go/side.go"])?
+        let bytes: Vec<u8> = std.sys.Fs.read("$dir/go/out/side.a") ?? fail thrown("ReapoLens's own Go didn't compile: ${rl.one_line(said, 200)}")
+        if !ready.is_empty() { let _ = try std.sys.Fs.write_atomic(half, bytes) }
+    } else { write_below(dir, "go/out/side.a", std.sys.Fs.read(half) ?? [])? }
+    own.push("packagefile repolen/side=$dir/go/out/side.a\n")
+    write_below(dir, "go/out/cfg", std.bytes.of_str(own))?
+    // What the compiler won't take goes out of the list, until the rest is fine.
+    let list: Vec<str> = (std.sys.Fs.read_text("$dir/go/main.go") ?? fail thrown("the list of what the Go parts offer is missing")).split("\n")
+    for _ in 0..6 {
+        let said: str = go_tool(go, store, dir, by, "compile", ["-p", "main", "-importcfg", "go/out/cfg", "-pack", "-complete", "-e", "-o", "go/out/main.a", "go/main.go"])?
+        if std.sys.Fs.exists("$dir/go/out/main.a") ?? false { break }
+        let bad: Vec<u64> = workshop.go_refused(said)
+        if bad.is_empty() { return .Some(workshop.go_trouble(said)) }
+        for n in bad { if n > 0 && n <= list.len() { list[n - 1] = "" } }
+        write_below(dir, "go/main.go", std.bytes.of_str(std.text.join(list, "\n")))?
+    }
+    let said: str = go_tool(go, store, dir, by, "link", ["-importcfg", "go/out/cfg", "-s", "-w", "-o", "go/side", "go/out/main.a"])?
+    if !(std.sys.Fs.exists("$dir/go/side") ?? false) { return .Some("Go's linker stopped: ${rl.one_line(said, 200)}") }
+    let _ = try std.sys.Fs.remove_tree("$dir/go/out")
+    .None
+}

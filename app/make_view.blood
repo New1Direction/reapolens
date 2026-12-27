@@ -1,0 +1,458 @@
+namespace app
+
+/// The button that asks for ideas; while Claude is at it, what it's doing.
+pub fn make_row(s: State, mut v: ui.View<Msg>, w: f32) needs { Skin } {
+    if s.making is .Some(m) {
+        v.row("make", ui.Box { w: .Fixed(w), h: .Fixed(34.0), align: .Center, gap: 10.0 }) { mut v =>
+            turning(mut v, "turn", 14.0)
+            one_line(mut v, "doing", m.words(), 13.0, ui.FACE_REGULAR, text_ink())
+            v.text("meter", m.meter(s.now), say(mut v, 12.0, ui.FACE_REGULAR, faint_ink()))
+            if !m.stopping { push(mut v, "stop", "Stop", .Quiet, .Make(.Stop)) }
+        }
+        return
+    }
+    v.row("make", ui.Box { w: .Fixed(w), h: .Fixed(34.0), align: .Center, gap: 8.0 }) { mut v =>
+        let busy: bool = s.rewriting.is_some() || s.testing.is_some() || s.workshop_busy || s.forge_busy
+        push(mut v, "ideas", if s.ideas.is_empty() { "What can I make?" } else { "Something else" }, if busy { .Off } else { .Warm }, .Make(.Go))
+        // The three have to fit next to each other in the smallest window too.
+        push(mut v, "find", if w < 430.0 { "Real problems" } else { "Find real problems" }, if busy { .Off } else { .Warm }, .Make(.Find))
+        push(mut v, "radar", if s.radar_busy { "Scanning…" } else { "Problem Radar" }, if s.radar_busy { .Off } else { .Quiet }, .Make(.ScanRadar))
+        if !s.wish.trim().is_empty() {
+            push(mut v, "wk", if s.workshop_busy { "Running…" } else { "Workshop" }, if busy { .Off } else { .Quiet }, .Make(.Workshop { topic: s.wish.trim().clone() }))
+        }
+    }
+    v.row("modes", ui.Box { w: .Fixed(w), h: .Fixed(28.0), align: .Center, gap: 6.0 }) { mut v =>
+        for m in s.modes() { chip(mut v, m.label(), mode_word(m), s.make_mode == m, .Make(.Look { mode: m })) }
+        if w > 500.0 { one_line(mut v, "how", mode_says(s.make_mode, s.ai_name()), 12.0, ui.FACE_REGULAR, faint_ink()) }
+    }
+    v.text_box("about", if s.testing.is_some() { "An idea is being tested. This can start after that." } else if s.rewriting.is_some() { "${s.ai_name()} is making a brick. This can start after that." } else { "The first goes through your whole shelf. The second reads what people asked for on Software Recommendations, Hacker News and GitHub${if s.wish.trim().is_empty() { "" } else { ", and sends them the words you typed" }}. Both use ${s.bill}." }, .Fixed(w), .Hug, say(mut v, 12.0, ui.FACE_REGULAR, faint_ink()))
+    if !s.make_failed.is_empty() { note(mut v, "mf", trimmed(s.make_failed, w - 40.0, 12.5, 3), false, true) }
+}
+
+/// How the user knows a mode.
+pub fn mode_word(m: workshop.Mode) -> str {
+    match m { .Fast => "Quick", .Deep => "Deep", .Wild => "Wild", .Practical => "This week", .Personal => "My projects", .Local => "Without AI" }
+}
+
+pub fn mode_says(m: workshop.Mode, who: str) -> str {
+    match m { .Fast => "A few minutes", .Deep => "Longer, more ideas", .Wild => "Unusual, may fail", .Practical => "Only what can work now", .Personal => "$who reads parts of your own projects", .Local => "" }
+}
+
+/// The ways to look that make sense for this shelf.
+pub fn State.modes(s: State) -> Vec<workshop.Mode> {
+    let out: Vec<workshop.Mode> = [.Fast, .Deep, .Wild, .Practical]
+    for x in s.all { if x.teardown.repo.starts_with("local/") { out.push(.Personal); break } }
+    out
+}
+
+pub fn State.verdict(s: State, id: str) -> str {
+    for x in s.verdicts { if x.0 == id { return x.1.clone() } }
+    ""
+}
+
+/// An idea that ran: what it is, who for, what came out, and how much of it is proven. Why it was picked and what speaks
+/// against it is one click away.
+pub fn idea_card(s: State, mut v: ui.View<Msg>, m: workshop.Made, i: u64, w: f32) needs { Skin } {
+    let st = v.style(ui.Style { bg: .Some(card_ink()), radius: 10.0, border_w: 1.0, border: .Some(line_ink()), pad: ui.Insets { left: 18.0, right: 18.0, top: 16.0, bottom: 16.0 } })
+    let room: f32 = w - 36.0
+    let open: bool = s.open_idea == m.id
+    v.col_ix(200 + i, ui.Box { w: .Fixed(w), gap: 8.0, style: st }) { mut v =>
+        v.row("top", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, gap: 10.0 }) { mut v =>
+            v.text("n", trimmed(m.flow.name, room - 100.0, 17.0, 1), say(mut v, 17.0, ui.FACE_SEMIBOLD, text_ink()))
+            v.space()
+            if m.only_idea() { v.text("only", if m.asked().is_some() { "Asked for" } else { "Just an idea" }, say(mut v, 12.0, ui.FACE_MEDIUM, faint_ink())) } else { push(mut v, "use", "Use it", .Hot, .Make(.Use { id: m.id.clone() })) }
+        }
+        v.text("does", trimmed(m.does, room, 13.5, 3), say(mut v, 13.5, ui.FACE_REGULAR, text_ink()))
+        v.text("who", trimmed(m.who, room, 12.5, 2), say(mut v, 12.5, ui.FACE_REGULAR, soft_ink()))
+        if s.study(m.id) is .Some(x) { decision(s, mut v, x, room) }
+        if m.pitch is .Some(p) && p.ask is .Some(a) { asker(mut v, m, p, a, room) }
+        let rows: Vec<str> = workshop.outcome(m.text, 4)
+        if !rows.is_empty() {
+            let box = v.style(ui.Style { bg: .Some(lift_ink()), radius: 7.0, pad: ui.Insets.xy(12.0, 9.0) })
+            v.col("came", ui.Box { w: .Fill, gap: 4.0, style: box }) { mut v =>
+                for k in 0..rows.len() { v.row_ix(k, ui.Box { w: .Fill }) { mut v => one_line(mut v, "l", mono_cut(rows[k], room - 24.0), 12.0, ui.FACE_MONO, good_ink()) } }
+            }
+        }
+        if m.only_idea() { idea_row(s, mut v, m, room) } else { proof_row(s, mut v, m, room) }
+        if s.test_bad == m.id { note(mut v, "tf", trimmed(s.test_failed, room - 24.0, 12.5, 4), false, !s.test_fixed) }
+        if open { reasons(s, mut v, m, room) }
+    }
+}
+
+/// The person behind it: what they need, whether it does that, and where they wrote it.
+priv fn asker(mut v: ui.View<Msg>, m: workshop.Made, p: workshop.Pitch, a: workshop.Question, room: f32) needs { Skin } {
+    let met: Vec<workshop.Met> = if m.tested is .Some(t) { workshop.needs_met(p, t) } else { [] }
+    v.col("needs", ui.Box { w: .Fill, gap: 5.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 4.0, bottom: 2.0 } }) { mut v =>
+        v.text("l", "They need", say(mut v, 11.5, ui.FACE_SEMIBOLD, faint_ink()))
+        for i in 0..p.wants.len() {
+            let how: workshop.Met = if i < met.len() { met[i] } else { .Unknown }
+            v.row_ix(i, ui.Box { w: .Fill, gap: 9.0 }) { mut v =>
+                sign(mut v, "s", match how { .Yes => "checkmark.circle.fill", .No => "xmark.circle.fill", .Unknown => "circle" }, 12.0, match how { .Yes => good_ink(), .No => bad_ink(), .Unknown => faint_ink() })
+                v.text_box("w", trimmed(p.wants[i].what, room - 26.0, 13.0, 2), .Fill, .Hug, say(mut v, 13.0, ui.FACE_REGULAR, text_ink()))
+            }
+        }
+    }
+    v.row("by", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+        v.text_box("t", trimmed(a.told(), room - 34.0, 12.0, 2), .Fill, .Hug, say(mut v, 12.0, ui.FACE_REGULAR, soft_ink()))
+        round_button(mut v, "go", "arrow.up.right", "Read what they wrote on ${a.site}", 22.0, .Bare, .Open(a.url.clone()))
+    }
+}
+
+/// As much of a line as fits when every letter is as wide as the next.
+priv fn mono_cut(s: str, w: f32) -> str { rl.clip(rl.one_line(s, 400), (w / 7.3).to_u64()) }
+
+/// Whether the research says that it's worth more work.
+priv fn State.may_mend(s: State, id: str) -> bool { if s.study(id) is .Some(x) { x.verdict(s.now) == .Build } else { false } }
+
+pub fn State.study(s: State, id: str) -> Option<research.Study> {
+    for x in s.studies { if x.0 == id { return .Some(x.1.clone()) } }
+    .None
+}
+
+pub fn State.spec_audit(s: State, id: str) -> Option<spec.SpecAudit> {
+    for x in s.spec_audits { if x.0 == id { return .Some(x.1.clone()) } }
+    .None
+}
+
+/// Matching local shippable PROOF_BUNDLE.md path for an idea id or title slug, if forged.
+pub fn State.bundle_for(s: State, id: str, name: str) -> str {
+    let slug: str = workshop.slug_of(name)
+    for b in s.bundles {
+        if b.label == id || (!slug.is_empty() && (b.label == slug || workshop.slug_of(b.label) == slug || workshop.slug_of(b.title) == slug)) {
+            return b.path.clone()
+        }
+    }
+    ""
+}
+
+/// The radar's own words for how a trouble goes on, for people.
+pub fn trend_words(trend: str) -> str { match trend { "rising" => "Rising", "recent-spike" => "New", "persistent" => "For a long time", _ => "" } }
+
+/// Problem Radar live status and recurring developer pain cards (HN, Stack Exchange, Reddit, GitHub).
+pub fn radar_section(s: State, mut v: ui.View<Msg>, w: f32) needs { Skin } {
+    if !s.radar_busy && s.radar.is_empty() && s.radar_err.is_empty() { return }
+    v.col("radar_box", ui.Box { w: .Fixed(w), gap: 10.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 6.0, bottom: 2.0 } }) { mut v =>
+        v.row("hdr", ui.Box { w: .Fill, h: .Fixed(22.0), align: .Center, gap: 8.0 }) { mut v =>
+            v.text("l", "Problem Radar", say(mut v, 11.5, ui.FACE_SEMIBOLD, faint_ink()))
+            if s.radar_busy {
+                turning(mut v, "spin", 12.0)
+                one_line(mut v, "st", "Reading Hacker News, Stack Exchange, Reddit and GitHub…", 12.0, ui.FACE_REGULAR, soft_ink())
+            }
+        }
+        if !s.radar_err.is_empty() {
+            note(mut v, "rerr", trimmed(s.radar_err, w - 40.0, 12.5, 3), false, false)
+        }
+        let shown: u64 = 0
+        for i in 0..s.radar.len() {
+            let cl: view research.RadarCluster = s.radar[i]
+            if shown >= 5 { break }
+            if cl.memory_status == "skip" { continue }
+            shown += 1
+            let st = v.style(ui.Style { bg: .Some(card_ink()), radius: 10.0, border_w: 1.0, border: .Some(line_ink()), pad: ui.Insets { left: 16.0, right: 16.0, top: 14.0, bottom: 14.0 } })
+            let room: f32 = w - 32.0
+            v.col_ix(900 + i, ui.Box { w: .Fill, gap: 6.0, style: st }) { mut v =>
+                v.row("top", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    v.text_box("t", trimmed(cl.title, room - 92.0, 14.5, 2), .Fill, .Hug, say(mut v, 14.5, ui.FACE_SEMIBOLD, text_ink()))
+                    v.text("tr", trend_words(cl.trend), say(mut v, 11.5, ui.FACE_MEDIUM, if cl.trend == "rising" { good_ink() } else { soft_ink() }))
+                }
+                let src_line: str = "${if cl.independent_authors == 1 { "1 person" } else { "${cl.independent_authors} people" }} on ${std.text.join(cl.sources, ", ")}${if cl.memory_status == "reconsider" { ". New since you last looked" } else { "" }}"
+                v.text("meta", trimmed(src_line, room, 12.0, 1), say(mut v, 12.0, ui.FACE_REGULAR, soft_ink()))
+                if !cl.sample_quotes.is_empty() {
+                    v.text("q", trimmed("“${cl.sample_quotes[0]}”", room, 12.5, 2), say(mut v, 12.5, ui.FACE_REGULAR, faint_ink()))
+                }
+                v.row("acts", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, gap: 8.0 }) { mut v =>
+                    let busy: bool = s.making.is_some() || s.testing.is_some() || s.rewriting.is_some() || s.workshop_busy || s.forge_busy
+                    push(mut v, "wk", "Workshop", if busy { .Off } else { .Warm }, .Make(.Workshop { topic: cl.topic_query.clone() }))
+                    if s.ai.is_some() {
+                        push(mut v, "inv", "Investigate", if busy { .Off } else { .Quiet }, .Make(.PickRadar { topic: cl.topic_query.clone() }))
+                    } else {
+                        push(mut v, "cp", "Copy topic", .Quiet, .Craft(.Copy { text: cl.topic_query.clone() }))
+                    }
+                    if !cl.evidence_urls.is_empty() {
+                        round_button(mut v, "src", "arrow.up.right", "Open original source", 22.0, .Bare, .Open(cl.evidence_urls[0].clone()))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Native 10-section Invention Workshop dossier + one-click Forge control inside `ReapoLens.app`.
+pub fn dossier_section(s: State, mut v: ui.View<Msg>, w: f32) needs { Skin } {
+    if !s.workshop_busy && !s.forge_busy && s.dossier.is_none() && s.workshop_err.is_empty() && s.forge_note.is_empty() { return }
+    v.col("dossier_box", ui.Box { w: .Fixed(w), gap: 8.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 6.0, bottom: 2.0 } }) { mut v =>
+        v.row("hdr", ui.Box { w: .Fill, h: .Fixed(22.0), align: .Center, gap: 8.0 }) { mut v =>
+            v.text("l", "Invention Dossier", say(mut v, 11.5, ui.FACE_SEMIBOLD, faint_ink()))
+            if s.workshop_busy {
+                turning(mut v, "wspin", 12.0)
+                one_line(mut v, "wst", "Researching rivals, snowballing complaints, challenging assumptions…", 12.0, ui.FACE_REGULAR, soft_ink())
+            } else if s.forge_busy {
+                turning(mut v, "fspin", 12.0)
+                one_line(mut v, "fst", "Crystallizing spec, locking tests, forging & red-teaming…", 12.0, ui.FACE_REGULAR, soft_ink())
+            }
+        }
+        if !s.workshop_err.is_empty() { note(mut v, "werr", trimmed(s.workshop_err, w - 40.0, 12.5, 3), false, true) }
+        if !s.forge_note.is_empty() { note(mut v, "fnote", trimmed(s.forge_note, w - 40.0, 12.5, 3), false, s.forge_bad) }
+        let .Some(d) = s.dossier else { return }
+        let st = v.style(ui.Style { bg: .Some(card_ink()), radius: 10.0, border_w: 1.0, border: .Some(line_ink()), pad: ui.Insets { left: 16.0, right: 16.0, top: 14.0, bottom: 14.0 } })
+        let room: f32 = w - 32.0
+        v.col("dcard", ui.Box { w: .Fill, gap: 7.0, style: st }) { mut v =>
+            v.row("top", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                v.text_box("t", trimmed(d.topic, room - 110.0, 15.0, 2), .Fill, .Hug, say(mut v, 15.0, ui.FACE_SEMIBOLD, text_ink()))
+                v.text("v", d.verdict, say(mut v, 12.0, ui.FACE_MONO, if d.can_forge { good_ink() } else { soft_ink() }))
+            }
+            v.text("why", trimmed("${d.verdict_why} (${workshop.count(d.authors, "independent author")})", room, 12.5, 3), say(mut v, 12.5, ui.FACE_REGULAR, soft_ink()))
+            if !d.rivals.is_empty() { reason(mut v, "driv", "Rivals", std.text.join(d.rivals, " · "), room, 3) }
+            if !d.assumptions.is_empty() { reason(mut v, "dasm", "Mechanisms", std.text.join(d.assumptions, " · "), room, 3) }
+            reason(mut v, "dsp", "Spec", "${d.spec_summary} · gate: ${d.build_permit}", room, 2)
+            if s.ai.is_some() {
+                let busy: bool = s.forge_busy || s.workshop_busy || s.making.is_some() || s.testing.is_some()
+                v.row("fbar", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center, gap: 8.0 }) { mut v =>
+                    if d.can_forge {
+                        push(mut v, "forge", "Forge locked tool", if busy { .Off } else { .Hot }, .Make(.ForgeDossier { id: d.id.clone(), anyway: false }))
+                    } else {
+                        push(mut v, "ftrial", "Forge trial (--anyway)", if busy { .Off } else { .Quiet }, .Make(.ForgeDossier { id: d.id.clone(), anyway: true }))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether it exists already, in one line, with the way there, and why in another.
+priv fn decision(s: State, mut v: ui.View<Msg>, x: research.Study, room: f32) needs { Skin } {
+    let r: research.Ruling = research.decide(x, s.now)
+    let there: bool = r.verdict == .UseExisting || r.verdict == .Configure || r.verdict == .Combine
+    v.row("found", ui.Box { w: .Fill, align: .Center, gap: 8.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 4.0, bottom: 0.0 } }) { mut v =>
+        sign(mut v, "s", if there { "checkmark.circle.fill" } else if r.verdict == .Build { "hammer.fill" } else { "questionmark.circle" }, 13.0, if there { good_ink() } else { soft_ink() })
+        v.text_box("t", trimmed(x.headline(r), room - 62.0, 13.5, 2), .Fill, .Hug, say(mut v, 13.5, ui.FACE_SEMIBOLD, text_ink()))
+        if !r.uses.is_empty() { if x.rival(r.uses[0]) is .Some(u) { round_button(mut v, "go", "arrow.up.right", "Open ${u.name}", 24.0, .Bare, .Open(u.url.clone())) } }
+    }
+    v.text("foundwhy", trimmed(first_words(r.why), room, 12.0, 2), say(mut v, 12.0, ui.FACE_REGULAR, soft_ink()))
+}
+
+/// The first sentence. The rest is one click away.
+pub fn first_words(s: str) -> str { let n: u64 = std.text.find(s, ". ") ?? s.len(); s[0..std.num.min(n + 1, s.len())].clone() }
+
+/// What was found: the solutions, what the best one does of what's needed, and what nobody knows.
+priv fn found(s: State, mut v: ui.View<Msg>, x: research.Study, room: f32) needs { Skin } {
+    let r: research.Ruling = research.decide(x, s.now)
+    let n: u64 = 0
+    for u in x.real_rivals() {
+        let (yes, some) = x.met(u.id)
+        if n >= 4 || yes + some == 0 { continue }
+        n += 1
+        v.row_ix(800 + n, ui.Box { w: .Fill, h: .Fixed(24.0), align: .Center, gap: 12.0 }) { mut v =>
+            v.text_box("l", if n == 1 { "What there is" } else { "" }, .Fixed(92.0), .Fixed(16.0), say(mut v, 12.0, ui.FACE_MEDIUM, faint_ink()))
+            one_line(mut v, "t", trimmed("${u.name}: ${x.tally(u.id)} of what's needed${if u.gone { ", no longer looked after" } else { "" }}", room - 104.0 - 34.0, 12.5, 1), 12.5, ui.FACE_REGULAR, text_ink())
+            round_button(mut v, "go", "arrow.up.right", "Open ${u.name}", 22.0, .Bare, .Open(u.url.clone()))
+        }
+    }
+    if n == 0 { reason(mut v, "none", "What there is", "Nothing that does this was found.", room, 2) }
+    let top: str = if r.uses.is_empty() { if x.best() is .Some(b) { b.id.clone() } else { "" } } else { r.uses[0].clone() }
+    if !top.is_empty() {
+        let k: u64 = 0
+        for need in x.of(.Need) {
+            let .Some(c) = x.cell(need.id, top) else { continue }
+            if k >= 8 { break }
+            k += 1
+            v.row_ix(820 + k, ui.Box { w: .Fill, align: .Center, gap: 9.0, pad: ui.Insets { left: 104.0, right: 0.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+                sign(mut v, "s", if c.fit.meets() { "checkmark.circle.fill" } else if c.fit == .Partial { "minus.circle" } else if c.fit == .Unsupported { "xmark.circle.fill" } else { "questionmark.circle" }, 11.0, if c.fit.meets() { good_ink() } else if c.fit == .Unsupported { bad_ink() } else { faint_ink() })
+                v.text_box("w", trimmed(need.says, room - 104.0 - 60.0, 12.5, 2), .Fill, .Hug, say(mut v, 12.5, ui.FACE_REGULAR, soft_ink()))
+                if !c.proofs.is_empty() { round_button(mut v, "go", "arrow.up.right", "See where it says so", 20.0, .Bare, .Open(c.proofs[0].url.clone())) }
+            }
+        }
+    }
+    if r.verdict != .Build && r.verdict != .UseExisting && r.verdict != .Configure && !r.lacks.is_empty() { reason(mut v, "lacks", "Still open", std.text.join(r.lacks, "; "), room, 4) }
+    if !x.holes.is_empty() { reason(mut v, "holes", "Not seen", std.text.join(x.holes, "; "), room, 3) }
+    if !x.notes.is_empty() { reason(mut v, "notes", "Look first", std.text.join(x.notes, "; "), room, 3) }
+    reason(mut v, "looked", "Looked up", "${x.age(s.now)}${if x.asked.is_empty() { "" } else { ", searched for: ${std.text.join(x.asked, "; ")}" }}", room, 2)
+}
+
+/// What may be pressed about building it. Looking comes first; whoever has seen what there is may still build it.
+priv fn build_button(s: State, mut v: ui.View<Msg>, m: workshop.Made, busy: bool) needs { Skin } {
+    let known: Option<research.Study> = s.study(m.id)
+    let r: Option<research.Verdict> = if known is .Some(x) { if x.fresh(s.now) { .Some(x.verdict(s.now)) } else { .None } } else { .None }
+    if r is .Some(w) && w != .Build {
+        push(mut v, "anyway", "Build it anyway", if busy { .Off } else { .Quiet }, .Make(.Anyway { id: m.id.clone() }))
+        if w != .UseExisting && w != .Configure { push(mut v, "again", "Look again", if busy { .Off } else { .Quiet }, .Make(.LookUp { id: m.id.clone() })) }
+        return
+    }
+    push(mut v, "build", if m.missing.is_empty() { "Build it" } else { "Try again" }, if busy { .Off } else { .Warm }, .Make(.Build { id: m.id.clone() }))
+}
+
+/// Under an idea that nothing was built for: what's in the way.
+priv fn idea_row(s: State, mut v: ui.View<Msg>, m: workshop.Made, room: f32) needs { Skin } {
+    if s.study(m.id).is_none() || !m.missing.is_empty() { v.text("ran", trimmed(idea_words(m, s.making.is_some()), room, 12.0, 3), say(mut v, 12.0, ui.FACE_REGULAR, faint_ink())) }
+    v.row("more", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center, gap: 8.0 }) { mut v =>
+        let busy: bool = s.testing.is_some() || s.making.is_some() || s.rewriting.is_some()
+        if s.ai.is_some() { build_button(s, mut v, m, busy) }
+        push(mut v, "why", if s.open_idea == m.id { "Less" } else { "Why this one?" }, .Quiet, .Make(.Open { id: m.id.clone() }))
+        let said: str = s.verdict(m.id)
+        if !said.is_empty() { one_line(mut v, "said", workshop.kind_said(said), 12.0, ui.FACE_REGULAR, soft_ink()) }
+    }
+}
+
+pub fn idea_words(m: workshop.Made, building: bool) -> str {
+    if !m.missing.is_empty() { "Nothing is built. In the way: ${m.missing}" } else if building { "Nothing is built yet. First it's looked up whether it exists already." } else { "Nothing is built yet." }
+}
+
+/// How much is proven, and the two buttons that say more.
+priv fn proof_row(s: State, mut v: ui.View<Msg>, m: workshop.Made, room: f32) needs { Skin } {
+    if s.testing is .Some(t) {
+        if t.id == m.id {
+            v.row("proof", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, gap: 9.0 }) { mut v =>
+                turning(mut v, "turn", 13.0)
+                one_line(mut v, "doing", if t.stopping { "Stopping" } else { trimmed(t.words, room - 90.0, 12.5, 1) }, 12.5, ui.FACE_REGULAR, text_ink())
+                v.space()
+                if !t.stopping { push(mut v, "stop", "Stop", .Quiet, .Make(.Test { id: m.id.clone(), fix: false })) }
+            }
+            return
+        }
+    }
+    let busy: bool = s.testing.is_some() || s.making.is_some() || s.rewriting.is_some()
+    v.text("ran", trimmed(ran_words(m), room, 12.0, 2), say(mut v, 12.0, ui.FACE_REGULAR, proof_ink(m)))
+    let known: bool = s.study(m.id).is_some()
+    if m.trial { v.text("trial", if known { "${research.TRIAL}." } else { "Nobody looked whether this exists already." }, say(mut v, 12.0, ui.FACE_REGULAR, soft_ink())) }
+    if !m.missing.is_empty() { v.text("lacks", trimmed("This is only the core. Still missing: ${m.missing}", room, 12.0, 2), say(mut v, 12.0, ui.FACE_REGULAR, warn_ink())) }
+    if m.own && s.ai.is_some() && m.fed() { v.text("own", trimmed(m.goes(s.ai_name()), room, 12.0, 2), say(mut v, 12.0, ui.FACE_REGULAR, soft_ink())) }
+    v.row("more", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center, gap: 8.0 }) { mut v =>
+        // What fell can be repaired when some of it was written for this; borrowed parts stay as they are.
+        let fell: bool = if m.tested is .Some(t) { t.held() < t.cases.len() && !workshop.own_pieces(m.flow).is_empty() } else { false }
+        if s.ai.is_some() && m.fed() && !(fell && known && !s.may_mend(m.id)) { push(mut v, "hard", if fell { "Repair it" } else if m.tested.is_some() { "Test it again" } else { "Test it hard" }, if busy { .Off } else { .Warm }, .Make(.Test { id: m.id.clone(), fix: fell })) }
+        if fell && known && s.ai.is_some() && !s.may_mend(m.id) { push(mut v, "anyway", "Repair it anyway", if busy { .Off } else { .Quiet }, .Make(.Anyway { id: m.id.clone() })) }
+        if !known && s.ai.is_some() && m.pitch.is_some() { push(mut v, "exists", "Does it exist?", if busy { .Off } else { .Quiet }, .Make(.LookUp { id: m.id.clone() })) }
+        push(mut v, "why", if s.open_idea == m.id { "Less" } else { "Why this one?" }, .Quiet, .Make(.Open { id: m.id.clone() }))
+        let said: str = s.verdict(m.id)
+        if !said.is_empty() { one_line(mut v, "said", workshop.kind_said(said), 12.0, ui.FACE_REGULAR, soft_ink()) }
+    }
+}
+
+priv fn proof_ink(m: workshop.Made) -> ui.Color needs { Skin } {
+    let .Some(t) = m.tested else { return faint_ink() }
+    if t.held() == t.cases.len() { good_ink() } else { warn_ink() }
+}
+
+/// The reasons: what fell, the problem behind it, what speaks against it, and what the user thinks.
+priv fn reasons(s: State, mut v: ui.View<Msg>, m: workshop.Made, room: f32) needs { Skin } {
+    v.col("why", ui.Box { w: .Fill, gap: 9.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 6.0, bottom: 2.0 } }) { mut v =>
+        if m.tested is .Some(t) {
+            let n: u64 = 0
+            for c in t.cases {
+                if c.held { continue }
+                n += 1
+                if n <= 5 { reason(mut v, "fell$n", if n == 1 { "What fell" } else { "" }, "${c.name}: ${c.why}", room, 3) }
+            }
+            if n > 5 { reason(mut v, "fellmore", "", "and ${n - 5} more", room, 1) }
+            for x in t.weight { if !x.1 { reason(mut v, "need${x.0}", "Not shown", "No test came out differently without ${x.0}.", room, 2) } }
+        }
+        for g in m.goes_in {
+            if g.0 != m.goes_in[0].0 { break }
+            let rows: Vec<str> = []
+            for l in g.1.lines() { if rows.len() < 7 && !l.trim().is_empty() { rows.push(l.clone()) } }
+            v.row("in", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+                v.text_box("l", "What goes in", .Fixed(92.0), .Fixed(16.0), say(mut v, 12.0, ui.FACE_MEDIUM, faint_ink()))
+                v.col("t", ui.Box { w: .Fill, gap: 3.0 }) { mut v => for k in 0..rows.len() { v.row_ix(k, ui.Box { w: .Fill }) { mut v => one_line(mut v, "x", mono_cut(rows[k], room - 104.0), 11.5, ui.FACE_MONO, soft_ink()) } } }
+                small_button(mut v, "copy", "doc.on.doc", "Copy this example, to fill in your own", .Craft(.Copy { text: g.1.clone() }))
+            }
+        }
+        if s.study(m.id) is .Some(x) { found(s, mut v, x, room) }
+        if s.spec_audit(m.id) is .Some(a) {
+            reason(mut v, "spec", "Spec", "Document compliance: ${a.overall.label()} (${a.traceability_pct}% traced, ${a.findings.len()} findings) · Runtime verification: ${a.software_verified.label()}", room, 3)
+        }
+        let bpath: str = s.bundle_for(m.id, m.flow.name)
+        if !bpath.is_empty() {
+            v.row("bundle", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, gap: 12.0 }) { mut v =>
+                v.text_box("l", "Proof", .Fixed(92.0), .Fixed(16.0), say(mut v, 12.0, ui.FACE_MEDIUM, faint_ink()))
+                push(mut v, "openb", "Open Proof Bundle", .Quiet, .Open(bpath))
+            }
+        }
+        if m.tested is .Some(t) {
+            let vrep: workshop.VerificationReport = workshop.verification_summary(t, .None)
+            if !vrep.uncertain.is_empty() { reason(mut v, "uncertain", "Still open", vrep.uncertain[0], room, 3) }
+            if !vrep.human_needed.is_empty() { reason(mut v, "human", "Check yourself", vrep.human_needed[0], room, 3) }
+        }
+        if m.pitch is .Some(p) && !p.challenged.is_empty() {
+            reason(mut v, "challenged", "Assumptions", std.text.join(p.challenged, "; "), room, 3)
+        }
+        others(s, mut v, m, room)
+        if m.pitch is .Some(p) {
+            if p.ask.is_some() {
+                for i in 0..p.wants.len() { reason(mut v, "said$i", if i == 0 { "Their words" } else { "" }, "“${p.wants[i].said}”", room, 3) }
+                if !p.beyond.is_empty() { reason(mut v, "beyond", "Can't do here", std.text.join(p.beyond, "; "), room, 4) }
+            }
+            for x in [("when", "When", p.when.clone()), ("where", "Where", p.where_.clone()), (if p.ask.is_some() { "why" } else { "costs" }, if p.ask.is_some() { "Why" } else { "What it costs" }, p.costs.clone()), ("today", "Today", p.today.clone()), ("switchFor", "Why switch", p.switch_for.clone()), ("odd", "Unusual", p.odd.clone())] {
+                if !x.2.is_empty() { reason(mut v, x.0, x.1, "${x.2}${if p.guesses.contains(x.0) { " (a guess)" } else { "" }}", room, 4) }
+            }
+            if !p.like.is_empty() && s.study(m.id).is_none() { reason(mut v, "like", "Already there", "${std.text.join(p.like, "; ")}. From memory, not looked up.", room, 3) }
+            for c in p.against { if workshop.one_of(c.0, ["customer", "engineer", "rival", "expert"]) { reason(mut v, "c${c.0}", critic_word(c.0), c.1, room, 3) } }
+            if !p.proof.is_empty() { reason(mut v, "test", "Find out first", p.proof, room, 3) }
+        } else if !m.today.is_empty() { reason(mut v, "today", "Today", m.today, room, 4) }
+        if !m.only_idea() || !from_parts(m).is_empty() { reason(mut v, "of", if m.only_idea() { "From" } else { "Made of" }, if m.only_idea() { from_parts(m) } else { m.pieces() }, room, 3) }
+        v.text("ask", "What do you think? The next ideas go by it.", say(mut v, 12.0, ui.FACE_REGULAR, faint_ink()))
+        let said: str = s.verdict(m.id)
+        let lines: Vec<Vec<str>> = [["save", "more", "early"], ["obvious", "exists", "useless", "costly"]]
+        for line in lines {
+            v.row(line[0], ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, gap: 6.0 }) { mut v =>
+                for k in line { chip(mut v, k, verdict_word(k), said == k, .Make(.Judge { id: m.id.clone(), kind: k.clone() })) }
+            }
+        }
+    }
+}
+
+/// Who else has the problem: what people wrote, with links, kept apart from what an AI thinks.
+priv fn others(s: State, mut v: ui.View<Msg>, m: workshop.Made, room: f32) needs { Skin } {
+    if m.heard is .Some(e) {
+        reason(mut v, "heard", "Who has it", e.words(), room, 3)
+        for i in 0..std.num.min(e.voices.len(), 3) {
+            let x: view workshop.Voice = e.voices[i]
+            v.row_ix(700 + i, ui.Box { w: .Fill, h: .Fixed(24.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 104.0, right: 0.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+                one_line(mut v, "t", trimmed(x.title, room - 104.0 - 34.0, 12.5, 1), 12.5, ui.FACE_REGULAR, text_ink())
+                round_button(mut v, "go", "arrow.up.right", "Read it on GitHub: ${x.repo}", 22.0, .Bare, .Open(x.url.clone()))
+            }
+        }
+        reason(mut v, "asked", "", "Searched for: ${std.text.join(e.asked, " / ")}", room, 2)
+        return
+    }
+    let asks: Vec<str> = workshop.searches(m.pitch)
+    if asks.is_empty() { return }
+    if s.asking == m.id { note(mut v, "asking", "Looking on GitHub", true, false); return }
+    v.row("who", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, gap: 10.0 }) { mut v =>
+        push(mut v, "b", "Who has this problem?", if s.asking.is_empty() { .Quiet } else { .Off }, .Make(.Who { id: m.id.clone() }))
+        one_line(mut v, "w", if s.ask_bad == m.id { trimmed(s.ask_failed, room - 190.0, 12.0, 1) } else { "Searches GitHub for: ${rl.clip(std.text.join(asks, " / "), ((room - 330.0) / 6.0).to_u64())}" }, 12.0, ui.FACE_REGULAR, if s.ask_bad == m.id { bad_ink() } else { faint_ink() })
+    }
+}
+
+priv fn reason(mut v: ui.View<Msg>, key: str, label: str, words: str, room: f32, lines: u64) needs { Skin } {
+    v.row(key, ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+        v.text_box("l", label, .Fixed(92.0), .Fixed(16.0), say(mut v, 12.0, ui.FACE_MEDIUM, faint_ink()))
+        v.text("t", trimmed(words, room - 104.0, 12.5, lines), say(mut v, 12.5, ui.FACE_REGULAR, soft_ink()))
+    }
+}
+
+/// The parts an idea names, without what they do.
+priv fn from_parts(m: workshop.Made) -> str {
+    let out: Vec<str> = []
+    if m.pitch is .Some(p) { for id in p.parts { let n: u64 = std.text.find(id, "/") ?? id.len(); let short: str = id[std.num.min(n + 1, id.len())..id.len()].clone(); out.push(short.replace("#", ": ")) } }
+    std.text.join(out, ", ")
+}
+
+pub fn critic_word(key: str) -> str {
+    match key { "customer" => "The user", "engineer" => "An engineer", "rival" => "A rival", "expert" => "An expert", _ => key.clone() }
+}
+
+pub fn verdict_word(key: str) -> str {
+    match key { "save" => "Save it", "more" => "More like this", "early" => "Too early", "obvious" => "Too obvious", "exists" => "Already exists", "useless" => "Not useful", "costly" => "Too expensive", _ => key.clone() }
+}
+
+/// How sure one can be of it.
+pub fn ran_words(m: workshop.Made) -> str {
+    if m.tested is .Some(t) {
+        let end: str = if t.held() < t.cases.len() { " Don't rely on it yet." } else if t.again == .Some(true) { " Twice, with the same result." } else { "" }
+        let asked: str = if m.pitch is .Some(p) && p.ask.is_some() { "${workshop.met_words(p, t)} " } else { "" }
+        return "$asked${t.score()} hard tests.$end"
+    }
+    let open: Vec<str> = workshop.left_open(m.flow)
+    let mine: str = if open.is_empty() { "" } else { " You ${std.text.join(open, " and ")}." }
+    if m.stood.is_empty() { "It ran, and gave ${m.came}. Whether it's right wasn't tested." } else { "It ran on an example. Whether it's right wasn't tested.$mine" }
+}

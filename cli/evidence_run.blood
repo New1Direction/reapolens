@@ -1,0 +1,53 @@
+namespace repolen
+
+// "Who has this problem?": looks on GitHub for people who wrote about it. Only on a click or a command, and all that
+// leaves this Mac are the few words that are shown next to the result.
+
+priv fn heard_path(shelf: str, id: str) -> str { "${workshop.folder_of(shelf)}/heard/$id.json" }
+
+pub fn read_heard(shelf: str, id: str) -> Option<workshop.Evidence> needs { std.sys.Fs } {
+    if !build_id(id) { return .None }
+    let text: str = std.sys.Fs.read_text(heard_path(shelf, id)) ?? return .None
+    workshop.evidence_from(rl.V.of(rl.json_parse(text) ?? "{}"))
+}
+
+/// Searches, and keeps what came out next to the idea.
+pub fn who_has_it(m: workshop.Made, set: Settings, words: str = "") -> workshop.Evidence needs { http.Client, std.sys.Clock, std.sys.Fs } fails { rl.Thrown } {
+    if !build_id(m.id) || set.shelf.is_empty() { fail thrown("that idea isn't kept anywhere") }
+    let _ = settle_sights(set.shelf, workshop.repos_of(m.parts()), set.github_token)
+    // An idea from before rounds were kept has nothing to search for of its own: the user types the words.
+    if !workshop.may_mention(m.parts(), .Fast, read_openly(set.shelf)) || (m.pitch.is_some() && own_round(set.shelf, m.round)) { fail thrown("this idea is about your own projects, so its words aren't sent to GitHub") }
+    let g: workshop.Guard = own_guard(set.shelf, set.me)
+    let e = workshop.Evidence { asked: if words.is_empty() { workshop.searches(m.pitch) } else { [workshop.plain_search(words)] }, at: (std.time.wall_ns() / 1000000000).to_u64() }
+    e.asked.retain { q => !g.stops(q) }
+    if e.asked.is_empty() { fail thrown("this idea is from before ReapoLens noted what to search for. Say it: repolen who ${m.id} --for \"redact secrets\"") }
+    let all: Vec<workshop.Voice> = []
+    for q in e.asked {
+        let (some, came) = workshop.voices_in(github_says(workshop.issue_url(q), set.github_token)?, q)
+        e.came += came
+        for x in some { all.push(x.clone()) }
+    }
+    e.voices = workshop.one_each(all)
+    let path: str = heard_path(set.shelf, m.id)
+    try {
+        std.sys.Fs.make_dir_all(workshop.folder_of(path))?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("${workshop.evidence_json(e)}\n"))?
+    } catch { x => fail thrown("could not keep what was found: ${x.kind.message()}") }
+    e
+}
+
+pub fn who_command(args: Vec<str>, words: Vec<str>, set: Settings) -> str needs { http.Client, std.sys.Clock, std.sys.Fs } fails { rl.Thrown } {
+    let bad: Vec<str> = []
+    let name: str = std.text.join(words, " ")
+    let found: Option<workshop.Made> = .None
+    for m in read_mades(set.shelf, all_parts(read_shelf(set.shelf, mut bad))) { if m.id == name || std.text.ascii_lower_str(m.flow.name) == std.text.ascii_lower_str(name) { found = .Some(m.clone()) } }
+    let .Some(m) = found else { fail thrown("which idea? See them with: repolen hard") }
+    let e: workshop.Evidence = who_has_it(m, set, option(args, "--for"))?
+    if args.contains("--json") { return "${workshop.evidence_json(e)}\n" }
+    let o: str = "\n  ${m.flow.name}: ${e.words()}\n  Searched GitHub for: ${std.text.join(e.asked, " / ")}\n"
+    for i in 0..std.num.min(e.voices.len(), 12) {
+        let x: view workshop.Voice = e.voices[i]
+        o.push("\n  ${x.title}\n    ${x.repo}, ${workshop.date_text(x.day)}, ${workshop.count(x.answers, "answer")}, ${workshop.count(x.thumbs, "thumb")} up\n    ${x.url}\n")
+    }
+    "$o\n"
+}

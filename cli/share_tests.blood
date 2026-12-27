@@ -1,0 +1,89 @@
+namespace repolen
+
+const SAY: str = "{\"id\":\"a/say#shout\",\"name\":\"shout\",\"repo\":\"a/say\",\"language\":\"JavaScript\",\"about\":\"Makes it loud.\",\"license\":\"MIT\",\"offers\":[{\"name\":\"shout\",\"slot\":\"shout\",\"kind\":\"function\",\"takes\":[{\"name\":\"text\",\"type\":\"string\"}],\"gives\":{\"type\":\"string\"}}]}"
+
+test "a build is shared as a file, never over another one, and opened again" {
+    provide { std.sys.Host, http.DnsLookup, http.Client.Live, std.tasks.PoolTasks } {
+        let home: str = "${std.sys.Fs.resolve("/tmp") ?? ""}/repolen-share-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        std.sys.Fs.make_dir_all("$home/shelf")?
+        std.sys.Fs.write_atomic("$home/shelf/a__say.json", std.bytes.of_str("{\"repo\":\"a/say\",\"commit\":\"4bac4a0a4bac4a0a4bac4a0a4bac4a0a4bac4a0a\",\"license\":\"MIT\",\"parts\":[$SAY]}"))?
+        let bad: Vec<str> = []
+        let shelf: Vec<Shelved> = read_shelf("$home/shelf", mut bad)
+        let parts: Vec<workshop.Part> = all_parts(shelf)
+        assert parts.len() == 1 && bad.is_empty()
+        let f = workshop.Flow { name: "Loud / news" }
+        let one: u64 = f.snap(workshop.plain_brick("file") ?? fail thrown("no file brick"), 0)
+        f.type_in(one, 0, "$home/diary.txt")
+        let _ = f.snap(workshop.bricks_of(parts[0])[0].clone(), one)
+
+        note_sights("$home/shelf", [("a/say", .Public)], 1)
+        let (path, left) = share_build(f, shelf, "$home/projects", "$home/shelf", "")?
+        assert path.starts_with("$home/projects/Shared builds/") && path.ends_with(".repolen") && left.len() == 1
+        assert !(std.sys.Fs.read_text(path) ?? "diary").contains("diary")
+        // The same build again is the same file; another one gets a name of its own.
+        assert share_build(f, shelf, "$home/projects", "$home/shelf", "")?.0 == path
+        f.type_in(one, 0, "")
+        let _ = f.snap(workshop.plain_brick("keep") ?? fail thrown("no keep brick"), 2)
+        let (other, _none) = share_build(f, shelf, "$home/projects", "$home/shelf", "")?
+        assert other != path && (std.sys.Fs.read_text(path) ?? "") != (std.sys.Fs.read_text(other) ?? "")
+
+        // Here everything is on the shelf already; elsewhere it says what's missing.
+        assert read_shared(path, parts)?.lacks(parts).is_empty()
+        assert read_shared(path, [])?.lacks([]) == [("a/say", "4bac4a0a4bac4a0a4bac4a0a4bac4a0a4bac4a0a", ["shout"])]
+        let ran = try { run_command(path, "$home/empty", "", false, false, false, "")? }
+        assert ran is .Err(e) && e.msg.contains("--parts")
+
+        // What isn't a build is turned down, and another version on the shelf is never replaced.
+        std.sys.Fs.write_atomic("$home/x.repolen", std.bytes.of_str("not json"))?
+        for no in ["$home/x.repolen", "$home/nowhere.repolen", "$home/shelf"] { assert (try { read_shared(no, parts)? }) is .Err(_) }
+        let again = try { get_parts([("a/say", "", [])], shelf, "$home/shelf", "")? }
+        assert again is .Err(w) && w.msg.contains("another version")
+        assert (try { get_parts([("../x", "", [])], [], "$home/shelf", "")? }) is .Err(_)
+    }
+}
+
+test "the builds in examples/ still open, run offline, and give what their guide says" {
+    provide { std.sys.Host, http.DnsLookup, http.Client.Live, std.tasks.PoolTasks } {
+        if find_program("node", ways()).is_none() || std.os.target() != .MacOs { return }
+        let home: str = "${std.sys.Fs.resolve("/tmp") ?? ""}/repolen-examples-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        std.sys.Fs.make_dir_all("$home/shelf")?
+        let set = Settings { github_token: "", provider: "", keys: [], models: [], model_timeout_ms: 1000, report_dir: "", chosen_dir: false, open_reports: false, shelf: "$home/shelf", me: [] }
+        for x in [("goat-slipping-early", "csv", "clover", "2026-05-10"), ("where-my-playing-stumbles", "txt", "g#4", "start at e4")] {
+            let f: workshop.Flow = read_shared("examples/${x.0}.repolen", [])?
+            let goes_in: str = std.sys.Fs.read_text("examples/${x.0}.${x.1}")?
+            let (end, broke) = run_with(f, "{\"1\":${rl.jstr(goes_in)}}", [], runs_dir(set.shelf), runs_dir(set.shelf), set, ways())?
+            assert broke.is_empty()
+            let .Some(t) = end else { fail thrown("${x.0} gave nothing") }
+            let said: str = std.text.lower(workshop.plain_result(t))
+            assert said.contains(x.2) && said.contains(x.3)
+        }
+    }
+}
+
+test "in the terminal, a build that works on a text gets it from a file" {
+    provide { std.sys.Host, http.DnsLookup, http.Client.Live, std.tasks.PoolTasks } {
+        if find_program("node", ways()).is_none() || std.os.target() != .MacOs { return }
+        let home: str = "${std.sys.Fs.resolve("/tmp") ?? ""}/repolen-with-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        std.sys.Fs.make_dir_all("$home/shelf")?
+        std.sys.Fs.write_atomic("$home/count.json", std.bytes.of_str("""
+        {"name":"Count","bricks":[{"id":1,"plain":"text","in":{}},{"id":2,"own":"count","name":"count","language":"JavaScript","takes":"text:text","gives":"number",
+        "code":"export default (text) => { if (!text.startsWith('plum tart')) throw new Error('it got ' + text); return text.length; }","in":{"text":{"from":1}}}]}
+        """))?
+        std.sys.Fs.write_atomic("$home/notes.txt", std.bytes.of_str("plum tart\nand a kiwi"))?
+        assert ran_with(home, "$home/notes.txt") == ""
+        assert ran_with(home, "").contains("--with")
+        assert ran_with(home, "$home/nowhere.txt").contains("could not read")
+        std.sys.Fs.write_atomic("$home/empty.txt", std.bytes.of_str(" \n"))?
+        assert ran_with(home, "$home/empty.txt").contains("is empty")
+        // What went in is in no file of the run.
+        for e in std.sys.Fs.list("$home/runs")? { for at in ["build.json", "run.mjs", "src/flow.js", "src/plain.js"] { assert !(std.sys.Fs.read_text("$home/runs/${e.name}/$at") ?? "").contains("kiwi") } }
+    }
+}
+
+priv fn ran_with(home: str, with: str) -> str needs { http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let _ = run_command("$home/count.json", "$home/shelf", "", false, false, false, "", with) catch { e => return e.msg.clone() }
+    ""
+}

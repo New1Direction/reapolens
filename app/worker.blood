@@ -1,0 +1,692 @@
+namespace app
+
+// Everything slow happens here, beside the window: asking GitHub, taking repos apart, building, thinking.
+// The window hands over a job and picks up the news. Nothing in this file starts by itself.
+
+pub enum Job {
+    /// What the user set, to be kept.
+    KeepPrefs { prefs: repolen.Prefs },
+    /// Which programs are here and signed in, without asking anybody outside.
+    CheckLinks,
+    /// Tell Claude Code about ReapoLens's tools.
+    AddTools,
+    /// Check the user's own key for this AI and put it in the Keychain, or take it out of there.
+    KeepKey { brain: repolen.Brain, key: str },
+    DropKey { brain: repolen.Brain },
+    /// Is the Mac dark now?
+    AskMac,
+    Ring,
+    /// Read the shelf and the last look from disk. The only job that runs without a click: it's local.
+    Load,
+    Look { language: str },
+    /// GitHub's trending list for a language ("" for all) and a period.
+    Trend { language: str, since: str },
+    Search { n: u64, words: str, sift: workshop.Sift, language: str, page: u64 },
+    /// A README, and with `bare` also what GitHub knows about the repo, for when only its name is known.
+    /// `language` is its main one, when that's known.
+    Readme { repo: str, bare: bool, language: str },
+    /// The pictures of these accounts: those kept on this Mac, and with `ask` the others from GitHub.
+    Faces { owners: Vec<str>, ask: bool },
+    /// `owner/repo`, a GitHub address or a folder.
+    Take { what: str },
+    /// Which parts go with this one?
+    Match { id: str },
+    ReadForecasts,
+    /// Ask GitHub how open predictions turned out, for one repo or, with "", for all.
+    CheckForecasts { repo: str },
+    DropForecast { file: str },
+    /// Which bricks could go behind this one, or into that plug? Answered from what's on the shelf.
+    Fits { n: u64, flow: workshop.Flow, after: Option<u64>, into: Option<(u64, u64)>, asked: str },
+    KeepBuild { id: str, flow: workshop.Flow, at: u64 },
+    ReadBuild { id: str },
+    DropBuild { id: str },
+    /// Put a build into a folder of the user's own.
+    KeepAsProject { flow: workshop.Flow },
+    /// Write a build into a file for somebody else, and read one somebody gave.
+    ShareBuild { flow: workshop.Flow },
+    ReadShared { path: str },
+    /// Take apart the repos a shared build takes its parts from, each in the version it was made with.
+    GetParts { lacks: Vec<(str, str, Vec<str>)> },
+    /// Run a build in the sandbox, stop it, or fetch the packages it needs. These have a worker of their own.
+    RunBuild { n: u64, flow: workshop.Flow, pasted: str },
+    StopRun,
+    /// Turn a build on that stays on, in one of the places for those, or turn off the one that's there. Every place has a
+    /// worker of its own.
+    StartLive { place: u64, n: u64, flow: workshop.Flow },
+    StopLive { place: u64 },
+    GetPacks { n: u64, flow: workshop.Flow },
+    /// Try the parts of this repo, or with "" of all that weren't tried yet. Has a worker of its own.
+    TryParts { repo: str },
+    StopTry,
+    Prove { dir: str, kind: str },
+    /// An address or a file for the Mac to open.
+    Open { url: str },
+    /// Ask Claude something in a chat. Has a worker of its own.
+    Talk { question: Question },
+    /// Stop answering.
+    Hush,
+    /// Ask Claude for things to make out of parts that ran, or stop that. Has a worker of its own.
+    Make { wish: str, mode: workshop.Mode },
+    /// Look for what people ask for in public. The topic may be empty.
+    Problems { topic: str },
+    /// Build one idea that was picked before, and nothing else.
+    /// First it's looked up whether something does it already. `anyway`: the user saw what came out and wants it all the same.
+    BuildIdea { id: str, anyway: bool },
+    /// Look up whether something like this idea exists already, and build nothing.
+    LookUp { id: str },
+    /// Have Claude write tests for an idea without showing it how it's built, and run them here.
+    /// Look on GitHub for people who have an idea's problem.
+    Who { id: str },
+    /// Scan public developer pain feeds via Problem Radar (deterministic, works without Claude).
+    Radar { domain: str },
+    /// Run the full 10-section invention workshop pipeline for a topic.
+    Workshop { topic: str },
+    /// Crystallize spec + forge locked black-box tool & Proof Bundle from a studied spec id.
+    ForgeSpec { id: str, anyway: bool },
+    /// Promote a verified Proof Bundle into a standalone local git repository via `repolen ship`.
+    ShipBundle { dir: str, label: str },
+    /// Test an idea hard, or repair what fell the last time.
+    TestHard { id: str, fix: bool, anyway: bool },
+    /// What the user thinks of an idea; the same again takes it back.
+    Judge { id: str, kind: str },
+    /// What the user thinks of a forged Proof Bundle; written to ReapoLens memory to calibrate future Radar runs.
+    JudgeBundle { id: str, title: str, kind: str },
+    /// Have Claude write this part again for builds. Works on the same line as the ideas, and `StopMake` stops it, too.
+    Rewrite { id: str, lang: workshop.Lang },
+    StopMake,
+    /// The ideas that worked.
+    ReadMade,
+    /// Write a chat down.
+    Keep { chat: Chat },
+    ReadChat { id: str },
+    Stop,
+}
+
+pub struct Mate {
+    pub id: str,
+    /// The other part comes after this one.
+    pub after: bool,
+    pub fit: workshop.Fit,
+    pub how: str,
+}
+
+pub enum News {
+    Links { links: repolen.Links },
+    /// `why` it didn't work, or "".
+    ToolsAdded { why: str },
+    /// What came of a key: "" when it's kept, or gone as asked.
+    KeyKept { brain: repolen.Brain, why: str },
+    MacLook { dark: bool },
+    /// `claude`: whether the chat can run.
+    Shelf { all: Vec<repolen.Shelved>, bad: Vec<str>, feed: repolen.Feed, ai: Option<repolen.Brain>, bill: str, chats: Vec<ChatName>, trend: repolen.Trend, forecasts: Vec<workshop.Forecast>, builds: Vec<repolen.BuildName> },
+    /// `asked`: GitHub was asked about them. `done`: how many it looked at, and `why` it couldn't do the rest.
+    Forecasts { all: Vec<workshop.Forecast>, asked: bool, done: u64, why: str },
+    Heard { chat: str, heard: Heard },
+    ChatRead { chat: Option<Chat> },
+    Said { line: str },
+    Looked { feed: repolen.Feed },
+    LookFailed { why: str },
+    Trended { trend: repolen.Trend },
+    TrendFailed { key: str, why: str },
+    FoundRepos { n: u64, found: repolen.Found },
+    SearchFailed { n: u64, why: str },
+    ReadIt { repo: str, words: Vec<Block>, failed: str },
+    /// The languages in the repo that's open.
+    Mixed { repo: str, mix: Vec<(str, u64)> },
+    /// A repo that was only a name so far.
+    Knows { repo: workshop.Repo },
+    /// `missing` are the accounts whose picture didn't come.
+    Faces { faces: Vec<Face>, missing: Vec<str> },
+    Took { what: str, repo: str, parts: u64 },
+    TakeFailed { what: str, why: str },
+    Mates { id: str, mates: Vec<Mate> },
+    Fitting { n: u64, fits: Vec<workshop.Choice> },
+    BuildRead { id: str, flow: Option<workshop.Flow> },
+    /// A brick started or is done, in run `n`.
+    RunSaid { n: u64, id: u64, told: workshop.Told },
+    /// `missing`: it can't run before these packages are here.
+    RunOver { n: u64, why: str, missing: Vec<str> },
+    /// The same from a build that stays on, by its own count.
+    LiveSaid { n: u64, id: u64, told: workshop.Told },
+    LiveOver { n: u64, why: str, missing: Vec<str> },
+    GotPacks { n: u64, why: str },
+    /// A build is in a file for others; `left` was private and isn't in it.
+    SharedOut { path: str, left: Vec<str>, why: str },
+    SharedIn { flow: Option<workshop.Flow>, why: str },
+    PartsHere { why: str },
+    Kept { dir: str, why: str },
+    Proved { said: str, broken: bool },
+    /// `n` of its parts were tried; none while the packages are on their way.
+    Tried { repo: str, n: u64, all: u64 },
+    TriesOver { why: str },
+    /// What Claude is doing while it looks for ideas, the ideas that worked, and the end of it.
+    Making { heard: Heard },
+    Made { all: Vec<workshop.Made>, asked: bool },
+    MakeOver { why: str },
+    /// How far a hard test is, and the end of it.
+    Asked { id: str, why: str },
+    Testing { words: str },
+    /// `why` it came to nothing; or, with `fixed`, how a repair went.
+    TestOver { id: str, why: str, fixed: bool },
+    /// What the user said about each idea so far.
+    Judged { all: Vec<(str, str)> },
+    /// What was found about ideas, by the number of their card.
+    Studied { all: Vec<(str, research.Study)> },
+    /// Specification audit results, by card id.
+    SpecAudited { all: Vec<(str, spec.SpecAudit)> },
+    /// Recurring multi-author pain clusters surfaced by Problem Radar.
+    RadarClusters { clusters: Vec<research.RadarCluster>, why: str },
+    /// Shippable PROOF_BUNDLE.md files discovered locally with parsed verification badges.
+    Bundles { all: Vec<spec.ProofBundleInfo> },
+    /// Completed 10-section invention dossier from `repolen workshop`.
+    Workshopped { dossier: Option<DossierView>, why: str },
+    /// Completed `repolen forge` status.
+    Forged { note: str, bad: bool },
+    /// Completed `repolen ship` promotion status.
+    Shipped { dir: str, note: str, bad: bool },
+    /// What Claude is doing while it writes a part again, and the end of it: the brick, or why there's none.
+    Bricking { heard: Heard },
+    BrickOver { id: str, made: Option<workshop.Rewrite>, why: str },
+}
+
+/// Says the engine's progress lines to the window instead of the terminal.
+pub layer Telling(news: std.sync.Channel<News>): std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn read_in_max(mut _into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(_b: [u8]) fails { std.sys.IoError } {}
+    fn write_err_bytes(_b: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(s: str) { let _ = news.send(.Said { line: tidy_line(s) }) }
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+/// "repolen: looking through new repos ..." becomes "Looking through new repos".
+pub fn tidy_line(s: str) -> str {
+    let t: str = s.clone()
+    if t.starts_with("repolen: ") {
+        t = t[9..t.len()].clone()
+    }
+    while t.ends_with(".") || t.ends_with(" ") {
+        t = t[0..t.len() - 1].clone()
+    }
+    if t.len() > 0 && t.byte(0) >= 97 && t.byte(0) <= 122 {
+        let rest: str = t[1..t.len()].clone()
+        let head: str = t[0..1].clone()
+        t = "${std.text.ascii_upper_str(head)}$rest"
+    }
+    rl.one_line(t, 160)
+}
+
+/// Works through jobs until one says stop. `env` is a copy of the environment, taken before the workers started.
+pub fn work(jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>, env: std.sys.EnvMap) needs { http.Client, http.HostLookup, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    provide { Telling(news), std.sys.Env.Fixed(env.clone()) } {
+        let desk = Desk { all: [], parts: [] }
+        loop {
+            let job: Job = jobs.recv() catch { _ => return }
+            if job is .Stop {
+                return
+            }
+            do_job(job, mut desk, news)
+        }
+    }
+}
+
+/// What this worker has in front of it.
+pub struct Desk { all: Vec<repolen.Shelved>, parts: Vec<workshop.Part> }
+
+priv fn tell(news: std.sync.Channel<News>, move n: News) { let _ = news.send(move n) }
+
+priv fn fill_desk(mut d: Desk) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let bad: Vec<str> = []
+    let dir: str = repolen.shelf_dir() ?? ""
+    if !dir.is_empty() {
+        d.all = repolen.by_interest(repolen.read_shelf(dir, mut bad))
+        d.parts = repolen.all_parts(d.all)
+    }
+    bad
+}
+
+priv fn token() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } { repolen.resolve_github_token() }
+
+pub fn do_job(job: Job, mut d: Desk, news: std.sync.Channel<News>) needs { http.Client, http.HostLookup, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    match job {
+        .Stop | .Talk { .. } | .Hush | .RunBuild { .. } | .StopRun | .StartLive { .. } | .StopLive { .. } | .GetPacks { .. } | .TryParts { .. } | .StopTry | .Make { .. } | .Problems { .. } | .BuildIdea { .. } | .LookUp { .. } | .Rewrite { .. } | .TestHard { .. } | .StopMake | .Workshop { .. } | .ForgeSpec { .. } => {},
+        .Judge { id, kind } => judge_job(id, kind, d.parts, news),
+        .JudgeBundle { id, title, kind } => judge_bundle_job(id, title, kind, news),
+        .Who { id } => {
+            let _ = fill_desk(mut d)
+            who_job(id, d.parts, news)
+        },
+        .Radar { domain } => radar_job(domain, news),
+        .KeepPrefs { prefs } => try { repolen.keep_prefs(prefs)? } catch { rl.Thrown { msg } => tell(news, .Said { line: sentence(msg) }) },
+        .CheckLinks => tell(news, .Links { links: repolen.look_at_links() }),
+        .AddTools => tell(news, .ToolsAdded { why: try { repolen.add_tools(repolen.find_claude() ?? "", std.sys.Process.self_path() ?? "")?; "" } catch { rl.Thrown { msg } => sentence(msg) } }),
+        .KeepKey { brain, key } => {
+            let why: str = repolen.why_not_key(brain, key)
+            if why.is_empty() { try { repolen.keep_key(brain, key)? } catch { rl.Thrown { msg } => why = sentence(msg) } }
+            tell(news, .KeyKept { brain, why })
+        },
+        .DropKey { brain } => { repolen.drop_key(brain); tell(news, .KeyKept { brain, why: "" }) },
+        .AskMac => tell(news, .MacLook { dark: repolen.mac_is_dark() }),
+        .Ring => repolen.ring(),
+        .ShipBundle { dir, label } => ship_job(dir, label, news),
+        .Keep { chat } => keep_chat(chat),
+        .ReadChat { id } => tell(news, .ChatRead { chat: read_chat(id) }),
+        .Load => {
+            let bad: Vec<str> = fill_desk(mut d)
+            let feed: repolen.Feed = repolen.feed_from(std.sys.Fs.read_text(repolen.feed_path(repolen.shelf_dir() ?? "")) ?? "{}")
+            let who: Option<repolen.Ai> = repolen.near_ai()
+            tell(news, .Shelf { all: d.all.clone(), bad, feed, ai: if who is .Some(a) { .Some(a.brain) } else { .None }, bill: if who is .Some(a) { a.bill() } else { "" }, chats: chat_names(), trend: repolen.trend_from(std.sys.Fs.read_text(repolen.trend_path(repolen.shelf_dir() ?? "")) ?? "{}"), forecasts: repolen.read_forecasts(repolen.shelf_dir() ?? ""), builds: repolen.build_names(repolen.shelf_dir() ?? "") })
+            tell_made(d.parts, false, news)
+            tell(news, .Judged { all: judged(repolen.shelf_dir() ?? "") })
+        },
+        .ReadMade => tell_made(d.parts, true, news),
+        .Trend { language, since } => try {
+            tell(news, .Trended { trend: repolen.look_at_trending(repolen.shelf_dir() ?? "", language, since)? })
+        } catch {
+            rl.Thrown { msg } => tell(news, .TrendFailed { key: trend_key(language, since), why: sentence(msg) }),
+        },
+        .Search { n, words, sift, language, page } => try {
+            tell(news, .FoundRepos { n, found: repolen.search_github(words, sift, language, page, token())? })
+        } catch {
+            rl.Thrown { msg } => tell(news, .SearchFailed { n, why: sentence(msg) }),
+        },
+        .Readme { repo, bare, language } => try {
+            let main: str = language.clone()
+            if bare {
+                // The README is worth showing without it.
+                try {
+                    let r: workshop.Repo = repolen.look_up(repo, token())?
+                    main = r.language.clone()
+                    tell(news, .Knows { repo: r })
+                } catch { rl.Thrown { .. } => {} }
+            }
+            let words: str = repolen.readme_text(repo, token(), 24000)?
+            tell(news, .ReadIt { repo: repo.clone(), words: blocks(words), failed: "" })
+            // What else is in it only matters when builds can't use the main thing.
+            if !main.is_empty() && workshop.fit_of(main) != .Builds {
+                try { tell(news, .Mixed { repo: repo.clone(), mix: repolen.languages_of(repo, token())? }) } catch { rl.Thrown { .. } => {} }
+            }
+        } catch {
+            rl.Thrown { msg } => tell(news, .ReadIt { repo: repo.clone(), words: [], failed: sentence(msg) }),
+        },
+        .Faces { owners, ask } => tell(news, faces_of(owners, ask)),
+        .Look { language } => try {
+            let feed: repolen.Feed = repolen.look_for_rising(repolen.shelf_dir()?, language, token())?
+            tell(news, .Looked { feed })
+        } catch {
+            rl.Thrown { msg } => tell(news, .LookFailed { why: sentence(msg) }),
+        },
+        .Take { what } => try {
+            let s: repolen.Shelved = repolen.shelve(what, repolen.shelf_dir()?, token(), true)?
+            tell(news, .Took { what: what.clone(), repo: s.teardown.repo.clone(), parts: s.teardown.parts.len() })
+        } catch {
+            rl.Thrown { msg } => tell(news, .TakeFailed { what: what.clone(), why: sentence(msg) }),
+        },
+        .ReadForecasts => tell(news, .Forecasts { all: repolen.read_forecasts(repolen.shelf_dir() ?? ""), asked: false, done: 0, why: "" }),
+        .CheckForecasts { repo } => {
+            let dir: str = repolen.shelf_dir() ?? ""
+            let (done, why) = try { repolen.check_forecasts(dir, repo, token())? } catch { rl.Thrown { msg } => (0u64, msg) }
+            tell(news, .Forecasts { all: repolen.read_forecasts(dir), asked: true, done, why: if why.is_empty() { "" } else { sentence(why) } })
+        },
+        .DropForecast { file } => {
+            let dir: str = repolen.shelf_dir() ?? ""
+            // If it can't be removed it stays on the list, which says enough.
+            try { repolen.put_forecast_away(dir, file)? } catch { rl.Thrown { .. } => {} }
+            tell(news, .Forecasts { all: repolen.read_forecasts(dir), asked: false, done: 0, why: "" })
+        },
+        .Match { id } => tell(news, .Mates { id: id.clone(), mates: mates_of(d.parts, [id.clone()], 6) }),
+        .Fits { n, flow, after, into, asked } => tell(news, .Fitting { n, fits: workshop.next_bricks(flow, d.parts, after, into, asked, 10) }),
+        .KeepBuild { id, flow, at } => try { repolen.keep_build(repolen.shelf_dir()?, id, flow, at)? } catch { rl.Thrown { msg } => tell(news, .Said { line: sentence(msg) }) },
+        .ReadBuild { id } => {
+            // The agent may have built with parts it has only just put on the shelf.
+            let _ = fill_desk(mut d)
+            tell(news, .BuildRead { id: id.clone(), flow: repolen.read_build(repolen.shelf_dir() ?? "", id, d.parts) })
+        },
+        .DropBuild { id } => repolen.drop_build(repolen.shelf_dir() ?? "", id),
+        .KeepAsProject { flow } => try {
+            let _ = fill_desk(mut d)
+            let out: str = repolen.free_folder(repolen.projects_home(), repolen.project_name(workshop.flow_title(flow), []))?
+            let b: repolen.Built = repolen.keep_flow(repolen.with_home(flow, repolen.ways().home), d.all, out, token(), "")?
+            tell(news, .Kept { dir: b.dir.clone(), why: "" })
+        } catch {
+            rl.Thrown { msg } => tell(news, .Kept { dir: "", why: sentence(msg) }),
+        },
+        .ShareBuild { flow } => try {
+            let _ = fill_desk(mut d)
+            let (path, left) = repolen.share_build(flow, d.all, repolen.projects_home(), repolen.shelf_dir()?, token())?
+            tell(news, .SharedOut { path, left, why: "" })
+        } catch {
+            rl.Thrown { msg } => tell(news, .SharedOut { path: "", left: [], why: sentence(msg) }),
+        },
+        .ReadShared { path } => try {
+            let _ = fill_desk(mut d)
+            tell(news, .SharedIn { flow: .Some(repolen.read_shared(path, d.parts)?), why: "" })
+        } catch {
+            rl.Thrown { msg } => tell(news, .SharedIn { flow: .None, why: sentence(msg) }),
+        },
+        .GetParts { lacks } => {
+            let why: str = try { repolen.get_parts(lacks, d.all, repolen.shelf_dir()?, token())?; "" } catch { rl.Thrown { msg } => sentence(msg) }
+            tell(news, .PartsHere { why })
+        },
+        .Prove { dir, kind } => try {
+            let p: repolen.Proof = repolen.prove_project(dir, kind, repolen.ways())?
+            tell(news, .Proved { said: p.said.clone(), broken: p.broken })
+        } catch {
+            rl.Thrown { msg } => tell(news, .Proved { said: sentence(msg), broken: true }),
+        },
+        .Open { url } => {
+            if safe_to_open(url) {
+                let _ = repolen.open_file(url)
+            }
+        },
+    }
+}
+
+/// The worker that tries parts, one repo after the other.
+pub fn try_work(jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>, env: std.sys.EnvMap) needs { std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    provide { Telling(news), std.sys.Env.Fixed(env.clone()) } {
+        loop {
+            let job: Job = jobs.recv() catch { _ => return }
+            if job is .Stop { return }
+            if job is .TryParts { repo } { try_job(repo, jobs, news) }
+        }
+    }
+}
+
+/// One press of "Try the parts", from the start to the end.
+pub fn try_job(repo: str, jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>) needs { std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let why: str = try { try_parts(repo, jobs, news)? } catch { rl.Thrown { msg } => if msg == "stopped" { "" } else { sentence(msg) } }
+    tell(news, .TriesOver { why })
+}
+
+/// What went wrong with single repos, if anything. The others are tried all the same.
+priv fn try_parts(only: str, jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>) -> str needs { std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { rl.Thrown } {
+    let bad: Vec<str> = []
+    let dir: str = repolen.shelf_dir()?
+    let shelf: Vec<repolen.Shelved> = repolen.by_interest(repolen.read_shelf(dir, mut bad))
+    let why: str = ""
+    for s in shelf {
+        let repo: str = s.teardown.repo.clone()
+        if (!only.is_empty() && repo != only) || repolen.untried(s) == 0 { continue }
+        let now: u64 = (std.time.wall_ns() / 1000000000).to_u64()
+        try {
+            let (t, down) = repolen.try_repo(s, shelf, repolen.tried_before(s, dir), dir, token(), repolen.ways(), now, true, |n, all| {
+                tell(news, .Tried { repo: repo.clone(), n, all })
+                !(jobs.try_recv() is .Ok(j) && (j is .StopTry || j is .Stop))
+            })?
+            repolen.keep_tried(dir, t, down, s.source)?
+            // Fewer than there are: somebody said stop.
+            if t.parts.len() < down.parts.len() { return "" }
+        } catch {
+            rl.Thrown { msg } => {
+                if msg == "stopped" { return "" }
+                why = "${repo}: $msg"
+            },
+        }
+    }
+    if why.is_empty() { "" } else { sentence(why) }
+}
+
+/// The worker that runs builds, one at a time. It listens for a word to stop while one is going on.
+pub fn run_work(jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>, env: std.sys.EnvMap) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    provide { Telling(news), std.sys.Env.Fixed(env.clone()) } {
+        loop {
+            let job: Job = jobs.recv() catch { _ => return }
+            if job is .Stop { return }
+            run_job(job, jobs, news)
+        }
+    }
+}
+
+pub fn run_job(job: Job, jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    match job {
+        .RunBuild { n, flow, pasted } => try { run_build(n, flow, pasted, jobs, news)? } catch { rl.Thrown { msg } => tell(news, .RunOver { n, why: sentence(msg), missing: [] }) },
+        .StartLive { place, n, flow } => try { run_live(place, n, flow, jobs, news)? } catch { rl.Thrown { msg } => tell(news, .LiveOver { n, why: sentence(msg), missing: [] }) },
+        .GetPacks { n, flow } => try {
+            repolen.fetch_packs(made_ready(flow)?, repolen.ways())?
+            tell(news, .GotPacks { n, why: "" })
+        } catch {
+            rl.Thrown { msg } => tell(news, .GotPacks { n, why: sentence(msg) }),
+        },
+        _ => {},
+    }
+}
+
+priv fn made_ready(flow: workshop.Flow) -> repolen.Ready needs { std.sys.Process, http.Client, std.sys.Fs, std.sys.Env } fails { rl.Thrown } {
+    let shelf: str = repolen.shelf_dir()?
+    let bad: Vec<str> = []
+    repolen.ready_flow(flow, repolen.read_shelf(shelf, mut bad), repolen.runs_dir(shelf), token())?
+}
+
+priv fn run_build(n: u64, typed: workshop.Flow, pasted: str, jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { rl.Thrown } {
+    let flow: workshop.Flow = repolen.with_home(typed, repolen.ways().home)
+    let r: repolen.Ready = made_ready(flow)?
+    if !r.missing.is_empty() {
+        tell(news, .RunOver { n, why: "", missing: r.missing.clone() })
+        return
+    }
+    let run: repolen.Running = repolen.start_flow(r, flow, repolen.How { online: flow.online(), pasted: pasted.clone() }, repolen.ways())?
+    let why: str = ""
+    let on: bool = true
+    while on {
+        for t in run.more() {
+            if t.done {
+                on = false
+                if !t.how.is_empty() { why = sentence(t.why) }
+            } else if t.at > 0 && t.at <= flow.bricks.len() {
+                tell(news, .RunSaid { n, id: flow.bricks[t.at - 1].id, told: t.clone() })
+            }
+        }
+        if jobs.try_recv() is .Ok(j) && (j is .StopRun || j is .Stop) { on = false }
+    }
+    run.stop()
+    tell(news, .RunOver { n, why, missing: [] })
+}
+
+/// Keeps a build on until it's told to stop, or can't go on.
+priv fn run_live(place: u64, n: u64, typed: workshop.Flow, jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } fails { rl.Thrown } {
+    let flow: workshop.Flow = repolen.with_home(typed, repolen.ways().home)
+    let r: repolen.Ready = made_ready(flow)?
+    if !r.missing.is_empty() {
+        tell(news, .LiveOver { n, why: "", missing: r.missing.clone() })
+        return
+    }
+    if flow.shared() { repolen.keep_code(r.dir)? }
+    let run: repolen.Running = repolen.start_flow(r, flow, repolen.How { stay: true, place, online: flow.online() }, repolen.ways())?
+    let why: str = ""
+    let on: bool = true
+    while on {
+        for t in run.more() {
+            if t.done {
+                on = false
+                why = if t.how.is_empty() { "It stopped by itself." } else { sentence(t.why) }
+            } else {
+                tell(news, .LiveSaid { n, id: if t.at > 0 && t.at <= flow.bricks.len() { flow.bricks[t.at - 1].id } else { 0 }, told: t.clone() })
+            }
+        }
+        if jobs.try_recv() is .Ok(j) && (j is .StopLive { .. } || j is .Stop) { on = false }
+    }
+    run.stop()
+    tell(news, .LiveOver { n, why, missing: [] })
+}
+
+/// How many dots wide a picture is kept.
+const FACE_SIDE: u32 = 80
+
+/// Bigger than this is no small picture.
+const FACE_BYTES: u64 = 400000
+
+/// Small square pictures of GitHub accounts, from this Mac or from GitHub. They're public, so no token goes along.
+priv fn faces_of(owners: Vec<str>, ask: bool) -> News needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let dir: str = "${workshop.folder_of(repolen.shelf_dir() ?? "")}/faces"
+    let faces: Vec<Face> = []
+    let left: Vec<str> = []
+    let missing: Vec<str> = []
+    for o in owners {
+        // The name becomes part of a path and an address, so it has to be one GitHub could give.
+        if workshop.repo_meant("$o/x").is_empty() {
+            missing.push(o.clone())
+        } else if face_from(o, std.sys.Fs.read("$dir/$o") ?? []) is .Some(f) {
+            faces.push(f)
+        } else {
+            left.push(o.clone())
+        }
+    }
+    if !ask {
+        for o in left { missing.push(o.clone()) }
+        return .Faces { faces, missing }
+    }
+    let first: Vec<http.ClientRequest> = []
+    for o in left { first.push(http.ClientRequest.get("https://github.com/$o.png?size=$FACE_SIDE").with_max_response_bytes(FACE_BYTES)) }
+    let whose: Vec<str> = []
+    let then: Vec<http.ClientRequest> = []
+    let i: u64 = 0
+    for r in http.Client.execute_all(first, 8) {
+        // github.com only says where the picture is, and only GitHub's own place for them will do.
+        let to: str = if r is .Ok(resp) && http.is_redirect(resp.status) { resp.header("location") ?? "" } else { "" }
+        if to.starts_with("https://avatars.githubusercontent.com/") {
+            whose.push(left[i].clone())
+            then.push(http.ClientRequest.get(to).with_max_response_bytes(FACE_BYTES))
+        } else {
+            missing.push(left[i].clone())
+        }
+        i += 1
+    }
+    i = 0
+    for r in http.Client.execute_all(then, 8) {
+        let o: str = whose[i].clone()
+        i += 1
+        if r is .Ok(resp) && resp.status == 200 {
+            if face_from(o, resp.bytes()) is .Some(f) {
+                faces.push(f)
+                // Not being able to keep it only means asking again next time.
+                try {
+                    std.sys.Fs.make_dir_all(dir)?
+                    std.sys.Fs.write_atomic("$dir/$o", resp.bytes())?
+                } catch { _ => {} }
+                continue
+            }
+        }
+        missing.push(o)
+    }
+    .Faces { faces, missing }
+}
+
+priv fn face_from(owner: str, bytes: [u8]) -> Option<Face> {
+    try {
+        let whole: image.Image = image.decode(bytes, image.Caps { max_pixels: 1048576 })?
+        let small: image.Image = image.resize(whole, FACE_SIDE, FACE_SIDE)?
+        .Some(Face { owner: owner.clone(), side: FACE_SIDE.to_u64(), dots: small.pixels.clone() })
+    } catch {
+        _ => .None,
+    }
+}
+
+pub fn now_s() -> u64 needs { std.sys.Clock } { (std.time.wall_ns() / 1000000000).to_u64() }
+
+/// Only allowlisted public technical sources, local app preview URLs, existing non-.app folders,
+/// and shippable PROOF_BUNDLE.md files: addresses can come from external posts.
+pub fn safe_to_open(url: str) -> bool needs { std.sys.Fs } {
+    for prefix in [
+        "https://github.com/",
+        "https://news.ycombinator.com/",
+        "https://softwarerecs.stackexchange.com/",
+        "https://stackoverflow.com/",
+        "https://www.reddit.com/",
+        "https://old.reddit.com/",
+        "https://reddit.com/",
+        "https://dev.to/",
+        "https://arxiv.org/",
+        "https://discuss.pytorch.org/",
+        "https://claude.com/claude-code",
+        "https://cli.github.com/",
+        "https://developers.openai.com/codex/",
+        "https://platform.openai.com/api-keys",
+        "https://platform.deepseek.com/api_keys",
+        "https://antigravity.google/",
+    ] {
+        if url.starts_with(prefix) { return true }
+    }
+    if own_page(url) { return true }
+    let .Ok(s) = try std.sys.Fs.stat(url) else { return false }
+    if url.starts_with("/") && s.kind == .Dir && !url.ends_with(".app") { return true }
+    url.starts_with("/") && s.kind == .File && url.ends_with("PROOF_BUNDLE.md")
+}
+
+/// The page of a build that's on: always this Mac, never a path of its own.
+pub fn own_page(url: str) -> bool {
+    let start: str = "http://localhost:"
+    if !url.starts_with(start) || !url.ends_with("/") { return false }
+    let port: str = url[start.len()..url.len() - 1].clone()
+    if port.len() != 4 { return false }
+    for c in port.chars() { if c < 48 || c > 57 { return false } }
+    true
+}
+
+/// Without the marks that set code apart in a terminal.
+pub fn plain(s: str) -> str { s.replace("`", "") }
+
+pub fn sentence(s: str) -> str {
+    if s.contains("GitHub's hourly limit") {
+        return "GitHub answers 60 questions an hour to those who aren't signed in, and those are used up. Connect GitHub in Settings, or try again in a while."
+    }
+    let t: str = rl.one_line(tidy_line(s), 400)
+    if t.is_empty() { "Something went wrong." } else if t.ends_with("?") || t.ends_with(")") { t } else { "$t." }
+}
+
+pub fn parts_named(parts: Vec<workshop.Part>, ids: Vec<str>) -> Vec<workshop.Part> {
+    let out: Vec<workshop.Part> = []
+    for id in ids {
+        for p in parts {
+            if p.id == id {
+                out.push(p.clone())
+                break
+            }
+        }
+    }
+    out
+}
+
+/// The parts that would go best after the last or before the first of a chain. At most two from one
+/// project, so that a big one doesn't fill the list.
+pub fn mates_of(parts: Vec<workshop.Part>, chain: Vec<str>, most: u64) -> Vec<Mate> {
+    let mine: Vec<workshop.Part> = parts_named(parts, chain)
+    if mine.is_empty() {
+        return []
+    }
+    let first: view workshop.Part = mine[0]
+    let last: view workshop.Part = mine[mine.len() - 1]
+    let found: Vec<(u64, u64, bool)> = []
+    for i in 0..parts.len() {
+        if chain.contains(parts[i].id) || !workshop.can_meet(first.lang, parts[i].lang) {
+            continue
+        }
+        // A stranger is the more interesting neighbour.
+        let extra: u64 = if parts[i].repo == last.repo { 0 } else { 6 }
+        let a: workshop.Fit = workshop.fit(last, parts[i])
+        let b: workshop.Fit = workshop.fit(parts[i], first)
+        if a.score > 0 && a.score >= b.score {
+            found.push((a.score + extra, i, true))
+        } else if b.score > 0 {
+            found.push((b.score + extra, i, false))
+        }
+    }
+    found.sort_by { x, y => y.0.cmp(x.0) }
+    let out: Vec<Mate> = []
+    let seen: Map<str, u64> = Map.new()
+    for f in found {
+        if out.len() >= most {
+            break
+        }
+        let p: view workshop.Part = parts[f.1]
+        let n: u64 = seen.lookup(p.repo) ?? 0
+        if n >= 2 {
+            continue
+        }
+        seen.insert(p.repo.clone(), n + 1)
+        let fit: workshop.Fit = if f.2 { workshop.fit(last, p) } else { workshop.fit(p, first) }
+        let how: str = plain(if f.2 { workshop.fit_text(last, p, fit) } else { workshop.fit_text(p, first, fit) })
+        out.push(Mate { id: p.id.clone(), after: f.2, fit, how })
+    }
+    out
+}

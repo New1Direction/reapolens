@@ -1,0 +1,59 @@
+namespace repolen
+
+priv fn sample_repo_json() -> str {
+    """
+    {
+      "full_name": "acme/rocket",
+      "description": "Fast rockets",
+      "stargazers_count": 1234,
+      "forks_count": 56,
+      "open_issues_count": 7,
+      "license": { "key": "mit", "spdx_id": "MIT" },
+      "language": "Rust",
+      "archived": false,
+      "fork": false,
+      "pushed_at": "2026-12-01T10:00:00Z",
+      "created_at": "2024-01-02T03:04:05Z",
+      "homepage": null
+    }
+    """
+}
+
+test "parses repo facts and tolerates nulls" {
+    let f = decision.parse_facts(std.bytes.of_str(sample_repo_json()))?
+    assert f.full_name == "acme/rocket"
+    assert f.stars == 1234
+    assert f.license == "MIT"
+    assert f.language == "Rust"
+    assert f.homepage == ""
+    assert !f.archived
+}
+
+test "a null license reads as no license" {
+    let f = decision.parse_facts(std.bytes.of_str("{\"full_name\":\"a/b\",\"license\":null,\"description\":null}"))?
+    assert f.license == ""
+    assert f.description == ""
+    assert f.stars == 0
+}
+
+test "fetches facts and README through the client service" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/repos/acme/rocket", 200, sample_repo_json())
+        http.ClientStubCtrl.on_get("/repos/acme/rocket/readme", 200, "# Rocket\nGo fast.")
+        let t = decision.Target { owner: "acme", name: "rocket" }
+        assert fetch_facts(t, "")?.stars == 1234
+        assert fetch_readme(t, "tok")? == "# Rocket\nGo fast."
+    }
+}
+
+test "maps 404 and rate limits to clear errors" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/repos/acme/gone", 404, "{}")
+        http.ClientStubCtrl.on_get("/repos/acme/gone/readme", 404, "{}")
+        http.ClientStubCtrl.on_get("/repos/acme/busy", 403, "{}")
+        let gone = decision.Target { owner: "acme", name: "gone" }
+        assert (try fetch_facts(gone, "")) == .Err(FetchError.NotFound { slug: "acme/gone" })
+        assert fetch_readme(gone, "")? == ""
+        assert (try fetch_facts(decision.Target { owner: "acme", name: "busy" }, "")) == .Err(FetchError.RateLimited)
+    }
+}

@@ -1,0 +1,613 @@
+namespace research
+
+// The research that comes before anything is built, the same for every idea, wherever it came from: read the whole
+// discussion, find what there is already, read what each of those can do, and see what's left. What's fetched comes from
+// outside through one function, so all of this runs the same with recorded pages.
+
+/// What's looked into.
+pub struct Subject {
+    /// The idea's id, or a name of its own.
+    pub id: str,
+    pub title: str,
+    /// Where somebody asked for it, when somebody did.
+    pub link: str = "",
+    /// What's needed, and the asker's own words for it. Empty: they're taken from the discussion.
+    pub needs: Vec<(str, str)> = [],
+    pub searches: Vec<str> = [],
+    /// Names of things it's said to be like.
+    pub like: Vec<str> = [],
+    pub case_: Case = Case {},
+    /// Lines of the discussion that sounded like a need and are only part of the story, as somebody who read it says.
+    pub aside: Vec<str> = [],
+    /// It's about the user's own work: nothing about it may be asked anywhere.
+    pub own: bool = false,
+}
+
+/// What was read of one solution. Kept only while it's being looked into.
+pub struct Reading { pub rival: str, pub leaves: Vec<Leaf> }
+
+pub struct Looked { pub study: Study, pub talk: Vec<Leaf>, pub readings: Vec<Reading> }
+
+/// How many solutions are read in full, and how many are looked at to choose them.
+const READ_WELL: u64 = 7
+const LOOK_AT: u64 = 12
+const PAGES_EACH: u64 = 14
+/// The likeliest ones are read whole. For the others this many are enough to see whether they're worth it.
+const READ_WHOLE: u64 = 3
+const PAGES_REST: u64 = 8
+/// Places kept for what most people use, however many small ones sound closer.
+const KEEP_KNOWN: u64 = 2
+const SEARCHES: u64 = 5
+/// How many pages that a discussion links to are read, and how many programs that somebody named are looked up.
+const LINKED: u64 = 6
+const MOST_NAMED: u64 = 8
+/// From here on, a description sounds like the very thing.
+const SOUNDS_RIGHT: f64 = 0.5
+/// And no more requests than this for one idea.
+const MOST_TRIPS: u64 = 140
+
+/// A solution somebody named, before it was read.
+/// `open`: GitHub said in this very look that its repo is there for everybody.
+priv struct Lead { rival: Rival, about: str, from_talk: bool, close: f64, open: bool = false, told: bool = false, known: bool = false }
+
+/// How close it sounds, and a little for how many use it: of two that sound alike, the one that people know is the likelier.
+priv fn Lead.weight(l: Lead) -> f64 { l.close + (l.rival.used() * 4).to_f64() / 100.0 }
+
+/// An answer from now, or as good as one. An older copy can't say what's public today.
+priv fn current(c: Came) -> bool { c == .Fresh || c == .Kept }
+
+/// Fetches, and writes down what became of it.
+priv fn go(f: Fetch, mut s: Study, now: u64, fetch: (Fetch) -> Fetched) -> Fetched {
+    for t in s.trips { if t.url == f.url { return Fetched { came: .Skipped, note: "asked already" } } }
+    if s.holes.contains(STOPPED) { return Fetched { came: .Skipped, note: "stopped" } }
+    if s.trips.len() >= MOST_TRIPS { hole(mut s, "there was more to read than one look allows"); return Fetched { came: .Skipped, note: "that was enough" } }
+    let got: Fetched = fetch(f)
+    if got.came == .Skipped { hole(mut s, STOPPED); return got }
+    if got.came == .Old { hole(mut s, "some pages are older copies, because the new ones didn't come") }
+    // Silence is no "there's nothing". What a discussion or a project didn't answer is noted where it's read.
+    if got.came == .Silent || got.came == .Limited {
+        match f.kind { .Search | .Package | .Paper => hole(mut s, "${f.place} didn't answer every search"), .Page => hole(mut s, "a page that the discussion links to didn't open"), _ => {} }
+    }
+    s.trips.push(Trip { place: f.place.clone(), url: f.url.clone(), came: got.came, note: got.note.clone(), at: if got.at == 0 { now } else { got.at } })
+    got
+}
+
+/// A fetch that answers "skipped" ends it: the user wants it to stop.
+const STOPPED: str = "it was stopped before it was done"
+
+fn hole(mut s: Study, what: str) { if !s.holes.contains(what) { s.holes.push(what.clone()) } }
+
+/// `short`: only reads the question and what it asks for.
+pub fn look_into(q: Subject, g: workshop.Guard, now: u64, fetch: (Fetch) -> Fetched, short: bool = false) -> Looked {
+    let out = Looked { study: Study { id: q.id.clone(), title: rl.one_line(q.title, 200), from: q.link.clone(), at: now, case_: q.case_.clone() }, talk: [], readings: [] }
+    if q.own {
+        for n in 0..q.needs.len() { out.study.claims.push(Claim { id: "need-${n + 1}", kind: .Need, says: rl.one_line(q.needs[n].0, 200), standing: .Speculative }) }
+        out.study.kept_back = std.num.max(q.searches.len(), 1)
+        hole(mut out.study, "it's about your own projects, so nothing about it was asked anywhere")
+        judge(mut out.study, now)
+        return out
+    }
+    if !open_to_all(q.link, mut out.study, now, fetch) {
+        // Whoever has a key can read it, others can't. So nothing of it leaves, not even as three words of a search.
+        needs_into(Subject { link: "", searches: [], ..q.clone() }, mut out)
+        out.study.kept_back = std.num.max(q.searches.len(), 1)
+        judge(mut out.study, now)
+        return out
+    }
+    read_talk(q, mut out, now, fetch)
+    needs_into(q, mut out)
+    if short { return out }
+    let leads: Vec<Lead> = []
+    leads_in_talk(q, mut out, mut leads, now, fetch)
+    leads_by_search(q, g, mut out, mut leads, now, fetch)
+    let read: u64 = 0
+    // What somebody answered to this very question, or remembers by name, comes before what a search made of its words.
+    leads.sort_by { a, b => if a.told != b.told { if a.told { .Less } else { .Greater } } else if a.weight() == b.weight() { a.rival.id.cmp(b.rival.id) } else if a.weight() > b.weight() { .Less } else { .Greater } }
+    let m: workshop.Meanings = workshop.Meanings.read()
+    let (skipped, passed): (u64, u64) = (0, 0)
+    let unread: Vec<str> = []
+    for l in leads {
+        // Whoever linked to it knew why, whatever its description says.
+        // Widely adopted projects (>=500 stars) often have terse 1-line GitHub bios that omit CLI flags
+        // detailed in their README, so give them a slightly wider closeness margin before discarding unread.
+        let floor: f64 = if l.from_talk { 0.2 } else if l.rival.stars >= 500 { 0.22 } else { 0.34 }
+        if l.close < floor { if l.from_talk { passed += 1 }; continue }
+        if read >= READ_WELL && !l.known {
+            skipped += 1
+            if l.close >= SOUNDS_RIGHT { unread.push(l.rival.id.clone()) }
+            continue
+        }
+        read += 1
+        read_rival(l, if read <= READ_WHOLE { PAGES_EACH } else { PAGES_REST }, mut out, now, m, fetch)
+    }
+    if skipped > 0 { note_skipped(mut out.study, skipped) }
+    // The likeliest ones were read, so this is a warning and no hole. Whoever wants to build should still look at them.
+    if !unread.is_empty() { out.study.notes.push("${workshop.count(unread.len(), "more project")} that ${if unread.len() == 1 { "sounds" } else { "sound" }} like it, not read: ${std.text.join(first_few(unread, 3), ", ")}${if unread.len() > 3 { " and others" } else { "" }}") }
+    if passed > 0 { out.study.claims.push(Claim { id: "assume-passed", kind: .Assumption, says: "$passed more that the discussion links to sound like something else, so they weren't read", standing: .Speculative }) }
+    claims_into(q, mut out)
+    judge(mut out.study, now)
+    out
+}
+
+priv fn note_skipped(mut s: Study, n: u64) { s.claims.push(Claim { id: "assume-rest", kind: .Assumption, says: "$n more that sounded less close weren't read, and none of them does it better", standing: .Speculative }) }
+
+// ---- 1. The discussion ----
+
+/// Whether anybody can read the discussion. A question on GitHub is as open as its repo, and what GitHub doesn't call public
+/// counts as private: also when it doesn't answer, and when all there is is an old copy.
+priv fn open_to_all(link: str, mut s: Study, now: u64, fetch: (Fetch) -> Fetched) -> bool {
+    let .Some(a) = asked_at(link) else { return true }
+    let .Issue { repo, .. } = a else { return true }
+    let f: Fetched = go(repo_ask(repo), mut s, now, fetch)
+    if (f.came == .Fresh || f.came == .Kept) && workshop.sight_in(f.text) == .Public { return true }
+    hole(mut s, "GitHub doesn't say that this discussion is public, so it wasn't read and nothing about it was asked anywhere")
+    false
+}
+
+priv fn read_talk(q: Subject, mut out: Looked, now: u64, fetch: (Fetch) -> Fetched) {
+    if q.link.is_empty() { return }
+    let .Some(a) = asked_at(q.link) else { hole(mut out.study, "the address of the discussion can't be read"); return }
+    let answers: Vec<Fetched> = []
+    for f in thread_asks(a) { answers.push(go(f, mut out.study, now, fetch)) }
+    if answers.is_empty() || !answers[0].came.told() || answers[0].text.is_empty() { hole(mut out.study, "the discussion didn't open"); return }
+    let got: u64 = answers[0].at
+    let heard: Option<Heard> = match a {
+        .Issue { .. } => read_issue(answers[0].text, got),
+        .News { .. } => read_news(answers[0].text, got),
+        .Stack { .. } => read_stack(answers[0].text, if answers.len() > 1 { answers[1].text.clone() } else { "" }, got),
+        .Post { .. } => {
+            let xr: XOEmbedResult = verify_x_oembed(q.link, 200, answers[0].text, "")
+            if xr.status == .Verified && !xr.official_text.is_empty() {
+                .Some(Heard { title: rl.one_line(xr.official_text, 160), leaves: [Leaf { url: xr.url.clone(), sort: .Post, title: q.title.clone(), text: xr.official_text, who: xr.official_handle, date: xr.date, got }] })
+            } else { .None }
+        },
+        .Reddit { .. } => read_reddit(answers[0].text, got),
+        .Page { url } => .Some(Heard { title: q.title.clone(), leaves: [Leaf { url: url.clone(), sort: .Thread, title: q.title.clone(), text: answers[0].text.clone(), got }] }),
+    }
+    let .Some(h) = heard else { hole(mut out.study, "the discussion couldn't be read"); return }
+    if answers.len() > 1 && !answers[1].came.told() { hole(mut out.study, "the answers to it didn't come") }
+    if out.study.title.is_empty() { out.study.title = h.title.clone() }
+    for l in h.leaves { out.talk.push(l.clone()) }
+    if a is .Issue { repo, n, pull } {
+        let page: u64 = 1
+        let have: u64 = 0
+        while (h.comments > have || (pull && page == 1)) && page <= MOST_PAGES {
+            let some: u64 = 0
+            for f in comment_asks(repo, n, pull, page) {
+                let c: Fetched = go(f, mut out.study, now, fetch)
+                if !c.came.told() { hole(mut out.study, "its comments didn't come"); return }
+                some = std.num.max(some, rl.V.of(rl.json_parse(c.text) ?? "[]").list().len())
+                for l in read_comments(c.text, c.at) { out.talk.push(l.clone()) }
+            }
+            have += some
+            page += 1
+            if some < A_PAGE { break }
+        }
+        if h.comments > have && have >= A_PAGE * MOST_PAGES { hole(mut out.study, "only the first $have of its ${h.comments} comments were read") }
+    }
+}
+
+// ---- 2. What's needed ----
+
+const MOST_NEEDS: u64 = 8
+
+priv fn set_aside(all: Vec<(str, str)>, kept: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in all { let here: bool = false; for k in kept { here = here || k.0 == x.0 }; if !here { out.push(rl.one_line(x.0, 90)) } }
+    out
+}
+
+priv fn needs_into(q: Subject, mut out: Looked) {
+    let rows: Vec<(str, str)> = q.needs.clone()
+    if rows.is_empty() {
+        // The title says what they want as a whole, the rest what it has to do.
+        if telling(out.study.title).len() >= 2 { rows.push((out.study.title.replace("`", ""), out.study.title.clone())) }
+        if !out.talk.is_empty() { for n in needs_in(out.talk[0].text, MOST_NEEDS - 1) { if workshop.echoes(out.study.title, n.0) < 85 { rows.push(n.clone()) } } }
+        // The first says what it's all about, so it always stays.
+        let kept: Vec<(str, str)> = []
+        for i in 0..rows.len() { if i == 0 || !q.aside.contains(rl.one_line(rows[i].0, 200)) { kept.push(rows[i].clone()) } }
+        if kept.len() < rows.len() { out.study.claims.push(Claim { id: "assume-aside", kind: .Assumption, says: "What else the question says is only its story: “${std.text.join(set_aside(rows, kept), "”, “")}”", standing: .Speculative }) }
+        rows = kept
+    }
+    for i in 0..rows.len() {
+        if i >= MOST_NEEDS { break }
+        let c = Claim { id: "need-${i + 1}", kind: .Need, says: rl.one_line(rows[i].0, 200), standing: .Speculative }
+        for l in out.talk {
+            if says_it(l.text, rows[i].1) || says_it(l.title, rows[i].1) { c.proofs.push(Proof { url: l.url.clone(), date: l.date.clone(), said: rl.one_line(rows[i].1, 300), got: l.got, who: l.who.clone(), sort: l.sort }); c.standing = .Supported; break }
+        }
+        out.study.claims.push(c)
+    }
+}
+
+/// Whether a text has these very words, whatever the spaces and marks between them.
+pub fn says_it(text: str, said: str) -> bool {
+    let a: str = std.text.join(workshop.bare_words(prose_kept(text)), " ")
+    let b: str = std.text.join(workshop.bare_words(prose_kept(said)), " ")
+    b.len() >= 8 && " $a ".contains(" $b ")
+}
+
+priv fn prose_kept(s: str) -> str {
+    let o: str = ""
+    for l in s.lines() { o.push("${bare_links(l)}\n") }
+    o.replace("**", "").replace("`", "").replace("*", "")
+}
+
+// ---- 3. What there is ----
+
+/// How much of what's asked a short description has, from 0 to 1.
+fn closeness(text: str, title: str, wants: Vec<Claim>) -> f64 {
+    let have: Vec<str> = telling(text)
+    let best: f64 = share(have, telling(title))
+    let sum: f64 = 0.0
+    for n in wants { let x: f64 = share(have, telling(n.says)); sum += x; best = std.num.max(best, x) }
+    if wants.is_empty() { best } else { best * 0.6 + sum / wants.len().to_f64() * 0.4 }
+}
+
+priv fn share(have: Vec<str>, want: Vec<str>) -> f64 {
+    if want.is_empty() { return 0.0 }
+    let n: f64 = 0.0
+    for w in want {
+        let one: f64 = 0.0
+        let row: Vec<str> = deed_row(w)
+        for h in have { if workshop.same_word(h, w) { one = 1.0 } else if row.contains(h) { one = std.num.max(one, 0.6) } }
+        n += one
+    }
+    // Two words that fit say more than one that does.
+    if n < 1.5 && want.len() > 1 { n * 0.5 / want.len().to_f64() } else { n / want.len().to_f64() }
+}
+
+priv fn lead_at(leads: Vec<Lead>, id: str) -> Option<u64> {
+    let low: str = std.text.ascii_lower_str(id)
+    for i in 0..leads.len() { if std.text.ascii_lower_str(leads[i].rival.id) == low { return .Some(i) } }
+    .None
+}
+
+/// A search brought it up among many, and somebody knows it by name too. That says more than how its words sound.
+priv fn remembered(mut leads: Vec<Lead>, i: u64) {
+    let l: Lead = leads[i].clone()
+    l.close = std.num.max(l.close, SOUNDS_RIGHT)
+    l.told = true
+    leads[i] = l
+}
+
+/// The projects that the discussion links to. Somebody who knows the problem named them, so they come first, and they're
+/// where the answer is when no search shows it.
+priv fn leads_in_talk(q: Subject, mut out: Looked, mut leads: Vec<Lead>, now: u64, fetch: (Fetch) -> Fetched) {
+    let home: str = if asked_at(q.link) is .Some(.Issue { repo, .. }) { std.text.ascii_lower_str(repo) } else { "" }
+    let named: Vec<(str, str, str, bool)> = []
+    let pages: Vec<str> = []
+    for l in out.talk {
+        for u in links_in(l.text) {
+            let id: Option<str> = repo_in(u)
+            if id is .Some(r) {
+                let low: str = std.text.ascii_lower_str(r)
+                let again: bool = low == home
+                for x in named { again = again || std.text.ascii_lower_str(x.0) == low }
+                if !again { named.push((r.clone(), "${if l.sort == .Thread { "the question itself" } else { "${l.sort.words()} by ${if l.who.is_empty() { "somebody" } else { l.who }}" }}", around(l.text, u), low.starts_with("${std.text.ascii_lower_str(l.who)}/"))) }
+            } else if u != q.link && !pages.contains(u) && !is_picture(u) { pages.push(u.clone()) }
+        }
+    }
+    // The last word in a discussion is often the answer.
+    let at: u64 = 0
+    let order: Vec<u64> = []
+    while at * 2 < named.len() { order.push(at); if named.len() - 1 - at != at { order.push(named.len() - 1 - at) }; at += 1 }
+    let seen: u64 = 0
+    for i in order {
+        if seen >= LOOK_AT { hole(mut out.study, "it links to more projects than were looked at"); break }
+        seen += 1
+        let n: (str, str, str, bool) = named[i].clone()
+        let got: Fetched = go(repo_ask(n.0), mut out.study, now, fetch)
+        if got.came == .Empty { continue }
+        if !current(got.came) { hole(mut out.study, "${n.0} didn't open"); continue }
+        let v = rl.V.of(rl.json_parse(got.text) ?? "{}")
+        // Moved, private or gone: then it's nothing that anybody could use.
+        if workshop.sight_in(v.json()) != workshop.Sight.Public { continue }
+        let r: Rival = repo_rival(v)
+        if lead_at(leads, r.id) is .Some(_) { continue }
+        r.found = n.1.clone()
+        r.listed = false
+        let about: str = "${r.name} ${r.what} ${n.2}"
+        let close: f64 = std.num.min(closeness(about, out.study.title, out.study.of(.Need)) * 1.25, 1.0)
+        // Where people answer questions, whoever answers with a project knows what it does, also when it describes itself in
+        // other words. A comment only mentions one, often for something else.
+        let told: bool = r.advised()
+        if told { close = std.num.max(close, SOUNDS_RIGHT) }
+        leads.push(Lead { rival: r, about, from_talk: true, close, open: true, told })
+    }
+    // Pages that were named, too. A page is no program, but it can say how people manage.
+    let read: u64 = 0
+    for u in pages {
+        if read >= LINKED { hole(mut out.study, "the discussion links to more pages than were read"); break }
+        read += 1
+        let got: Fetched = go(Fetch { url: u.clone(), kind: .Page, place: "a page from the discussion" }, mut out.study, now, fetch)
+        if got.came.told() && !got.text.is_empty() { out.talk.push(Leaf { url: u.clone(), sort: .Web, text: leaf_text(got.text), got: got.at }) }
+    }
+}
+
+priv fn is_picture(u: str) -> bool {
+    let low: str = std.text.ascii_lower_str(u)
+    for e in [".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".mp4", ".zip"] { if low.ends_with(e) { return true } }
+    low.contains("user-images.githubusercontent.com") || low.contains("/user-attachments/")
+}
+
+/// The words around an address: whoever links to something says what it does.
+priv fn around(text: str, u: str) -> str {
+    let at: u64 = place_of(text, u) ?? return ""
+    let a: u64 = text.floor_char_boundary(if at > 300 { at - 300 } else { 0 })
+    let b: u64 = text.floor_char_boundary(std.num.min(at + u.len() + 200, text.len()))
+    rl.one_line("${text[a..at]} ${text[std.num.min(at + u.len(), b)..b]}", 600)
+}
+
+priv fn leads_by_search(q: Subject, g: workshop.Guard, mut out: Looked, mut leads: Vec<Lead>, now: u64, fetch: (Fetch) -> Fetched) {
+    let says: Vec<str> = []
+    let wants: Vec<Claim> = out.study.of(.Need)
+    for n in wants { says.push(n.says.clone()) }
+    let answered: u64 = 0
+    let ways: Vec<str> = phrasings(out.study.title, says, q.searches, SEARCHES + 2)
+    let next: u64 = 0
+    while next < ways.len() {
+        let p: str = ways[next].clone()
+        next += 1
+        if out.study.asked.len() >= SEARCHES { break }
+        let .Some(w) = g.lets(p) else { out.study.kept_back += 1; continue }
+        if out.study.asked.contains(w) { continue }
+        out.study.asked.push(w.clone())
+        let asks: Vec<Fetch> = search_asks(w)
+        if out.study.asked.len() == 1 { asks.push(known_ask(std.text.join(first_few(w.split(" "), 2), " "))) }
+        for f in asks {
+            let got: Fetched = go(f, mut out.study, now, fetch)
+            if !got.came.told() { continue }
+            let found: Vec<Named> = named_in(got.text, f.place)
+            let most: bool = f.url.contains("&sort=stars")
+            let kept: u64 = 0
+            if f.place == "GitHub" && !most {
+                answered += 1
+                // Hardly anything has all these words. With one less there may be more.
+                if found.len() < 3 { let at: u64 = next; for l in looser(w) { if !ways.contains(l) { ways.insert(at, l.clone()) ?? {}; at += 1 } } }
+            }
+            for k in 0..found.len() {
+                let n: Named = found[k].clone()
+                let close: f64 = closeness("${n.rival.name} ${rl.clip(n.about, 240)}", out.study.title, wants)
+                // "GitHub Actions" alone brings up what's known for that, and it has to be about two thirds of what's asked.
+                let known: bool = most && about_it(out.study.title, "${n.rival.name} ${n.about}") >= 66
+                if most && (!known || kept >= KEEP_KNOWN) { continue }
+                if known { kept += 1; close = std.num.max(close, SOUNDS_RIGHT) }
+                if lead_at(leads, n.rival.id) is .Some(i) { leads[i].rival.listed = true; leads[i].known = leads[i].known || known; continue }
+                let r: Rival = n.rival.clone()
+                r.found = "searching ${f.place} for \"$w\""
+                leads.push(Lead { rival: r, about: n.about.clone(), from_talk: false, close, open: f.place == "GitHub" && current(got.came), known })
+            }
+        }
+        if out.study.asked.len() <= 2 {
+            for f in talk_asks(w) {
+                // Issues on GitHub count as searches there, and it allows few of those a minute.
+                if f.place == "GitHub" && out.study.asked.len() > 1 { continue }
+                let got: Fetched = go(f, mut out.study, now, fetch)
+                if !got.came.told() { continue }
+                for l in talk_in(got.text, f.place, got.at) {
+                    let known: bool = l.url == q.link
+                    for t in out.talk { known = known || t.url == l.url }
+                    if !known && closeness("${l.title} ${rl.clip(l.text, 600)}", out.study.title, wants) >= 0.55 { out.talk.push(l.clone()) }
+                }
+            }
+        }
+        if out.study.asked.len() == 1 {
+            let got: Fetched = go(paper_ask(w), mut out.study, now, fetch)
+            if got.came.told() { for l in papers_in(got.text, got.at) { if closeness(l.title, out.study.title, wants) >= 0.5 { out.talk.push(l.clone()) } } }
+            let ax: Fetched = go(arxiv_ask(w), mut out.study, now, fetch)
+            if ax.came.told() { for l in arxiv_in(ax.text, ax.at) { if closeness("${l.title} ${rl.clip(l.text, 400)}", out.study.title, wants) >= 0.5 { out.talk.push(l.clone()) } } }
+        }
+    }
+    // Names that somebody remembers: whether they're real is seen here. One that isn't found may be real all the same, such
+    // as a program that's sold, so it's said.
+    let named: u64 = 0
+    for n in q.like {
+        let plain: str = first_name(n)
+        if plain.len() < 2 { continue }
+        let repo: Option<str> = if plain.contains("/") && !plain.contains(" ") { repo_in("https://github.com/$plain") } else { .None }
+        let say: Option<str> = if repo is .Some(r) { if g.stops(r) { .None } else { .Some(r.clone()) } } else { g.lets(plain) }
+        let .Some(w) = say else { out.study.kept_back += 1; hole(mut out.study, "one program that was named wasn't looked up, because its name can't go out"); continue }
+        if named >= MOST_NAMED { hole(mut out.study, "more programs were named than were looked up"); break }
+        named += 1
+        let found: bool = false
+        if repo is .Some(id) {
+            let got: Fetched = go(repo_ask(id), mut out.study, now, fetch)
+            if got.came == .Silent || got.came == .Limited || got.came == .Old { hole(mut out.study, "$id didn't open") }
+            if lead_at(leads, id) is .Some(i) { remembered(mut leads, i); continue }
+            let v = rl.V.of(rl.json_parse(got.text) ?? "{}")
+            if current(got.came) && workshop.sight_in(v.json()) == workshop.Sight.Public {
+                let r: Rival = repo_rival(v)
+                r.found = "its name, $plain"
+                let about: str = "${r.name} ${r.what}"
+                if lead_at(leads, r.id) is .Some(i) { remembered(mut leads, i) } else { leads.push(Lead { close: std.num.max(closeness(about, out.study.title, wants), SOUNDS_RIGHT), rival: r, about, from_talk: true, open: true, told: true }) }
+                found = true
+            }
+            if !found { hole(mut out.study, "“$plain” was named as something like it, and it couldn't be found to compare") }
+            continue
+        }
+        let hub: Fetched = go(name_ask(w), mut out.study, now, fetch)
+        if hub.came.told() {
+            // Disambiguate colliding project names (e.g. Glimpse search vs Glimpse image editor) by topic closeness first, then stars.
+            let most: Option<(Named, f64)> = .None
+            for x in named_in(hub.text, "GitHub") {
+                if squeezed(x.rival.name) == squeezed(plain) {
+                    let cx: f64 = closeness("${x.rival.name} ${rl.clip(x.about, 240)}", out.study.title, wants)
+                    let better: bool = if most is .Some(m) {
+                        if cx > m.1 + 0.15 { true } else if m.1 > cx + 0.15 { false } else { x.rival.stars > m.0.rival.stars }
+                    } else { true }
+                    if better { most = .Some((x.clone(), cx)) }
+                }
+            }
+            if most is .Some(best_hit) {
+                let x: Named = best_hit.0
+                found = true
+                if lead_at(leads, x.rival.id) is .Some(i) { remembered(mut leads, i) } else {
+                    let r: Rival = x.rival.clone()
+                    r.found = "its name, $plain"
+                    leads.push(Lead { close: std.num.max(best_hit.1, SOUNDS_RIGHT), rival: r, about: x.about.clone(), from_talk: true, open: current(hub.came), told: true })
+                }
+            }
+        }
+        let got: Fetched = go(pypi_ask(std.text.ascii_lower_str(plain).replace(" ", "-")), mut out.study, now, fetch)
+        if got.came.told() {
+            for x in named_in(got.text, "PyPI") {
+                found = true
+                if lead_at(leads, x.rival.id) is .Some(_) { continue }
+                let r: Rival = x.rival.clone()
+                r.found = "its name, $plain"
+                leads.push(Lead { close: closeness("${r.name} ${x.about}", out.study.title, wants), rival: r, about: x.about.clone(), from_talk: false })
+            }
+        }
+        if !found { hole(mut out.study, "“$plain” was named as something like it, and it couldn't be found to compare") }
+    }
+    if out.study.asked.is_empty() { hole(mut out.study, "nothing could be searched for without telling too much") } else if answered == 0 { hole(mut out.study, "GitHub's search didn't answer") }
+}
+
+/// "Otter.ai (paid), for meetings" is called Otter.ai.
+priv fn first_name(s: str) -> str {
+    let o: str = s.trim().clone()
+    for c in ["(", ",", ":", " - ", " – ", " for ", " which "] { if place_of(o, c) is .Some(at) { if at > 1 { o = o[0..at].trim().clone() } } }
+    o
+}
+
+priv fn squeezed(s: str) -> str { std.text.join(workshop.bare_words(s), "") }
+
+// ---- 4. What each of them can do ----
+
+priv fn read_rival(l: Lead, pages: u64, mut out: Looked, now: u64, m: workshop.Meanings, fetch: (Fetch) -> Fetched) {
+    let r: Rival = l.rival.clone()
+    let leaves: Vec<Leaf> = []
+    let id: str = r.id.clone()
+    if !r.what.is_empty() { leaves.push(Leaf { url: r.url.clone(), sort: .Listing, title: r.name.clone(), text: r.what.clone(), date: r.last.clone(), got: now, own: true }) }
+    r.whole = true
+    // Something of it was asked for and didn't come.
+    let missed: bool = false
+    let open: bool = l.open
+    if github_repo(id) && !open {
+        // A package says where its code is, but not whether that's open to everybody. Only GitHub's own word from now counts,
+        // and without it nothing else of that repo is asked for.
+        let got: Fetched = go(repo_ask(id), mut out.study, now, fetch)
+        let v = rl.V.of(rl.json_parse(got.text) ?? "{}")
+        if current(got.came) && workshop.sight_in(v.json()) == workshop.Sight.Public {
+            open = true
+            let x: Rival = repo_rival(v)
+            r.stars = x.stars
+            r.gone = x.gone
+            if r.license.is_empty() { r.license = x.license }
+        } else {
+            missed = !(current(got.came) || got.came == .Empty)
+            // The package is there all the same, under the name that its shop has for it.
+            r.id = shop_id(r)
+            r.owner = ""
+        }
+    }
+    if github_repo(id) && open {
+        let rel: Fetched = go(releases_ask(id), mut out.study, now, fetch)
+        let outs: Vec<Out> = if rel.came.told() { read_releases(rel.text) } else { [] }
+        if !rel.came.told() { r.whole = false; missed = true }
+        let at: str = "HEAD"
+        if !outs.is_empty() { at = outs[0].tag.clone(); r.version = outs[0].tag.clone(); r.last = outs[0].date.clone() }
+        for o in outs { leaves.push(Leaf { url: o.url.clone(), sort: .Release, title: "", text: o.said.clone(), date: o.date.clone(), got: rel.at, own: true }) }
+        let tree: Fetched = go(tree_ask(id, at), mut out.study, now, fetch)
+        let (files, all) = read_tree(if tree.came.told() { tree.text.clone() } else { "{\"truncated\":true}" })
+        if files.is_empty() || !all { r.whole = false }
+        if !tree.came.told() { missed = true }
+        let words: Vec<str> = telling(out.study.title)
+        for n in out.study.of(.Need) { for w in telling(n.says) { if !words.contains(w) { words.push(w.clone()) } } }
+        for f in files_to_read(files, words, pages) {
+            let got: Fetched = go(file_ask(id, at, f.0), mut out.study, now, fetch)
+            // It's on the list of files, so "nothing there" is no answer either.
+            if !got.came.told() || got.came == .Empty { r.whole = false; missed = true; continue }
+            r.read.push(f.0.clone())
+            leaves.push(Leaf { url: file_page(id, at, f.0), sort: f.1, title: f.0.clone(), text: leaf_text(got.text), date: r.last.clone(), got: got.at, own: true })
+        }
+        if r.read.is_empty() { r.whole = false }
+    } else { r.whole = false }
+    let itself: str = "${r.name.replace("-", " ").replace("_", " ")} ${r.what}"
+    for l in leaves { if l.sort == .Readme { itself.push(" ${rl.clip(prose(l.text), 700)}"); break } }
+    r.about = about_it(out.study.title, itself)
+    let (bits, x) = bits_of(leaves)
+    let (met, some): (u64, u64) = (0, 0)
+    let wants: Vec<Claim> = out.study.of(.Need)
+    for n in wants {
+        let c: Cell = weigh(n.says, n.id, r, leaves, bits, x, m)
+        if c.fit.meets() { met += 1 } else if c.fit == .Partial { some += 1 }
+        out.study.cells.push(c)
+    }
+    r.near = !missed && met == 0 && some * 2 < wants.len() && l.close < 0.45
+    if !r.whole && !r.near { hole(mut out.study, "not all of ${r.name} could be read") }
+    out.readings.push(Reading { rival: r.id.clone(), leaves })
+    out.study.rivals.push(r)
+}
+
+/// What a package is called where it's from: `npm:left-pad`.
+priv fn shop_id(r: Rival) -> str { "${if r.url.contains("npmjs.com") { "npm" } else if r.url.contains("crates.io") { "crate" } else if r.url.contains("pypi.org") { "pypi" } else { "package" }}:${r.name}" }
+
+priv fn github_repo(id: str) -> bool { id.contains("/") && !id.contains(":") }
+
+// ---- 5. What it comes to ----
+
+const BY_HAND: str = " by hand| manually| workaround| for now | currently | at the moment | we use | i use | i ended up | i just | instead i "
+
+priv fn claims_into(q: Subject, mut out: Looked) {
+    let wants: Vec<Claim> = out.study.of(.Need)
+    // Who has the problem: whoever asked, and everybody who says so elsewhere. Each once, and never the maker of a tool.
+    let makers: Vec<str> = []
+    for r in out.study.rivals { makers.push(std.text.ascii_lower_str(r.owner)) }
+    let p = Claim { id: "problem", kind: .Problem, says: out.study.title.clone(), standing: .Speculative }
+    let ways: u64 = 0
+    for i in 0..out.talk.len() {
+        let l: Leaf = out.talk[i].clone()
+        let own: bool = !l.who.is_empty() && makers.contains(std.text.ascii_lower_str(l.who))
+        let first: bool = i == 0 && l.sort == .Thread
+        if l.sort != .Web && l.sort != .Paper && (first || closeness("${l.title} ${rl.clip(l.text, 800)}", out.study.title, wants) >= 0.5) {
+            p.proofs.push(Proof { url: l.url.clone(), date: l.date.clone(), said: rl.one_line(if l.title.is_empty() { rl.clip(l.text, 200) } else { l.title }, 200), got: l.got, who: l.who.clone(), sort: l.sort, own })
+        }
+        if ways < 4 && !own && l.sort != .Paper {
+            for s in sentences(prose(l.text)) {
+                if !any_in(" ${std.text.ascii_lower_str(s)} ", BY_HAND) || telling(s).len() < 3 || s.len() > 320 { continue }
+                ways += 1
+                out.study.claims.push(Claim { id: "way-$ways", kind: .Workaround, of: "problem", says: rl.one_line(s, 240), standing: .Inferred, proofs: [Proof { url: l.url.clone(), date: l.date.clone(), said: rl.one_line(s, 240), got: l.got, who: l.who.clone(), sort: l.sort }] })
+                break
+            }
+        }
+    }
+    let people: u64 = p.people()
+    p.standing = if people == 0 { .Speculative } else { .Supported }
+    out.study.claims.push(p)
+    let c: Case = q.case_.clone()
+    if !c.who.is_empty() || people > 0 {
+        out.study.claims.push(Claim { id: "users", kind: .Users, of: "problem", says: if c.who.is_empty() { "whoever asked for it" } else { c.who.clone() }, standing: if people > 1 { .Supported } else if people == 1 { .Inferred } else { .Speculative }, proofs: if people > 0 { out.study.of(.Problem)[0].proofs.clone() } else { [] } })
+    }
+    for i in 0..c.assumptions.len() { out.study.claims.push(Claim { id: "assume-${i + 1}", kind: .Assumption, says: rl.one_line(c.assumptions[i], 240), standing: .Speculative }) }
+    if !c.falsify.is_empty() { out.study.claims.push(Claim { id: "try-1", kind: .Experiment, says: rl.one_line(c.falsify, 300), standing: .Speculative }) }
+    can_into(mut out.study)
+}
+
+/// Writes down, for each solution, what it can and can't do. Done again after a second reader.
+fn can_into(mut s: Study) {
+    let keep: Vec<Claim> = []
+    for c in s.claims { if !(c.kind == .Can || c.kind == .Cannot || c.kind == .Contradiction || c.kind == .Solution || (c.kind == .Substitute && c.id.starts_with("near-"))) { keep.push(c.clone()) } }
+    for i in 0..s.rivals.len() {
+        let r: Rival = s.rivals[i].clone()
+        keep.push(Claim { id: "${if r.near { "near" } else { "has" }}-${i + 1}", kind: if r.near { .Substitute } else { .Solution }, of: "problem", says: "${r.name}${if r.what.is_empty() { "" } else { ": ${r.what}" }}", standing: if r.read.is_empty() { .Inferred } else { .Supported }, proofs: [Proof { url: r.url.clone(), date: r.last.clone(), said: if r.what.is_empty() { r.name.clone() } else { r.what.clone() }, got: s.at, who: r.owner.clone(), sort: .Listing, own: true }] })
+        for c in s.cells {
+            if c.rival != r.id || c.fit == .Unknown { continue }
+            let kind: Kind = if c.standing == .Contradicted { .Contradiction } else if c.fit == .Unsupported { .Cannot } else { .Can }
+            keep.push(Claim { id: "${c.need}@${i + 1}", kind, of: r.id.clone(), says: "${c.fit.words()}: ${need_said(s, c.need)}", standing: c.standing, proofs: c.proofs.clone() })
+        }
+    }
+    s.claims = keep
+}
+
+priv fn need_said(s: Study, id: str) -> str { for c in s.claims { if c.id == id { return c.says.clone() } }; id.clone() }
+
+/// Decides, and keeps the decision with the ones before it.
+fn judge(mut s: Study, now: u64) {
+    let r: Ruling = decide(s, now)
+    let keep: Vec<Claim> = []
+    for c in s.claims { if c.kind != .Decision { keep.push(c.clone()) } }
+    keep.push(Claim { id: "decision-${s.rulings.len() + 1}", kind: .Decision, says: "${r.verdict.words()}. ${r.why}", standing: .Inferred })
+    s.claims = keep
+    s.rulings.push(r)
+}

@@ -1,0 +1,328 @@
+namespace repolen
+
+// The shelf's catalog on disk, so that a search doesn't have to read the whole shelf: `cache/shelf.catalog`, next to
+// the shelf. The shelf stays the truth. A repo is read again when its file, its trials or its bricks changed, and only
+// then. Deleting the file is always safe; one that's damaged, or from another ReapoLens, is made again.
+
+/// Goes up when what's in the file means something else than before.
+const CACHE_KIND: u64 = 1
+const CACHE_NAME: str = "RepoLen shelf 1\n"
+
+pub fn cache_path(shelf: str) -> str { "${workshop.folder_of(shelf)}/cache/shelf.catalog" }
+
+/// How a file looks from outside. Another one, or one that was written again, looks different.
+@derive(Copy, std.Eq)
+struct Look { len: u64, changed: u64, inode: u64 }
+
+const NO_FILE: Look = Look { len: 0, changed: 0, inode: 0 }
+
+priv fn look_of(s: std.sys.Stat) -> Look { Look { len: s.len, changed: std.hash.mix64(s.modified.ns.to_u64()) ^ s.changed.ns.to_u64(), inode: s.inode } }
+
+priv fn look_at(path: str) -> Look needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)) is .Ok(s) && s.kind == .File { look_of(s) } else { NO_FILE }
+}
+
+/// One file of the shelf, and where its parts are in it.
+struct KeptRepo {
+    file: str,
+    look: Look,
+    tried: Look,
+    /// The bricks that hang on its parts, as one number.
+    bricks: u64 = 0,
+    repo: str = "",
+    commit: str = "",
+    verdict: str = "",
+    /// It isn't a teardown.
+    bad: bool = false,
+    places: Vec<(u64, u64)> = [],
+}
+
+/// The whole shelf, ready to be searched.
+pub struct KeptShelf {
+    dir: str,
+    repos: Vec<KeptRepo>,
+    /// The number of the first part of each.
+    first: Vec<u64>,
+    /// All the brick files as one number.
+    bricks: u64,
+    pub catalog: workshop.Catalog,
+    /// How many repos had to be read again for this.
+    pub read_again: u64 = 0,
+}
+
+/// Writes on the parts of one repo what's kept next to the shelf: how they did when they were tried, and what somebody
+/// wrote again.
+fn mark_up(mut parts: Vec<workshop.Part>, dir: str, file: str, repo: str, commit: str, bricks: Vec<workshop.Rewrite>) needs { std.sys.Fs } {
+    let how: str = std.sys.Fs.read_text("${trials_dir(dir)}/$file") ?? ""
+    if !how.is_empty() {
+        let t: workshop.Trial = workshop.trial_from(rl.V.of(rl.json_parse(how) ?? "{}"))
+        // Parts that only waited for a compiler are untried again once there is one. The shelf is in the user's home.
+        for tool in [("native", NO_COMPILER), ("java", NO_JAVA), ("go", NO_GO)] {
+            if how.contains(tool.1) && no_tool(tool.0, Ways { path: "", home: workshop.folder_of(workshop.folder_of(dir)) }).is_empty() { t.parts.retain(|x| x.why != tool.1) }
+        }
+        // The repo may have been taken apart again since.
+        if t.repo == repo && t.commit == commit { workshop.mark_tried(mut parts, t) }
+    }
+    if !bricks.is_empty() { workshop.hang_bricks(mut parts, bricks) }
+}
+
+/// The names of the files that should be teardowns, in order.
+fn shelf_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? [] { if e.kind == .File && e.name.ends_with(".json") { names.push(e.name.clone()) } }
+    names.sort()
+    names
+}
+
+// ---- Written down ----
+
+priv fn put_text(mut out: Vec<u8>, s: str) {
+    out.push_u64_le(s.len())
+    out.push_str(s)
+}
+
+priv fn get_text(mut r: std.bytes.Reader) -> Option<str> {
+    let n: u64 = r.u64_le()?
+    let .Ok(s) = try std.text.from_utf8_slice(r.take(n)?) else { return .None }
+    .Some(s)
+}
+
+priv fn put_look(mut out: Vec<u8>, l: Look) { for v in [l.len, l.changed, l.inode] { out.push_u64_le(v) } }
+
+priv fn get_look(mut r: std.bytes.Reader) -> Option<Look> { .Some(Look { len: r.u64_le()?, changed: r.u64_le()?, inode: r.u64_le()? }) }
+
+fn KeptShelf.bytes(k: KeptShelf) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str(CACHE_NAME)
+    // Room for the length and the checksum.
+    for _ in 0..2 { out.push_u64_le(0) }
+    let start: u64 = out.len()
+    for v in [CACHE_KIND, workshop.catalog_mark(), k.bricks, k.repos.len()] { out.push_u64_le(v) }
+    for r in k.repos {
+        put_text(mut out, r.file)
+        put_look(mut out, r.look)
+        put_look(mut out, r.tried)
+        out.push_u64_le(r.bricks)
+        put_text(mut out, r.repo)
+        put_text(mut out, r.commit)
+        put_text(mut out, r.verdict)
+        out.push_u64_le(if r.bad { 1 } else { 0 })
+        out.push_u64_le(r.places.len())
+        for p in r.places {
+            out.push_u64_le(p.0)
+            out.push_u64_le(p.1)
+        }
+    }
+    k.catalog.bytes(mut out)
+    out.put_u64_le(start - 16, out.len() - start)
+    out.put_u64_le(start - 8, std.hash.xxh64(out.view_of()[start..out.len()], CACHE_KIND))
+    out
+}
+
+/// What `KeptShelf.bytes` wrote, or nothing when a single byte of it is off.
+fn kept_from(b: [u8], dir: str) -> Option<KeptShelf> {
+    let r = std.bytes.Reader.new(b)
+    if !std.bytes.eq(r.take(CACHE_NAME.len())?, CACHE_NAME) { return .None }
+    let (size, sum): (u64, u64) = (r.u64_le()?, r.u64_le()?)
+    if size != r.remaining() || sum != std.hash.xxh64(b[r.pos()..b.len], CACHE_KIND) { return .None }
+    if r.u64_le()? != CACHE_KIND || r.u64_le()? != workshop.catalog_mark() { return .None }
+    let bricks: u64 = r.u64_le()?
+    let n: u64 = r.u64_le()?
+    let repos: Vec<KeptRepo> = []
+    let first: Vec<u64> = []
+    let parts: u64 = 0
+    for _ in 0..n {
+        let k = KeptRepo { file: get_text(mut r)?, look: get_look(mut r)?, tried: get_look(mut r)?, bricks: r.u64_le()?, repo: get_text(mut r)?, commit: get_text(mut r)?, verdict: get_text(mut r)?, bad: r.u64_le()? == 1 }
+        let many: u64 = r.u64_le()?
+        if many > r.remaining() / 16 { return .None }
+        for _ in 0..many { k.places.push((r.u64_le()?, r.u64_le()?)) }
+        first.push(parts)
+        parts += many
+        repos.push(k)
+    }
+    let catalog: workshop.Catalog = workshop.catalog_from(mut r)?
+    if catalog.many != parts || r.remaining() != 0 { return .None }
+    .Some(KeptShelf { dir: dir.clone(), repos, first, bricks, catalog })
+}
+
+// ---- Up to date ----
+
+/// What hangs on the parts of each repo, as a number. Which files there are doesn't say that: they're named after the part.
+priv fn bricks_by_repo(all: Vec<workshop.Rewrite>) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for b in all {
+        let repo: str = b.part[0..std.text.find(b.part, "#") ?? 0].clone()
+        // In whatever order the disk lists them.
+        out.insert(repo.clone(), std.hash.xxh64(workshop.rewrite_json(b), 1) ^ (out.lookup(repo) ?? 0))
+    }
+    out
+}
+
+priv fn look_at_bricks(dir: str) -> u64 needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(bricks_dir(dir)) ?? [] { if e.kind == .File && e.name.ends_with(".json") { names.push(e.name.clone()) } }
+    names.sort()
+    let out: u64 = 0
+    for n in names {
+        let l: Look = look_at("${bricks_dir(dir)}/$n")
+        out = std.hash.xxh64("$n ${l.len} ${l.changed} ${l.inode}", out)
+    }
+    out
+}
+
+/// The shelf as it is now, ready to be searched. What didn't change since the last time comes from the cache.
+pub fn open_shelf(dir: str) -> KeptShelf needs { std.sys.Fs } {
+    let raw = std.bytes.Bytes.new()
+    let had: bool = (try std.sys.Fs.read_into(cache_path(dir), mut raw)) is .Ok(_)
+    let old: KeptShelf = (if had { kept_from(raw.view_of(), dir) } else { Option<KeptShelf>.None }) ?? empty_shelf(dir)
+    let now: KeptShelf = old.brought_up(dir)
+    // Without it everything still works, only slower.
+    if now.read_again > 0 || now.repos.len() != old.repos.len() || now.bricks != old.bricks { keep_shelf(now) }
+    now
+}
+
+priv fn empty_shelf(dir: str) -> KeptShelf { KeptShelf { dir: dir.clone(), repos: [], first: [], bricks: 0, catalog: workshop.Catalog.of([]) } }
+
+priv fn keep_shelf(k: KeptShelf) needs { std.sys.Fs } {
+    let path: str = cache_path(k.dir)
+    // It has words of the user's own code in it.
+    if !(std.sys.Fs.exists(workshop.folder_of(path)) ?? false) { let _ = try std.sys.Fs.create_dir_mode(workshop.folder_of(path), 448) }
+    let _ = try std.sys.Fs.write_atomic(path, k.bytes())
+}
+
+/// The same shelf after whatever happened to it since. Costs a look at each file, and reading those that changed.
+pub fn KeptShelf.brought_up(k: KeptShelf, dir: str) -> KeptShelf needs { std.sys.Fs } {
+    let was: Map<str, u64> = Map.new()
+    for i in 0..k.repos.len() { was.insert(k.repos[i].file.clone(), i) }
+    let out = KeptShelf { dir: dir.clone(), repos: [], first: [], bricks: look_at_bricks(dir), catalog: workshop.Catalog.of([]) }
+    let any_tried: bool = std.sys.Fs.exists(trials_dir(dir)) ?? false
+    let bricks: Vec<workshop.Rewrite> = []
+    let hang: Map<str, u64> = Map.new()
+    let bricks_read: bool = false
+    // Part `i` of the old shelf is part `now[i]` of the new one; part `i` of what's read again is `new[i]`.
+    let (now, new): (Vec<u32>, Vec<u32>) = (Vec.filled(k.catalog.many, workshop.GONE), [])
+    let l = workshop.Lister.new()
+    let parts: u64 = 0
+    for f in shelf_files(dir) {
+        // First how it looks, then what's in it: if it changes in between, it's read again the next time.
+        let (look, tried): (Look, Look) = (look_at("$dir/$f"), if any_tried { look_at("${trials_dir(dir)}/$f") } else { NO_FILE })
+        out.first.push(parts)
+        if was.lookup(f) is .Some(i) && k.repos[i].look == look && k.repos[i].tried == tried {
+            if out.bricks != k.bricks && !bricks_read {
+                bricks = read_rewrites(dir)
+                hang = bricks_by_repo(bricks)
+                bricks_read = true
+            }
+            if out.bricks == k.bricks || k.repos[i].bricks == (hang.lookup(k.repos[i].repo) ?? 0) {
+                for n in 0..k.repos[i].places.len() { now[k.first[i] + n] = (parts + n).to_u32() }
+                parts += k.repos[i].places.len()
+                out.repos.push(k.repos[i].clone())
+                continue
+            }
+        }
+        if !bricks_read {
+            bricks = read_rewrites(dir)
+            hang = bricks_by_repo(bricks)
+            bricks_read = true
+        }
+        out.read_again += 1
+        let one = KeptRepo { file: f.clone(), look, tried, bad: true }
+        let text: str = std.sys.Fs.read_text("$dir/$f") ?? ""
+        if workshop.read_teardown(text) is .Some(x) && workshop.part_places(text) is .Some(at) && at.len() == x.0.parts.len() {
+            let t: workshop.Teardown = x.0.clone()
+            mark_up(mut t.parts, dir, f, t.repo, t.commit, bricks)
+            for p in t.parts {
+                l.add(p)
+                new.push(parts.to_u32())
+                parts += 1
+            }
+            one = KeptRepo { file: f.clone(), look, tried, bricks: hang.lookup(t.repo) ?? 0, repo: t.repo.clone(), commit: t.commit.clone(), verdict: t.verdict.clone(), places: at.clone() }
+        }
+        out.repos.push(move one)
+    }
+    out.catalog = k.catalog.changed(now, workshop.Lister.done(move l), new, parts)
+    out
+}
+
+// ---- Searching it ----
+
+pub struct OnShelf {
+    /// Best first.
+    pub parts: Vec<workshop.Part>,
+    /// They really answer to the question; else they only come closest.
+    pub fits: bool,
+    /// How many parts there are to search.
+    pub of: u64,
+    /// The files that couldn't be read.
+    pub bad: Vec<str>,
+}
+
+/// The parts on the shelf that answer to a question in one or more wordings: the same ones, in the same order, as
+/// `look_up_any(all_parts(read_shelf(dir)), asked, max)` gives, without reading the shelf.
+pub fn find_on_shelf(dir: str, asked: Vec<str>, max: u64) -> OnShelf needs { std.sys.Fs } {
+    let k: KeptShelf = open_shelf(dir)
+    let (hits, fits) = k.catalog.look_up_any(asked, max)
+    if k.parts(hits) is .Some(parts) { return OnShelf { parts, fits, of: k.catalog.many, bad: k.bad() } }
+    // Somebody changed the shelf in this very moment. What's there now counts.
+    let bad: Vec<str> = []
+    let all: Vec<workshop.Part> = all_parts(read_shelf(dir, mut bad))
+    let (at, sure) = workshop.look_up_any(all, asked, max)
+    let parts: Vec<workshop.Part> = []
+    for i in at { parts.push(all[i].clone()) }
+    OnShelf { parts, fits: sure, of: all.len(), bad }
+}
+
+pub fn KeptShelf.bad(k: KeptShelf) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in k.repos { if r.bad { out.push(r.file.clone()) } }
+    out
+}
+
+/// These parts, read from the shelf. Nothing when a file isn't the one the catalog knows.
+pub fn KeptShelf.parts(k: KeptShelf, at: Vec<u64>) -> Option<Vec<workshop.Part>> needs { std.sys.Fs } {
+    let out: Vec<Option<workshop.Part>> = []
+    let from: Vec<u64> = []
+    for i in at {
+        // The last repo that begins at or before it.
+        let (lo, hi): (u64, u64) = (0, k.first.len())
+        while hi - lo > 1 {
+            let mid: u64 = (lo + hi) / 2
+            if k.first[mid] <= i { lo = mid } else { hi = mid }
+        }
+        from.push(lo)
+        out.push(.None)
+    }
+    let bricks: Vec<workshop.Rewrite> = if k.bricks == 0 { [] } else { read_rewrites(k.dir) }
+    for n in 0..at.len() {
+        if out[n].is_some() { continue }
+        let r: view KeptRepo = k.repos[from[n]]
+        let which: Vec<u64> = []
+        let want: Vec<(u64, u64)> = []
+        for m in n..at.len() {
+            if from[m] != from[n] { continue }
+            which.push(m)
+            want.push(r.places[at[m] - k.first[from[n]]])
+        }
+        let some: Vec<workshop.Part> = read_pieces("${k.dir}/${r.file}", r.look, want, r.verdict)?
+        mark_up(mut some, k.dir, r.file, r.repo, r.commit, bricks)
+        for m in 0..which.len() { out[which[m]] = .Some(some[m].clone()) }
+    }
+    let all: Vec<workshop.Part> = []
+    for p in out { all.push(p.clone()?) }
+    .Some(all)
+}
+
+/// Some parts out of one file, as long as it's still the file that `look` was taken of.
+priv fn read_pieces(path: str, look: Look, places: Vec<(u64, u64)>, verdict: str) -> Option<Vec<workshop.Part>> needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(s) = try std.sys.Fs.stat_fd(fd) else { return .None }
+    if look_of(s) != look { return .None }
+    let out: Vec<workshop.Part> = []
+    for p in places {
+        let b = std.bytes.Bytes.new()
+        if (std.sys.Fs.read_at(fd, p.0, p.1 - p.0, mut b) ?? 0) != p.1 - p.0 { return .None }
+        out.push(workshop.read_part(b.view_of(), verdict)?)
+    }
+    .Some(out)
+}

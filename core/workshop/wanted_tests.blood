@@ -1,0 +1,96 @@
+namespace workshop
+
+const LONG: str = "I keep my bookmarks in one long HTML file and I want a program that sorts them into folders by topic, on the command line, and tells me which ones are there twice."
+
+priv fn somebody(id: str, title: str, who: str, words: str) -> Question {
+    Question { id: id.clone(), site: ASK_BOARD, title: title.clone(), words: words.clone(), url: "https://example.org/$id", who: who.clone(), day: 20800 }
+}
+
+test "without a topic nothing of the user's is sent, and with one only its words" {
+    for p in ask_places("", 20800) { assert p.url.starts_with("https://") && !p.url.contains(" ") }
+    for p in ask_places("csv \"files\" & more\nrepo:me/secret", 20800) {
+        assert !p.url.contains(" ") && !p.url.contains("\"") && !p.url.contains("\n")
+        assert p.url.contains("csv")
+        // A topic can't turn into a search inside somebody's repo.
+        assert !std.text.ascii_lower_str(p.url).contains("repo%3a") && !p.url.contains("repo:")
+    }
+}
+
+test "questions are read from Software Recommendations, and closed ones are left out" {
+    let json: str = r#"{"items":[
+        {"question_id":7,"title":"Sort bookmarks &#39;by topic&#39;","body":"<p>I keep my <b>bookmarks</b> in one long HTML file &amp; I want a program that sorts them into folders by topic, please &#x1F600;.</p>","link":"https://softwarerecs.stackexchange.com/questions/7/x","owner":{"display_name":"Ann"},"creation_date":1797120000,"score":4,"answer_count":0},
+        {"question_id":8,"title":"Closed","body":"I keep my bookmarks in one long HTML file and I want a program that sorts them into folders by topic, please.","link":"https://softwarerecs.stackexchange.com/questions/8/x","closed_date":1797120001},
+        {"question_id":9,"title":"Elsewhere","body":"I keep my bookmarks in one long HTML file and I want a program that sorts them into folders by topic, please.","link":"https://evil.example/questions/9"},
+        {"question_id":10,"title":"Short","body":"A tool?","link":"https://softwarerecs.stackexchange.com/questions/10/x"}]}"#
+    let all: Vec<Question> = asks_in(json, "se")
+    assert all.len() == 1
+    assert all[0].id == "sr-7" && all[0].title == "Sort bookmarks 'by topic'" && all[0].who == "Ann" && all[0].votes == 4 && all[0].day == 20800
+    assert all[0].words.starts_with("I keep my bookmarks in one long HTML file & I want") && !all[0].words.contains("<")
+}
+
+test "on GitHub a robot's issue and a change that waits aren't questions, and on Hacker News somebody has to ask" {
+    let gh: str = r#"{"items":[
+        {"id":1,"html_url":"https://github.com/open-source-ideas/ideas/issues/1","title":"Check credits","body":"A small program that checks whether every commit names the people who worked on it, and says which ones don't.","user":{"login":"bob","type":"User"},"created_at":"2026-12-13T10:00:00Z","reactions":{"+1":3},"comments":1},
+        {"id":2,"html_url":"https://github.com/a/b/issues/2","title":"Bump x","body":"A small program that checks whether every commit names the people who worked on it, and says which ones don't.","user":{"login":"dependabot[bot]","type":"Bot"}},
+        {"id":3,"html_url":"https://github.com/a/b/pull/3","title":"Add x","body":"A small program that checks whether every commit names the people who worked on it, and says which ones don't.","user":{"login":"c","type":"User"},"pull_request":{"url":"x"}}]}"#
+    let all: Vec<Question> = asks_in(gh, "gh")
+    assert all.len() == 1 && all[0].id == "gh-1" && all[0].who == "bob" && all[0].votes == 3 && all[0].day == 20800
+    let hn: str = "{\"hits\":[{\"objectID\":\"5\",\"title\":\"Ask HN: Is there a tool that sorts bookmarks?\",\"story_text\":\"$LONG\",\"author\":\"eve\",\"created_at_i\":1797120000,\"points\":2,\"num_comments\":0},{\"objectID\":\"6\",\"title\":\"My tool sorts bookmarks\",\"story_text\":\"$LONG\",\"author\":\"mal\",\"created_at_i\":1797120000}]}"
+    let news: Vec<Question> = asks_in(hn, "hn")
+    assert news.len() == 1 && news[0].title == "Is there a tool that sorts bookmarks?" && news[0].url == "https://news.ycombinator.com/item?id=5"
+    for bad in ["", "not json", "[]", "{\"items\":4}", "{\"hits\":[{}]}"] { assert asks_in(bad, "se").is_empty() && asks_in(bad, "hn").is_empty() && asks_in(bad, "gh").is_empty() }
+}
+
+test "what a small program can do comes first, one question a person, and those seen before come last" {
+    let all: Vec<Question> = [
+        somebody("a", "An Android app with a video player", "", LONG),
+        somebody("b", "Convert YAML to CSV on the command line", "ann", LONG),
+        somebody("c", "Compare two JSON files", "ann", LONG),
+        somebody("d", "Sort bookmarks and count duplicates", "bob", LONG),
+        somebody("d", "Sort bookmarks and count duplicates", "bob", LONG),
+    ]
+    let ids: Vec<str> = []
+    for x in best_asks(all, [], 20802, []) { ids.push(x.0.id.clone()) }
+    assert ids.len() == 3 && ids[2] == "a" && !ids.contains("c")
+    let later: Vec<(Question, Vec<u64>)> = best_asks(all, [], 20802, ["b", "d"])
+    assert later[0].0.id == "a"
+    // "blog" isn't about a log, and a guide isn't a window.
+    let (blog, plain): (Question, Question) = (somebody("x", "A blog about guides", "", LONG), somebody("y", "A page about ducks", "", LONG))
+    assert blog.weight(20802, 0) == plain.weight(20802, 0)
+}
+
+test "a need stands only when the person wrote it" {
+    let a: Question = somebody("a", "Sort my bookmarks", "", "I want them “sorted into folders” by topic, and it has to run on the command line without going online.")
+    assert a.wrote("sorted into folders by topic")
+    assert a.wrote("It has to run on the COMMAND line")
+    assert !a.wrote("sorted into nice folders") && !a.wrote("command line") && !a.wrote("")
+    let reply: str = r#"Here it is: {"problems":[
+        {"n":1,"name":"Bookmark sorter","does":"Sorts bookmarks into folders.","who":"Somebody with a long list.","where":"On the command line.","why":"By hand takes long.","guesses":["why"],
+         "wants":[{"what":"Every bookmark is in a folder","said":"sorted into folders by topic"},{"what":"It's pretty","said":"it should look really pretty"}],"beyond":["a window"],"parts":["no/such#part"]},
+        {"n":1,"name":"Again","does":"x","who":"y","wants":[{"what":"z","said":"sorted into folders by topic"}]},
+        {"n":9,"name":"Nobody","does":"x","who":"y","wants":[{"what":"z","said":"sorted into folders by topic"}]}]}"#
+    let (found, unsaid, lost) = problems_from(reply, [(a.clone(), [])], [], 6)?
+    assert found.len() == 1 && unsaid == 1 && lost == 2
+    let p: Pitch = found[0].clone()
+    assert p.wants.len() == 1 && p.where_ == "On the command line." && p.beyond == ["a window"] && p.parts.is_empty()
+    // It survives being written down, with the person and their words.
+    let .Some(q) = pitch_from(rl.V.of(pitch_json(p))) else { assert false; return }
+    assert q.where_ == p.where_ && q.beyond == p.beyond && q.wants[0].said == p.wants[0].said
+    let kept: str = if q.ask is .Some(k) { "${k.id} ${k.url} ${k.words == a.words}" } else { "lost" }
+    assert kept == "a https://example.org/a true"
+    // Who it was stays out of what Claude gets.
+    let told: str = scout_words([(somebody("z", "Sort", "Annabel Secret", LONG), [])], [])
+    assert told.contains("Question 1") && !told.contains("Annabel")
+}
+
+priv fn one(needs: Vec<u64>, held: bool) -> Case { Case { name: "n", sort: "usual", put: "{}", checks: [], needs: needs.clone(), ran: true, held } }
+
+test "it only says somebody got what they asked for when every test about it held" {
+    let p: Pitch = Pitch { name: "x", does: "y", who: "z", wants: [Wish { what: "a", said: "" }, Wish { what: "b", said: "" }, Wish { what: "c", said: "" }] }
+    let t = HardTest { of: "1", cases: [one([1], true), one([1, 2], true), one([2], false)] }
+    assert needs_met(p, t) == [Met.Yes, .No, .Unknown]
+    assert met_words(p, t) == "It does 1 of the 3 things they asked for. One wasn't tested."
+    let all = HardTest { of: "1", cases: [one([1, 2, 3], true)] }
+    assert met_words(p, all) == "It does all 3 things they asked for."
+    assert met_words(Pitch { name: "x", does: "y", who: "z" }, all) == ""
+}

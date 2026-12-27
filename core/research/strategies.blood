@@ -1,0 +1,319 @@
+namespace research
+
+// Seven snowball research strategies adapted from imozuru-x (MIT, MaryCache) and generalized across
+// ReapoLens's authorized public sources (GitHub, HN, Reddit, X, Stack Exchange, Software Recommendations,
+// technical forums, product reviews, OpenAlex/arXiv, and package registries), plus typed source health
+// adapted from last30days-skill (MIT, Matt Van Horn). Pure core: no I/O or network.
+
+/// The seven complementary research strategies from imozuru-x, generalized across sources.
+@derive(Copy, std.Eq, std.Show)
+pub enum StrategyAxis {
+    /// 1. Initial discovery across public sources using problem & frustration queries.
+    Seed,
+    /// 2. Original source ("Patient Zero") identification via chronological walk-back.
+    Origin,
+    /// 3. Quote and counterargument analysis (replies/quotes excluding original author).
+    Quote,
+    /// 4. Conversation expansion (full comment trees, answers, linked threads).
+    Thread,
+    /// 5. Independent criticism (third-party failure reports, limitations, switching costs; author excluded).
+    Critique,
+    /// 6. Author follow-ups and corrections (updates, retractions, resolutions by original author).
+    Author,
+    /// 7. Source credibility investigation (maker/self-promo check, lateral mentions, independent corroboration).
+    Source,
+}
+
+const AXES: [(StrategyAxis, str, str); 7] = [
+    (.Seed, "seed", "Initial discovery"),
+    (.Origin, "origin", "Original source identification"),
+    (.Quote, "quote", "Quote and counterargument analysis"),
+    (.Thread, "thread", "Conversation expansion"),
+    (.Critique, "critique", "Independent criticism"),
+    (.Author, "author", "Author follow-ups and corrections"),
+    (.Source, "source", "Source credibility investigation"),
+]
+
+pub fn StrategyAxis.label(a: StrategyAxis) -> str { for x in AXES { if x.0 == a { return x.1.clone() } }; "seed" }
+pub fn StrategyAxis.words(a: StrategyAxis) -> str { for x in AXES { if x.0 == a { return x.2.clone() } }; "" }
+
+pub fn all_axes() -> Vec<StrategyAxis> {
+    let out: Vec<StrategyAxis> = []
+    for x in AXES { out.push(x.0) }
+    out
+}
+
+/// Typed source health outcome (adapted from last30days-skill lib/health.py).
+@derive(Copy, std.Eq, std.Show)
+pub enum HealthState {
+    Ok,
+    NoResults,
+    Partial,
+    RateLimited,
+    AuthFailed,
+    Timeout,
+    Unreachable,
+    SchemaDrift,
+    SkippedUnconfigured,
+}
+
+pub fn HealthState.label(h: HealthState) -> str {
+    match h {
+        .Ok => "ok",
+        .NoResults => "no-results",
+        .Partial => "partial",
+        .RateLimited => "rate-limited",
+        .AuthFailed => "auth-failed",
+        .Timeout => "timeout",
+        .Unreachable => "unreachable",
+        .SchemaDrift => "schema-drift",
+        .SkippedUnconfigured => "skipped-unconfigured",
+    }
+}
+
+pub fn HealthState.is_failure(h: HealthState) -> bool {
+    match h { .RateLimited | .AuthFailed | .Timeout | .Unreachable | .SchemaDrift => true, _ => false }
+}
+
+pub struct SourceReport {
+    pub source: str,
+    pub state: HealthState,
+    pub items: u64 = 0,
+    pub latency_ms: u64 = 0,
+    pub note: str = "",
+}
+
+/// One planned fetch/query step within the 7-strategy research plan.
+pub struct StrategyStep {
+    pub axis: StrategyAxis,
+    pub place: str,
+    pub query: str,
+    pub fetch: Fetch,
+    pub exclude_authors: Vec<str> = [],
+    pub target_author: str = "",
+    pub purpose: str = "",
+}
+
+pub struct StrategyPlan {
+    pub topic: str,
+    pub steps: Vec<StrategyStep>,
+    pub axes_planned: Vec<StrategyAxis>,
+    pub skipped_sources: Vec<SourceReport>,
+}
+
+/// Configurable budgets to stay lean on a fanless Apple M4 MacBook Air (16 GB unified memory).
+pub struct ResearchBudget {
+    pub max_requests: u64 = 80,
+    pub max_tokens: u64 = 32000,
+    pub max_concurrency: u64 = 4,
+    pub include_reddit: bool = false,
+    pub include_x: bool = false,
+    pub include_forums: bool = true,
+    pub include_papers: bool = true,
+}
+
+pub fn ResearchBudget.for_m4_air() -> ResearchBudget { ResearchBudget { max_requests: 64, max_tokens: 24000, max_concurrency: 3 } }
+
+/// Deterministic 7-strategy planner covering GitHub, HN, Stack Exchange, Software Recommendations,
+/// technical forums, package registries, OpenAlex/arXiv, and optional Reddit/X.
+/// `origin_url`: earliest/seed thread if already known; `origin_author`: its author (excluded from Critique/Quote).
+pub fn plan_seven_strategies(
+    topic: str,
+    origin_url: str = "",
+    origin_author: str = "",
+    exclude_authors: Vec<str> = [],
+    day: u64 = 0,
+    budget: ResearchBudget = ResearchBudget {},
+) -> StrategyPlan {
+    let clean: str = rl.one_line(topic, 120).trim().clone()
+    let enc: str = rl.encode_uri(clean)
+    let plan = StrategyPlan { topic: clean.clone(), steps: [], axes_planned: [], skipped_sources: [] }
+    if clean.is_empty() { return plan }
+    let excl: Vec<str> = exclude_authors.clone()
+    if !origin_author.is_empty() && !excl.contains(origin_author) { excl.push(origin_author.clone()) }
+    let from_sec: u64 = if day > 365 * 3 { (day - 365 * 3) * 86400 } else { 0 }
+
+    // 1. SEED — initial discovery across authorized public sources, targeting pain/frustration/missing tools.
+    add_step(mut plan, StrategyStep {
+        axis: .Seed, place: "GitHub", query: "$clean is:issue is:public",
+        fetch: Fetch { url: "$HUB_API/search/issues?q=${rl.encode_uri("$clean is:issue is:public")}&per_page=15&sort=reactions-%2B1&order=desc", kind: .Search, place: "GitHub" },
+        purpose: "Discover unresolved GitHub issues and feature requests",
+    })
+    add_step(mut plan, StrategyStep {
+        axis: .Seed, place: "Hacker News", query: clean.clone(),
+        fetch: Fetch { url: "https://hn.algolia.com/api/v1/search?query=$enc&tags=(ask_hn,story)&hitsPerPage=15${if from_sec > 0 { "&numericFilters=created_at_i%3E$from_sec" } else { "" }}", kind: .Search, place: "Hacker News" },
+        purpose: "Discover Ask HN and developer discussions",
+    })
+    add_step(mut plan, StrategyStep {
+        axis: .Seed, place: "Software Recommendations", query: clean.clone(),
+        fetch: Fetch { url: "https://api.stackexchange.com/2.3/search/advanced?site=softwarerecs&order=desc&sort=relevance&pagesize=15&filter=withbody&q=$enc", kind: .Search, place: "Software Recommendations" },
+        purpose: "Discover explicit software recommendations requests",
+    })
+    add_step(mut plan, StrategyStep {
+        axis: .Seed, place: "Stack Exchange", query: clean.clone(),
+        fetch: Fetch { url: "https://api.stackexchange.com/2.3/search/excerpts?order=desc&sort=relevance&q=$enc&site=stackoverflow&pagesize=12", kind: .Search, place: "Stack Exchange" },
+        purpose: "Discover Stack Overflow problem reports and workarounds",
+    })
+    if budget.include_forums {
+        add_step(mut plan, StrategyStep {
+            axis: .Seed, place: "Dev.to", query: clean.clone(),
+            fetch: devto_ask(clean),
+            purpose: "Discover developer forum writeups and workflow pain",
+        })
+    }
+    if budget.include_papers {
+        add_step(mut plan, StrategyStep {
+            axis: .Seed, place: "OpenAlex", query: clean.clone(),
+            fetch: paper_ask(clean),
+            purpose: "Discover academic publications and research prototypes",
+        })
+        add_step(mut plan, StrategyStep {
+            axis: .Seed, place: "arXiv", query: clean.clone(),
+            fetch: arxiv_ask(clean),
+            purpose: "Discover arXiv preprints and reference methods",
+        })
+    }
+    if budget.include_reddit {
+        add_step(mut plan, StrategyStep {
+            axis: .Seed, place: "Reddit", query: clean.clone(),
+            fetch: reddit_ask(clean),
+            purpose: "Discover recurring complaints and workarounds on Reddit",
+        })
+    } else {
+        plan.skipped_sources.push(SourceReport { source: "Reddit", state: .SkippedUnconfigured, note: "optional source not enabled" })
+    }
+    if !budget.include_x {
+        plan.skipped_sources.push(SourceReport { source: "X", state: .SkippedUnconfigured, note: "optional provider not configured (oEmbed verification stays available for X links)" })
+    }
+
+    // 2. ORIGIN — Patient Zero earliest public thread / issue identification.
+    add_step(mut plan, StrategyStep {
+        axis: .Origin, place: "GitHub", query: "$clean sort:created-asc",
+        fetch: Fetch { url: "$HUB_API/search/issues?q=${rl.encode_uri("$clean is:issue is:public")}&per_page=10&sort=created&order=asc", kind: .Search, place: "GitHub" },
+        purpose: "Locate earliest original issue report (Patient Zero)",
+    })
+    add_step(mut plan, StrategyStep {
+        axis: .Origin, place: "Hacker News", query: "$clean by-date",
+        fetch: Fetch { url: "https://hn.algolia.com/api/v1/search_by_date?query=$enc&tags=story&hitsPerPage=10", kind: .Search, place: "Hacker News" },
+        purpose: "Trace chronological origin and evolution over time",
+    })
+
+    // 3. QUOTE — Counterarguments and quoted responses excluding the original author.
+    let q_counter: str = "$clean workaround OR alternative OR instead"
+    add_step(mut plan, StrategyStep {
+        axis: .Quote, place: "Hacker News", query: q_counter.clone(),
+        fetch: Fetch { url: "https://hn.algolia.com/api/v1/search?query=${rl.encode_uri(q_counter)}&tags=comment&hitsPerPage=15", kind: .Search, place: "Hacker News" },
+        exclude_authors: excl.clone(),
+        purpose: "Inspect replies, quoted counterarguments, and alternatives",
+    })
+    if !origin_url.is_empty() && parse_x_url(origin_url) is .Some(xref) {
+        add_step(mut plan, StrategyStep {
+            axis: .Quote, place: "X", query: xref.canonical_url.clone(),
+            fetch: Fetch { url: x_oembed_url(xref.canonical_url), kind: .Thread, place: "X" },
+            exclude_authors: excl.clone(),
+            purpose: "Verify original X post via zero-auth oEmbed before citing",
+        })
+    }
+
+    // 4. THREAD — Full conversation expansion on the origin thread if known.
+    if !origin_url.is_empty() {
+        if asked_at(origin_url) is .Some(a) {
+            for f in thread_asks(a) {
+                add_step(mut plan, StrategyStep {
+                    axis: .Thread, place: f.place.clone(), query: origin_url.clone(), fetch: f.clone(),
+                    purpose: "Expand full thread comments, answers, and linked tools",
+                })
+            }
+        }
+    } else {
+        add_step(mut plan, StrategyStep {
+            axis: .Thread, place: "GitHub", query: "$clean comments:>3",
+            fetch: Fetch { url: "$HUB_API/search/issues?q=${rl.encode_uri("$clean is:issue is:public comments:>3")}&per_page=8&sort=comments&order=desc", kind: .Search, place: "GitHub" },
+            purpose: "Find deep multi-participant threads for full comment expansion",
+        })
+    }
+
+    // 5. CRITIQUE — Independent criticism, failure reports, switching costs (author excluded).
+    let auth_excl: str = if origin_author.is_empty() { "" } else { " -author:$origin_author" }
+    let crit_q: str = "$clean broken OR slow OR limitation OR OOM OR failed$auth_excl"
+    add_step(mut plan, StrategyStep {
+        axis: .Critique, place: "GitHub", query: crit_q.clone(),
+        fetch: Fetch { url: "$HUB_API/search/issues?q=${rl.encode_uri("$crit_q is:issue is:public")}&per_page=10&sort=reactions-%2B1&order=desc", kind: .Search, place: "GitHub" },
+        exclude_authors: excl.clone(),
+        purpose: "Collect independent failure reports, missing capabilities, and switching costs",
+    })
+    add_step(mut plan, StrategyStep {
+        axis: .Critique, place: "Hacker News", query: "$clean problem OR limitation OR frustrated",
+        fetch: Fetch { url: "https://hn.algolia.com/api/v1/search?query=${rl.encode_uri("$clean limitation OR broken OR workaround")}&tags=comment&hitsPerPage=12", kind: .Search, place: "Hacker News" },
+        exclude_authors: excl.clone(),
+        purpose: "Collect independent third-party critiques and reviews",
+    })
+
+    // 6. AUTHOR — Author follow-ups, updates, and corrections.
+    if !origin_author.is_empty() {
+        add_step(mut plan, StrategyStep {
+            axis: .Author, place: "GitHub", query: "author:$origin_author $clean",
+            fetch: Fetch { url: "$HUB_API/search/issues?q=${rl.encode_uri("author:$origin_author $clean is:public")}&per_page=8&sort=updated&order=desc", kind: .Search, place: "GitHub" },
+            target_author: origin_author.clone(),
+            purpose: "Check author follow-ups, corrections, and whether the issue was resolved",
+        })
+        add_step(mut plan, StrategyStep {
+            axis: .Author, place: "Hacker News", query: "author_$origin_author $clean",
+            fetch: Fetch { url: "https://hn.algolia.com/api/v1/search_by_date?query=$enc&tags=author_${rl.encode_uri(origin_author)}&hitsPerPage=8", kind: .Search, place: "Hacker News" },
+            target_author: origin_author.clone(),
+            purpose: "Check author updates or retractions on Hacker News",
+        })
+    } else {
+        add_step(mut plan, StrategyStep {
+            axis: .Author, place: "GitHub", query: "$clean is:closed",
+            fetch: Fetch { url: "$HUB_API/search/issues?q=${rl.encode_uri("$clean is:issue is:closed is:public")}&per_page=8&sort=updated&order=desc", kind: .Search, place: "GitHub" },
+            purpose: "Check closed issues for author follow-ups, corrections, or existing fixes",
+        })
+    }
+
+    // 7. SOURCE — Source credibility and lateral ecosystem check (package registries + third-party mentions).
+    add_step(mut plan, StrategyStep {
+        axis: .Source, place: "GitHub", query: "$clean repos",
+        fetch: Fetch { url: "$HUB_API/search/repositories?q=$enc+is:public&per_page=10", kind: .Search, place: "GitHub" },
+        purpose: "Cross-check claims against actual public repositories and maintenance state",
+    })
+    add_step(mut plan, StrategyStep {
+        axis: .Source, place: "npm", query: clean.clone(),
+        fetch: Fetch { url: "https://registry.npmjs.org/-/v1/search?text=$enc&size=6", kind: .Search, place: "npm" },
+        purpose: "Cross-check against npm package ecosystem",
+    })
+    add_step(mut plan, StrategyStep {
+        axis: .Source, place: "crates.io", query: clean.clone(),
+        fetch: Fetch { url: "https://crates.io/api/v1/crates?q=$enc&per_page=6", kind: .Search, place: "crates.io" },
+        purpose: "Cross-check against crates.io ecosystem",
+    })
+    plan
+}
+
+priv fn add_step(mut plan: StrategyPlan, step: StrategyStep) {
+    if !plan.axes_planned.contains(step.axis) { plan.axes_planned.push(step.axis) }
+    plan.steps.push(step.clone())
+}
+
+/// Filter retrieved leaves against a strategy step's mechanical author-exclusion / author-allow rules
+/// (adapted from imozuru-x `_filter_posts`).
+pub fn filter_step_leaves(step: StrategyStep, leaves: Vec<Leaf>) -> Vec<Leaf> {
+    let excl_low: Vec<str> = []
+    for a in step.exclude_authors { excl_low.push(std.text.ascii_lower_str(a.trim())) }
+    let target_low: str = std.text.ascii_lower_str(step.target_author.trim())
+    let out: Vec<Leaf> = []
+    for l in leaves {
+        let w: str = std.text.ascii_lower_str(l.who.trim())
+        if !excl_low.is_empty() && !w.is_empty() && excl_low.contains(w) { continue }
+        if !target_low.is_empty() && w != target_low { continue }
+        out.push(l.clone())
+    }
+    out
+}
+
+/// Human-readable summary of 7-strategy coverage.
+pub fn StrategyPlan.summary(p: StrategyPlan) -> str {
+    let names: Vec<str> = []
+    for a in p.axes_planned { names.push(a.label()) }
+    "${p.axes_planned.len()}/7 strategies planned (${std.text.join(names, ", ")}), ${p.steps.len()} authorized queries"
+}

@@ -1,0 +1,161 @@
+namespace research
+
+// Phase V2.2: Empirical Rival Probing (`repolen probe`)
+// Closes the "Quote != Truth" gap by upgrading static README claims (`Supported`) into
+// empirical execution evidence (`Verified` or `Contradicted`), automatically updating a Study's
+// capability matrix and re-running the 9-verdict decision engine. Sealed core: ZERO I/O.
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ProbeVerdict {
+    EmpiricallyVerified,
+    EmpiricallyFailed,
+    ContradictedDocs,
+    Unavailable,
+}
+
+pub fn ProbeVerdict.label(v: ProbeVerdict) -> str {
+    match v {
+        .EmpiricallyVerified => "empirically-verified",
+        .EmpiricallyFailed => "empirically-failed",
+        .ContradictedDocs => "contradicted-docs",
+        .Unavailable => "unavailable",
+    }
+}
+
+pub struct ProbeOutcome {
+    pub rival_id: str,
+    pub need_id: str,
+    pub command: str,
+    pub exit_code: i64,
+    pub latency_ms: u64,
+    pub peak_rss_kb: u64,
+    pub hardware: str,
+    pub expected_hits: Vec<str> = [],
+    pub expected_misses: Vec<str> = [],
+    pub stdout_clip: str = "",
+    pub verdict: ProbeVerdict,
+    pub note: str = "",
+}
+
+/// Evaluate raw execution output of a rival against observable expectations.
+pub fn evaluate_probe(
+    rival_id: str,
+    need_id: str,
+    command: str,
+    exit_code: i64,
+    stdout: str,
+    expect_has: Vec<str>,
+    expect_lacks: Vec<str>,
+    expect_exit: i64,
+    docs_claimed_yes: bool,
+    latency_ms: u64,
+    peak_rss_kb: u64,
+    hardware: str,
+) -> ProbeOutcome {
+    let low_out: str = std.text.lower(stdout)
+    let hits: Vec<str> = []
+    let misses: Vec<str> = []
+    for h in expect_has {
+        if h.trim().is_empty() { continue }
+        if low_out.contains(std.text.lower(h)) { hits.push(h.clone()) } else { misses.push("missing '$h'") }
+    }
+    for l in expect_lacks {
+        if l.trim().is_empty() { continue }
+        if !low_out.contains(std.text.lower(l)) { hits.push("lacks '$l'") } else { misses.push("unexpectedly contained '$l'") }
+    }
+    if exit_code != expect_exit {
+        misses.push("exit=$exit_code (expected $expect_exit)")
+    }
+    let verdict: ProbeVerdict = if exit_code == -1 {
+        .Unavailable
+    } else if misses.is_empty() {
+        .EmpiricallyVerified
+    } else if docs_claimed_yes {
+        .ContradictedDocs
+    } else {
+        .EmpiricallyFailed
+    }
+    let note: str = match verdict {
+        .EmpiricallyVerified => "Empirical sandbox probe passed (${latency_ms} ms, ${peak_rss_kb} KB RSS on $hardware).",
+        .ContradictedDocs => "Empirical probe FAILED (${std.text.join(misses, "; ")}), contradicting documented claims.",
+        .EmpiricallyFailed => "Empirical probe confirmed rival does not satisfy requirement (${std.text.join(misses, "; ")}).",
+        .Unavailable => "Rival command could not execute in local sandbox.",
+    }
+    ProbeOutcome {
+        rival_id: rival_id.clone(), need_id: need_id.clone(), command: command.clone(),
+        exit_code, latency_ms, peak_rss_kb, hardware: hardware.clone(),
+        expected_hits: hits, expected_misses: misses, stdout_clip: rl.clip(rl.one_line(stdout, 200), 200),
+        verdict, note,
+    }
+}
+
+/// Apply an empirical rival probe outcome onto a `Study`, upgrading its capability matrix cell
+/// from static README/docs hearsay into verified empirical evidence and recomputing the ruling.
+pub fn apply_probe_to_study(mut s: Study, p: ProbeOutcome, now: u64) -> Ruling {
+    let nid: str = if !p.need_id.is_empty() {
+        p.need_id.clone()
+    } else if !s.of(.Need).is_empty() {
+        s.of(.Need)[0].id.clone()
+    } else { "need-1" }
+
+    let proof = Proof {
+        source: "local-empirical-probe",
+        url: "local://probe/${p.rival_id}",
+        date: workshop.date_text(now / 86400),
+        said: "${p.note} Output: ${p.stdout_clip}",
+        got: now,
+        sort: .Test,
+        method: "empirical-probe",
+        status: p.verdict.label(),
+        relation: if p.verdict == .ContradictedDocs { "contradicts" } else { "supports" },
+        quote_only: false,
+    }
+
+    let found_idx: Option<u64> = .None
+    for i in 0..s.cells.len() {
+        if s.cells[i].need == nid && s.cells[i].rival == p.rival_id { found_idx = .Some(i); break }
+    }
+    let (new_fit, new_gap, new_stand, new_second): (Fit, Gap, Standing, str) = match p.verdict {
+        .EmpiricallyVerified => (.Full, .Nothing, .Verified, "full"),
+        .ContradictedDocs => (.Unsupported, .Missing, .Contradicted, "unsupported"),
+        .EmpiricallyFailed => (.Unsupported, .Missing, .Verified, "unsupported"),
+        .Unavailable => (.Unknown, .Unverified, .Unknown, ""),
+    }
+    match found_idx {
+        .Some(i) => {
+            s.cells[i].fit = new_fit
+            s.cells[i].gap = new_gap
+            s.cells[i].standing = new_stand
+            if !new_second.is_empty() { s.cells[i].second = new_second }
+            s.cells[i].proofs.push(proof)
+        },
+        .None => {
+            s.cells.push(Cell {
+                need: nid, rival: p.rival_id.clone(), fit: new_fit, gap: new_gap,
+                standing: new_stand, proofs: [proof], second: new_second,
+            })
+        },
+    }
+    s.at = now
+    s.assign_evidence_ids()
+    let ruling: Ruling = decide(s, now)
+    s.rulings.push(ruling.clone())
+    ruling
+}
+
+pub fn probe_json(p: ProbeOutcome) -> str {
+    let o = rl.Obj.new()
+    o.text("rivalId", p.rival_id)
+    o.text("needId", p.need_id)
+    o.text("command", p.command)
+    o.int("exitCode", std.num.max(p.exit_code, 0).to_u64())
+    o.int("latencyMs", p.latency_ms)
+    o.int("peakRssKb", p.peak_rss_kb)
+    o.text("hardware", p.hardware)
+    o.text("verdict", p.verdict.label())
+    o.text("note", p.note)
+    o.raw("hits", rl.json_list(p.expected_hits))
+    o.raw("misses", rl.json_list(p.expected_misses))
+    o.text("stdoutClip", p.stdout_clip)
+    o.done()
+}

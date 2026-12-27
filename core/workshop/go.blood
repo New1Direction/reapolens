@@ -1,0 +1,358 @@
+namespace workshop
+
+// Go parts in a build. Go compiles folder by folder, and what a folder offers can only be called by code that names it. So
+// this picks the files that count on a Mac, puts the folders in order, and writes down everything the parts offer, a line
+// each: a line the compiler refuses is taken out, and the rest still works. The other half is `side.go`.
+
+/// One folder of Go, as it's compiled.
+pub struct GoPack {
+    /// `p0/example.com/kit/text`: two repos can have a folder of the same name.
+    pub path: str,
+    pub files: Vec<str> = [],
+    /// The Go it was written for, "1.21"; "" when the repo doesn't say.
+    pub age: str = "",
+    /// What it imports from its own project: the name it uses, and the one it has here.
+    pub maps: Vec<(str, str)> = [],
+    /// What it imports from Go itself, and from other projects.
+    pub std: Vec<str> = [],
+    pub away: Vec<str> = [],
+}
+
+pub fn go_plan(packs: Vec<GoPack>) -> str {
+    let rows: Vec<str> = []
+    for p in packs {
+        let o = rl.Obj.new()
+        o.text("path", p.path)
+        o.raw("files", rl.json_list(p.files))
+        o.text("age", p.age)
+        let own: Vec<str> = []
+        for m in p.maps { own.push("${m.0}=${m.1}") }
+        o.raw("maps", rl.json_list(own))
+        o.raw("std", rl.json_list(p.std))
+        o.raw("away", rl.json_list(p.away))
+        rows.push(o.done())
+    }
+    "{\"packs\":${rl.json_arr(rows)}}"
+}
+
+pub fn go_plan_from(v: rl.V) -> Vec<GoPack> {
+    let out: Vec<GoPack> = []
+    for u in v.get("packs").list() {
+        let maps: Vec<(str, str)> = []
+        for m in u.get("maps").strs() {
+            let at: u64 = m.find("=") ?? continue
+            maps.push((m[0..at].clone(), m[at + 1..m.len()].clone()))
+        }
+        out.push(GoPack { path: u.get("path").text(), files: u.get("files").strs(), age: u.get("age").text(), maps, std: u.get("std").strs(), away: u.get("away").strs() })
+    }
+    out
+}
+
+const GO_SYSTEMS: str = " aix android darwin dragonfly freebsd hurd illumos ios js linux nacl netbsd openbsd plan9 solaris wasip1 windows zos "
+const GO_CHIPS: str = " 386 amd64 arm arm64 loong64 mips mips64 mips64le mipsle ppc64 ppc64le riscv64 s390x sparc64 wasm "
+
+/// Whether a build tag holds here. Without C, and without what's written for one chip only where there's a plain way.
+priv fn go_tag(t: str) -> bool { one_of(t, ["darwin", "unix", "arm64", "gc", "purego", "noasm"]) || t.starts_with("go1.") }
+
+/// `(linux || darwin) && !cgo`: gives back whether that holds, and where it ends.
+priv fn go_either(s: str, from: u64) -> (bool, u64) {
+    let (yes, i): (bool, u64) = go_both(s, from)
+    while i + 1 < s.len() && s.byte(i) == 124 {
+        let r: (bool, u64) = go_both(s, i + 2)
+        yes = yes || r.0
+        i = std.num.max(r.1, i + 2)
+    }
+    (yes, i)
+}
+
+priv fn go_both(s: str, from: u64) -> (bool, u64) {
+    let (yes, i): (bool, u64) = go_one(s, from)
+    while i + 1 < s.len() && s.byte(i) == 38 {
+        let r: (bool, u64) = go_one(s, i + 2)
+        yes = yes && r.0
+        i = std.num.max(r.1, i + 2)
+    }
+    (yes, i)
+}
+
+priv fn go_one(s: str, from: u64) -> (bool, u64) {
+    if from >= s.len() { return (true, from) }
+    if s.byte(from) == 33 {
+        let r: (bool, u64) = go_one(s, from + 1)
+        return (!r.0, r.1)
+    }
+    if s.byte(from) == 40 {
+        let r: (bool, u64) = go_either(s, from + 1)
+        return (r.0, r.1 + 1)
+    }
+    let e: u64 = from
+    while e < s.len() && (is_word_byte(s.byte(e)) || s.byte(e) == 46) { e += 1 }
+    (go_tag(s[from..e].clone()), std.num.max(e, from + 1))
+}
+
+/// Whether Go would take this file on a Mac: `_linux.go` and `//go:build windows` say it wouldn't.
+fn go_counts(path: str, text: str) -> bool {
+    let name: str = file_name(path)
+    if name.ends_with("_test.go") { return false }
+    let stem: str = name[0..name.len() - std.num.min(3, name.len())].clone()
+    let bits: Vec<str> = stem.split("_")
+    // The first word never counts: `linux.go` is a name like any other.
+    let n: u64 = bits.len()
+    let chip: bool = n > 1 && GO_CHIPS.contains(" ${bits[n - 1]} ")
+    if chip && bits[n - 1] != "arm64" { return false }
+    let at: u64 = if chip { 2 } else { 1 }
+    if n > at && GO_SYSTEMS.contains(" ${bits[n - at]} ") && bits[n - at] != "darwin" { return false }
+    let old: bool = true
+    for l in text.lines() {
+        let s: str = l.trim().clone()
+        if s.starts_with("package ") { break }
+        if s.starts_with("//go:build ") {
+            let want: str = s[11..s.len()].clone().replace(" ", "").replace("\t", "")
+            return go_either(want, 0).0
+        }
+        if s.starts_with("// +build ") {
+            // The old way: a space is "or", a comma is "and", and every line has to hold.
+            let any: bool = false
+            let words: str = s[10..s.len()].clone()
+            for w in words.split(" ") {
+                let all: bool = !w.is_empty()
+                for t in w.split(",") { all = all && (if t.starts_with("!") { !go_tag(t[1..t.len()].clone()) } else { go_tag(t.clone()) }) }
+                any = any || all
+            }
+            old = old && any
+        }
+    }
+    old
+}
+
+/// `T, U any` or `S ~[]E, E cmp.Ordered`: every open type with what it has to be.
+priv fn go_open(form: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for p in form_parts(form) {
+        let s: str = p.trim().clone()
+        let at: u64 = s.find(" ") ?? s.len()
+        out.push((s[0..at].clone(), s[at..s.len()].trim().clone()))
+    }
+    // One without words of its own shares the next one's.
+    for r in 0..out.len() {
+        let i: u64 = out.len() - 1 - r
+        if out[i].1.is_empty() && i + 1 < out.len() {
+            let next: str = out[i + 1].1.clone()
+            out[i].1 = next
+        }
+    }
+    out
+}
+
+/// `~[]E` with E as int: `[]int`.
+priv fn go_filled(text: str, with: Vec<(str, str)>) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let e: u64 = i
+        while e < text.len() && is_word_byte(text.byte(e)) { e += 1 }
+        if e == i {
+            if text.byte(i) != 126 { out.push(text[i..i + 1]) }
+            i += 1
+            continue
+        }
+        let w: str = text[i..e].clone()
+        for x in with { if x.0 == w { w = x.1.clone() } }
+        out.push(w)
+        i = e
+    }
+    out
+}
+
+/// `~[]E`, `~map[K]V` and `~int8`: the rest says what it is.
+priv fn go_settled(what: str) -> bool { what.starts_with("~") && !what.contains("|") }
+
+/// The kinds of things something with open types is tried and offered with, `[string, any]` for each; one empty one when
+/// there's nothing open. What doesn't fit is refused by the compiler and taken out.
+fn go_kinds(form: str) -> Vec<str> {
+    if form.is_empty() { return [""] }
+    let open: Vec<(str, str)> = go_open(form)
+    let free: Vec<u64> = []
+    for i in 0..open.len() { if !go_settled(open[i].1) { free.push(i) } }
+    let sets: Vec<Vec<str>> = []
+    for t in ["any", "string", "float64", "int"] {
+        if free.len() != 2 {
+            let row: Vec<str> = []
+            for _ in free { row.push(t.clone()) }
+            sets.push(row)
+        } else { for u in ["any", "string", "float64", "int"] { if t == u || (t != "int" && u != "int") || t == "string" || u == "string" { sets.push([t.clone(), u.clone()]) } } }
+    }
+    let out: Vec<str> = []
+    for s in sets {
+        let with: Vec<(str, str)> = []
+        for i in 0..free.len() { with.push((open[free[i]].0.clone(), s[i].clone())) }
+        let row: Vec<str> = []
+        for o in open {
+            let one: str = ""
+            for w in with { if w.0 == o.0 { one = w.1.clone() } }
+            row.push(if one.is_empty() { go_filled(o.1, with) } else { one })
+        }
+        out.push("[${std.text.join(row, ", ")}]")
+    }
+    out
+}
+
+/// The module a file is in: its name, its folder, and the Go it's written for.
+priv fn go_mod_of(m: Manifests, at: str) -> (str, str, str) {
+    let out: (str, str, str) = ("", "", "")
+    let most: u64 = 0
+    for x in m.mods {
+        if !(x.1.is_empty() || at == x.1 || at.starts_with("${x.1}/")) || x.1.len() + 1 <= most { continue }
+        most = x.1.len() + 1
+        out = (x.0.clone(), x.1.clone(), m.versions.lookup("golang ${x.1}") ?? "")
+    }
+    out
+}
+
+priv fn go_path(m: Manifests, at: str) -> str {
+    let (name, home, _): (str, str, str) = go_mod_of(m, at)
+    if name.is_empty() { return if at.is_empty() { "main" } else { at.clone() } }
+    let rest: str = if home.is_empty() { at.clone() } else if at.len() > home.len() { at[home.len() + 1..at.len()].clone() } else { "" }
+    if rest.is_empty() { name } else { "$name/$rest" }
+}
+
+/// Copies Go parts into a build, with a plan for the compiler and a list of what they offer.
+pub fn go_kit(picked: Vec<Part>, stocks: Vec<Stock>) -> (Project, Kit) fails { rl.Thrown } {
+    let got: Brought = bring(picked, stocks, "go")?
+    let k = Kit { side: "go", license: lay_bench(picked, [], true).license }
+    let packs: Vec<GoPack> = []
+    let imports: Vec<str> = []
+    let lines: Vec<str> = []
+    for i in 0..stocks.len() {
+        let y: view Yard = stocks[i].yard
+        let base: str = part_folder(stocks[i].repo)
+        // Folder by folder, only what counts here.
+        let at: Vec<str> = []
+        let its: Vec<Vec<u64>> = []
+        for x in haul(stocks[i], picked)?.files {
+            let f: view FileFacts = y.files[x]
+            if f.lang != .Go { continue }
+            let n: u64 = at.len()
+            for j in 0..at.len() { if at[j] == f.space { n = j } }
+            if n == at.len() {
+                at.push(f.space.clone())
+                its.push([])
+            }
+            let text: str = text_of(stocks[i], x)
+            if !go_counts(f.path, text) { continue }
+            its[n].push(x)
+            if f.defines.contains("package main") {
+                // Nobody can import a folder called main, so here it has another name.
+                for s in mut got.files { if s.path == "$base/${f.path}" { s.text = go_renamed(s.text) } }
+            }
+        }
+        let mine: Vec<GoPack> = []
+        for j in 0..at.len() {
+            let p = GoPack { path: "p$i/${go_path(y.parts_list, at[j])}", age: go_mod_of(y.parts_list, at[j]).2 }
+            for x in its[j] {
+                p.files.push("$base/${y.files[x].path}")
+                for m in y.files[x].imports {
+                    if y.parts_list.go_folder(m.spec) is .Some(home) {
+                        let new: bool = true
+                        for had in p.maps { if had.0 == m.spec { new = false } }
+                        if new { p.maps.push((m.spec.clone(), "p$i/${go_path(y.parts_list, home)}")) }
+                    } else if m.spec[0..m.spec.find("/") ?? m.spec.len()].contains(".") || m.spec == "C" { add_once(mut p.away, if m.spec == "C" { "C" } else { y.parts_list.go_module(m.spec) }) } else if m.spec != "unsafe" { add_once(mut p.std, m.spec) }
+                }
+            }
+            mine.push(p)
+        }
+        // What a folder needs has to be compiled before it.
+        let done: Set<str> = Set.new()
+        while !mine.is_empty() {
+            let next: u64 = 0
+            for j in 0..mine.len() {
+                let free: bool = true
+                for m in mine[j].maps { for o in mine { if o.path == m.1 && o.path != mine[j].path { free = false } } }
+                if free {
+                    next = j
+                    break
+                }
+            }
+            let p: GoPack = mine.remove(next) ?? break
+            if done.insert(p.path.clone()) { packs.push(p) }
+        }
+        for p in picked {
+            if p.repo != stocks[i].repo { continue }
+            for g in p.gives {
+                if g.kind == "type" || g.slot.is_empty() { continue }
+                let x: u64 = home_file(stocks[i], p, g) ?? continue
+                let f: view FileFacts = y.files[x]
+                let home: str = "p$i:${f.space}"
+                let from: str = "p$i/${go_path(y.parts_list, f.space)}"
+                k.homes.push(("${p.id}|${g.slot}", "$base/${f.path}", home.clone()))
+                add_once(mut imports, from)
+                let n: u64 = 0
+                while imports[n] != from { n += 1 }
+                let key: str = "${rl.jstr(home)}, ${rl.jstr(g.slot)}"
+                let form: str = ""
+                for own in f.gives { if own.slot == g.slot && own.line == g.line { form = own.form.clone() } }
+                for of in go_kinds(form) { add_once(mut lines, if g.kind == "class" { "side.Type[x$n.${g.slot}$of]($key)" } else { "side.Put($key, x$n.${g.slot}$of)" }) }
+                if g.kind != "class" { continue }
+                for j in 0..at.len() { if at[j] == f.space { for o in its[j] {
+                    let by: u64 = go_maker(y.files[o], g.slot) ?? continue
+                    for of in go_kinds(y.files[o].gives[by].form) { add_once(mut lines, "side.Make($key, x$n.${y.files[o].gives[by].slot}$of)") }
+                } } }
+            }
+        }
+    }
+    let text: str = "package main\n\nimport side \"repolen/side\"\n"
+    for n in 0..imports.len() { text.push("import x$n ${rl.jstr(imports[n])}\n") }
+    text.push("\nfunc main() {\n")
+    for l in lines { text.push("\t$l\n") }
+    text.push("\tside.Run()\n}\n")
+    got.files.push(Source { path: "go/main.go", text })
+    got.files.push(Source { path: "go/plan.json", text: go_plan(packs) })
+    (Project { files: got.files.clone(), assets: got.assets.clone(), kind: "go", copied: got.copied }, k)
+}
+
+priv fn go_renamed(text: str) -> str {
+    let out: Vec<str> = []
+    let done: bool = false
+    for l in text.split("\n") {
+        if !done && (l == "package main" || l.starts_with("package main ") || l.starts_with("package main\r") || l.starts_with("package main/")) {
+            done = true
+            out.push("package main_${l[12..l.len()]}")
+        } else { out.push(l.clone()) }
+    }
+    std.text.join(out, "\n")
+}
+
+/// The lines of the list the compiler won't take, by what it says: `go/main.go:17:30: cannot use …`.
+pub fn go_refused(said: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for l in said.split("\n") {
+        if !l.starts_with("go/main.go:") { continue }
+        let rest: str = l[11..l.len()].clone()
+        let n: u64 = std.num.parse_u64(rest[0..rest.find(":") ?? 0]) ?? continue
+        if !out.contains(n) { out.push(n) }
+    }
+    out
+}
+
+/// Why a folder can't be compiled at all, known before trying; "" when it can.
+pub fn go_away(packs: Vec<GoPack>) -> str {
+    for p in packs { if p.files.is_empty() { return "only runs on other systems than the Mac" } }
+    for p in packs { for a in p.away { if a == "C" { return "uses C from its Go, which ReapoLens can't compile yet" } } }
+    for p in packs { for a in p.away { return "needs the package $a; ReapoLens can't get packages for Go yet" } }
+    ""
+}
+
+/// What the compiler said, in words for somebody who only wants to know whether the part runs.
+pub fn go_trouble(said: str) -> str {
+    for l in said.split("\n") {
+        let at: u64 = std.text.find(l, ".go:") ?? continue
+        let what: str = l[at + 4..l.len()].clone()
+        // Behind the line and the column.
+        what = what[(what.find(": ") ?? continue) + 2..what.len()].trim().clone()
+        if what.contains("missing function body") { return "part of it is written in assembly, which ReapoLens can't compile yet" }
+        if what.contains("go:embed") { return "it has files of its project built in, which ReapoLens can't do yet" }
+        if what.starts_with("could not import ") { return "needs ${what[17..what.find(" (") ?? what.len()]}, which didn't come along" }
+        return rl.one_line("${file_name(l[0..at + 3].clone())} doesn't compile outside its project: $what", 240)
+    }
+    "Go's compiler stopped: ${rl.one_line(said, 200)}"
+}

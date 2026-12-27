@@ -1,0 +1,138 @@
+namespace app
+
+// The Forecasts page: what was predicted about where repos are going, and how much of it came true.
+// GitHub is only asked when the user presses a button.
+
+pub fn forecast_view(s: State, mut v: ui.View<Msg>, w: f32, _h: f32) needs { Skin } {
+    let room: f32 = std.num.min(w - 56.0, 860.0)
+    let r: workshop.Record = workshop.record_of(s.forecasts)
+    v.col("page", page_box(mut v)) { mut v =>
+        v.col("head", ui.Box { w: .Fill, gap: 9.0, pad: ui.Insets { left: 28.0, right: 28.0, top: 26.0, bottom: 12.0 } }) { mut v =>
+            v.row("top", ui.Box { w: .Fixed(room), h: .Fixed(40.0), align: .Center, gap: 8.0 }) { mut v =>
+                big_tabs(mut v, discover_tabs(s), if room > 640.0 { 30.0 } else { 27.0 })
+                v.space()
+                if r.open > 0 { push(mut v, "check", if s.checking.is_empty() { "Check them" } else { "Checking…" }, if s.checking.is_empty() { .Hot } else { .Off }, .CheckForecasts("")) }
+            }
+            if !s.checking.is_empty() {
+                note(mut v, "news", "Asking GitHub how they turned out…", true, false)
+            } else if !s.check_said.is_empty() {
+                note(mut v, "news", s.check_said, false, s.check_bad)
+            }
+        }
+        v.scroll("list", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets { left: 28.0, right: 28.0, top: 2.0, bottom: 26.0 } }) { mut v =>
+            if s.forecasts.is_empty() {
+                if s.loaded { empty(mut v, "scope", "Where are repos going?", "Add a repo to the chat and ask “Where's it going?”. ReapoLens looks at what GitHub measured, says what the repo is becoming, and makes predictions you can check here later.") }
+            } else {
+                v.text_box("score", score_words(s.forecasts, r, s.now), .Fixed(room), .Hug, say(mut v, 14.0, ui.FACE_MEDIUM, soft_ink()))
+                for i in 0..s.forecasts.len() { forecast_card(s, mut v, i, s.forecasts[i], room) }
+            }
+        }
+    }
+}
+
+/// When there's something to check: "2 are ready to check" or "the first is due 23 January 2027".
+pub fn due_words(fs: Vec<workshop.Forecast>, now: u64) -> str {
+    let next: u64 = 0
+    let ready: u64 = 0
+    for f in fs {
+        for c in f.claims {
+            if c.came != .Open { continue }
+            if c.by < now { ready += 1 }
+            if next == 0 || c.by < next { next = c.by }
+        }
+    }
+    if ready == 1 { "1 is ready to check" } else if ready > 1 { "$ready are ready to check" } else if next == 0 { "" } else { "the first is due ${workshop.day_words(next)}" }
+}
+
+/// How the predictions did, in a sentence or two.
+pub fn score_words(fs: Vec<workshop.Forecast>, r: workshop.Record, now: u64) -> str {
+    let soon: str = due_words(fs, now)
+    let open: str = if r.open == 0 { "" } else { "${workshop.count(r.open, "prediction")} open${if soon.is_empty() { "" } else { ", $soon" }}." }
+    if r.settled == 0 {
+        return open
+    }
+    let o: str = "${r.right} of ${r.settled} came true. ReapoLens's own chances said ${(r.hoped + 50) / 100}"
+    if r.counted > 0 { o.push(", and betting on what usually happens gets ${r.plain} of ${r.counted}") }
+    "$o.${if open.is_empty() { "" } else { " $open" }}"
+}
+
+pub fn verdict_words(x: str) -> str { match x { "real" => "Real", "hype" => "Mostly hype", _ => "Too early to say" } }
+
+priv fn verdict_ink(x: str) -> ui.Color needs { Skin } { match x { "real" => good_ink(), "hype" => bad_ink(), _ => warn_ink() } }
+
+priv fn forecast_card(s: State, mut v: ui.View<Msg>, i: u64, f: workshop.Forecast, room: f32) needs { Skin } {
+    let r: workshop.Repo = s.known_repo(f.repo) ?? workshop.Repo { name: f.repo.clone() }
+    let wide: f32 = room - 34.0
+    v.col_ix(i, ui.Box { w: .Fixed(room), gap: 11.0, style: v.style(ui.Style { bg: .Some(card_ink()), border_w: 1.0, border: .Some(line_ink()), radius: 10.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 14.0, bottom: 14.0 } }) }) { mut v =>
+        v.row("top", ui.Box { w: .Fill, align: .Center, gap: 11.0 }) { mut v =>
+            face(s, mut v, "face", f.repo, 34.0)
+            v.col("n", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                v.text("r", trimmed(f.repo, wide - 330.0, 14.5, 1), say(mut v, 14.5, ui.FACE_SEMIBOLD, text_ink()))
+                v.text("d", "${workshop.day_words(f.made)}  ·  ${workshop.count(f.stars, "star")} then", say(mut v, 11.5, ui.FACE_REGULAR, faint_ink()))
+            }
+            v.text("verdict", verdict_words(f.verdict), say(mut v, 12.5, ui.FACE_SEMIBOLD, verdict_ink(f.verdict)))
+            push(mut v, "look", "Look", .Bare, .Peek(r.clone()))
+            small_button(mut v, "x", "xmark", "Remove this forecast", .DropForecast(f.file()))
+        }
+        v.text_box("becoming", trimmed(f.becoming, wide, 13.5, 3), .Fill, .Hug, say(mut v, 13.5, ui.FACE_REGULAR, text_ink()))
+        claim_rows(mut v, f, wide)
+        let key: str = "fc${f.file()}"
+        let open: bool = s.unfolded.contains(key)
+        // The next problem is where a project of your own could start, so the first one always shows.
+        for k in 0..if open { f.stuck.len() } else { std.num.min(f.stuck.len(), 1) } {
+            v.row_ix(k, ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                v.text_box("w", trimmed("What gets stuck next: ${f.stuck[k]}", wide - 130.0, 12.7, 3), .Fill, .Hug, say(mut v, 12.5, ui.FACE_REGULAR, soft_ink()))
+                push(mut v, "build", "Build for this", .Warm, .BuildFor(f.repo.clone(), f.stuck[k].clone()))
+            }
+        }
+        if open {
+            if !f.do_now.is_empty() { said_under(mut v, "do", "Do now", [f.do_now.clone()], wide) }
+            if !f.kills.is_empty() { said_under(mut v, "kills", "What could stop it", f.kills, wide) }
+        }
+        if !f.do_now.is_empty() || !f.kills.is_empty() || f.stuck.len() > 1 {
+            v.row("more", ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center }) { mut v =>
+                v.on_click(.Fold(key.clone()))
+                v.text("w", if open { "Less" } else { "More" }, v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(faint_ink()), hover_color: .Some(text_ink()) }))
+            }
+        }
+    }
+}
+
+priv fn said_under(mut v: ui.View<Msg>, key: str, title: str, lines: Vec<str>, wide: f32) needs { Skin } {
+    v.col(key, ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+        v.text("t", title, say(mut v, 11.5, ui.FACE_SEMIBOLD, faint_ink()))
+        for k in 0..lines.len() { v.row_ix(k, ui.Box { w: .Fill }) { mut v => v.text_box("w", trimmed(lines[k], wide, 12.5, 2), .Fill, .Hug, say(mut v, 12.5, ui.FACE_REGULAR, soft_ink())) } }
+    }
+}
+
+/// Each prediction: whether it came true, what it says, how sure it was, and how often that happens.
+pub fn claim_rows(mut v: ui.View<Msg>, f: workshop.Forecast, wide: f32) needs { Skin } {
+    let side: f32 = 214.0
+    v.col("claims", ui.Box { w: .Fill, gap: 1.0, style: v.style(ui.Style { bg: .Some(wall_ink()), radius: 8.0, pad: ui.Insets.xy(12.0, 6.0) }) }) { mut v =>
+        for i in 0..f.claims.len() {
+            let c: view workshop.Claim = f.claims[i]
+            v.row_ix(i, ui.Box { w: .Fill, min_h: 40.0, align: .Center, gap: 10.0 }) { mut v =>
+                sign(mut v, "s", match c.came { .Open => "circle.dotted", .Right => "checkmark.circle.fill", .Wrong => "xmark.circle.fill" }, 14.0, match c.came { .Open => faint_ink(), .Right => good_ink(), .Wrong => bad_ink() })
+                v.col("w", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    v.text_box("t", c.words(), .Fill, .Hug, say(mut v, 13.0, ui.FACE_MEDIUM, text_ink()))
+                    let found: str = if c.came == .Open { c.found.clone() } else { "${if c.came == .Right { "Came true" } else { "Didn't come true" }}${if c.found.is_empty() { "" } else { ": ${c.found}" }}" }
+                    if !found.is_empty() { v.text_box("f", trimmed(found, wide - side - 60.0, 11.5, 1), .Fill, .Hug, say(mut v, 11.5, ui.FACE_REGULAR, if c.came == .Open { faint_ink() } else if c.came == .Right { good_ink() } else { bad_ink() })) }
+                }
+                v.col("odds", ui.Box { w: .Fixed(side), gap: 4.0 }) { mut v =>
+                    v.text("p", "${c.said}% sure${if c.usual > 0 { "  ·  usually ${c.usual}%" } else { "" }}", say(mut v, 11.5, ui.FACE_MEDIUM, soft_ink()))
+                    let said: u64 = c.said
+                    let usual: u64 = c.usual
+                    v.canvas_static("bar", ui.Size { w: side, h: 7.0 }) { mut b =>
+                        b.line(ui.canvas.Pt.new(2.0, 3.5), ui.canvas.Pt.new(side - 2.0, 3.5), ui.canvas.StrokeStyle { width: 4.0, ink: line_ink() })
+                        b.line(ui.canvas.Pt.new(2.0, 3.5), ui.canvas.Pt.new(2.0 + (side - 4.0) * said.to_f32() / 100.0, 3.5), ui.canvas.StrokeStyle { width: 4.0, ink: hot_ink() })
+                        if usual > 0 {
+                            let x: f32 = 2.0 + (side - 4.0) * usual.to_f32() / 100.0
+                            b.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, 7.0), ui.canvas.StrokeStyle { width: 2.0, ink: text_ink() })
+                        }
+                    }
+                    v.decorative()
+                }
+            }
+        }
+    }
+}

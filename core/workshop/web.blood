@@ -1,0 +1,408 @@
+namespace workshop
+
+// How everything on the shelf hangs together: projects, parts, what they can do, how they do it, what they're about, what
+// they need, and the ideas that were made of them with their people, problems, rivals and results. Two things that have
+// nothing to do with each other at first sight are often joined over several steps, and those steps are found here.
+//
+// The web is never stored: it's spun anew from the shelf and the memory, which are, so it can't be out of date. A join
+// says that something is shared. It doesn't say that it's worth anything.
+
+/// What a knot in the web stands for.
+@derive(Copy, std.Eq, std.Show)
+pub enum Knot { Project, Piece, Ability, Method, Subject, Data, Industry, License, Package, Needs, Idea, People, Problem, Rival, Result }
+
+const KNOTS: [(Knot, str); 15] = [
+    (.Project, "project"), (.Piece, "part"), (.Ability, "ability"), (.Method, "method"), (.Subject, "subject"), (.Data, "data"),
+    (.Industry, "industry"), (.License, "license"), (.Package, "package"), (.Needs, "needs"), (.Idea, "idea"), (.People, "people"),
+    (.Problem, "problem"), (.Rival, "already there"), (.Result, "result"),
+]
+
+pub fn Knot.label(k: Knot) -> str {
+    for x in KNOTS { if x.0 == k { return x.1.clone() } }
+    "part"
+}
+
+/// How two knots are joined, read from the first to the second.
+@derive(Copy, std.Eq, std.Show)
+pub enum Join { Has, Can, Uses, Same, About, Takes, Gives, In, Under, Wants, MadeOf, For, Solves, Like, Ended }
+
+pub struct Web {
+    pub kinds: Vec<Knot> = [],
+    pub names: Vec<str> = [],
+    /// The joins of knot `i` are `ends[from[i]..from[i + 1]]`: the other end, and how.
+    pub from: Vec<u64> = [],
+    pub ends: Vec<(u64, Join)> = [],
+    /// A part's knot is its place on the shelf; a project's knot is `parts + its place in the facts`.
+    pub parts: u64 = 0,
+    pub projects: u64 = 0,
+}
+
+/// An idea as the memory has it.
+pub struct Bygone {
+    pub name: str,
+    pub parts: Vec<str> = [],
+    pub who: str = "",
+    pub problem: str = "",
+    pub like: Vec<str> = [],
+    /// "held", "fell", "broke", "out", or "" when nobody knows yet.
+    pub ended: str = "",
+}
+
+/// What a part needs to run, said once per thing.
+const WANTS: [(u64, str); 6] = [(ONLINE, "the internet"), (CARD, "a graphics card"), (OTHERS, "another program"), (HEAVY, "a lot of code around it"), (SCREEN, "a screen"), (FILES, "files on the disk")]
+
+pub fn web_of(parts: Vec<Part>, f: Facts, pairs: Vec<Alike>, past: Vec<Bygone> = []) -> Web {
+    let w = Web { parts: parts.len(), projects: f.repos.len() }
+    for p in parts { w.kinds.push(.Piece); w.names.push(p.id.clone()) }
+    for r in f.repos { w.kinds.push(.Project); w.names.push(r.clone()) }
+    let at: Map<str, u64> = Map.new()
+    let ties: Vec<(u64, u64, Join)> = []
+    let jobs: Vec<str> = all_jobs()
+    let knacks: Vec<str> = knack_names()
+    let shapes: Vec<Shape> = shapes_by_place()
+    let id_at: Map<str, u64> = Map.new()
+    for i in 0..parts.len() {
+        let r: Fact = f.rows[i]
+        id_at.insert(parts[i].id.clone(), i)
+        ties.push((parts.len() + r.repo, i, .Has))
+        if r.job < jobs.len() { ties.push((i, w.knot(mut at, .Ability, jobs[r.job]), .Can)) }
+        for k in 0..knacks.len() { if r.named & bit(k) != 0 { ties.push((i, w.knot(mut at, .Method, knacks[k]), .Uses)) } }
+        // What a part is about is what its name says. A description mentions a lot.
+        let own: Vec<str> = []
+        for x in words_of(parts[i].name) { own.push(x.clone()) }
+        for t in f.from[i]..f.from[i + 1] { if one_of(f.subjects[f.topics[t]], own) { ties.push((i, w.knot(mut at, .Subject, f.subjects[f.topics[t]]), .About)) } }
+        if r.main_in < shapes.len() { ties.push((i, w.knot(mut at, .Data, shapes[r.main_in].label()), .Takes)) }
+        if r.main_out < shapes.len() { ties.push((i, w.knot(mut at, .Data, shapes[r.main_out].label()), .Gives)) }
+        if f.fields[r.field] != "?" { ties.push((i, w.knot(mut at, .Industry, f.fields[r.field]), .In)) }
+        if !parts[i].license.is_empty() { ties.push((i, w.knot(mut at, .License, parts[i].license), .Under)) }
+        for p in parts[i].packs { ties.push((i, w.knot(mut at, .Package, p.name), .Wants)) }
+        for x in WANTS { if r.traits & x.0 != 0 { ties.push((i, w.knot(mut at, .Needs, x.1), .Wants)) } }
+    }
+    for x in pairs { ties.push((x.a, x.b, .Same)) }
+    for x in past {
+        let k: u64 = w.knot(mut at, .Idea, x.name)
+        for p in x.parts { if id_at.lookup(p) is .Some(i) { ties.push((k, i, .MadeOf)) } }
+        if !x.who.is_empty() { ties.push((k, w.knot(mut at, .People, x.who), .For)) }
+        if !x.problem.is_empty() { ties.push((k, w.knot(mut at, .Problem, x.problem), .Solves)) }
+        for l in x.like { ties.push((k, w.knot(mut at, .Rival, l), .Like)) }
+        if !x.ended.is_empty() { ties.push((k, w.knot(mut at, .Result, x.ended), .Ended)) }
+    }
+    w.tie(ties)
+    w
+}
+
+priv fn Web.knot(mut w: Web, mut at: Map<str, u64>, k: Knot, name: str) -> u64 {
+    let key: str = "${k.label()}:$name"
+    if at.lookup(key) is .Some(i) { return i }
+    let i: u64 = w.kinds.len()
+    w.kinds.push(k)
+    w.names.push(name.clone())
+    at.insert(key, i)
+    i
+}
+
+/// Lays the joins out knot by knot, from both sides.
+priv fn Web.tie(mut w: Web, ties: Vec<(u64, u64, Join)>) {
+    let n: u64 = w.kinds.len()
+    let start: Vec<u64> = []
+    for _ in 0..n + 1 { start.push(0) }
+    for t in ties { start[t.0 + 1] += 1; start[t.1 + 1] += 1 }
+    for i in 0..n { start[i + 1] += start[i] }
+    let next: Vec<u64> = start.clone()
+    let ends: Vec<(u64, Join)> = []
+    for _ in 0..ties.len() * 2 { ends.push((0, .Has)) }
+    for t in ties {
+        ends[next[t.0]] = (t.1, t.2)
+        next[t.0] += 1
+        ends[next[t.1]] = (t.0, t.2)
+        next[t.1] += 1
+    }
+    w.from = start
+    w.ends = ends
+}
+
+pub fn Web.joins(w: Web, k: u64) -> u64 { w.from[k + 1] - w.from[k] }
+
+/// The knot somebody means: a project or part by its name or the end of it, or anything else by its word.
+pub fn Web.find_knot(w: Web, said: str) -> Option<u64> {
+    let s: str = std.text.lower(said.trim())
+    if s.is_empty() { return .None }
+    let best: Option<u64> = .None
+    let score: u64 = 0
+    for i in 0..w.names.len() {
+        let n: str = std.text.lower(w.names[i])
+        let fit: u64 = if n == s { 9 } else if n.ends_with("/$s") { 8 } else if n.ends_with("#$s") { 7 } else { 0 }
+        let mine: u64 = if fit == 0 { 0 } else { fit * 10 + (if w.kinds[i] == .Project { 5 } else if w.kinds[i] == .Piece { 3 } else { 0 }) }
+        if mine > score { score = mine; best = .Some(i) }
+    }
+    best
+}
+
+// ---- Ways from one to the other ----
+
+/// What it costs to go through a knot. Most things say nothing: half the world is under the MIT license and gives back text.
+priv fn Web.toll(w: Web, k: u64) -> u64 {
+    match w.kinds[k] {
+        .Piece => 8, .Idea => 8, .People | .Problem | .Rival => 12,
+        // Two parts of one project know each other, but that's loose.
+        .Project => 22,
+        // One word, one method or one package in common is mostly chance: a way made of those says nothing.
+        _ => SHUT,
+    }
+}
+
+const SHUT: u64 = 1000000
+/// A way that costs more than this only shows that everything hangs together somehow.
+const DEAR: u64 = 96
+
+/// The best ways from one knot to another, each over other parts than the ones before: the knots of each, ends included.
+pub fn Web.ways(w: Web, a: u64, b: u64, most: u64, longest: u64 = 9) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let shut: Vec<bool> = []
+    for _ in 0..w.kinds.len() { shut.push(false) }
+    for _ in 0..most {
+        let way: Vec<u64> = w.way(a, b, shut, longest)
+        if way.is_empty() { break }
+        for k in way { if k != a && k != b && (w.kinds[k] == .Piece || w.kinds[k] == .Subject || w.kinds[k] == .Idea) { shut[k] = true } }
+        out.push(way)
+    }
+    out
+}
+
+priv fn Web.way(w: Web, a: u64, b: u64, shut: Vec<bool>, longest: u64) -> Vec<u64> {
+    if a == b { return [] }
+    let cost: Vec<u64> = []
+    let before: Vec<u64> = []
+    let steps: Vec<u64> = []
+    for _ in 0..w.kinds.len() { cost.push(SHUT); before.push(SHUT); steps.push(0) }
+    cost[a] = 0
+    // The heap gives the largest first, so it holds what's left of a large number.
+    let heap: std.BinaryHeap<u64> = std.BinaryHeap.new()
+    heap.push(SHUT << 32 | a)
+    for _ in 0..w.ends.len() + 1 {
+        let .Some(top) = heap.pop() else { break }
+        let k: u64 = top & 0xffffffff
+        let paid: u64 = SHUT - (top >> 32)
+        if paid > cost[k] { continue }
+        if k == b { break }
+        if steps[k] >= longest { continue }
+        for i in w.from[k]..w.from[k + 1] {
+            let to: u64 = w.ends[i].0
+            if shut[to] { continue }
+            let toll: u64 = if to == b { 1 } else { w.toll(to) }
+            let sum: u64 = paid + toll
+            if sum >= DEAR || sum >= cost[to] { continue }
+            cost[to] = sum
+            before[to] = k
+            steps[to] = steps[k] + 1
+            heap.push((SHUT - sum) << 32 | to)
+        }
+    }
+    if before[b] == SHUT { return [] }
+    let way: Vec<u64> = [b]
+    let k: u64 = b
+    for _ in 0..w.kinds.len() {
+        if k == a { break }
+        k = before[k]
+        way.push(k)
+    }
+    way.reverse()
+    way
+}
+
+/// The join between two neighbors, for the reader.
+priv fn Web.said(w: Web, a: u64, b: u64) -> str {
+    for i in w.from[a]..w.from[a + 1] {
+        if w.ends[i].0 != b { continue }
+        return match w.ends[i].1 {
+            .Has => if w.kinds[a] == .Project { "has" } else { "in" }, .Can => "can", .Uses => "works by", .Same => "is like", .About => "is about", .Takes => "takes", .Gives => "gives",
+            .In => "is from", .Under => "is under", .Wants => "needs", .MadeOf => if w.kinds[a] == .Idea { "is made of" } else { "is in the idea" },
+            .For => "for", .Solves => "against", .Like => "like", .Ended => "ended as",
+        }
+    }
+    ""
+}
+
+pub fn Web.name(w: Web, k: u64) -> str { if w.kinds[k] == .Piece { short_id(w.names[k]) } else { w.names[k].clone() } }
+
+/// `owner/repo#name` as `repo#name`.
+priv fn short_id(id: str) -> str {
+    let i: u64 = id.find("/") ?? return id.clone()
+    id[i + 1..id.len()].clone()
+}
+
+/// "clamp  —limit—  quota": parts, and between them what joins them.
+pub fn Web.way_text(w: Web, way: Vec<u64>) -> str {
+    let o: str = ""
+    for i in 0..way.len() {
+        let k: u64 = way[i]
+        let twin: bool = i > 0 && w.kinds[k] == .Piece && w.kinds[way[i - 1]] == .Piece
+        if i > 0 { o.push(if twin { " ≈ " } else if w.kinds[k] == .Piece || w.kinds[k] == .Project { " → " } else { " —" }) }
+        o.push(w.name(k))
+        if i > 0 && w.kinds[k] != .Piece && w.kinds[k] != .Project && i + 1 < way.len() { o.push("—") }
+    }
+    o.replace("— → ", "— ")
+}
+
+// ---- What several projects do each for themselves ----
+
+/// Parts of different projects that seem to do the same.
+pub struct Shared {
+    /// The parts, the best one to keep first.
+    pub parts: Vec<u64>,
+    pub projects: u64,
+    /// How sure, up to 100, and the words they share.
+    pub sure: u64,
+    pub words: Vec<str>,
+}
+
+/// What's built more than once, across projects.
+pub fn same_work(f: Facts, parts: Vec<Part>, pairs: Vec<Alike>) -> Vec<Shared> {
+    let found: Vec<(u64, u64, u64, Vec<str>)> = []
+    for x in pairs { if x.sure >= TWINS { found.push((x.sure, x.a, x.b, x.words.clone())) } }
+    // Groups grow from their surest pair; a part belongs to one group.
+    let group: Map<u64, u64> = Map.new()
+    let out: Vec<Shared> = []
+    for x in found {
+        match (group.lookup(x.1), group.lookup(x.2)) {
+            (.None, .None) => {
+                group.insert(x.1, out.len())
+                group.insert(x.2, out.len())
+                out.push(Shared { parts: [x.1, x.2], projects: 2, sure: x.0, words: x.3.clone() })
+            },
+            (.Some(g), .None) => if !has_project(out[g].parts, f, x.2) { out[g].parts.push(x.2); out[g].projects += 1; group.insert(x.2, g) },
+            (.None, .Some(g)) => if !has_project(out[g].parts, f, x.1) { out[g].parts.push(x.1); out[g].projects += 1; group.insert(x.1, g) },
+            _ => {},
+        }
+    }
+    for g in 0..out.len() {
+        let best: Vec<u64> = out[g].parts.clone()
+        best.sort_by { a, b => keep_worth(f, parts, b).cmp(keep_worth(f, parts, a)) }
+        out[g].parts = best
+    }
+    out.sort_by { a, b => if a.projects != b.projects { b.projects.cmp(a.projects) } else { b.sure.cmp(a.sure) } }
+    out
+}
+
+priv fn has_project(all: Vec<u64>, f: Facts, x: u64) -> bool {
+    for a in all { if f.rows[a].repo == f.rows[x].repo { return true } }
+    false
+}
+
+/// Which of several would be the one to keep: tested, used, running, on its own.
+priv fn keep_worth(f: Facts, parts: Vec<Part>, i: u64) -> u64 {
+    let r: Fact = f.rows[i]
+    r.depth + (if r.traits & TESTED != 0 { 30 } else { 0 }) + (if r.traits & RAN != 0 { 30 } else { 0 }) + (if r.traits & PACKED == 0 { 10 } else { 0 }) + std.num.min(parts[i].used_by, 10)
+}
+
+// ---- What a project lacks ----
+
+/// Something a project's own code calls for and that nothing in it does.
+pub struct Lack {
+    pub method: str,
+    pub why: str,
+    /// The parts that call for it.
+    pub calls: Vec<u64>,
+    /// Parts of others that could bring it, the best first.
+    pub from: Vec<u64>,
+}
+
+/// Method, the trait or job that calls for it, and what's missing.
+const CALLS: [(str, u64, str, str); 5] = [
+    ("retry", ONLINE, "", "goes online, and no part of its own tries again when that fails"),
+    ("hide", ONLINE, "write", "writes and sends things, and no part of its own takes secrets out first"),
+    ("undo", FILES, "", "changes files, and no part of its own takes that back"),
+    ("fade", 0, "cache", "keeps answers, and no part of its own throws old ones out"),
+    ("trust", ONLINE, "fetch", "fetches things, and no part of its own checks that they arrived whole"),
+]
+
+pub fn lacks_of(f: Facts, parts: Vec<Part>, project: u64) -> Vec<Lack> {
+    let names: Vec<str> = knack_names()
+    let jobs: Vec<str> = all_jobs()
+    let out: Vec<Lack> = []
+    for c in CALLS {
+        let k: u64 = 0
+        for i in 0..names.len() { if names[i] == c.0 { k = i } }
+        let calls: Vec<u64> = []
+        let from: Vec<u64> = []
+        let has: bool = false
+        for i in 0..f.rows.len() {
+            let r: Fact = f.rows[i]
+            // Here a mention is enough to say that it's there: a wrong "you lack this" is worse than a missed one.
+            if r.repo == project { has = has || r.words & bit(k) != 0 }
+            if r.repo != project { if r.named & bit(k) != 0 { from.push(i) }; continue }
+            if r.traits & c.1 == c.1 && (c.2.is_empty() || (r.job < jobs.len() && jobs[r.job] == c.2)) { calls.push(i) }
+        }
+        if has || calls.len() < 2 || from.is_empty() { continue }
+        from.sort_by { a, b => keep_worth(f, parts, b).cmp(keep_worth(f, parts, a)) }
+        from.truncate(3)
+        out.push(Lack { method: c.0.clone(), why: c.3.clone(), calls, from })
+    }
+    out
+}
+
+/// What the web is made of, for the reader.
+pub fn Web.counts(w: Web) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for x in KNOTS {
+        let n: u64 = 0
+        for k in w.kinds { if k == x.0 { n += 1 } }
+        if n > 0 { out.push((x.1.clone(), n)) }
+    }
+    out
+}
+
+/// What a knot is joined to, by kind.
+pub fn around_text(w: Web, k: u64) -> str {
+    let o: str = "\n  ${w.names[k]}  (${w.kinds[k].label()})\n\n"
+    for x in KNOTS {
+        let some: Vec<str> = []
+        let n: u64 = 0
+        for i in w.from[k]..w.from[k + 1] {
+            if w.kinds[w.ends[i].0] != x.0 { continue }
+            n += 1
+            if some.len() < 12 { some.push(w.name(w.ends[i].0)) }
+        }
+        if n > 0 { o.push("  ${left(x.1, 14)} ${std.text.join(some, ", ")}${if n > some.len() { " and ${grouped(n - some.len())} more" } else { "" }}\n") }
+    }
+    "$o\n"
+}
+
+pub fn around_json(w: Web, k: u64) -> str {
+    let list: Vec<str> = []
+    for i in w.from[k]..std.num.min(w.from[k + 1], w.from[k] + 400) {
+        let o = rl.Obj.new()
+        o.text("kind", w.kinds[w.ends[i].0].label())
+        o.text("name", w.names[w.ends[i].0])
+        o.text("how", w.said(k, w.ends[i].0))
+        list.push(o.done())
+    }
+    let o = rl.Obj.new()
+    o.text("kind", w.kinds[k].label())
+    o.text("name", w.names[k])
+    o.int("joins", w.joins(k))
+    o.raw("to", rl.json_list(list))
+    o.done()
+}
+
+pub fn ways_json(w: Web, ways: Vec<Vec<u64>>) -> str {
+    let all: Vec<str> = []
+    for way in ways {
+        let steps: Vec<str> = []
+        for k in way {
+            let o = rl.Obj.new()
+            o.text("kind", w.kinds[k].label())
+            o.text("name", w.names[k])
+            steps.push(o.done())
+        }
+        all.push(rl.json_list(steps))
+    }
+    rl.json_list(all)
+}
+
+/// Text with blanks up to a width.
+pub fn left(s: str, w: u64) -> str {
+    let o: str = s.clone()
+    for _ in s.len()..std.num.max(w, s.len()) { o.push(" ") }
+    o
+}

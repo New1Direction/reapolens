@@ -1,0 +1,442 @@
+namespace decision
+
+// What to look up, in which order, and what the answers mean. Nothing here touches the network:
+// the command line, the MCP server and the extension each read the addresses in `Book.asks`,
+// write the replies down and call again, until there is a result.
+
+/// One public address to read. `post` is the JSON to send, "" for a plain GET.
+@derive(std.Eq, std.Show)
+pub struct Ask {
+    pub url: str,
+    pub post: str,
+    pub accept: str,
+}
+
+/// `status` is 0 when nothing answered.
+@derive(std.Eq, std.Show)
+pub struct Reply {
+    pub url: str,
+    pub post: str,
+    pub status: i64,
+    pub body: str,
+}
+
+/// Everything asked and answered so far.
+pub struct Book {
+    pub asks: Vec<Ask>,
+    pub replies: Vec<Reply>,
+}
+
+pub fn Book.new() -> Book { Book { asks: [], replies: [] } }
+
+pub fn Book.answer(mut b: Book, a: Ask, status: i64, move body: str) {
+    b.replies.push(Reply { url: a.url.clone(), post: a.post.clone(), status, body })
+}
+
+/// The reply from an address, or `None` after putting it on the list.
+priv fn Book.look(mut b: Book, url: str, post: str = "", accept: str = "") -> Option<Reply> {
+    for r in b.replies {
+        if r.url == url && r.post == post {
+            return .Some(r.clone())
+        }
+    }
+    b.asks.push(Ask { url: url.clone(), post: post.clone(), accept: accept.clone() })
+    .None
+}
+
+/// The body of a good reply. "" when it failed or hasn't come yet.
+priv fn Book.read(mut b: Book, url: str, post: str = "", accept: str = "") -> str {
+    let .Some(r) = b.look(url, post, accept) else { return "" }
+    if r.status == 200 { r.body } else { "" }
+}
+
+priv fn Book.waiting(b: Book) -> bool { !b.asks.is_empty() }
+
+const GITHUB_JSON: str = "application/vnd.github+json"
+/// The latest commits, in one request. A busy repo makes this many in days.
+const COMMITS_PAGE: i64 = 50
+const OSV: str = "https://api.osv.dev/v1/query"
+
+/// What is known about a repository. `None` means there is more to read first.
+///
+/// `known` is the package the user asked about, when they named one. Otherwise the repo's own
+/// manifests say which package it publishes.
+pub fn repo_evidence(mut b: Book, t: Target, repo_json: str, known: Option<Package>, day: i64) -> Option<Evidence> {
+    let e: Evidence = Evidence.unknown(repo_json, day)
+    // A renamed repo answers under its old name with a redirect; ask under the name it has now.
+    let home: Target = parse_target(rl.V.of(repo_json).get("full_name").text()) ?? Target { owner: t.owner.clone(), name: t.name.clone() }
+    let api: str = "https://api.github.com/repos/${home.slug()}"
+    // Manifests come from the raw file host, which doesn't count against GitHub's hourly API limit.
+    let raw: str = "https://raw.githubusercontent.com/${home.slug()}/HEAD"
+    let people: str = b.read("$api/contributors?per_page=30", "", GITHUB_JSON)
+    let commits: str = b.read("$api/commits?per_page=$COMMITS_PAGE", "", GITHUB_JSON)
+    let releases: str = b.read("$api/releases?per_page=1", "", GITHUB_JSON)
+    if people.starts_with("[") {
+        if (try parse_contributors(std.bytes.of_str(people))) is .Ok(s) {
+            e.top_share_pct = s.top_share_pct
+            e.human_contributors = s.humans
+        }
+    }
+    if commits.starts_with("[") {
+        if (try parse_commits(std.bytes.of_str(commits), day)) is .Ok(s) {
+            e.recent_commits = s.recent_commits
+            e.recent_authors = s.recent_authors
+            e.commits_read = s.read
+            e.commits_back_to = s.back_to
+            e.commits_all = s.read < COMMITS_PAGE
+        }
+    }
+    if releases.starts_with("[") {
+        e.last_release_days = parse_latest_release(std.bytes.of_str(releases), day) ?? -1
+    }
+
+    if known is .Some(p) {
+        name_package(mut e, p)
+        e.repo_unconfirmed = !p.signed && !names_back(mut b, p, t, raw)
+        advisories(mut b, mut e)
+        return if b.waiting() { .None } else { .Some(e) }
+    }
+
+    let roots: [(str, str); 3] = [("package.json", "npm"), ("pyproject.toml", "PyPI"), ("Cargo.toml", "crates.io")]
+    let texts: Vec<str> = []
+    for r in roots {
+        texts.push(b.read("$raw/${r.0}"))
+    }
+    // Python projects from before pyproject.toml.
+    let setups: Vec<str> = []
+    if rl.V.of(repo_json).get("language").text() == "Python" {
+        setups.push(setup_name(b.read("$raw/setup.cfg")))
+        setups.push(setup_name(b.read("$raw/setup.py")))
+    }
+    if b.waiting() {
+        return .None
+    }
+    // The package at the top of the repo, for each registry.
+    let found: Vec<Member> = []
+    for i in 0..3 {
+        let name: str = manifest_name(roots[i].0, texts[i])
+        if !name.is_empty() {
+            found.push(Member { ecosystem: roots[i].1.clone(), name, folder: "" })
+        }
+    }
+    for name in setups {
+        if !name.is_empty() && manifest_name("pyproject.toml", texts[1]).is_empty() {
+            found.push(Member { ecosystem: "PyPI", name: name.clone(), folder: "" })
+            break
+        }
+    }
+    if (settle(mut b, mut e, found, t, home) ?? return .None) {
+        return if b.waiting() { .None } else { .Some(e) }
+    }
+
+    // None there: many repositories keep their packages in folders.
+    let guesses: Vec<str> = member_paths(home.slug(), texts[0], texts[2])
+    // pnpm keeps its list of packages in a file of its own.
+    let pnpm: str = if !texts[0].is_empty() && is_npm_workspace(texts[0]) && workspace_folders(texts[0], "").is_empty() { b.read("$raw/pnpm-workspace.yaml") } else { "" }
+    let near: Vec<Member> = members_at(mut b, raw, guesses)
+    if b.waiting() {
+        return .None
+    }
+    if (settle(mut b, mut e, near, t, home) ?? return .None) {
+        return if b.waiting() { .None } else { .Some(e) }
+    }
+
+    // One look at what is in the folder, and at the few that sound most like the repository.
+    let folder: str = member_folder(texts[0], texts[2], pnpm)
+    e.many_packages = !folder.is_empty()
+    if !folder.is_empty() {
+        let .Some(listing) = b.look("$api/contents/$folder", "", GITHUB_JSON) else { return .None }
+        let file: str = if texts[0].is_empty() || !is_npm_workspace(texts[0]) { "Cargo.toml" } else { "package.json" }
+        let picks: Vec<str> = []
+        for d in likely_members(home.slug(), folders_in(listing.body)) {
+            let path: str = "$folder/$d/$file"
+            if !guesses.contains(path) {
+                picks.push(path)
+            }
+        }
+        let far: Vec<Member> = members_at(mut b, raw, picks)
+        if b.waiting() {
+            return .None
+        }
+        // Some build the package they publish and keep its name out of the repository. The
+        // registry's link back settles it.
+        far.push(Member { ecosystem: if file == "package.json" { "npm" } else { "crates.io" }, name: std.text.ascii_lower_str(home.name), folder: "" })
+        if (settle(mut b, mut e, far, t, home) ?? return .None) {
+            return if b.waiting() { .None } else { .Some(e) }
+        }
+    }
+    if b.waiting() { .None } else { .Some(e) }
+}
+
+/// A package that a file in the repository names.
+@derive(std.Eq, std.Show)
+pub struct Member {
+    pub ecosystem: str,
+    pub name: str,
+    pub folder: str,
+}
+
+/// Takes the first of these packages whose registry entry points back at this repository. `false`
+/// when none does, `None` when there is more to read first.
+priv fn settle(mut b: Book, mut e: Evidence, found: Vec<Member>, t: Target, home: Target) -> Option<bool> {
+    let entries: Vec<str> = []
+    for f in found {
+        entries.push(b.read(registry_url(f.ecosystem, f.name)))
+    }
+    if b.waiting() {
+        return .None
+    }
+    for i in 0..found.len() {
+        let .Ok(reg) = try parse_registry(found[i].ecosystem, entries[i], t.slug()) else { continue }
+        if !reg.links_repo && !(home.slug() != t.slug() && links_to(entries[i], home.slug())) {
+            continue
+        }
+        e.ecosystem = found[i].ecosystem.clone()
+        e.package = found[i].name.clone()
+        e.package_folder = found[i].folder.clone()
+        e.version = reg.version.clone()
+        e.registry_deprecated = reg.deprecated.clone()
+        registry_facts(mut e, reg)
+        e.many_packages = false
+        advisories(mut b, mut e)
+        return .Some(true)
+    }
+    .Some(false)
+}
+
+priv fn registry_facts(mut e: Evidence, reg: Registry) {
+    e.last_publish_days = days_since(reg.published, e.day)
+    e.yanked = reg.yanked
+    e.direct_deps = reg.direct_deps
+    e.install_script = reg.install_script
+}
+
+/// The packages the manifests at these paths name.
+priv fn members_at(mut b: Book, raw: str, paths: Vec<str>) -> Vec<Member> {
+    let out: Vec<Member> = []
+    for p in paths {
+        let cut: u64 = p.rfind("/") ?? 0
+        let file: str = p[cut + 1..p.len()].clone()
+        let name: str = manifest_name(file, b.read("$raw/$p"))
+        if !name.is_empty() {
+            out.push(Member { ecosystem: if file == "package.json" { "npm" } else { "crates.io" }, name, folder: p[0..cut].clone() })
+        }
+    }
+    out
+}
+
+priv fn name_package(mut e: Evidence, p: Package) {
+    e.ecosystem = p.ecosystem.clone()
+    e.package = p.name.clone()
+    e.version = p.version.clone()
+    e.registry_deprecated = p.deprecated.clone()
+    e.package_folder = p.folder.clone()
+    registry_facts(mut e, p.entry)
+}
+
+/// What OSV knows about the package: malware ever, and advisories against this version.
+priv fn advisories(mut b: Book, mut e: Evidence) {
+    let pkg = rl.Obj.new()
+    pkg.text("name", e.package)
+    pkg.text("ecosystem", e.ecosystem)
+    let named: str = pkg.done()
+    let ever: str = b.read(OSV, "{\"package\":$named}")
+    if ever.starts_with("{") {
+        if (try parse_osv(std.bytes.of_str(ever))) is .Ok(s) {
+            e.malicious_ever = s.malicious
+        }
+    }
+    if e.version.is_empty() {
+        return
+    }
+    let now: str = b.read(OSV, "{\"package\":$named,\"version\":${rl.jstr(e.version)}}")
+    if now.starts_with("{") {
+        if (try parse_osv(std.bytes.of_str(now))) is .Ok(s) {
+            e.vulns_current = s.count
+            e.malware_now = s.listed > 0
+        }
+    }
+}
+
+pub fn registry_url(eco: str, name: str) -> str {
+    if eco == "npm" {
+        "https://registry.npmjs.org/${name.replace("/", "%2F")}/latest"
+    } else if eco == "PyPI" {
+        "https://pypi.org/pypi/${rl.encode_uri(name)}/json"
+    } else {
+        "https://crates.io/api/v1/crates/${rl.encode_uri(name)}"
+    }
+}
+
+/// A repo or package to judge: `platform` is github, gitlab, npm or pypi.
+pub struct Case {
+    pub platform: str,
+    pub id: str,
+    pub day: i64,
+    /// GitHub's or the registry's entry, when the caller already has it.
+    pub meta: str = "",
+    /// The repository's README, when the caller already has it.
+    pub readme: Option<str> = .None,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Found {
+    Nothing,
+    /// Only the registry and OSV could be read.
+    Package,
+    Repo,
+}
+
+/// All that a verdict rests on.
+pub struct Dossier {
+    pub name: str,
+    pub found: Found,
+    pub evidence: Evidence,
+    pub readme: str,
+    pub license: str,
+    /// What could not be read, in words.
+    pub gap: str,
+}
+
+/// The dossier when there is nothing to judge.
+pub fn nothing(name: str, why: str) -> Dossier {
+    Dossier { name: name.clone(), found: .Nothing, evidence: Evidence.unknown("", 0), readme: "", license: "", gap: why.clone() }
+}
+
+/// The dossier, or `None` when there is more to read first.
+pub fn investigate(mut b: Book, c: Case) -> Option<Dossier> {
+    let name: str = "${c.platform}:${c.id}"
+    if c.platform == "github" {
+        let .Ok(t) = try parse_target(c.id) else { return .Some(nothing(name, "Not a GitHub repository name.")) }
+        let meta: str = c.meta.clone()
+        let readme: str = if c.readme is .Some(r) { r.clone() } else { readme_of(mut b, t) }
+        if meta.is_empty() {
+            let .Some(r) = b.look(repo_url(t), "", GITHUB_JSON) else { return .None }
+            if r.status != 200 {
+                return .Some(nothing(name, "${why_not(t, r.status)}."))
+            }
+            meta = r.body
+        }
+        let .Some(evidence) = repo_evidence(mut b, t, meta, .None, c.day) else { return .None }
+        return .Some(Dossier { name, found: .Repo, evidence, readme, license: "", gap: "" })
+    }
+    if c.platform != "npm" && c.platform != "pypi" {
+        return .Some(nothing(name, "ReapoLens gathers evidence from GitHub, npm, PyPI and OSV; it doesn't read GitLab projects yet."))
+    }
+
+    let eco: str = if c.platform == "npm" { "npm" } else { "PyPI" }
+    let meta: str = if c.meta.is_empty() { b.read(registry_url(eco, c.id)) } else { c.meta.clone() }
+    if b.waiting() {
+        return .None
+    }
+    let .Ok(p) = try parse_package(eco, c.id, meta) else {
+        // Registries take malware down. OSV keeps the record.
+        let gone: Evidence = Evidence.unknown("", c.day)
+        gone.ecosystem = eco.clone()
+        gone.package = c.id.clone()
+        advisories(mut b, mut gone)
+        if b.waiting() {
+            return .None
+        }
+        let why: str = "The registry's entry for this package could not be read."
+        return .Some(if gone.malicious_ever > 0 { Dossier { name, found: .Package, evidence: gone, readme: "", license: "", gap: why } } else { nothing(name, why) })
+    }
+    let e: Evidence = Evidence.unknown("", c.day)
+    name_package(mut e, p)
+    advisories(mut b, mut e)
+    let gap: str = "No GitHub repository is linked, so ReapoLens can't tell who maintains it."
+    if package_repo(eco, meta) is .Some(t) {
+        let readme: str = readme_of(mut b, t)
+        let .Some(r) = b.look(repo_url(t), "", GITHUB_JSON) else { return .None }
+        if r.status == 200 {
+            let .Some(evidence) = repo_evidence(mut b, t, r.body, .Some(p.clone()), c.day) else { return .None }
+            if !evidence.repo_unconfirmed {
+                return .Some(Dossier { name, found: .Repo, evidence, readme, license: "", gap: "" })
+            }
+            // Anyone can publish a package that points at a famous repository, so none of that
+            // repository's record counts for this package.
+            e.repo_unconfirmed = true
+            gap = "It links to ${t.slug()}, but ReapoLens found nothing there that names this package, so that repository's record doesn't count for it."
+        } else {
+            gap = "Its repository could not be read: ${why_not(t, r.status)}."
+        }
+    }
+    if b.waiting() {
+        return .None
+    }
+    .Some(Dossier { name, found: .Package, evidence: e, readme: "", license: p.license.clone(), gap })
+}
+
+/// Whether the repository names the package, in one of its manifests or its install command.
+priv fn names_back(mut b: Book, p: Package, t: Target, raw: str) -> bool {
+    for path in manifest_paths(p) {
+        if repo_confirms(p, path, b.read("$raw/$path")) {
+            return true
+        }
+    }
+    readme_installs(p, readme_of(mut b, t))
+}
+
+priv fn repo_url(t: Target) -> str { "https://api.github.com/repos/${t.slug()}" }
+
+priv fn readme_of(mut b: Book, t: Target) -> str { b.read("${repo_url(t)}/readme", "", "application/vnd.github.raw") }
+
+priv fn why_not(t: Target, status: i64) -> str {
+    if status == 404 {
+        "${t.slug()} not found on GitHub (private, renamed or a typo?)"
+    } else if status == 403 || status == 429 {
+        "GitHub's hourly request limit is used up"
+    } else if status == 0 {
+        "GitHub could not be reached"
+    } else {
+        "GitHub answered HTTP $status"
+    }
+}
+
+pub fn profile_named(mode: str) -> Profile { if mode == "prototype" { Profile.prototype() } else { Profile.production() } }
+
+/// What the evidence adds up to. `None` when there is nothing to judge.
+pub fn Dossier.judge(d: Dossier, prof: Profile) -> Option<Assessment> {
+    match d.found {
+        .Nothing => .None,
+        .Package => .Some(decide_package(d.license, d.evidence, prof)),
+        .Repo => {
+            let .Ok(facts) = try parse_facts(std.bytes.of_str(d.evidence.repo_json)) else { return .None }
+            .Some(decide(facts, d.readme, d.evidence, prof))
+        },
+    }
+}
+
+/// The verdict as JSON, for `mode` production or prototype.
+pub fn Dossier.verdict(d: Dossier, mode: str) -> str {
+    let .Some(a) = d.judge(profile_named(mode)) else {
+        return no_verdict_json(d.name, mode, if d.gap.is_empty() { "GitHub sent data ReapoLens could not read." } else { d.gap })
+    }
+    verdict_json(a, d.evidence, d.name, mode, d.gap)
+}
+
+/// One step for the extension, which keeps the replies itself:
+/// `{ ask: [{ url, post, accept }] }`, or `{ production, prototype }` when done.
+pub fn step_json(platform: str, id: str, ms: f64, replies: rl.V) -> str {
+    let b = Book.new()
+    for r in replies.list() {
+        b.replies.push(Reply { url: r.get("url").text(), post: r.get("post").text(), status: r.get("status").num0().to_i64(), body: r.get("body").text() })
+    }
+    let day: i64 = std.f64.floor(ms / 86400000.0).to_i64()
+    let o = rl.Obj.new()
+    if investigate(mut b, Case { platform: platform.clone(), id: id.clone(), day }) is .Some(d) {
+        o.raw("production", d.verdict("production"))
+        o.raw("prototype", d.verdict("prototype"))
+        return o.done()
+    }
+    let asks: Vec<str> = []
+    for a in b.asks {
+        let q = rl.Obj.new()
+        q.text("url", a.url)
+        q.text("post", a.post)
+        q.text("accept", a.accept)
+        asks.push(q.done())
+    }
+    o.raw("ask", rl.json_arr(asks))
+    o.done()
+}

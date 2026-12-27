@@ -1,0 +1,182 @@
+namespace decision
+
+priv fn urls(b: Book) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in b.asks {
+        out.push(a.url.clone())
+    }
+    out
+}
+
+/// Answers every open question: the first matching piece of an address decides the reply.
+priv fn feed(mut b: Book, web: Vec<(str, str)>) {
+    let asks: Vec<Ask> = std.mem.take(mut b.asks)
+    for a in asks {
+        let status: i64 = 404
+        let body: str = ""
+        for w in web {
+            if status == 404 && "${a.url}${a.post}".contains(w.0) {
+                status = 200
+                body = w.1.clone()
+            }
+        }
+        b.answer(a, status, body)
+    }
+}
+
+const DAY: i64 = 20810
+
+test "a repo is read in as few rounds as possible" {
+    let b = Book.new()
+    let c = Case { platform: "github", id: "acme/tool", day: DAY }
+    assert investigate(mut b, c).is_none()
+    assert urls(b) == ["https://api.github.com/repos/acme/tool/readme", "https://api.github.com/repos/acme/tool"]
+    let web: Vec<(str, str)> = [
+        ("/package.json", "{\"name\":\"@acme/tool\"}"),
+        ("registry.npmjs.org", "{\"version\":\"2.0.0\",\"repository\":\"github.com/acme/tool\"}"),
+        ("osv.dev", "{}"),
+        ("/readme", "# Tool"),
+        ("/repos/acme/tool/", "[]"),
+        ("/repos/acme/tool", "{\"full_name\":\"acme/tool\",\"license\":{\"spdx_id\":\"MIT\"}}"),
+    ]
+    feed(mut b, web)
+    assert investigate(mut b, c).is_none()
+    assert b.asks.len() == 6
+    feed(mut b, web)
+    assert investigate(mut b, c).is_none()
+    assert urls(b) == ["https://registry.npmjs.org/@acme%2Ftool/latest"]
+    feed(mut b, web)
+    assert investigate(mut b, c).is_none()
+    assert b.asks.len() == 2 && b.asks[0].post == "{\"package\":{\"name\":\"@acme/tool\",\"ecosystem\":\"npm\"}}"
+    feed(mut b, web)
+    let .Some(d) = investigate(mut b, c) else { assert false }
+    assert d.found == .Repo && d.readme == "# Tool"
+    assert d.evidence.package == "@acme/tool" && d.evidence.version == "2.0.0" && d.evidence.vulns_current == 0
+}
+
+test "a package with nothing behind it ends with a gap, whatever fails" {
+    let b = Book.new()
+    let c = Case { platform: "npm", id: "tool", day: DAY }
+    assert investigate(mut b, c).is_none()
+    feed(mut b, [("tool/latest", "{\"version\":\"1.0.0\",\"repository\":\"github:acme/gone\"}")])
+    assert investigate(mut b, c).is_none()
+    // The repository, its README and both OSV questions go out together.
+    assert b.asks.len() == 4
+    feed(mut b, [])
+    let .Some(d) = investigate(mut b, c) else { assert false }
+    assert d.found == .Package
+    assert d.gap == "Its repository could not be read: acme/gone not found on GitHub (private, renamed or a typo?)."
+    assert d.evidence.vulns_current == -1
+}
+
+test "the extension's step asks, then gives both verdicts" {
+    let first = rl.V.of(step_json("npm", "nope", 1798000000000.0, rl.V.of("[]")))
+    assert first.get("ask").at(0).get("url").text() == "https://registry.npmjs.org/nope/latest"
+    // A package the registry doesn't have may have been taken down, so OSV is asked too.
+    let gone: str = "{\"url\":\"https://registry.npmjs.org/nope/latest\",\"post\":\"\",\"status\":404,\"body\":\"\"}"
+    let then = rl.V.of(step_json("npm", "nope", 1798000000000.0, rl.V.of("[$gone]")))
+    assert then.get("ask").len() == 1 && then.get("ask").at(0).get("url").text() == "https://api.osv.dev/v1/query"
+    let asked: str = rl.jstr(then.get("ask").at(0).get("post").text())
+    let clean = rl.V.of(step_json("npm", "nope", 1798000000000.0, rl.V.of("[$gone,{\"url\":\"https://api.osv.dev/v1/query\",\"post\":$asked,\"status\":200,\"body\":\"{}\"}]")))
+    assert clean.get("production").get("call").text() == "unknown"
+    assert clean.get("prototype").get("profile").text() == "prototype"
+    let bad = rl.V.of(step_json("npm", "nope", 1798000000000.0, rl.V.of("[$gone,{\"url\":\"https://api.osv.dev/v1/query\",\"post\":$asked,\"status\":200,\"body\":\"{\\\"vulns\\\":[{\\\"id\\\":\\\"MAL-2026-1\\\"}]}\"}]")))
+    assert bad.get("production").get("call").text() == "avoid" && bad.get("prototype").get("call").text() == "avoid"
+}
+
+const SERDE: str = "[workspace]\nmembers = [\n    \"serde\", # the crate\n    \"serde_derive\",\n]\n[patch.crates-io]\nserde = { path = \"serde\" }\n"
+
+/// Runs a case to its end over a made-up web and counts the rounds.
+priv fn run_case(id: str, web: Vec<(str, str)>, mut rounds: u64) -> Dossier {
+    let b = Book.new()
+    let c = Case { platform: "github", id: id.clone(), day: DAY }
+    let out: Option<Dossier> = investigate(mut b, c)
+    while out.is_none() && rounds < 20 {
+        rounds += 1
+        feed(mut b, web)
+        out = investigate(mut b, c)
+    }
+    out ?? nothing(id, "never ended")
+}
+
+test "the main package of a repo with several is found by guessing its folder" {
+    let rounds: u64 = 0
+    let d = run_case("zloirock/core-js", [
+        ("HEAD/packages/core-js/package.json", "{\"name\":\"core-js\",\"version\":\"3.52.0\"}"),
+        ("HEAD/package.json", "{\"name\":\"core-js\",\"private\":true,\"workspaces\":[\"./packages/*\"]}"),
+        ("npmjs.org/core-js", "{\"version\":\"3.52.0\",\"scripts\":{\"postinstall\":\"node x\"},\"repository\":\"github.com/zloirock/core-js\",\"_npmOperationalInternal\":{\"tmp\":\"tmp/core-js_3.52.0_1797629788060_0.77\"}}"),
+        ("osv.dev", "{}"),
+        ("/readme", "# core-js"),
+        ("/repos/zloirock/core-js/", "[]"),
+        ("/repos/zloirock/core-js", "{\"full_name\":\"zloirock/core-js\"}"),
+    ], mut rounds)
+    assert d.evidence.package == "core-js" && d.evidence.package_folder == "packages/core-js"
+    assert d.evidence.install_script && d.evidence.vulns_current == 0
+    assert d.evidence.last_publish_days == DAY - 1797629788060 / 86400000
+    // Repo and README, the root, the guess, the registry, OSV.
+    assert rounds == 5
+    let crate = run_case("serde-rs/serde", [
+        ("HEAD/serde/Cargo.toml", "[package]\nname = \"serde\"\n"),
+        ("HEAD/Cargo.toml", SERDE),
+        ("crates.io/api/v1/crates/serde", "{\"crate\":{\"max_stable_version\":\"1.0.1\",\"repository\":\"https://github.com/serde-rs/serde\"},\"versions\":[{\"num\":\"1.0.1\",\"created_at\":\"2026-12-08T22:29:31Z\",\"yanked\":false}]}"),
+        ("osv.dev", "{}"),
+        ("/repos/serde-rs/serde", "{\"full_name\":\"serde-rs/serde\"}"),
+    ], mut rounds)
+    assert crate.evidence.ecosystem == "crates.io" && crate.evidence.package == "serde" && !crate.evidence.yanked
+}
+
+test "one look into the folder finds a package with another name" {
+    let rounds: u64 = 0
+    let web: Vec<(str, str)> = [
+        ("contents/packages", "[{\"name\":\"zeta\",\"type\":\"dir\"},{\"name\":\"core\",\"type\":\"dir\"},{\"name\":\"README.md\",\"type\":\"file\"}]"),
+        ("HEAD/packages/core/package.json", "{\"name\":\"@acme/core\"}"),
+        ("HEAD/package.json", "{\"name\":\"acme-monorepo\",\"private\":true,\"workspaces\":[\"packages/*\"]}"),
+        ("npmjs.org/@acme%2Fcore", "{\"version\":\"1.0.0\",\"repository\":\"github.com/acme/tool\"}"),
+        ("osv.dev", "{}"),
+        ("/readme", "# Tool\n\n${"Usage. ".repeat(200)}"),
+        ("/repos/acme/tool", "{\"full_name\":\"acme/tool\",\"stargazers_count\":5000,\"pushed_at\":\"2026-12-20\",\"license\":{\"spdx_id\":\"MIT\"}}"),
+    ]
+    let d = run_case("acme/tool", web, mut rounds)
+    assert d.evidence.package == "@acme/core" && !d.evidence.many_packages
+    // Its folders keep their names to themselves, but the registry knows the repo by its own.
+    let built = run_case("acme/tool", [
+        ("contents/packages", "[{\"name\":\"tool\",\"type\":\"dir\"}]"),
+        ("HEAD/packages/tool/package.json", "{\"name\":\"@acme/tool\",\"private\":true}"),
+        ("HEAD/package.json", "{\"private\":true,\"workspaces\":[\"packages/*\"]}"),
+        ("npmjs.org/tool", "{\"version\":\"7.1.2\",\"repository\":\"github.com/acme/tool\"}"),
+        ("osv.dev", "{}"),
+        ("/repos/acme/tool", "{\"full_name\":\"acme/tool\"}"),
+    ], mut rounds)
+    assert built.evidence.package == "tool" && !built.evidence.many_packages
+    // Nothing published under those names: say that there are several.
+    let none = run_case("acme/tool", web.filter { w => !w.0.contains("npmjs") }, mut rounds)
+    assert none.evidence.package.is_empty() && none.evidence.many_packages
+    assert none.verdict("production").contains("ask for the one you use")
+}
+
+test "a busy repo's latest commits are never called a year" {
+    let e: Evidence = Evidence.unknown("", DAY)
+    e.recent_authors = 1
+    e.commits_read = 50
+    e.commits_back_to = "2026-12-10"
+    let facts = parse_facts(std.bytes.of_str("{\"full_name\":\"acme/tool\",\"stargazers_count\":5000,\"license\":{\"spdx_id\":\"MIT\"},\"pushed_at\":\"2026-12-20\"}"))?
+    let a = decide(facts, "x".repeat(900), e, Profile.production())
+    let said: str = std.text.join(a.signals.map { s => s.text.clone() }, "\n")
+    assert said.contains("The last 50 commits, back to 2026-12-10, are by one person")
+    assert !said.contains("last year")
+    let short: i64 = a.risk
+    // The same person over a whole year weighs more.
+    e.commits_back_to = "2025-06-01"
+    let whole = decide(facts, "x".repeat(900), e, Profile.production())
+    assert whole.signals.any { s => s.text == "One person made every commit in the last year (bus factor 1)" }
+    assert whole.risk > short
+    // So does a repo's whole history, however short.
+    e.commits_back_to = "2026-12-10"
+    e.commits_all = true
+    assert decide(facts, "x".repeat(900), e, Profile.production()).risk == whole.risk
+    // Five people in ten days are at least five in a year.
+    e.commits_all = false
+    e.recent_authors = 6
+    let many = decide(facts, "x".repeat(900), e, Profile.production())
+    assert many.signals.any { s => s.text == "The last 50 commits, back to 2026-12-10, are by 6 people" && s.weight < 0.0 }
+}

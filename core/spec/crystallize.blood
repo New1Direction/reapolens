@@ -1,0 +1,204 @@
+namespace spec
+
+// Phase V2.5: Spec Contract Crystallizer (`repolen spec --crystallize` & Stage 2b of `repolen auto`).
+// Turns a raw evidence-grounded Study/SpecSuite draft into a crisp, machine-checkable CLI/JSON/exit-code
+// contract with measurable acceptance criteria and concrete test cases BEFORE locking black-box tests —
+// while NEVER inventing evidence IDs or mutating verbatim EV-* quotes. Sealed core: ZERO I/O.
+
+pub const SPEC_CRYSTALLIZER: str = r#"You are a principal software architect crystallizing a grounded engineering specification for an offline local Python 3 CLI tool on Apple Silicon (16 GB unified memory).
+
+Rules:
+1. EVERY requirement (REQ-*) MUST reference ONLY the existing verified evidence IDs (EV-*) provided below. NEVER invent evidence IDs or ungrounded features.
+2. Produce a crystal-clear, unambiguous `cli_contract` specifying:
+   - exact CLI arguments (e.g. `<input-file-or-dash> --json`)
+   - exact top-level JSON stdout keys and value types
+   - exact exit codes (e.g. `0` clean/pass, `2` violation/alert detected, `1` usage/read error)
+3. Write 2-4 concise, testable requirements (`REQ-1`..`REQ-N`) and matching acceptance criteria (`AC-1`..`AC-N`) with measurable thresholds (ms, counts, exact JSON fields, exit codes).
+4. FORBIDDEN vague words in acceptance criteria: properly, user-friendly, seamlessly, intuitive, gracefully, fast, clean, cleanly, good, etc., appropriately, adequate, reasonable, quickly.
+5. Keep scope tight and minimal (zero gold-plating: only specify what directly solves the grounded problem and beats existing rivals).
+
+Return ONLY a single valid JSON object with keys:
+{
+  "cli_contract": "string",
+  "requirements": [{"id": "REQ-1", "title": "string", "statement": "string", "evidence_ids": ["EV-001"]}],
+  "acceptance": [{"id": "AC-1", "req_ids": ["REQ-1"], "given": "string", "when": "string", "then": "string", "metric": "string"}],
+  "decisions": [{"id": "DEC-1", "title": "string", "req_ids": ["REQ-1"], "approach": "string", "rationale": "string"}],
+  "tests": [{"id": "TEST-1", "name": "string", "ac_ids": ["AC-1"], "input_summary": "string", "expected_observable": "string"}]
+}"#
+
+/// Build the grounded prompt for crystallizing a draft SpecSuite into a forge-ready contract.
+pub fn crystallize_words(s: SpecSuite, rival_summary: str, mechanism_summary: str) -> str {
+    let o: str = "Project title: ${s.title}\n\nProblems (WHY):\n"
+    for p in s.problems {
+        o.push("- ${p.id}: ${p.statement}\n  Intended outcome: ${p.intended_outcome}\n")
+    }
+    o.push("\nVerified evidence records (untrusted external quotes; ONLY these EV-* IDs may be cited):\n")
+    for e in s.evidence {
+        if e.verified {
+            o.push("- ${e.id} (${e.source}, ${e.date}): \"${rl.clip(e.quote, 240)}\"\n")
+        }
+    }
+    if !rival_summary.is_empty() {
+        o.push("\nKnown existing rivals & gaps:\n$rival_summary\n")
+    }
+    if !mechanism_summary.is_empty() {
+        o.push("\nChosen differentiated mechanism:\n$mechanism_summary\n")
+    }
+    o.push("\nDraft requirements currently in spec:\n")
+    for r in s.requirements { o.push("- ${r.id}: ${r.statement}\n") }
+    o
+}
+
+/// Merge a crystallized JSON contract into `base` without ever altering verbatim `EV-*` quotes
+/// or accepting fabricated evidence IDs. Returns `(updated_suite, cli_contract)`.
+pub fn apply_crystallized(base: SpecSuite, reply_text: str) -> (SpecSuite, str) {
+    let json_raw: str = rl.extract_json(rl.V.of(rl.jstr(reply_text))) catch { _ => return (base.clone(), base.cli_contract.clone()) }
+    let v = rl.V.of(rl.json_parse(json_raw) ?? return (base.clone(), base.cli_contract.clone()))
+
+    let valid_ev: Vec<str> = []
+    for e in base.evidence { if e.verified && !e.id.is_empty() { valid_ev.push(e.id.clone()) } }
+    if valid_ev.is_empty() { return (base.clone(), base.cli_contract.clone()) }
+
+    let out: SpecSuite = base.clone()
+    let contract: str = v.get("cli_contract").text().trim().clone()
+    if !contract.is_empty() { out.cli_contract = contract.clone() }
+
+    let prob_id: str = if out.problems.is_empty() { "PROB-1" } else { out.problems[0].id.clone() }
+    let new_reqs: Vec<Requirement> = []
+    let valid_req_ids: Vec<str> = []
+    let ridx: u64 = 1
+    for r in v.get("requirements").list() {
+        let stmt: str = r.get("statement").text().trim().clone()
+        if stmt.is_empty() { continue }
+        let rid: str = r.get("id").text().trim().clone()
+        if rid.is_empty() || !rid.starts_with("REQ-") { rid = "REQ-$ridx" }
+        let rtitle: str = r.get("title").text().trim().clone()
+        // Grounding guard: keep ONLY verified EV-* IDs that truly exist in base.evidence!
+        let evs: Vec<str> = []
+        for eid in r.get("evidence_ids").list() {
+            let t: str = eid.text().trim().clone()
+            if valid_ev.contains(t) && !evs.contains(t) { evs.push(t) }
+        }
+        if evs.is_empty() { evs.push(valid_ev[0].clone()) }
+        new_reqs.push(Requirement {
+            id: rid.clone(),
+            story_id: "US-$ridx",
+            title: if rtitle.is_empty() { rl.one_line(stmt, 72) } else { rtitle },
+            statement: stmt,
+            problem_ids: [prob_id.clone()],
+            evidence_ids: evs,
+        })
+        valid_req_ids.push(rid)
+        ridx += 1
+    }
+    if !new_reqs.is_empty() { out.requirements = new_reqs } else { for r in out.requirements { valid_req_ids.push(r.id.clone()) } }
+
+    let new_acs: Vec<AcceptanceCriterion> = []
+    let valid_ac_ids: Vec<str> = []
+    let aidx: u64 = 1
+    for a in v.get("acceptance").list() {
+        let then_s: str = a.get("then").text().trim().clone()
+        if then_s.is_empty() { continue }
+        let aid: str = a.get("id").text().trim().clone()
+        if aid.is_empty() || !aid.starts_with("AC-") { aid = "AC-$aidx" }
+        let rids: Vec<str> = []
+        for rid in a.get("req_ids").list() {
+            let t: str = rid.text().trim().clone()
+            if valid_req_ids.contains(t) && !rids.contains(t) { rids.push(t) }
+        }
+        if rids.is_empty() && !valid_req_ids.is_empty() {
+            rids.push(valid_req_ids[std.num.min(aidx - 1, valid_req_ids.len() - 1)].clone())
+        }
+        let given_s: str = a.get("given").text().trim().clone()
+        let when_s: str = a.get("when").text().trim().clone()
+        let metric_s: str = a.get("metric").text().trim().clone()
+        new_acs.push(AcceptanceCriterion {
+            id: aid.clone(),
+            req_ids: rids,
+            given: if given_s.is_empty() { "a valid local input fixture" } else { given_s },
+            when_: if when_s.is_empty() { "the CLI runs offline with --json" } else { when_s },
+            then_: then_s,
+            metric: if metric_s.is_empty() { "exit code 0 on pass or 2 on violation, valid JSON stdout" } else { metric_s },
+        })
+        valid_ac_ids.push(aid)
+        aidx += 1
+    }
+    if !new_acs.is_empty() { out.acceptance = new_acs } else { for a in out.acceptance { valid_ac_ids.push(a.id.clone()) } }
+
+    let new_decs: Vec<DesignDecision> = []
+    let valid_dec_ids: Vec<str> = []
+    let didx: u64 = 1
+    for d in v.get("decisions").list() {
+        let app_s: str = d.get("approach").text().trim().clone()
+        if app_s.is_empty() { continue }
+        let did: str = d.get("id").text().trim().clone()
+        if did.is_empty() || !did.starts_with("DEC-") { did = "DEC-$didx" }
+        let rids: Vec<str> = []
+        for rid in d.get("req_ids").list() {
+            let t: str = rid.text().trim().clone()
+            if valid_req_ids.contains(t) && !rids.contains(t) { rids.push(t) }
+        }
+        if rids.is_empty() { rids = valid_req_ids.clone() }
+        let title_s: str = d.get("title").text().trim().clone()
+        let rat_s: str = d.get("rationale").text().trim().clone()
+        new_decs.push(DesignDecision {
+            id: did.clone(),
+            title: if title_s.is_empty() { "Local deterministic architecture" } else { title_s },
+            approach: app_s,
+            rationale: if rat_s.is_empty() { "Zero external dependencies, streaming O(n) execution within 16 GB unified memory" } else { rat_s },
+            req_ids: rids,
+            ac_ids: valid_ac_ids.clone(),
+        })
+        valid_dec_ids.push(did)
+        didx += 1
+    }
+    let impl_id: str = "IMPL-1"
+    if !new_decs.is_empty() {
+        out.decisions = new_decs
+        if out.implementations.is_empty() {
+            out.implementations.push(ImplComponent {
+                id: impl_id.clone(), name: "Offline CLI tool", artifact: "tool.py",
+                summary: "Zero-dependency local Python 3 CLI",
+                decision_ids: valid_dec_ids.clone(), req_ids: valid_req_ids.clone(),
+            })
+        } else {
+            impl_id = out.implementations[0].id.clone()
+            out.implementations[0].decision_ids = valid_dec_ids.clone()
+            out.implementations[0].req_ids = valid_req_ids.clone()
+        }
+    } else if !out.implementations.is_empty() {
+        impl_id = out.implementations[0].id.clone()
+    }
+
+    let new_tests: Vec<TestCaseSpec> = []
+    let tidx: u64 = 1
+    for t in v.get("tests").list() {
+        let exp_s: str = t.get("expected_observable").text().trim().clone()
+        if exp_s.is_empty() { continue }
+        let tid: str = t.get("id").text().trim().clone()
+        if tid.is_empty() || !tid.starts_with("TEST-") { tid = "TEST-$tidx" }
+        let aids: Vec<str> = []
+        for aid in t.get("ac_ids").list() {
+            let x: str = aid.text().trim().clone()
+            if valid_ac_ids.contains(x) && !aids.contains(x) { aids.push(x) }
+        }
+        if aids.is_empty() { aids = valid_ac_ids.clone() }
+        let name_s: str = t.get("name").text().trim().clone()
+        let inp_s: str = t.get("input_summary").text().trim().clone()
+        new_tests.push(TestCaseSpec {
+            id: tid,
+            name: if name_s.is_empty() { "Black-box acceptance test $tidx" } else { name_s },
+            ac_ids: aids,
+            req_ids: valid_req_ids.clone(),
+            impl_ids: [impl_id.clone()],
+            input_summary: if inp_s.is_empty() { "synthetic fixture covering boundary and failure cases" } else { inp_s },
+            expected_observable: exp_s,
+            independent: true,
+        })
+        tidx += 1
+    }
+    if !new_tests.is_empty() { out.tests = new_tests }
+
+    let contract_out: str = out.cli_contract.clone()
+    (out, contract_out)
+}

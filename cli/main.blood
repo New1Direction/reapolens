@@ -1,0 +1,232 @@
+namespace repolen
+
+pub fn usage() -> str {
+    """
+    repolen: one command opens the case file on a GitHub repo, npm package or PyPI package.
+
+    usage: repolen <owner/repo | npm:package | pypi:package | url> [--no-ai] [--prototype]
+           repolen mcp                  serve coding agents over MCP (stdin/stdout)
+           repolen eval [--refresh]     score ReapoLens against eval/cases.json
+           repolen eval --outcomes [--test]   ... and against what happened to 1,200 repos
+           repolen eval --research [--sealed] [--live]   ... and the research, on questions whose answer is known
+           repolen eval --workshop [--held-out] [--json] ... A/B/C/D/E frozen workshop ablation benchmark
+
+    the workshop, for taking projects apart and building new ones:
+           repolen teardown <repo | folder> ...    take it apart and put the parts on your shelf
+           repolen map <repo | folder>             see how it works: its assemblies, pieces and what passes between them
+           repolen explain <repo>                  who, what, when, where, why, and the few pieces it comes down to
+           repolen recut [repo]                   cut what's on your shelf again, the way ReapoLens does it now
+           repolen try [repo]                     run every part in a sandbox, and see which ones work
+           repolen run <build> [--online]          run a build of bricks in the sandbox, and see what each one gives
+                 --parts  take apart what a shared build comes from     --packages  get the packages it needs
+                 --with <file>  the text it works on, when it wants one pasted
+           repolen share <build.json>             write a build into one file for somebody else
+           repolen shelf [what it should do]       see or search your parts
+           repolen bench <part> <part> ...         see how parts plug together
+           repolen ideas [part ...]                new combinations from your own shelf
+                 --strategy move|swap|chain|fight|missing|heart|back|po|grid
+                 --again <number>  other ideas     --look  has anyone done it? (searches GitHub)
+                 --wish "what you're after"     --no-ai  only the raw sparks
+           repolen invent [part ...]               tens of thousands of combinations of your whole shelf, and the few worth a thought
+                 --mode fast|deep|wild|practical|personal|local     --count 12     --again <number>
+                 --ask  an AI writes up the best as real problems, and seven critics try to knock them down
+           repolen hard [idea]                     test an idea hard: an AI writes the tests without seeing how it's built
+           repolen problems [topic]                what people asked for in public and didn't get, and which of it you could build
+                 --raw  the questions themselves, without an AI
+           repolen research <address|idea|words>   does it exist already? Reads the whole discussion, and what the tools it finds can do
+                 --again  look at everything anew     --json
+           repolen radar [domain]                  autonomous rising-pain radar clustering multi-author complaints (--offline --top 5 --all --json)
+           repolen probe <rival> --cmd "<c>"       empirically test a rival in sandbox to upgrade README claims to Verified or ContradictedDocs
+           repolen challenge <idea|problem>        challenge 11 assumptions and generate differentiated invention candidates (--synthesize --local-model <m> --json)
+           repolen spec <idea|spec.json|topic>     generate, audit, export Markdown specs & trace change impact (--complexity small|medium|large --impact ID --out dir --json)
+           repolen workshop "<topic>"              full 10-section autonomous invention pipeline (--offline --synthesize --local-model <m> --adapter reddit,arxiv --out dir --json)
+           repolen forge <spec.json|id> --out <d>  closed-loop Spec -> locked black-box tests -> build -> repair -> redteam/mutate/fuzz -> diff -> PROOF_BUNDLE.md
+           repolen ship <forged-dir> --to <dir>    verify intact lock + live tests + mutation floor and promote into standalone git repo (--install-bin)
+           repolen auto [domain]                   budgeted resumable radar -> workshop -> optional forge orchestrator (--budget-tokens --max-minutes --resume)
+           repolen diff --candidate "<c>" --rival "<r>"  head-to-head differential benchmark measuring latency, peak RSS & spec results
+           repolen who <idea>                      who wrote on GitHub that they have this problem
+           repolen hard <idea> --fix               repair what fell; it stays only if new tests say it's better
+                 --again  the same tests once more, without an AI     --anyway  repair it although research doesn't call for it
+           repolen lab                             what your own projects share, lack and could give each other
+           repolen web [thing] [--to <other>]      how things on the shelf hang together
+           repolen memory                          what you liked and turned down, which the next ideas go by
+                 --forget <number>  --export <file>  --reset
+           repolen build <part> <part> ...         copy the parts into a new project
+                 --name <name>  --out <folder>     --prove  try it in a sandbox
+           repolen shop                            open your shelf as a page
+           repolen rising                          repos that are taking off but don't trend yet
+                 --take 3  take the best ones apart     --language rust     --show 20
+           repolen daily                           take trending, rising and top GitHub repos apart
+                 --trending 3  --rising 3  --top 2  --keep 30  how many of each, and for how many days
+                 --language rust  --since weekly   --schedule 9:00  every day by itself  (--stop)
+
+    --prototype   judge for a throwaway prototype instead of production (tolerates more risk)
+
+    env:
+      ANTHROPIC_API_KEY  enables the AI case file (otherwise: evidence only)
+      REPOLEN_MODEL      Claude model (default: ${rl.CLAUDE_MODEL})
+      GITHUB_TOKEN       optional; raises GitHub's rate limit
+      REPOLEN_HOME       where your shelf lives (default: ~/.repolen)
+
+    """
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() == 0 || args.contains("-h") || args.contains("--help") {
+        std.sys.Stdio.eprintln(usage())
+        return 2
+    }
+    let today: i64 = std.time.wall_ns() / 86400000000000
+    if args[0] == "eval" {
+        let refresh: bool = args.contains("--refresh")
+        if args.contains("--workshop") { return run_workshop_eval("eval", args) }
+        if args.contains("--research") { return provide { http.DnsLookup, std.tasks.PoolTasks, http.Client.Live } { run_known("eval", resolve_github_token()) } }
+        return provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+            run_eval("eval", refresh, today)
+        }
+    }
+    // ReapoLens started by itself, to ask an AI over the web.
+    if args[0] == WEB_WORD && args.len() == 1 { return provide { http.DnsLookup, std.tasks.PoolTasks, http.Client.Reactor(web_rules()) } { web_talk() } }
+    if args[0] == "mcp" {
+        // Plain http only for product pages; every API address is https and redirects can't undo that.
+        return provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true }), std.tasks.PoolTasks } {
+            serve_mcp(read_settings())
+        }
+    }
+    if workshop.one_of(args[0], WORKSHOP_COMMANDS) {
+        // This client asks several things at once; `ClientFetch` would take them one by one.
+        return provide { http.DnsLookup, std.tasks.PoolTasks, http.Client.Live } { workshop_command(args) }
+    }
+    let ref: rl.RepoRef = try {
+        let r: rl.RepoRef = rl.parse_repo_input(rl.V.of(rl.jstr(args[0])))?
+        rl.check_repo_ref(r)?
+        r
+    } catch {
+        rl.Thrown { msg } => {
+            std.sys.Stdio.eprintln("repolen: $msg")
+            return 2
+        },
+    }
+    let use_ai: bool = !args.contains("--no-ai")
+    let mode: str = if args.contains("--prototype") { "prototype" } else { "production" }
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        scan(ref, use_ai, mode)
+    }
+}
+
+/// Gathers, scores, optionally asks Claude, and prints the case file. Returns the exit status.
+pub fn scan(ref: rl.RepoRef, use_ai: bool, mode: str) -> u8 needs { http.Client, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let token: str = std.sys.Env.var("GITHUB_TOKEN") ?? ""
+    let name: str = if ref.platform == "github" { ref.id.clone() } else { "${ref.platform}:${ref.id}" }
+    std.sys.Stdio.eprintln("repolen: gathering evidence on $name (activity, maintainers, releases, registry, advisories) ...")
+    let d: decision.Dossier = investigate(decision.Case { platform: ref.platform.clone(), id: ref.id.clone(), day: std.time.wall_ns() / 86400000000000 }, token)
+    let .Some(a) = d.judge(decision.profile_named(mode)) else {
+        let tip: str = if token.is_empty() && d.gap.contains("limit") { " Set GITHUB_TOKEN to raise it." } else { "" }
+        std.sys.Stdio.eprintln("repolen: ${if d.gap.is_empty() { "GitHub sent data ReapoLens could not read." } else { d.gap }}$tip")
+        return 1
+    }
+    let about: str = if d.found == .Repo { d.evidence.repo_json.clone() } else { "{\"full_name\":${rl.jstr(name)}}" }
+    let .Ok(facts) = try decision.parse_facts(std.bytes.of_str(about)) else { return 1 }
+    let readme: str = d.readme.clone()
+
+    let ai: str = ""
+    let key: str = std.sys.Env.var("ANTHROPIC_API_KEY") ?? ""
+    if !use_ai {
+        ai = ""
+    } else if key.is_empty() {
+        ai = "(Set ANTHROPIC_API_KEY to add the AI case file. Showing hard evidence only.)"
+    } else {
+        let model: str = std.sys.Env.var("REPOLEN_MODEL") ?? rl.CLAUDE_MODEL.clone()
+        std.sys.Stdio.eprintln("repolen: asking $model ...")
+        ai = try { ask_claude(key, model, build_prompt(facts, readme, a))? } catch {
+            e => "(AI step failed: ${describe_ai(e)}. The evidence verdict above still stands.)",
+        }
+    }
+    let out: str = render(facts, a, ai, mode, name, d.gap)
+    try { std.sys.Stdio.write_out(printable(out))? } catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+/// Text without control characters except line breaks and tabs. Descriptions, registry messages and
+/// model replies could otherwise move the cursor and rewrite the verdict above them.
+pub fn printable(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() {
+        // 8234-8238 and 8294-8297 reverse the reading direction.
+        let hidden: bool = (c < 32 && c != 9 && c != 10) || (c >= 127 && c < 160) || (c >= 8234 && c <= 8238) || (c >= 8294 && c <= 8297)
+        if !hidden {
+            out.push_char(c)
+        }
+    }
+    out
+}
+
+/// The case file as terminal text.
+/// `name` is what was asked about, `gap` what could not be read about it.
+pub fn render(f: decision.RepoFacts, a: decision.Assessment, ai: str, mode: str, name: str = "", gap: str = "") -> str {
+    let o: str = "\n  ${f.full_name}"
+    if name.contains(":") && name != f.full_name {
+        o = "\n  $name  ·  ${f.full_name}"
+    }
+    if !f.description.is_empty() {
+        o.push("  ·  ${f.description}")
+    }
+    o.push("\n  ${rule()}\n")
+    o.push("  VERDICT: ${a.label(gap)}   (risk score ${a.risk}/100 · judged for $mode)\n")
+    if !gap.is_empty() {
+        o.push("  $gap\n")
+    }
+    o.push("  ")
+    for h in a.hazards {
+        o.push(" ${h.hazard.label()} ${h.pct} ")
+    }
+    o.push("\n\n")
+    for s in a.signals {
+        o.push("    ${mark(s.tone)} ${s.text}\n")
+    }
+    if !a.checks.is_empty() {
+        o.push("\n  Worth checking before you decide:\n")
+        for c in a.checks {
+            o.push("    ? $c\n")
+        }
+    }
+    if !ai.is_empty() {
+        o.push("\n  ${rule()}\n")
+        for line in ai.lines() {
+            o.push("  $line\n")
+        }
+    }
+    o.push("\n")
+    o
+}
+
+priv fn rule() -> str {
+    "────────────────────────────────────────────────────────"
+}
+
+priv fn mark(t: decision.Tone) -> str {
+    match t {
+        .Good => "✓",
+        .Warn => "!",
+        .Bad => "✗",
+    }
+}
+
+pub fn describe_fetch(e: FetchError) -> str {
+    match e {
+        .NotFound { slug } => "$slug not found (private, renamed or a typo?)",
+        .RateLimited => "GitHub rate limit hit; set GITHUB_TOKEN and retry",
+        .Status { code } => "GitHub answered HTTP $code",
+        .Network { url } => "could not reach $url",
+        .BadData => "GitHub sent data ReapoLens could not read",
+    }
+}
+
+pub fn describe_ai(e: AiError) -> str {
+    match e {
+        .Network => "could not reach the Anthropic API",
+        .Api { status, detail } => "Anthropic answered HTTP $status: $detail",
+        .BadReply { why } => why.clone(),
+    }
+}

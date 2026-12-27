@@ -1,0 +1,321 @@
+namespace app
+
+// The message being written: several lines, a selection, undo. Blood's own field has one line, and its
+// editor for more needs a window of its own kind, so the chat brings its own. Pure: the view measures
+// letters and hands over positions, `main` holds the clipboard.
+
+pub struct Draft {
+    pub text: str = "",
+    /// Where the caret is, in bytes. Always at the edge of a letter.
+    pub caret: u64 = 0,
+    /// The other end of the selection; the same as `caret` when nothing is selected.
+    pub mark: u64 = 0,
+    /// Letters that are still being composed, as in Japanese or with accents.
+    pub half: str = "",
+    past: Vec<(str, u64)> = [],
+    /// The last change was typing, so the next letter belongs to the same undo.
+    typing: bool = false,
+}
+
+@derive(Copy, Eq)
+pub enum Reach { Letter, Word, Line, All }
+
+pub enum Pen {
+    Put(str),
+    Half(str),
+    /// Rub out before the caret, or after it.
+    Rub(Reach, bool),
+    /// Move the caret: back or on, and whether the selection grows.
+    Go(Reach, bool, bool),
+    /// Put the caret here; `true` keeps the other end of the selection.
+    At(u64, bool),
+    /// Select the word around this place.
+    Word(u64),
+    All,
+    Undo,
+    Copy,
+    Cut,
+    Paste,
+}
+
+/// A message longer than this is a file.
+const MOST_TYPED: u64 = 60000
+
+pub fn Draft.of(text: str) -> Draft { Draft { text: text.clone(), caret: text.len(), mark: text.len() } }
+
+pub fn Draft.span(d: Draft) -> (u64, u64) { (std.num.min(d.caret, d.mark), std.num.max(d.caret, d.mark)) }
+
+pub fn Draft.picked(d: Draft) -> str {
+    let (a, b) = d.span()
+    d.text[a..b].clone()
+}
+
+priv fn follows(b: u8) -> bool { b >= 128 && b < 192 }
+
+/// The nearest edge of a letter at or before `at`.
+priv fn edge_before(s: str, at: u64) -> u64 {
+    let i: u64 = std.num.min(at, s.len())
+    while i > 0 && i < s.len() && follows(s.byte(i)) {
+        i -= 1
+    }
+    i
+}
+
+/// A skin tone, a joiner or an accent belongs to the letter before it.
+priv fn clings(s: str, at: u64) -> bool {
+    if at >= s.len() || at == 0 {
+        return false
+    }
+    let b: u8 = s.byte(at)
+    let c: u8 = if at + 1 < s.len() { s.byte(at + 1) } else { 0 }
+    let d: u8 = if at + 2 < s.len() { s.byte(at + 2) } else { 0 }
+    let e: u8 = if at + 3 < s.len() { s.byte(at + 3) } else { 0 }
+    // U+0300–036F, U+FE0F, U+200D and what a joiner joins, U+1F3FB–1F3FF.
+    let joined: bool = at >= 3 && s.byte(at - 3) == 0xe2 && s.byte(at - 2) == 0x80 && s.byte(at - 1) == 0x8d
+    b == 0xcc || (b == 0xcd && c < 0xb0) || (b == 0xef && c == 0xb8 && d == 0x8f) || (b == 0xe2 && c == 0x80 && d == 0x8d) || (b == 0xf0 && c == 0x9f && d == 0x8f && e >= 0xbb) || joined
+}
+
+priv fn step_back(s: str, at: u64) -> u64 {
+    let i: u64 = at
+    while i > 0 {
+        i -= 1
+        while i > 0 && follows(s.byte(i)) {
+            i -= 1
+        }
+        if !clings(s, i) {
+            break
+        }
+    }
+    i
+}
+
+priv fn step_on(s: str, at: u64) -> u64 {
+    let i: u64 = at
+    while i < s.len() {
+        i += 1
+        while i < s.len() && follows(s.byte(i)) {
+            i += 1
+        }
+        if !clings(s, i) {
+            break
+        }
+    }
+    i
+}
+
+/// Letters, digits, and everything outside ASCII make words.
+priv fn wordy(b: u8) -> bool { b >= 128 || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 }
+
+priv fn reach(s: str, at: u64, how: Reach, back: bool) -> u64 {
+    match how {
+        .Letter => if back { step_back(s, at) } else { step_on(s, at) },
+        .Word => {
+            let i: u64 = at
+            if back {
+                while i > 0 && !wordy(s.byte(i - 1)) { i -= 1 }
+                while i > 0 && wordy(s.byte(i - 1)) { i -= 1 }
+            } else {
+                while i < s.len() && !wordy(s.byte(i)) { i += 1 }
+                while i < s.len() && wordy(s.byte(i)) { i += 1 }
+            }
+            i
+        },
+        .Line => {
+            let i: u64 = at
+            if back {
+                while i > 0 && s.byte(i - 1) != 10 { i -= 1 }
+            } else {
+                while i < s.len() && s.byte(i) != 10 { i += 1 }
+            }
+            i
+        },
+        .All => if back { 0 } else { s.len() },
+    }
+}
+
+/// Line ends in one spelling, tabs as spaces, and nothing that can't be seen.
+pub fn typed_clean(s: str) -> str {
+    let out: str = ""
+    let was: u32 = 0
+    for x in s.chars() {
+        let c: u32 = x + 0
+        if c == 13 || (c == 10 && was != 13) || c == 0x2028 || c == 0x2029 {
+            out.push("\n")
+        } else if c == 9 {
+            out.push("    ")
+        } else if c >= 32 && c != 127 {
+            out.push_char(x)
+        }
+        was = c
+    }
+    out
+}
+
+priv fn Draft.keep(mut d: Draft) {
+    if d.past.len() >= 200 {
+        let _ = try d.past.remove(0)
+    }
+    d.past.push((d.text.clone(), d.caret))
+}
+
+/// Puts `new` where the selection is.
+priv fn Draft.swap(mut d: Draft, new: str, typing: bool) {
+    let (a, b) = d.span()
+    if a == b && new.is_empty() {
+        return
+    }
+    if d.text.len() - (b - a) + new.len() > MOST_TYPED {
+        return
+    }
+    if !(typing && d.typing) {
+        d.keep()
+    }
+    d.typing = typing
+    d.text = "${d.text[0..a]}$new${d.text[b..d.text.len()]}"
+    d.caret = a + new.len()
+    d.mark = d.caret
+}
+
+/// Applies a stroke. Copying and pasting are for `main`, which has the clipboard.
+pub fn Draft.write(mut d: Draft, pen: Pen) {
+    match pen {
+        .Put(s) => {
+            d.half = ""
+            let clean: str = typed_clean(s)
+            // One undo takes back a word, not a letter and not everything.
+            d.swap(clean, clean.len() <= 4 && clean != " " && clean != "\n")
+        },
+        .Half(s) => d.half = typed_clean(s),
+        .Rub(how, back) => {
+            if d.caret == d.mark {
+                d.mark = reach(d.text, d.caret, how, back)
+                // At the start of a line there's still the line end to rub out.
+                if how == .Line && d.mark == d.caret {
+                    d.mark = reach(d.text, d.caret, .Letter, back)
+                }
+            }
+            d.swap("", false)
+        },
+        .Go(how, back, grow) => {
+            let (a, b) = d.span()
+            d.caret = if !grow && a != b && how == .Letter { if back { a } else { b } } else { reach(d.text, d.caret, how, back) }
+            if !grow { d.mark = d.caret }
+            d.typing = false
+        },
+        .At(at, grow) => {
+            d.caret = edge_before(d.text, at)
+            if !grow { d.mark = d.caret }
+            d.typing = false
+        },
+        .Word(at) => {
+            let i: u64 = edge_before(d.text, at)
+            let a: u64 = i
+            let b: u64 = i
+            while a > 0 && wordy(d.text.byte(a - 1)) { a -= 1 }
+            while b < d.text.len() && wordy(d.text.byte(b)) { b += 1 }
+            d.mark = a
+            d.caret = b
+            d.typing = false
+        },
+        .All => { d.mark = 0; d.caret = d.text.len(); d.typing = false },
+        .Undo => {
+            if (try d.past.pop()) is .Ok(p) {
+                d.text = p.0.clone()
+                d.caret = p.1
+                d.mark = p.1
+            }
+            d.typing = false
+        },
+        .Cut => d.swap("", false),
+        .Copy | .Paste => {},
+    }
+}
+
+/// What stands on the screen: the text with the half-made letters at the caret.
+pub fn Draft.drawn(d: Draft) -> str { if d.half.is_empty() { d.text.clone() } else { "${d.text[0..d.caret]}${d.half}${d.text[d.caret..d.text.len()]}" } }
+
+/// One line on the screen: bytes `from..to`. A line end or the space it broke at isn't in it.
+@derive(Copy, Eq)
+pub struct Row { from: u64, to: u64 }
+
+/// Breaks a text into rows. `wide` has the width of each letter at its first byte.
+pub fn rows_of(s: str, wide: Vec<f32>, room: f32) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let from: u64 = 0
+    let x: f32 = 0.0
+    // The last place this row could break, and how wide it was after it.
+    let gap: Option<u64> = .None
+    let after: f32 = 0.0
+    let i: u64 = 0
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 10 {
+            out.push(Row { from, to: i })
+            from = i + 1
+            x = 0.0
+            gap = .None
+            i += 1
+            continue
+        }
+        if follows(b) {
+            i += 1
+            continue
+        }
+        let w: f32 = if i < wide.len() { wide[i] } else { 0.0 }
+        if x + w > room && b != 32 && i > from {
+            if gap is .Some(g) {
+                out.push(Row { from, to: g })
+                from = g + 1
+                x = x - after
+            } else {
+                out.push(Row { from, to: i })
+                from = i
+                x = 0.0
+            }
+            gap = .None
+        }
+        x += w
+        if b == 32 {
+            gap = .Some(i)
+            after = x
+        }
+        i += 1
+    }
+    out.push(Row { from, to: s.len() })
+    out
+}
+
+/// The row the caret is in. At a soft break it belongs to the row that starts there.
+pub fn row_at(rows: Vec<Row>, at: u64) -> u64 {
+    let k: u64 = 0
+    for i in 0..rows.len() {
+        if rows[i].from <= at {
+            k = i
+        }
+    }
+    k
+}
+
+/// The byte in a row that is nearest to `x`.
+pub fn byte_near(s: str, wide: Vec<f32>, row: Row, x: f32) -> u64 {
+    let at: f32 = 0.0
+    let i: u64 = row.from
+    while i < row.to {
+        let w: f32 = if i < wide.len() { wide[i] } else { 0.0 }
+        if x < at + w / 2.0 {
+            return i
+        }
+        at += w
+        i = step_on(s, i)
+    }
+    row.to
+}
+
+/// How far a byte is from the start of its row.
+pub fn x_of(wide: Vec<f32>, row: Row, at: u64) -> f32 {
+    let x: f32 = 0.0
+    for i in row.from..std.num.max(row.from, std.num.min(at, row.to)) {
+        if i < wide.len() { x += wide[i] }
+    }
+    x
+}

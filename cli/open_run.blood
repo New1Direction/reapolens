@@ -1,0 +1,77 @@
+namespace repolen
+
+// Which repos on the shelf anybody can read, as GitHub says. Kept in `open.json` next to the shelf. A repo that isn't in
+// there is private for ReapoLens: see core/workshop/openly.blood.
+
+pub fn open_path(shelf: str) -> str { "${workshop.folder_of(shelf)}/open.json" }
+
+priv fn read_sightings(shelf: str) -> Vec<workshop.Sighting> needs { std.sys.Fs } { workshop.sightings_from(std.sys.Fs.read_text(open_path(shelf)) ?? "{}") }
+
+pub fn read_openly(shelf: str) -> workshop.Openly needs { std.sys.Fs } { workshop.openly_of(read_sightings(shelf)) }
+
+/// Writes down what's known about some repos. When it can't be written, they stay private.
+pub fn note_sights(shelf: str, new: Vec<(str, workshop.Sight)>, at: u64) needs { std.sys.Fs } {
+    if shelf.is_empty() || new.is_empty() { return }
+    let all: Vec<workshop.Sighting> = read_sightings(shelf)
+    for x in new { workshop.sighted(mut all, x.0, x.1, at) }
+    let _ = try write_whole(open_path(shelf), "${workshop.sightings_json(all)}\n")
+}
+
+/// Asks GitHub about one repo. Whatever isn't a clear answer is Unknown, and that counts as private.
+pub fn sight_of(slug: str, token: str) -> workshop.Sight needs { http.Client } {
+    if workshop.is_mine(slug) { return .Private }
+    let resp: http.ClientResponse = try { send(github_get("https://api.github.com/repos/$slug", token, "application/vnd.github+json")?)? } catch { _ => return .Unknown }
+    match resp.status { 200 => workshop.sight_in(std.text.from_utf8_lossy(resp.bytes())), 404 | 451 => .Private, _ => .Unknown }
+}
+
+/// Notes whether a repo is public, right after it was fetched. What came without a token anybody could have fetched.
+pub fn note_open(shelf: str, slug: str, token: str) needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    note_sights(shelf, [(slug.clone(), if token.is_empty() { .Public } else { sight_of(slug, token) })], (std.time.wall_ns() / 1000000000).to_u64())
+}
+
+/// So many are asked about at a time: GitHub answers sixty questions an hour to somebody without a token.
+const MOST_SIGHTS: u64 = 40
+
+/// Asks about the repos that nobody asked about yet, on a click that's about to show parts to an AI. Gives back how many
+/// are still unknown, and so stay out.
+pub fn settle_sights(shelf: str, repos: Vec<str>, token: str) -> u64 needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    let known: Set<str> = Set.new()
+    for x in read_sightings(shelf) { if x.sight != .Unknown { known.insert(x.repo.clone()) } }
+    let new: Vec<(str, workshop.Sight)> = []
+    let (left, asked, silent): (u64, u64, u64) = (0, 0, 0)
+    for r in repos {
+        let k: str = std.text.ascii_lower_str(r)
+        if workshop.is_mine(k) || known.contains(k) { continue }
+        known.insert(k.clone())
+        // When GitHub stops answering, asking on only takes time.
+        if asked >= MOST_SIGHTS || silent >= 3 { left += 1; continue }
+        asked += 1
+        let s: workshop.Sight = sight_of(r, token)
+        if s == .Unknown { left += 1; silent += 1 } else { silent = 0; new.push((k, s)) }
+    }
+    note_sights(shelf, new, (std.time.wall_ns() / 1000000000).to_u64())
+    left
+}
+
+/// The parts a round may show to an AI, after asking about those repos that nobody asked about yet.
+pub fn shown_parts(parts: Vec<workshop.Part>, mode: workshop.Mode, shelf: str, token: str) -> Vec<workshop.Part> needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    if mode != .Personal {
+        let repos: Vec<str> = []
+        for p in parts { if repos.is_empty() || repos[repos.len() - 1] != p.repo { repos.push(p.repo.clone()) } }
+        let _ = settle_sights(shelf, repos, token)
+    }
+    workshop.may_show(parts, mode, read_openly(shelf))
+}
+
+/// Stops a public search that has one of those names in it, and says why.
+pub fn may_search(words: str, g: workshop.Guard) fails { rl.Thrown } {
+    if !g.names_one(words) && g.stops(words) { fail thrown("that has a key or a place on this Mac in it, so ReapoLens doesn't send it to a public search. Say it in plain words") }
+    if g.names_one(words) { fail thrown("that has the name of a project in it that isn't known to be public, or yours, so ReapoLens doesn't send it to a public search. Say what it should do instead") }
+}
+
+/// The names that no search may have in it: every project that isn't known to be public, and what the user is called here.
+pub fn own_guard(shelf: str, me: Vec<str>) -> workshop.Guard needs { std.sys.Fs } {
+    let repos: Vec<str> = []
+    for f in shelf_files(shelf) { let at: u64 = std.text.find(f, "__") ?? continue; repos.push("${f[0..at]}/${f[at + 2..f.len() - 5]}") }
+    workshop.guard_for(repos, read_openly(shelf), me)
+}

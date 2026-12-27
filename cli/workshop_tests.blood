@@ -1,0 +1,269 @@
+namespace repolen
+
+/// Made like GitHub makes them: one folder around everything, the commit in the first header, a link.
+const ARCHIVE: str = "H4sIAAAAAAAC/+2YTY/TMBCGwzeEb/gDo3CBUpI4aVJYhASCSqzYRSvgwNVNpm1oY0e2q7Za7X/H1QoQraqekmq381w8iRTNwXpeT+wHfvD+hM8/I89RObUQnrNpDcO0869evmch63YcGDoNMNWGK9ve2U+SCDJZlijMu5BFcSdJu6/f8H6W42DTs+sQl4b5KxYcHX7sff3eq63HueKdjf6zOPrf/7AbJ7EDIflfO8eHP+CoyFBodN0TVGWhdSEFFBpGqLC/gKHiwmDehoFCBDmAbMTVENtgJHCxgAqVth/IvuGFKMQQuE2UakEpcWH8/9b78Om455f5jvwP02TV/9RGAvnfAM/gp+t+Qaw0mKJEGEhljZbVBGE2kpArPgMzslprsJJX3Nruk9qXy/+KZ2M+RP+XzfGd+B+vzf9pnJD/TXDqCV6id+DNvbZnFtWyLGU+naB3Rnbsh/9aZUE2kdnYJsBO5n/GVv1PUpr/GyFoteDP3h/A+O8g4EMrcHFeSWVgMBWZWf4UmCIbP+fmBZyCQjNVAriBl8DewhnNBBfb/6rI/ErUc+O29fyP1s7/DkvJ/0a4cvXa9Rs3b92+4969d//Bw0ePnzwlK/bP/0kh6jr+t/u/WrMosQtEARqbTFzrWU7+17f/RsqJr/q19di+/921+5+EUf43QTU1GhhNbwRBEARBEASxD/wGe+6fvQAoAAA="
+
+priv fn archive() -> Vec<u8> {
+    let room: Vec<u8> = []
+    for _ in 0..ARCHIVE.len() {
+        room.push(0)
+    }
+    let n: u64 = std.enc.base64_decode_into(std.bytes.of_str(ARCHIVE), .Standard, mut room) ?? 0
+    room.slice(0, n)
+}
+
+test "an archive is read in memory, with its commit, license and only what was asked for" {
+    let gz: Vec<u8> = archive()
+    let .Ok(o) = try unpack("a/x", gz, ["src/pic.png"]) else {
+        assert "unpacked" == "failed"
+        return
+    }
+    assert o.commit == "0123456789abcdef0123456789abcdef01234567"
+    assert o.license == "MIT"
+    assert o.about == "Keeps time for people who draw things on paper."
+    // Ruby is read as well.
+    let paths: Vec<str> = []
+    for s in o.sources { paths.push(s.path.clone()) }
+    paths.sort()
+    assert paths == ["src/clock.js", "tool.rb"]
+    assert o.extra.len() == 1
+    assert o.extra[0].1.len() == 20
+    assert o.unread.is_empty()
+    assert !o.all.contains("src/link.js")
+}
+
+test "a cut off or broken archive fails with a sentence" {
+    let gz: Vec<u8> = archive()
+    for n in [10u64, 200, gz.len() - 9] {
+        let got = try unpack("a/x", gz[0..n], [])
+        assert "$n ${got is .Err(_)}" == "$n true"
+    }
+    gz[60] = 255
+    gz[61] = 255
+    assert (try unpack("a/x", gz, [])) is .Err(_)
+}
+
+priv fn add(mut to: Vec<u8>, more: [u8]) {
+    for b in more {
+        to.push(b)
+    }
+}
+
+/// One tar header for a plain file.
+priv fn tar_head(path: str, size: u64) -> Vec<u8> {
+    let h: Vec<u8> = []
+    for _ in 0..512u64 {
+        h.push(0)
+    }
+    let octal: str = ""
+    let shift: u64 = 33
+    while shift > 0 {
+        shift -= 3
+        octal.push("${(size >> shift) & 7}")
+    }
+    let spots: Vec<(u64, str)> = [(0, path.clone()), (100, "0000644"), (108, "0000000"), (116, "0000000"), (124, octal.clone()), (136, "00000000000"), (148, "        "), (156, "0"), (257, "ustar"), (263, "00")]
+    for x in spots {
+        for i in 0..x.1.len() {
+            h[x.0 + i] = x.1.byte(i)
+        }
+    }
+    let sum: u64 = 0
+    for b in h {
+        sum += b.to_u64()
+    }
+    let digits: str = ""
+    shift = 18
+    while shift > 0 {
+        shift -= 3
+        digits.push("${(sum >> shift) & 7}")
+    }
+    for i in 0..6u64 {
+        h[148 + i] = digits.byte(i)
+    }
+    h[154] = 0
+    h
+}
+
+test "a repo of more than 64 MB unpacked is read to the end" {
+    let big: u64 = 70
+    let zeros: Vec<u8> = []
+    for _ in 0..1048576u64 {
+        zeros.push(0)
+    }
+    // Zipped once and repeated: a .gz may hold many pieces in a row.
+    let piece: Vec<u8> = std.compress.gzip.compress(zeros)
+    let gz: Vec<u8> = std.compress.gzip.compress(tar_head("x-1/data.bin", big * 1048576))
+    for _ in 0..big {
+        add(mut gz, piece)
+    }
+    let rest: Vec<u8> = tar_head("x-1/src/a.js", 24)
+    for b in std.bytes.of_str("export const a = () => 1") {
+        rest.push(b)
+    }
+    for _ in 0..488u64 + 1024 {
+        rest.push(0)
+    }
+    // A language without a reader is counted.
+    let old: Vec<u8> = tar_head("x-1/src/old.cob", 0)
+    add(mut gz, std.compress.gzip.compress(old))
+    add(mut gz, std.compress.gzip.compress(rest))
+    match try unpack("a/x", gz, []) {
+        .Ok(o) => {
+            assert o.unread == [("cob", 1)]
+            assert o.sources.len() == 1
+            assert o.sources[0].text == "export const a = () => 1"
+        },
+        .Err(e) => assert e.msg == "",
+    }
+}
+
+test "a repo or a folder" {
+    assert (place_of("https://github.com/rough-stuff/rough") ?? .Folder { path: "" }) is .GitHub { slug } && slug == "rough-stuff/rough"
+    assert (place_of("./x/") ?? .GitHub { slug: "" }) is .Folder { path } && path == "./x"
+    assert (try place_of("npm:left-pad")) is .Err(_)
+}
+
+test "project names are safe folder names" {
+    assert project_name("../../My Idea!", []) == "my-idea"
+    assert project_name("", []) == "new-project"
+}
+
+test "every tool an agent sees is one the server knows" {
+    let v = rl.V.of(all_tools())
+    let names: Vec<str> = []
+    for t in v.list() {
+        names.push(t.get("name").text())
+    }
+    assert names.len() == 17
+    for n in WORKSHOP_TOOL_NAMES {
+        assert names.contains(n)
+    }
+}
+
+test "what a daily round is asked to do" {
+    let .Ok(w) = try wishes(["daily", "--trending", "3", "--top=0", "--language", "Rust"]) else {
+        assert "read" == "refused"
+        return
+    }
+    assert w.trending == 3 && w.rising == 3 && w.top == 0 && w.keep == 30
+    assert w.language == "rust" && w.since == "daily"
+    for bad in [["--trending", "x"], ["--top", "26"], ["--keep", "0"], ["--since", "hourly"], ["--language", "a b"], ["--language", "../x"], ["--trending", "99999999999999999999999"]] {
+        assert "${bad[1]} ${(try wishes([bad[0].clone(), bad[1].clone()])) is .Err(_)}" == "${bad[1]} true"
+    }
+}
+
+priv fn shelved(repo: str, source: str, found: str, day: u64) -> Shelved {
+    let t = workshop.Teardown { repo: repo.clone(), commit: "", license: "", about: "", field: "", parts: [], frame: [], files: 0, lines: 0, more: 0, unread: [], found: found.clone(), day }
+    Shelved { teardown: t, source: source.clone() }
+}
+
+test "the user's own projects come before the daily finds" {
+    let names: Vec<str> = []
+    for s in by_interest([shelved("old", "", "top", 100), shelved("new", "", "trending", 120), shelved("picked", "", "", 0), shelved("mine", "/x", "", 0)]) {
+        names.push(s.teardown.repo.clone())
+    }
+    assert names == ["mine", "picked", "new", "old"]
+}
+
+test "a look at what's rising leaves room for the inspections after it" {
+    for taking in [0u64, 1, 3, 8, 25] {
+        let e: Effort = effort("", taking, 60)
+        assert "$taking ${e.closely + e.closer + std.num.min(taking * 5, 40) <= 60 && e.closely >= 10 && e.closer >= 4}" == "$taking true"
+        // Never more than GitHub still allows, with or without a token.
+        for left in [0u64, 7, 30, 59] {
+            let few: Effort = effort(if taking == 1 { "x" } else { "" }, taking, left)
+            assert few.closely + few.closer <= left
+        }
+        // Ten searches a minute, and one of them may be for the top list.
+        assert e.fresh + e.named + e.again < 10
+    }
+    assert effort("x", 8, 5000).closely > 200
+}
+
+test "an hour of public events is read from its packed form, and a cut one is refused" {
+    let text: Vec<u8> = []
+    for i in 0..60000u64 {
+        let kind: str = if i % 100 == 0 { "WatchEvent" } else { "PushEvent" }
+        for b in std.bytes.of_str("{\"id\":\"62412345678\",\"type\":\"$kind\",\"actor\":{\"id\":$i,\"login\":\"someone\"},\"repo\":{\"id\":1,\"name\":\"a/r${i % 3}\"},\"payload\":{\"ref\":\"refs/heads/main\"}}\n") {
+            text.push(b)
+        }
+    }
+    let gz: Vec<u8> = std.compress.gzip.compress(text)
+    let t = workshop.Tally.new()
+    assert tally_file(gz, mut t)
+    assert (t.counts.lookup("a/r0") ?? 0) == 200
+    assert t.newest == 59900
+    let half = workshop.Tally.new()
+    assert !tally_file(gz.slice(0, gz.len() / 2), mut half)
+}
+
+test "a round leaves what the user took apart alone" {
+    let own: Vec<str> = own_names([shelved("Me/Picked", "", "", 0), shelved("a/found", "", "rising", 100), shelved("local/mine", "/x", "", 0)])
+    assert own == ["me/picked", "local/mine"]
+    assert others(["me/Picked", "a/found", "b/new"], own) == ["a/found", "b/new"]
+}
+
+test "the newest Node wins by number, not by spelling" {
+    assert newest_node(["v9.11.2", "v22.22.2", "v22.3.0", "system", "v18"]) == .Some("v22.22.2")
+    assert newest_node(["system"]) == .None
+}
+
+test "a repo's list of files says which ones are worth fetching" {
+    let sha: str = "0123456789abcdef0123456789abcdef01234567"
+    let rows: str = ""
+    for f in [
+        ("src/clock.py", "100644", "blob", "900"), ("README.md", "100644", "blob", "400"), ("LICENSE", "100644", "blob", "1000"),
+        ("checkpoints/best.pt", "100644", "blob", "36906451"), ("src/table.js", "100644", "blob", "9000000"), ("src/pic.png", "100644", "blob", "20"),
+        ("src/link.py", "120000", "blob", "9"), ("src", "040000", "tree", "0"), ("vendor/other", "160000", "commit", "0"), ("../up.py", "100644", "blob", "5"),
+        ("scripts/go.py", "100644", "blob", "50"), ("skills/pdf/SKILL.md", "100644", "blob", "50"), ("skills/pdf/scripts/fill.py", "100644", "blob", "50"),
+    ] {
+        rows.push(if rows.is_empty() { "" } else { "," })
+        rows.push("{\"path\":\"${f.0}\",\"mode\":\"${f.1}\",\"type\":\"${f.2}\",\"size\":${f.3}}")
+    }
+    let l: Listing = listing_in("{\"sha\":\"$sha\",\"truncated\":false,\"tree\":[$rows]}")
+    assert l.commit == sha && l.whole
+    assert l.files.len() == 9
+    let picks: Vec<str> = l.picks(["src/pic.png"])
+    for p in ["src/clock.py", "README.md", "LICENSE", "src/pic.png", "skills/pdf/scripts/fill.py"] {
+        assert "$p ${picks.contains(p)}" == "$p true"
+    }
+    for p in ["checkpoints/best.pt", "src/table.js", "scripts/go.py", "src/link.py"] {
+        assert "$p ${picks.contains(p)}" == "$p false"
+    }
+    assert !listing_in("{\"sha\":\"$sha\",\"truncated\":true,\"tree\":[]}").whole
+    assert listing_in("not json").files.is_empty()
+}
+
+test "a huge repo gives up its tests first, then the C++, which builds can't use" {
+    let many: Vec<str> = []
+    for i in 0..4000u64 { many.push("src/a$i.cpp") }
+    for i in 0..1500u64 { many.push("tools/b$i.py") }
+    assert fewer(many).len() == 5500
+    for i in 0..1000u64 { many.push("test/c${i}_test.cpp") }
+    let code: Vec<str> = fewer(many)
+    assert code.len() == 5500 && !code.contains("test/c0_test.cpp") && code.contains("src/a0.cpp")
+    for i in 0..1000u64 { many.push("lib/d$i.cc") }
+    let rest: Vec<str> = fewer(many)
+    assert rest.len() == 1500 && rest.contains("tools/b0.py")
+    for i in 0..6000u64 { many.push("more/e$i.py") }
+    assert fewer(many).is_empty()
+}
+
+test "a huge repo gives up the languages that are only for reading before its C++" {
+    let many: Vec<str> = []
+    for i in 0..3000u64 { many.push("src/a$i.cpp") }
+    for i in 0..1000u64 { many.push("tools/b$i.py") }
+    for i in 0..3000u64 { many.push("android/src/main/java/com/acme/C$i.java") }
+    let code: Vec<str> = fewer(many)
+    assert code.len() == 4000 && code.contains("src/a0.cpp") && code.contains("tools/b0.py")
+    // Java runs in builds: with less of it, it's the rest that goes.
+    let more: Vec<str> = many.slice(0, 5000)
+    for i in 0..3000u64 { more.push("ios/D$i.swift") }
+    let kept: Vec<str> = fewer(more)
+    assert kept.len() == 5000 && kept.contains("android/src/main/java/com/acme/C0.java") && !kept.contains("ios/D0.swift")
+}
+
+test "only what never shrinks says an archive is too big" {
+    let l = Listing { commit: "c", whole: true, files: [("a.png", 1000), ("b/C.MP4", 1000), ("src/a.cpp", 4000), ("noend", 400)] }
+    assert l.packed() == 2000
+}

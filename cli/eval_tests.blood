@@ -1,0 +1,86 @@
+namespace repolen
+
+priv fn outcome(slug: str, expect: decision.Call, got: decision.Call) -> Outcome {
+    Outcome { slug: slug.clone(), expect, got, risk: 50, why: "test" }
+}
+
+test "labels parse case-insensitively" {
+    assert parse_call(" Avoid ") == .Some(decision.Call.Avoid)
+    assert parse_call("use") == .Some(decision.Call.Use)
+    assert parse_call("maybe") == .None
+}
+
+test "recommending an avoid repo is the costliest miss" {
+    assert miss_cost(.Avoid, .Use) == 3
+    assert miss_cost(.Use, .Use) == 0
+    assert miss_cost(.Avoid, .Caution) < miss_cost(.Avoid, .Use)
+}
+
+test "summarize counts accuracy and cost" {
+    let os: Vec<Outcome> = [
+        outcome("a/a", .Use, .Use),
+        outcome("b/b", .Avoid, .Use),
+        outcome("c/c", .Caution, .Caution),
+    ]
+    let r = summarize(os, move [])
+    assert r.total == 3
+    assert r.correct == 2
+    assert r.cost == 3
+    assert r.max_cost == 7
+}
+
+test "render lists the worst miss first" {
+    let os: Vec<Outcome> = [
+        outcome("small/miss", .Use, .Caution),
+        outcome("big/miss", .Avoid, .Use),
+    ]
+    let r = summarize(os, move ["x/y: GitHub answered HTTP 500"])
+    let out = render_eval(os, r, 20810)
+    assert out.contains("ACCURACY  0/2 (0%)")
+    assert out.find("big/miss")? < out.find("small/miss")?
+    assert out.contains("Could not score")
+}
+
+test "eval runs from snapshots without the network" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("ev")?
+        std.sys.write_text("ev/cases.json", "{\"cases\":[{\"slug\":\"acme/old\",\"expect\":\"avoid\",\"why\":\"archived\"}]}")?
+        std.sys.Fs.make_dir_all("ev/snapshots")?
+        std.sys.write_text("ev/snapshots/DAY", "20810\n")?
+        std.sys.write_text("ev/snapshots/acme__old.evidence.json", std.json.encode(decision.Evidence.unknown("{\"full_name\":\"acme/old\",\"archived\":true,\"license\":{\"spdx_id\":\"MIT\"}}", 20810)))?
+        std.sys.write_text("ev/snapshots/acme__old.readme.md", "# Old")?
+        assert run_eval("ev", false, 99999) == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("ACCURACY  1/1 (100%)")
+        assert out.contains("snapshot day 20810")
+    }
+}
+
+test "eval fetches and saves missing snapshots" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("ev")?
+        http.ClientStubCtrl.on_get("/repos/acme/new", 200, "{\"full_name\":\"acme/new\",\"stargazers_count\":5000,\"license\":{\"spdx_id\":\"MIT\"},\"pushed_at\":\"2026-12-20T00:00:00Z\"}")
+        http.ClientStubCtrl.on_get("/repos/acme/new/readme", 200, "x".repeat(900))
+        std.sys.write_text("ev/cases.json", "{\"cases\":[{\"slug\":\"acme/new\",\"expect\":\"use\",\"why\":\"healthy\"}]}")?
+        assert run_eval("ev", false, decision.civil_days(2026, 12, 23)) == 0
+        assert std.sys.Fs.exists("ev/snapshots/acme__new.evidence.json")?
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("ACCURACY  1/1 (100%)")
+    }
+}
+
+test "a README note keeps the lines about a status, and gives the same verdict" {
+    let readme: str = "# Rocket\n\n${"Somebody else's long text. ".repeat(30)}\n\nRocket is no longer maintained.\n\nMore of it."
+    let n = note_of(readme)
+    assert n.bytes == readme.len()
+    assert n.status.contains("no longer maintained") && n.status.len() < 200
+    assert stand_in(n).len() == n.bytes
+    assert decision.status_banner(stand_in(n)).kind == decision.status_banner(readme).kind
+}
+
+test "the outcome set's test part needs its own flag" {
+    assert !parse_outcome_ask(["eval"]).wanted
+    let a = parse_outcome_ask(["eval", "--outcomes", "--read", "in", "out"])
+    assert a.wanted && !a.last && a.read == .Some(("in", "out"))
+    assert parse_outcome_ask(["eval", "--outcomes", "--read", "in"]).read.is_none()
+    assert parse_outcome_ask(["eval", "--outcomes", "--test"]).last
+}

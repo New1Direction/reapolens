@@ -1,0 +1,222 @@
+namespace app
+
+/// Everything here and signed in.
+fn all_linked() -> repolen.Links { repolen.Links { claude: "/x/claude", claude_in: true, plan: "max", gh: "/x/gh", gh_in: true, gh_name: "ada", tools: true, home: "/Users/me/.repolen" } }
+
+fn setting() -> State {
+    let s: State = opened()
+    update(mut s, .Go(.Settings))
+    hear(mut s, .Links { links: all_linked() })
+    let _ = sent(mut s)
+    s
+}
+
+/// An app that has never been used.
+fn newcomer(prefs: repolen.Prefs) -> State {
+    let s = State { now: 1000000, waiting: 1, prefs: prefs.clone() }
+    hear(mut s, .Shelf { all: [], bad: [], feed: repolen.Feed {}, ai: .None, bill: "", chats: [], trend: repolen.Trend {}, forecasts: [], builds: [] })
+    s
+}
+
+test "what is set counts at once and is kept" {
+    let s: State = setting()
+    assert !s.light()
+    update(mut s, .Set(.Look(.Light)))
+    assert s.light()
+    assert sent(mut s) == ["keep-prefs"]
+    update(mut s, .Set(.Look(.Auto)))
+    assert sent(mut s) == ["ask-mac", "keep-prefs"]
+    hear(mut s, .MacLook { dark: false })
+    assert s.light()
+    hear(mut s, .MacLook { dark: true })
+    assert !s.light()
+    update(mut s, .Set(.Size(125)))
+    update(mut s, .Set(.Opens("shelf")))
+    update(mut s, .Set(.GitHub))
+    assert s.prefs.size == 125 && s.prefs.opens == "shelf" && !s.prefs.github
+    assert sent(mut s) == ["keep-prefs", "keep-prefs", "keep-prefs"]
+    assert s.waiting == 0
+}
+
+test "turning the sound on plays it, turning it off doesn't" {
+    let s: State = setting()
+    update(mut s, .Set(.Sound))
+    assert !s.prefs.sound && sent(mut s) == ["keep-prefs"]
+    update(mut s, .Set(.Sound))
+    assert s.prefs.sound && sent(mut s) == ["ring", "keep-prefs"]
+}
+
+test "the chime is for what took a while" {
+    let s: State = opened()
+    s.now = 2000
+    s.send(.Radar { domain: "" })
+    let _ = sent(mut s)
+    s.now = 2002
+    hear(mut s, .RadarClusters { clusters: [], why: "" })
+    assert !sent(mut s).contains("ring")
+    s.send(.Radar { domain: "" })
+    let _ = sent(mut s)
+    s.now = 2030
+    hear(mut s, .RadarClusters { clusters: [], why: "" })
+    assert sent(mut s).contains("ring")
+    s.prefs.sound = false
+    s.send(.Radar { domain: "" })
+    let _ = sent(mut s)
+    s.now = 2090
+    hear(mut s, .RadarClusters { clusters: [], why: "" })
+    assert !sent(mut s).contains("ring")
+}
+
+test "whoever signs in somewhere else sees it when they come back" {
+    let s: State = setting()
+    update(mut s, .Set(.CopySignIn("claude auth login")))
+    assert (match s.clip { .Give { text } => text == "claude auth login", _ => false })
+    assert s.signing == "claude auth login"
+    update(mut s, .Focus(false))
+    assert sent(mut s).is_empty()
+    update(mut s, .Focus(true))
+    assert sent(mut s) == ["links"]
+    // Only once for each time they come back.
+    update(mut s, .Focus(true))
+    assert sent(mut s).is_empty()
+    hear(mut s, .Links { links: all_linked() })
+    assert s.signing.is_empty() && s.ai.is_some() && s.waiting == 0
+    // Anywhere else there's nothing to look at.
+    update(mut s, .Go(.Shelf))
+    let _ = sent(mut s)
+    update(mut s, .Focus(false))
+    update(mut s, .Focus(true))
+    assert sent(mut s).is_empty()
+}
+
+test "the first one that's connected answers, until they choose another" {
+    let s: State = setting()
+    s.prefs.ai = ""
+    hear(mut s, .Links { links: repolen.Links { claude: "/x/claude", codex: "/x/codex", codex_in: true, agy: "/x/agy", agy_in: true } })
+    assert s.ai == .Some(.ChatGpt) && s.prefs.ai == "chatgpt" && s.bill == "your ChatGPT plan" && sent(mut s).contains("keep-prefs")
+    update(mut s, .Set(.UseAi(.Gemini)))
+    assert s.ai == .Some(.Gemini) && s.prefs.ai == "gemini" && s.bill == "your Google plan" && s.ai_name() == "Gemini"
+    // Signed out somewhere else: nobody answers in its place, that could cost something they didn't mean to spend.
+    hear(mut s, .Links { links: repolen.Links { claude: "/x/claude", claude_in: true, agy: "/x/agy" } })
+    assert s.ai.is_none() && s.prefs.ai == "gemini"
+}
+
+test "a key comes from the clipboard, and only something that looks like one is looked at" {
+    let s: State = setting()
+    update(mut s, .Set(.PasteKey(.DeepSeek)))
+    assert s.clip is .WantKey { brain } && brain == .DeepSeek
+    s.clip = .Nothing
+    for bad in ["", "hello", "my secret password, not a key at all", "sk-short", "sk-ant-REDACTED"] {
+        update(mut s, .Set(.KeyPasted(.DeepSeek, bad.clone())))
+        assert s.keying.is_none() && s.key_failed.contains("DeepSeek") && sent(mut s).is_empty()
+    }
+    update(mut s, .Set(.PasteKey(.DeepSeek)))
+    assert s.key_failed.is_empty()
+    update(mut s, .Set(.KeyPasted(.DeepSeek, "sk-made-up-for-this-test-0123456789")))
+    assert s.keying == .Some(.DeepSeek) && sent(mut s) == ["keep-key"]
+    hear(mut s, .KeyKept { brain: .DeepSeek, why: "DeepSeek doesn't know this key." })
+    assert s.keying.is_none() && s.key_failed == "DeepSeek doesn't know this key." && sent(mut s) == ["links"]
+}
+
+test "every AI has its button, also in the smallest window" {
+    let s: State = setting()
+    hear(mut s, .Links { links: repolen.Links { claude: "/x/claude", claude_in: true, plan: "max", codex: "/x/codex", deep_key: "9f3a" } })
+    let (signs, pastes, drops, uses, gets): (Vec<str>, u64, u64, Vec<str>, Vec<str>) = ([], 0, 0, [], [])
+    for m in click_all(s, 980.0, 620.0) {
+        match m {
+            .Set(x) => match x { .CopySignIn(w) => signs.push(w.clone()), .PasteKey(b) => if b == .ChatGpt { pastes += 1 }, .DropKey(b) => if b == .DeepSeek { drops += 1 }, .UseAi(b) => uses.push(b.word()), _ => {} },
+            .Open(u) => gets.push(u.clone()),
+            _ => {},
+        }
+    }
+    assert signs.contains("codex login") && !signs.contains("claude auth login") && pastes > 0 && drops > 0
+    assert uses.contains("deepseek") && !uses.contains("claude") && gets.contains("https://antigravity.google/product/antigravity-cli")
+}
+
+test "Escape leads back from the settings to where they were" {
+    let s: State = opened()
+    update(mut s, .Go(.Shelf))
+    update(mut s, .Go(.Settings))
+    update(mut s, .Go(.Settings))
+    update(mut s, .Escape)
+    assert s.page == .Shelf
+}
+
+test "connecting the tools says why when it doesn't work" {
+    let s: State = setting()
+    update(mut s, .Set(.AddTools))
+    update(mut s, .Set(.AddTools))
+    assert s.linking && sent(mut s) == ["add-tools"]
+    hear(mut s, .ToolsAdded { why: "No." })
+    assert !s.linking && s.link_failed == "No." && sent(mut s) == ["links"]
+}
+
+test "the start guide is for an empty shelf until it is put away" {
+    let s: State = newcomer(repolen.Prefs {})
+    assert s.guided() && sent(mut s) == ["links"]
+    assert s.steps_done() == 0
+    hear(mut s, .Links { links: all_linked() })
+    assert s.steps_done() == 2
+    update(mut s, .Set(.Guide(false)))
+    assert !s.guided() && s.prefs.greeted
+    // Put away for good, but there again for whoever asks.
+    assert !newcomer(repolen.Prefs { greeted: true }).guided()
+    assert !opened().guided()
+    update(mut s, .Go(.Settings))
+    update(mut s, .Set(.Guide(true)))
+    assert s.page == .Chat && s.guided()
+}
+
+test "the app opens with the page they chose" {
+    assert newcomer(repolen.Prefs { opens: "shelf" }).page == .Shelf
+    assert newcomer(repolen.Prefs { opens: "build" }).page == .Build
+    assert newcomer(repolen.Prefs {}).page == .Chat
+}
+
+test "a plan has a name" {
+    assert plan_words("max") == "Signed in, Max plan"
+    assert plan_words("") == "Signed in"
+}
+
+test "everything on the Settings page can be reached with the mouse, in both looks" {
+    for light in [false, true] {
+        let s: State = setting()
+        if light { s.prefs.look = .Light }
+        let (looks, sizes, sound, opens, github, guide, home, keys): (u64, u64, u64, u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0, 0, 0, 0)
+        for m in click_all(s, 1240.0, 1360.0) {
+            match m {
+                .Set(x) => match x { .Look(_) => looks += 1, .Size(_) => sizes += 1, .Sound => sound += 1, .Opens(_) => opens += 1, .GitHub => github += 1, .Guide(_) => guide += 1, _ => {} },
+                .Open(u) => if u == "/Users/me/.repolen" { home += 1 },
+                .Fold(k) => if k == "keys" { keys += 1 },
+                _ => {},
+            }
+        }
+        assert looks > 0 && sizes > 0 && sound > 0 && opens > 0
+        assert github > 0 && guide > 0 && home > 0 && keys > 0
+    }
+}
+
+test "every step of the start guide has its button, also in the smallest window" {
+    let s: State = newcomer(repolen.Prefs {})
+    hear(mut s, .Links { links: repolen.Links { claude: "/x/claude", gh: "/x/gh" } })
+    let (choose, github, repos, away): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    for m in click_all(s, 980.0, 620.0) {
+        match m {
+            .Set(x) => match x { .CopySignIn(_) => github += 1, .Guide(on) => if !on { away += 1 }, _ => {} },
+            .Go(p) => if p == .Settings { choose += 1 },
+            .Starter => repos += 1,
+            _ => {},
+        }
+    }
+    assert choose > 0 && github > 0 && repos > 0 && away > 0
+}
+
+test "nothing chimes for what they stopped themselves" {
+    let s: State = opened()
+    update(mut s, .Make(.Go))
+    s.now += 100
+    update(mut s, .Make(.Stop))
+    let _ = sent(mut s)
+    hear(mut s, .MakeOver { why: "" })
+    assert !sent(mut s).contains("ring")
+}

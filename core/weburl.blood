@@ -1,0 +1,228 @@
+namespace rl
+
+// Reads http(s) URLs the way browsers do, to decide which hosts may receive a request.
+// Used for the endpoints a user types in (providers.js) and for product pages (MCP).
+
+/// An http(s) URL's parts that matter for safety. `host` is normalized: lowercase, IPv4 in
+/// dotted form whatever way it was written, IPv6 without brackets.
+pub struct WebUrl {
+    pub https: bool,
+    pub credentials: bool,
+    pub host: str,
+}
+
+const URL_POLICY: str = "Use a public HTTPS endpoint without embedded credentials. Private, localhost, .local, and internal-network hosts are blocked here; use the dedicated Ollama provider for local models."
+
+pub fn endpoint_policy() -> str { URL_POLICY }
+
+/// The URL's scheme, credentials and host; `.None` when a browser would reject it, and for
+/// hosts with non-ASCII letters, which have to be given in their xn-- form.
+pub fn web_url(raw: str) -> Option<WebUrl> {
+    let s: str = ""
+    for ch in js_trim(raw).chars() {
+        if ch != 9 && ch != 10 && ch != 13 {
+            s.push_char(ch)
+        }
+    }
+    let low: str = std.text.ascii_lower_str(s)
+    let https: bool = low.starts_with("https:")
+    if !https && !low.starts_with("http:") {
+        return .None
+    }
+    let i: u64 = if https { 6 } else { 5 }
+    while i < s.len() && (s.byte(i) == 47 || s.byte(i) == 92) {
+        i += 1
+    }
+    let end: u64 = i
+    while end < s.len() && s.byte(end) != 47 && s.byte(end) != 92 && s.byte(end) != 63 && s.byte(end) != 35 {
+        end += 1
+    }
+    let authority: str = s[i..end].clone()
+    let user: str = ""
+    if authority.contains("@") {
+        let at: u64 = authority.rfind("@") ?? 0
+        user = authority[0..at].clone()
+        authority = authority[at + 1..authority.len()].clone()
+    }
+    let .Some(host) = host_of(authority) else { return .None }
+    .Some(WebUrl { https: https, credentials: !user.is_empty() && user != ":", host: host })
+}
+
+/// The host in `host[:port]`.
+priv fn host_of(authority: str) -> Option<str> {
+    if authority.starts_with("[") {
+        let close: u64 = authority.find("]") ?? 0
+        if close < 2 || !port_ok(authority[close + 1..authority.len()].clone()) {
+            return .None
+        }
+        let ip = std.sys.Ipv6Addr.parse(authority[1..close]) catch { _ => return .None }
+        return .Some(ip.text())
+    }
+    let colon: u64 = authority.find(":") ?? authority.len()
+    if !port_ok(authority[colon..authority.len()].clone()) {
+        return .None
+    }
+    let decoded = std.enc.percent_decode_bytes(std.bytes.of_str(authority[0..colon])) catch { _ => return .None }
+    let host: str = std.text.ascii_lower_str(std.text.from_utf8_slice(decoded) ?? "")
+    if host.is_empty() {
+        return .None
+    }
+    for k in 0..host.len() {
+        let c: u8 = host.byte(k)
+        if c <= 32 || c >= 127 || "#/:<>?@[\\]^|%".contains(host[k..k + 1]) {
+            return .None
+        }
+    }
+    if ends_in_number(host) { ipv4_text(host) } else { .Some(host) }
+}
+
+/// "" or `:` and up to 65535.
+priv fn port_ok(s: str) -> bool {
+    if s.is_empty() {
+        return true
+    }
+    if s.byte(0) != 58 {
+        return false
+    }
+    let n: u64 = 0
+    for k in 1..s.len() {
+        if s.byte(k) < 48 || s.byte(k) > 57 {
+            return false
+        }
+        n = std.num.min(n * 10 + (s.byte(k) - 48).to_u64(), 100000)
+    }
+    n <= 65535
+}
+
+/// Host labels, without the empty one a trailing dot leaves.
+priv fn labels(host: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in (if host.ends_with(".") { host[0..host.len() - 1].clone() } else { host.clone() }).split(".") {
+        out.push(p.clone())
+    }
+    out
+}
+
+priv fn ends_in_number(host: str) -> bool {
+    let parts: Vec<str> = labels(host)
+    let last: str = parts[parts.len() - 1].clone()
+    let digits: bool = !last.is_empty()
+    for k in 0..last.len() {
+        digits = digits && last.byte(k) >= 48 && last.byte(k) <= 57
+    }
+    digits || (last.starts_with("0x") && ip_number(last).is_some())
+}
+
+/// Decimal, 0-prefixed octal or 0x hex, as browsers accept in IPv4 hosts.
+priv fn ip_number(s: str) -> Option<u64> {
+    let base: u64 = 10
+    let from: u64 = 0
+    if s.starts_with("0x") {
+        base = 16
+        from = 2
+    } else if s.len() > 1 && s.byte(0) == 48 {
+        base = 8
+        from = 1
+    }
+    if s.is_empty() {
+        return .None
+    }
+    let n: u64 = 0
+    for k in from..s.len() {
+        let c: u8 = s.byte(k)
+        let d: u64 = if c >= 48 && c <= 57 { (c - 48).to_u64() } else if c >= 97 && c <= 102 { (c - 87).to_u64() } else { return .None }
+        if d >= base {
+            return .None
+        }
+        n = std.num.min(n * base + d, 8589934592)
+    }
+    .Some(n)
+}
+
+/// `0x7f.1` and `2130706433` are 127.0.0.1 too.
+priv fn ipv4_text(host: str) -> Option<str> {
+    let parts: Vec<str> = labels(host)
+    if parts.len() > 4 {
+        return .None
+    }
+    let ip: u64 = 0
+    for k in 0..parts.len() {
+        let .Some(n) = ip_number(parts[k]) else { return .None }
+        if k + 1 < parts.len() {
+            if n > 255 {
+                return .None
+            }
+            ip += n << (8 * (3 - k))
+        } else {
+            if n >= 1u64 << (8 * (5 - parts.len())) {
+                return .None
+            }
+            ip += n
+        }
+    }
+    .Some("${ip >> 24}.${ip >> 16 & 255}.${ip >> 8 & 255}.${ip & 255}")
+}
+
+/// Private, loopback, link-local, shared (100.64/10), multicast and reserved addresses.
+pub fn is_private_v4(ip: u32) -> bool {
+    let a: u32 = ip >> 24
+    let b: u32 = ip >> 16 & 255
+    a == 0 || a == 10 || a == 127 || a >= 224 || (a == 169 && b == 254) || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168) || (a == 100 && b >= 64 && b <= 127)
+}
+
+/// Unspecified, loopback, unique-local, link-local, site-local and multicast addresses, and
+/// any form that carries a private IPv4 address (mapped, compatible, 6to4, NAT64).
+pub fn is_private_v6(ip: std.sys.Ipv6Addr) -> bool {
+    let o: [u8; 16] = ip.octets()
+    let zeros: u64 = 0
+    while zeros < 16 && o[zeros] == 0 {
+        zeros += 1
+    }
+    let mapped: bool = zeros == 10 && o[10] == 255 && o[11] == 255
+    let nat64: bool = o[0] == 0 && o[1] == 100 && o[2] == 255 && o[3] == 155
+    if zeros >= 12 || mapped || nat64 {
+        return is_private_v4(v4_in(o, 12))
+    }
+    if o[0] == 32 && o[1] == 2 {
+        return is_private_v4(v4_in(o, 2))
+    }
+    o[0] == 252 || o[0] == 253 || o[0] == 255 || (o[0] == 254 && o[1] >= 128)
+}
+
+priv fn v4_in(o: [u8; 16], at: u64) -> u32 {
+    o[at].to_u32() << 24 | o[at + 1].to_u32() << 16 | o[at + 2].to_u32() << 8 | o[at + 3].to_u32()
+}
+
+/// True for a host on this machine or a private network.
+pub fn is_private_host(raw: str) -> bool {
+    let host: str = if raw.ends_with(".") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+    if host.contains(":") {
+        let ip = std.sys.Ipv6Addr.parse(host) catch { _ => return true }
+        return is_private_v6(ip)
+    }
+    if ends_in_number(host) {
+        let ip = std.sys.Ipv4Addr.parse(host) catch { _ => return true }
+        return is_private_v4(ip.bits())
+    }
+    if !host.contains(".") || host.ends_with(".localhost") {
+        return true
+    }
+    for suffix in [".local", ".internal", ".lan", ".home"] {
+        if host.ends_with(suffix) {
+            return true
+        }
+    }
+    false
+}
+
+/// True when an endpoint a user typed is local, private or unreadable.
+pub fn is_dangerous_endpoint(raw: str) -> bool {
+    let .Some(u) = web_url(raw) else { return true }
+    is_private_host(u.host)
+}
+
+/// Keys and prompts only go to public HTTPS hosts. Ollama has its own provider.
+pub fn is_allowed_endpoint(raw: str) -> bool {
+    let .Some(u) = web_url(raw) else { return false }
+    u.https && !u.credentials && !is_private_host(u.host)
+}

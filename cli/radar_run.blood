@@ -1,0 +1,184 @@
+namespace repolen
+
+// CLI for Autonomous Problem Radar (`repolen radar [domain] [--offline] [--top 5] [--all] [--json]`).
+// Periodically scans high-signal public pain feeds, appends to a local longitudinal snapshot log
+// (`~/.repolen/radar/items.jsonl`) to detect rising multi-author trends, consults `repolen memory`
+// to skip unchanged rejected topics, and outputs top actionable opportunities.
+
+pub fn radar_dir(shelf: str) -> str { "${workshop.folder_of(shelf)}/radar" }
+
+priv fn item_snapshot_json(it: research.DiscoveryItem) -> str {
+    let o = rl.Obj.new()
+    o.text("id", it.id)
+    o.text("source", it.source)
+    o.text("url", it.url)
+    o.text("title", it.title)
+    o.text("text", rl.clip(it.text, 500))
+    o.text("who", it.who)
+    o.int("day", it.day)
+    o.text("date", it.date)
+    o.int("got", it.got)
+    o.done()
+}
+
+priv fn read_radar_history(shelf: str) -> Vec<research.DiscoveryItem> needs { std.sys.Fs } {
+    if shelf.is_empty() { return [] }
+    let raw: str = std.sys.Fs.read_text("${radar_dir(shelf)}/items.jsonl") ?? return []
+    let out: Vec<research.DiscoveryItem> = []
+    for line in raw.lines() {
+        let t: str = line.trim().clone()
+        if t.is_empty() { continue }
+        let v = rl.V.of(rl.json_parse(t) ?? continue)
+        let url: str = v.get("url").text()
+        if url.is_empty() { continue }
+        out.push(research.DiscoveryItem {
+            id: v.get("id").text(), source: v.get("source").text(), url,
+            title: v.get("title").text(), text: v.get("text").text(), who: v.get("who").text(),
+            day: workshop.whole(v.get("day")), date: v.get("date").text(), got: workshop.whole(v.get("got")),
+            sort: .Thread,
+        })
+    }
+    out
+}
+
+priv fn save_radar_history(shelf: str, items: Vec<research.DiscoveryItem>) needs { std.sys.Fs } {
+    if shelf.is_empty() { return }
+    let lines: Vec<str> = []
+    let start: u64 = if items.len() > 400 { items.len() - 400 } else { 0 }
+    for i in start..items.len() { lines.push(item_snapshot_json(items[i])) }
+    let _ = try write_whole("${radar_dir(shelf)}/items.jsonl", "${std.text.join(lines, "\n")}\n")
+}
+
+/// What a scan brought. `quiet` are the places that gave no answer at all: an empty result means less then.
+pub struct Scan { pub clusters: Vec<research.RadarCluster>, pub examined: u64, pub quiet: Vec<str> }
+
+/// "Reddit didn't answer." or "".
+pub fn quiet_words(quiet: Vec<str>) -> str { if quiet.is_empty() { "" } else { "${std.text.join(quiet, " and ")} didn't answer." } }
+
+/// Run the Problem Radar scan (live or offline against cached history), update longitudinal snapshots,
+/// and say what came out. Shared by both `repolen radar` CLI and native `ReapoLens.app`.
+pub fn radar_scan(domain: str, offline: bool, again: bool, set: Settings) -> Scan needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let now: u64 = now_secs()
+    let today_day: u64 = now / 86400
+    let g: workshop.Guard = own_guard(set.shelf, set.me)
+
+    let all: Vec<research.DiscoveryItem> = read_radar_history(set.shelf)
+    let (quiet, heard): (Vec<str>, Vec<str>) = ([], [])
+    let seen_urls: Vec<str> = []
+    for it in all { seen_urls.push(it.url.clone()) }
+
+    if !offline {
+        std.sys.Stdio.eprintln("repolen radar: scanning public developer pain feeds (${if domain.is_empty() { "general engineering" } else { domain.clone() }}) ...")
+        if !g.stops(domain) {
+            for f in research.radar_asks(domain) {
+                let got: research.Fetched = research_page(f, set.shelf, set.github_token, again)
+                if !got.came.told() {
+                    if !quiet.contains(f.place) { quiet.push(f.place.clone()) }
+                    continue
+                }
+                if !heard.contains(f.place) { heard.push(f.place.clone()) }
+                if got.text.is_empty() { continue }
+                if f.place == "Reddit" {
+                    for it in research.reddit_items_in(got.text, now) {
+                        if it.url.is_empty() || seen_urls.contains(it.url) { continue }
+                        seen_urls.push(it.url.clone())
+                        all.push(it.clone())
+                    }
+                    continue
+                }
+                for l in research.talk_in(got.text, f.place, now) {
+                    if l.url.is_empty() || seen_urls.contains(l.url) { continue }
+                    seen_urls.push(l.url.clone())
+                    all.push(research.DiscoveryItem {
+                        source: f.place.clone(), url: l.url.clone(),
+                        title: if l.title.is_empty() { research.title_from(l.text) } else { l.title.clone() },
+                        text: l.text.clone(), who: l.who.clone(), day: workshop.day_in(l.date),
+                        date: l.date.clone(), got: now, sort: l.sort, own: l.own,
+                    })
+                }
+            }
+        }
+        save_radar_history(set.shelf, all)
+    }
+
+    // Filter to requested domain when provided so historical unrelated items stay separate.
+    let scoped: Vec<research.DiscoveryItem> = if domain.is_empty() {
+        all
+    } else {
+        let out: Vec<research.DiscoveryItem> = []
+        for it in all {
+            if workshop.echoes(domain, "${it.title} ${it.text}") >= 20 { out.push(it.clone()) }
+        }
+        out
+    }
+
+    let events: Vec<workshop.Event> = if !set.shelf.is_empty() { read_events(set.shelf).0 } else { [] }
+    let bad: Vec<str> = []
+    let shelf_n: u64 = if !set.shelf.is_empty() { read_shelf(set.shelf, mut bad).len() } else { 0 }
+    let clusters: Vec<research.RadarCluster> = research.cluster_complaints(scoped, events, shelf_n, today_day, now, domain)
+    // A place that answered one of its questions did answer.
+    let silent: Vec<str> = []
+    for p in quiet { if !heard.contains(p) { silent.push(p.clone()) } }
+    Scan { clusters, examined: scoped.len(), quiet: silent }
+}
+
+/// Discover local shippable `PROOF_BUNDLE.md` files produced by `repolen forge` / `repolen auto`,
+/// parsed deterministically so `ReapoLens.app` can surface status badges, mutation scores, and feedback buttons.
+pub fn list_proof_bundles(shelf: str) -> Vec<spec.ProofBundleInfo> needs { std.sys.Fs } {
+    if shelf.is_empty() { return [] }
+    let root: str = workshop.folder_of(shelf)
+    let out: Vec<spec.ProofBundleInfo> = []
+    let seen: Vec<str> = []
+    // 1. Auto runs: `<home>/auto/<run-id>/<slug>/PROOF_BUNDLE.md`
+    let adir: str = "$root/auto"
+    for run in std.sys.Fs.list(adir) ?? [] {
+        let rdir: str = "$adir/${run.name}"
+        let direct: str = "$rdir/PROOF_BUNDLE.md"
+        if (std.sys.Fs.exists(direct) ?? false) && !seen.contains(direct) {
+            seen.push(direct.clone())
+            out.push(spec.parse_proof_bundle(run.name.clone(), direct.clone(), std.sys.Fs.read_text(direct) ?? ""))
+        }
+        for sub in std.sys.Fs.list(rdir) ?? [] {
+            let bp: str = "$rdir/${sub.name}/PROOF_BUNDLE.md"
+            if (std.sys.Fs.exists(bp) ?? false) && !seen.contains(bp) {
+                seen.push(bp.clone())
+                out.push(spec.parse_proof_bundle(sub.name.clone(), bp.clone(), std.sys.Fs.read_text(bp) ?? ""))
+            }
+        }
+    }
+    // 2. Direct forged or spec bundles: `<home>/forged/<id>/PROOF_BUNDLE.md` and `<home>/specs/<id>/PROOF_BUNDLE.md`
+    for base in ["$root/forged", "$root/specs"] {
+        for sub in std.sys.Fs.list(base) ?? [] {
+            let bp: str = "$base/${sub.name}/PROOF_BUNDLE.md"
+            if (std.sys.Fs.exists(bp) ?? false) && !seen.contains(bp) {
+                seen.push(bp.clone())
+                out.push(spec.parse_proof_bundle(sub.name.clone(), bp.clone(), std.sys.Fs.read_text(bp) ?? ""))
+            }
+        }
+    }
+    out
+}
+
+/// `repolen radar [domain] [--offline] [--top 5] [--all] [--again] [--json]`
+pub fn radar_command(args: Vec<str>, words: Vec<str>, set: Settings) -> str needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { rl.Thrown } {
+    let domain: str = std.text.join(words, " ").trim().clone()
+    let offline: bool = args.contains("--offline")
+    let top: u64 = std.num.clamp(std.num.parse_u64(option(args, "--top")) ?? 5, 1, 20)
+    let show_all: bool = args.contains("--all")
+    let again: bool = args.contains("--again")
+    let scan: Scan = radar_scan(domain, offline, again, set)
+
+    if args.contains("--json") {
+        let o = rl.Obj.new()
+        o.text("domain", if domain.is_empty() { "general" } else { domain })
+        o.bool("offline", offline)
+        o.int("itemsExamined", scan.examined)
+        let quiet: Vec<str> = []
+        for p in scan.quiet { quiet.push(rl.jstr(p)) }
+        o.raw("noAnswerFrom", "[${std.text.join(quiet, ",")}]")
+        o.raw("clusters", research.radar_json(scan.clusters))
+        return "${o.done()}\n"
+    }
+    let quiet: str = quiet_words(scan.quiet)
+    "${research.radar_text(scan.clusters, top, show_all)}${if quiet.is_empty() { "" } else { "\n$quiet\n" }}"
+}

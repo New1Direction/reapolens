@@ -1,0 +1,59 @@
+namespace repolen
+
+test "gather pulls every evidence source through the client service" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/repos/acme/colors/contributors", 200, "[{\"login\":\"marak\",\"type\":\"User\",\"contributions\":95},{\"login\":\"x\",\"type\":\"User\",\"contributions\":5}]")
+        http.ClientStubCtrl.on_get("/repos/acme/colors/commits", 200, "[{\"commit\":{\"author\":{\"name\":\"M\",\"date\":\"2026-12-01T00:00:00Z\"}},\"author\":{\"login\":\"marak\"}}]")
+        http.ClientStubCtrl.on_get("/repos/acme/colors/releases", 200, "[]")
+        http.ClientStubCtrl.on_get("/acme/colors/HEAD/package.json", 200, "{\"name\":\"colors\"}")
+        http.ClientStubCtrl.on_get("/colors/latest", 200, "{\"version\":\"1.4.0\",\"repository\":{\"url\":\"git+https://github.com/acme/colors.git\"}}")
+        http.ClientStubCtrl.on_post("/v1/query", 200, "{\"vulns\":[{\"id\":\"MAL-2022-1\",\"summary\":\"Malicious code\"}]}")
+        let e = gather(decision.Target { owner: "acme", name: "colors" }, "", decision.civil_days(2026, 12, 23), "{}")
+        assert e.top_share_pct == 95
+        assert e.recent_commits == 1
+        assert e.recent_authors == 1
+        assert e.last_release_days == -1
+        assert e.ecosystem == "npm"
+        assert e.package == "colors"
+        assert e.version == "1.4.0"
+        assert e.malicious_ever == 1
+        assert e.vulns_current == 1
+    }
+}
+
+test "gather ignores a registry package that doesn't link back to the repo" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/me/regex/HEAD/package.json", 200, "{\"name\":\"regex\"}")
+        http.ClientStubCtrl.on_get("/regex/latest", 200, "{\"version\":\"9.9.9\",\"repository\":\"https://github.com/someone-else/regex\"}")
+        let e = gather(decision.Target { owner: "me", name: "regex" }, "", decision.civil_days(2026, 12, 23), "{}")
+        assert e.package == ""
+        assert e.vulns_current == -1
+        assert e.top_share_pct == -1
+    }
+}
+
+test "a package the user named is judged as itself, and its repository has to name it back" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/query", 200, "{}")
+        http.ClientStubCtrl.on_get("/tinyhttp/tinyhttp/HEAD/packages/app/package.json", 200, "{\"name\":\"@tinyhttp/app\"}")
+        let repo = decision.Target { owner: "tinyhttp", name: "tinyhttp" }
+        let p = decision.Package { ecosystem: "npm", name: "@tinyhttp/app", version: "2.0.0", deprecated: "use v3", license: "MIT", folder: "packages/app" }
+        let e = gather(repo, "", decision.civil_days(2026, 12, 23), "{}", .Some(p.clone()))
+        assert e.package == "@tinyhttp/app"
+        assert e.registry_deprecated == "use v3"
+        assert e.vulns_current == 0
+        assert !e.repo_unconfirmed
+        p.name = "@evil/app"
+        assert gather(repo, "", decision.civil_days(2026, 12, 23), "{}", .Some(p)).repo_unconfirmed
+    }
+}
+
+test "a README that didn't arrive is not a missing README" {
+    let one: Vec<(i64, bool)> = [(200, false), (404, false), (0, true), (403, true), (429, true), (502, true)]
+    for x in one {
+        let r = decision.Reply { url: "https://api.github.com/repos/a/b/readme", post: "", status: x.0, body: "" }
+        assert "${x.0} ${readme_lost([r])}" == "${x.0} ${x.1}"
+    }
+    assert !readme_lost([decision.Reply { url: "https://api.github.com/repos/a/readme", post: "", status: 200, body: "" }])
+    assert !readme_lost([])
+}

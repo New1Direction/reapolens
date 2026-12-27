@@ -1,0 +1,84 @@
+namespace repolen
+
+// Everything ReapoLens runs for somebody runs on a leash: when ReapoLens is gone, however that came about, what it started
+// goes too. Code that never ends would otherwise keep a whole processor core busy until the Mac is switched off.
+
+/// A small shell in between holds one end of a pipe and ReapoLens the other. When ReapoLens lets go, even by being killed,
+/// the shell ends the whole group. What runs doesn't get to see the pipe.
+/// The first `feed` bytes that come through the pipe are for what runs: they go on through a second pipe, not a file,
+/// and that one loses its name as soon as both ends are open.
+const LEASH: str = r#"exec 3<&0 </dev/null
+feed=$1; shift
+in=/dev/null
+if [ "$feed" -gt 0 ]; then in=.pipe-$$-in; mkfifo -m 600 "$in" || exit 97; fi
+"$@" 3<&- <"$in" &
+it=$!
+{ if [ "$feed" -gt 0 ]; then exec 4>"$in"; rm -f "$in"; head -c "$feed" <&3 >&4; exec 4>&-; fi; while read -r _ <&3; do :; done; kill -9 0; } >/dev/null 2>&1 &
+hand=$!
+exec 3<&-
+wait $it
+end=$?
+kill -9 $hand 2>/dev/null
+[ "$feed" -gt 0 ] && rm -f "$in"
+exit $end"#
+
+/// The same for a build with a second program next to it, for its bricks in another language. Each of them is a call of
+/// its own, with how many words it has in front. Two pipes with a name connect it to the build, which gets them as 4 and 5,
+/// 6 and 7, 8 and 9, 20 and 21; the names are gone before any of them starts to work.
+const LEASH_BESIDE: str = r#"exec 3<&0 </dev/null
+p=.pipe-$$
+feed=$1; shift
+in=/dev/null
+if [ "$feed" -gt 0 ]; then in=$p-in; mkfifo -m 600 "$in" || exit 97; fi
+count=$1; shift
+i=0; sides=
+while [ $i -lt $count ]; do
+  n=$1; shift
+  mkfifo -m 600 "$p-$i-a" "$p-$i-b" || exit 97
+  ( exec 3<&-; exec "${@:1:$n}" ) <"$p-$i-a" >"$p-$i-b" &
+  sides="$sides $!"
+  shift $n
+  i=$((i+1))
+done
+( exec 3<&- 4>"$p-0-a" 5<"$p-0-b"
+  [ $count -gt 1 ] && exec 6>"$p-1-a" 7<"$p-1-b"
+  [ $count -gt 2 ] && exec 8>"$p-2-a" 9<"$p-2-b"
+  [ $count -gt 3 ] && exec 20>"$p-3-a" 21<"$p-3-b"
+  rm -f "$p"-*
+  exec "$@" ) <"$in" &
+it=$!
+{ [ "$feed" -gt 0 ] && head -c "$feed" <&3 >"$in"; while read -r _ <&3; do :; done; kill -9 0; } >/dev/null 2>&1 &
+hand=$!
+exec 3<&-
+wait $it
+end=$?
+kill -9 $hand $sides 2>/dev/null
+rm -f "$p"-*
+exit $end"#
+
+/// Starts `program` in `dir`, in a group of its own, with what it says caught.
+pub fn on_leash(program: str, args: Vec<str>, dir: str, feed: str = "") -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c", LEASH, "sh", "${feed.len()}", program.clone()] { std.sys.arg(mut cmd, a) }
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, dir)
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+}
+
+/// Where the build finds the `n`th of the programs next to it. The shell keeps the numbers after 9 for itself.
+pub fn side_door(n: u64) -> u64 { if n < 4 { 2 + 2 * n } else { 20 } }
+
+/// Starts `program` with up to four others next to it. What those say outside of their pipes counts as an error's words.
+pub fn on_leash_beside(program: str, args: Vec<str>, sides: Vec<Vec<str>>, dir: str, feed: str = "") -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    if sides.is_empty() { return on_leash(program, args, dir, feed)? }
+    let cmd = std.sys.command("/bin/bash")
+    for a in ["--norc", "-c", LEASH_BESIDE, "bash", "${feed.len()}", "${sides.len()}"] { std.sys.arg(mut cmd, a) }
+    for s in sides {
+        std.sys.arg(mut cmd, "${s.len()}")
+        for a in s { std.sys.arg(mut cmd, a) }
+    }
+    std.sys.arg(mut cmd, program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, dir)
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+}

@@ -1,0 +1,91 @@
+namespace app
+
+// Sees to it that the AI never outlives ReapoLens. A second copy of
+// this program keeps watch: it holds one end of a line to the window, and when the window is gone, for
+// whatever reason, the line breaks and the watcher stops it.
+
+/// What this program was started for. Every program that asks an AI something has to look at this
+/// first, because it starts itself again as its own helpers.
+pub enum Errand {
+    /// Nobody asked for anything special: open the window.
+    Window,
+    /// Be the tools of the agent in the chat.
+    Tools,
+    /// Be the tools of the user's own Claude Code.
+    Mcp,
+    /// Ask an AI over the web, with the user's own key.
+    Web,
+    /// Stop this AI, and throw its question away, as soon as the window is gone.
+    Watch { pid: u64, dir: str },
+    /// A helper's name with the wrong words after it. Never a reason to open a window.
+    Nothing,
+}
+
+pub const TOOLS_WORD: str = "chat-tools"
+const WATCH_WORD: str = "keep-watch"
+
+/// Folders for questions are called this. The watcher throws nothing else away.
+pub const ASKING: str = "asking-"
+
+pub fn errand() -> Errand needs { std.sys.Env } { errand_in(std.os.args()) }
+
+pub fn errand_in(said: Vec<str>) -> Errand {
+    if said.is_empty() {
+        return .Window
+    }
+    if said[0] == TOOLS_WORD {
+        return if said.len() == 1 { .Tools } else { .Nothing }
+    }
+    if said[0] == "mcp" { return if said.len() == 1 { .Mcp } else { .Nothing } }
+    if said[0] == repolen.WEB_WORD { return if said.len() == 1 { .Web } else { .Nothing } }
+    if said[0] != WATCH_WORD {
+        return .Window
+    }
+    if said.len() != 3 || !last_of(said[2]).starts_with(ASKING) {
+        return .Nothing
+    }
+    let pid: u64 = std.num.parse_u64(said[1]) ?? 0
+    // 0 and 1 mean "everything" and the system itself.
+    if pid < 2 || pid > 999999999 { .Nothing } else { .Watch { pid, dir: said[2].clone() } }
+}
+
+/// Waits until the window lets go of the line, then ends the AI: politely, and three seconds later for good.
+pub fn keep_watch(pid: u64, dir: str) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let line = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut line) ?? 0) > 0 {
+        line.clear()
+    }
+    let _ = try std.sys.Process.kill(pid, std.os.SIGTERM)
+    sweep(dir)
+    for _ in 0..30 {
+        std.sys.Clock.sleep(std.time.nanos(100000000))
+        if (try std.sys.Process.kill(pid, 0)) is .Err(_) {
+            return 0
+        }
+    }
+    let _ = try std.sys.Process.kill(pid, std.sys.SIGKILL)
+    sweep(dir)
+    0
+}
+
+/// Puts a watcher next to the AI. Letting go of it with `abort` ends the watch and nothing else.
+pub fn watch_over(pid: u32, dir: str) -> std.sys.IoChild needs { std.sys.Process } fails { rl.Thrown } {
+    let me: str = std.sys.Process.self_path() catch { e => fail rl.Thrown { msg: "ReapoLens can't find itself: ${e.kind.message()}" } }
+    let cmd = std.sys.command(me)
+    for a in [WATCH_WORD, "$pid", dir.clone()] {
+        std.sys.arg(mut cmd, a)
+    }
+    // On its own, so that what ends the window (Control-C in a terminal, say) doesn't end the watcher first.
+    let how = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    std.sys.spawn_io(cmd, how) catch { e => fail rl.Thrown { msg: "could not keep watch over the answer: ${e.kind.message()}" } }
+}
+
+/// Hands the AI its question. If it has already stopped, what it said on the way out explains why.
+pub fn hand_over(mut ai: std.sys.IoChild, words: str) needs { std.sys.Process } {
+    let _ = try ai.write_all(words)
+    ai.close_stdin()
+}
+
+pub fn sweep(dir: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(dir)
+}

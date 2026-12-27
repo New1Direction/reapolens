@@ -1,0 +1,940 @@
+namespace workshop
+
+// From bricks to code someone would write by hand: one line for each brick, in the order of the row. Running a
+// build in the window and giving it away as a project use the very same files.
+
+/// Gives every brick the name its result goes by: `parse2` is what the second brick gave.
+pub fn result_name(f: Flow, at: u64) -> str {
+    let b: view Brick = f.bricks[at]
+    let n: str = ident(b.name)
+    "${std.text.ascii_lower_str(n[0..1].clone())}${n[1..n.len()].clone()}${at + 1}"
+}
+
+priv fn js_plain(key: str) -> str { match key { "web-page" => "webPage", "web-data" => "webData", "file" => "file", "fill" => "fillIn", _ => key.clone() } }
+
+priv fn py_plain(key: str) -> str { match key { "web-page" => "web_page", "web-data" => "web_data", "file" => "file", "fill" => "fill_in", _ => key.clone() } }
+
+/// What was typed, as code.
+pub fn literal(p: Port, value: str, py: bool) -> str {
+    let t: str = value.trim().clone()
+    let quoted: str = rl.jstr(value)
+    match p.shape {
+        .Number => if misfit(p, value) { quoted } else { t },
+        .Flag => {
+            let yes: bool = one_of(std.text.ascii_lower_str(t), ["yes", "true"])
+            if py { if yes { "True" } else { "False" } } else if yes { "true" } else { "false" }
+        },
+        .List => {
+            if t.starts_with("[") { if data(t, py) is .Some(d) { return d } }
+            let items: Vec<str> = []
+            for x in value.split(if value.contains("\n") { "\n" } else { "," }) {
+                let y: str = x.trim().clone()
+                if !y.is_empty() { items.push(data(y, py) ?? rl.jstr(y)) }
+            }
+            "[${std.text.join(items, ", ")}]"
+        },
+        .Bytes => if t.starts_with("[") && pointed(p.ty).is_some() && data(t, py).is_some() { data(t, py) ?? quoted } else if py { "$quoted.encode()" } else { "new TextEncoder().encode($quoted)" },
+        .Time => if py { "datetime.datetime.fromisoformat($quoted)" } else { "new Date($quoted)" },
+        .Address => if py { if p.ty.contains("Path") { "pathlib.Path($quoted)" } else { quoted } } else if p.ty == "URL" { "new URL($quoted)" } else { quoted },
+        .Text => quoted,
+        _ => if t.starts_with("{") || t.starts_with("[") || (!p.ty.contains("str") && data(t, py).is_some()) { data(t, py) ?? quoted } else { quoted },
+    }
+}
+
+/// JSON as a value in the language; none when it isn't JSON.
+priv fn data(t: str, py: bool) -> Option<str> {
+    let json: str = rl.json_parse(t) ?? return .None
+    if !py { return .Some(json) }
+    .Some(py_data(rl.V.of(json)))
+}
+
+priv fn py_data(v: rl.V) -> str {
+    let out: Vec<str> = []
+    if v.is_list() {
+        for x in v.list() { out.push(py_data(x)) }
+        return "[${std.text.join(out, ", ")}]"
+    }
+    if v.is_obj() {
+        for k in v.keys() { out.push("${rl.jstr(k)}: ${py_data(v.get(k))}") }
+        return "{${std.text.join(out, ", ")}}"
+    }
+    match v.json() { "true" => "True", "false" => "False", "null" => "None", _ => v.json() }
+}
+
+const ITEMS: [str; 5] = ["one", "two", "three", "four", "five"]
+
+/// Writes the call of one brick.
+priv struct Writer {
+    py: bool,
+    /// What each brick's code is imported as; "" for the everyday steps' own names.
+    calls: Vec<str>,
+    /// The program next to the build that each brick runs in; "" for the build's own language.
+    sides: Vec<str> = [],
+}
+
+/// The value that goes into a plug, with `item` in the place of a list that's handed over one by one.
+priv fn Writer.value(w: Writer, f: Flow, h: Hole, item: str) -> str {
+    if h.loose { return "pasted" }
+    if h.from == 0 { return literal(h.port, h.value, w.py) }
+    let src: u64 = f.at(h.from) ?? return if w.py { "None" } else { "undefined" }
+    let name: str = result_name(f, src)
+    match h.how {
+        .Straight => name,
+        .Each => item.clone(),
+        .Itself => w.calls[src].clone(),
+        .Convert => if adapter(out_shape(f.bricks[src]), h.port.shape) is .Some(a) { adapted(if w.py { a.py } else { a.js }, name) } else { name },
+    }
+}
+
+/// What goes between the brackets.
+priv fn Writer.fill(w: Writer, f: Flow, holes: Vec<Hole>, items: Vec<str>, side: str) -> str {
+    if !side.is_empty() { return w.fill_far(f, holes, items, side) }
+    let last: u64 = 0
+    for i in 0..holes.len() { if !holes[i].open() || !holes[i].port.free { last = i + 1 } }
+    let out: Vec<str> = []
+    let skipped: bool = false
+    for i in 0..last {
+        let h: view Hole = holes[i]
+        if h.open() {
+            if w.py && h.port.free {
+                skipped = true
+                continue
+            }
+            out.push(match h.port.shape { .Function => if w.py { "lambda *a, **k: None" } else { "() => {}" }, .Settings => "{}", _ => if w.py { "None" } else { "undefined" } })
+            continue
+        }
+        let x: str = w.value(f, h, items[i])
+        out.push(if h.port.rest { if w.py { if h.port.named { "**$x" } else { "*$x" } } else { "...$x" } } else if w.py && (skipped || h.port.named) { "${h.port.name}=$x" } else { x })
+    }
+    std.text.join(out, ", ")
+}
+
+/// The same for a brick in another language. What Python only takes by its name goes along as the last thing.
+priv fn Writer.fill_far(w: Writer, f: Flow, holes: Vec<Hole>, items: Vec<str>, side: str) -> str {
+    let last: u64 = 0
+    for i in 0..holes.len() { if !holes[i].open() || !holes[i].port.free { last = i + 1 } }
+    let out: Vec<str> = []
+    let named: Vec<str> = []
+    let skipped: bool = false
+    for i in 0..last {
+        let h: view Hole = holes[i]
+        if h.open() {
+            if side == "python" && h.port.free {
+                skipped = true
+                continue
+            }
+            out.push(match h.port.shape { .Function => if w.py { "lambda *a, **k: None" } else { "() => {}" }, .Settings => "{}", _ => if w.py { "None" } else { "undefined" } })
+            continue
+        }
+        let x: str = w.value(f, h, items[i])
+        if h.port.rest && h.port.named { named.push("...$x") } else if h.port.rest { out.push(if w.py { "*$x" } else { "...$x" }) } else if side == "python" && (skipped || h.port.named) { named.push("${h.port.name}: $x") } else { out.push(x) }
+    }
+    if !named.is_empty() { out.push("named({ ${std.text.join(named, ", ")} })") }
+    std.text.join(out, ", ")
+}
+
+/// The whole line's right side: a call, or a call for every item.
+priv fn Writer.call(w: Writer, f: Flow, at: u64) -> str {
+    let b: view Brick = f.bricks[at]
+    let items: Vec<str> = []
+    let lists: Vec<str> = []
+    for h in b.holes {
+        let item: str = if h.from != 0 && h.how == .Each && lists.len() < 5 { ITEMS[lists.len()].clone() } else { "" }
+        if !item.is_empty() && f.at(h.from) is .Some(src) { lists.push(result_name(f, src)) }
+        items.push(item)
+    }
+    let me: str = w.calls[at].clone()
+    let side: str = w.sides[at].clone()
+    let far: bool = !side.is_empty()
+    let new: str = if w.py || far { "" } else { "new " }
+    let body: str = match b.what {
+        "class" => "$new$me(${w.fill(f, b.holes, items, side)})",
+        "value" => if far { "value($me)" } else { me },
+        "direct" => "$me${if far { "" } else { ".${b.way}" }}(${w.fill(f, b.holes, items, side)})",
+        "method" | "field" => {
+            let self_: str = if b.holes[0].open() { "$new$me()" } else { w.value(f, b.holes[0], items[0]) }
+            let rest: Vec<Hole> = []
+            let names: Vec<str> = []
+            for i in 1..b.holes.len() {
+                rest.push(b.holes[i].clone())
+                names.push(items[i].clone())
+            }
+            let given: str = if b.what == "field" { "" } else { w.fill(f, rest, names, side) }
+            if far { "${b.what}($self_, '${b.way}'${if given.is_empty() { "" } else { ", $given" }})" } else if b.what == "field" { "$self_.${b.way}" } else { "$self_.${b.way}($given)" }
+        },
+        _ => if b.kind == .Plain && b.ref == "text" { w.value(f, b.holes[0], items[0]) } else { "$me(${w.fill(f, b.holes, items, side)})" },
+    }
+    if lists.is_empty() { return body }
+    let args: Vec<str> = []
+    for i in 0..lists.len() { args.push(ITEMS[i].clone()) }
+    let more: str = ""
+    for i in 1..lists.len() { more.push(", ${lists[i]}") }
+    let inner: str = if body.contains("await ") { "async (${std.text.join(args, ", ")}) => $body" } else { "(${std.text.join(args, ", ")}) => $body" }
+    if w.py { "each(${lists[0]}, lambda ${std.text.join(args, ", ")}: $body$more)" } else { "each(${lists[0]}, $inner$more)" }
+}
+
+/// What's known about the parts of a build once they are in its folder: where each of their offers is, and what it
+/// takes to load them. With this, the bricks can change without fetching the parts again.
+pub struct Kit {
+    pub py: bool = false,
+    /// `part|offer`, its file, and for Python its module.
+    pub homes: Vec<(str, str, str)> = [],
+    pub packs: Vec<(Pack, str)> = [],
+    pub clash: Vec<str> = [],
+    pub types: Vec<str> = [],
+    pub alias: Vec<(str, str)> = [],
+    pub roots: Vec<str> = [],
+    pub license: str = "",
+    /// The parts that run next to the build because they're in another language: "python", "native", "java" or "go", "" for its own.
+    pub side: str = "",
+    pub sides: Vec<Kit> = [],
+}
+
+/// What runs next to the build under this name; an empty one when no part does.
+pub fn Kit.beside(k: Kit, side: str) -> Kit {
+    if side == k.side { return k.clone() }
+    for x in k.sides { if x.side == side { return x.clone() } }
+    Kit { py: side == "python", side: side.clone() }
+}
+
+/// The folder of a build's own code. Many Python projects call theirs `src`, and Python only finds one of a name.
+priv fn flow_home(py: bool) -> str { if py { "wiring" } else { "src" } }
+
+/// Copies the parts of a build. `picked` are they as they are on the shelf, `stocks` their repos opened again.
+pub fn flow_kit(picked: Vec<Part>, stocks: Vec<Stock>, py: bool) -> (Project, Kit) fails { rl.Thrown } {
+    let kind: str = if py { "py" } else { "js" }
+    let got: Brought = bring(picked, stocks, kind)?
+    let k = Kit { py, packs: got.packs.clone(), clash: got.clash.clone(), types: got.types.clone(), alias: got.alias.clone(), roots: got.py_roots.clone(), license: lay_bench(picked, [], true).license }
+    for p in picked {
+        let s: u64 = stock_of(stocks, p.repo) ?? fail rl.Thrown { msg: "${p.repo} could not be opened" }
+        for g in p.gives {
+            if g.kind == "type" || g.slot.is_empty() { continue }
+            let file: u64 = home_file(stocks[s], p, g) ?? continue
+            let path: str = stocks[s].yard.files[file].path.clone()
+            k.homes.push(("${p.id}|${g.slot}", "${part_folder(p.repo)}/$path", if py { dotted(python_root(stocks[s].yard, path), path) } else { "" }))
+        }
+    }
+    // Two repos with a package of the same name can't both be loaded.
+    for h in k.homes {
+        for o in k.homes {
+            let (a, b) = (h.0[0..std.text.find(h.0, "#") ?? 0].clone(), o.0[0..std.text.find(o.0, "#") ?? 0].clone())
+            let top: str = h.2[0..std.text.find(h.2, ".") ?? h.2.len()].clone()
+            if py && a != b && !top.is_empty() && top == o.2[0..std.text.find(o.2, ".") ?? o.2.len()] { fail rl.Thrown { msg: "$a and $b both call their code `$top`, and Python can't load both in one build. Swap one of them" } }
+        }
+    }
+    got.files.push(Source { path: if py { "check.py" } else { "check.mjs" }, text: if py { py_check(picked, stocks, got.py_roots) } else { js_check(picked, stocks, got.types, got.alias) } })
+    (Project { files: got.files.clone(), assets: got.assets.clone(), kind, copied: got.copied }, k)
+}
+
+/// Copies the parts of a build that may be in more than one language. Those in the build's own come first.
+pub fn flow_kits(picked: Vec<Part>, stocks: Vec<Stock>, host: Lang) -> (Project, Kit) fails { rl.Thrown } {
+    let mine: Vec<Part> = []
+    let sides: Vec<str> = []
+    for p in picked { if p.lang == host { mine.push(p.clone()) } else { add_once(mut sides, side_name(p.lang)) } }
+    let (whole_, kit): (Project, Kit) = flow_kit(mine, stocks_of(mine, stocks), host == .Python)?
+    for side in sides {
+        let those: Vec<Part> = []
+        for p in picked { if p.lang != host && side_name(p.lang) == side { those.push(p.clone()) } }
+        let (more, k): (Project, Kit) = if one_of(side, ["python", ""]) { flow_kit(those, stocks_of(those, stocks), side == "python")? } else { side_kit(side, those, stocks_of(those, stocks))? }
+        k.side = side.clone()
+        // Its files are named by the stocks it was given.
+        for a in more.assets { whole_.assets.push((stock_of(stocks, stocks_of(those, stocks)[a.0].repo) ?? a.0, a.1.clone(), a.2.clone())) }
+        for x in more.files { whole_.files = with_file(whole_.files, x) }
+        whole_.copied += more.copied
+        kit.sides.push(k)
+    }
+    kit.license = lay_bench(picked, [], true).license
+    (whole_, kit)
+}
+
+/// Only the repos these parts are from. A part never sees the ones it has nothing to do with.
+priv fn stocks_of(row: Vec<Part>, stocks: Vec<Stock>) -> Vec<Stock> {
+    let out: Vec<Stock> = []
+    for s in stocks {
+        let any: bool = false
+        for p in row { any = any || p.repo == s.repo }
+        if any { out.push(s.clone()) }
+    }
+    out
+}
+
+/// The files with one more. Two lists of where things come from become one.
+priv fn with_file(all: Vec<Source>, x: Source) -> Vec<Source> {
+    let out: Vec<Source> = all.clone()
+    for i in 0..out.len() {
+        if out[i].path != x.path { continue }
+        if x.path == "NOTICE.md" { out[i].text = "${out[i].text.trim_end()}\n\n${x.text[std.text.find(x.text, "## ") ?? 0..x.text.len()].clone()}" }
+        return out
+    }
+    out.push(x.clone())
+    out
+}
+
+pub fn kit_json(k: Kit) -> str {
+    let o = rl.Obj.new()
+    o.bool("py", k.py)
+    let homes: Vec<str> = []
+    for h in k.homes { homes.push(rl.json_list([h.0.clone(), h.1.clone(), h.2.clone()])) }
+    o.raw("homes", rl.json_arr(homes))
+    let packs: Vec<str> = []
+    for p in k.packs { packs.push(rl.json_list([p.0.name.clone(), p.0.version.clone(), p.1.clone()])) }
+    o.raw("packs", rl.json_arr(packs))
+    o.raw("clash", rl.json_list(k.clash))
+    o.raw("types", rl.json_list(k.types))
+    let alias: Vec<str> = []
+    for a in k.alias { alias.push(rl.json_list([a.0.clone(), a.1.clone()])) }
+    o.raw("alias", rl.json_arr(alias))
+    o.raw("roots", rl.json_list(k.roots))
+    o.text("license", k.license)
+    if !k.side.is_empty() { o.text("side", k.side) }
+    let sides: Vec<str> = []
+    for x in k.sides { sides.push(kit_json(x)) }
+    if !sides.is_empty() { o.raw("sides", rl.json_arr(sides)) }
+    o.done()
+}
+
+pub fn kit_from(v: rl.V) -> Kit {
+    let k = Kit { py: v.get("py").truthy(), clash: v.get("clash").strs(), types: v.get("types").strs(), roots: v.get("roots").strs(), license: v.get("license").text(), side: v.get("side").text() }
+    for x in v.get("sides").list() { k.sides.push(kit_from(x)) }
+    for h in v.get("homes").list() { k.homes.push((h.at(0).text(), h.at(1).text(), h.at(2).text())) }
+    for p in v.get("packs").list() { k.packs.push((Pack { name: p.at(0).text(), version: p.at(1).text() }, p.at(2).text())) }
+    for a in v.get("alias").list() { k.alias.push((a.at(0).text(), a.at(1).text())) }
+    k
+}
+
+/// The build's own files: the row of bricks as code, what runs it, and its papers.
+pub fn flow_files(f: Flow, k: Kit) -> Vec<Source> fails { rl.Thrown } {
+    let gaps: Vec<(u64, u64, str)> = f.gaps()
+    if f.bricks.is_empty() { fail rl.Thrown { msg: "there are no bricks yet" } }
+    if !gaps.is_empty() { fail rl.Thrown { msg: gaps[0].2.clone() } }
+    let py: bool = k.py
+    let out: Vec<Source> = []
+    // Names, each only once, and none that the code itself uses.
+    let taken: Set<str> = Set.new()
+    for x in ["step", "flow", "just", "each", "settle", "run", "json", "datetime", "pathlib", "sys", "lambda", "pasted", "one", "two", "three", "four", "five", "when", "WHEN", "stay"] { let _ = taken.insert(x.clone()) }
+    let sides: Vec<str> = f.sides()
+    if !sides.is_empty() { for x in ["other", "named", "value", "method", "field"] { let _ = taken.insert(x.clone()) } }
+    for i in 0..f.bricks.len() { let _ = taken.insert(result_name(f, i)) }
+    let w = Writer { py, calls: [] }
+    let host: Lang = if py { .Python } else { .Js }
+    for b in f.bricks { w.sides.push(if b.lang is .Some(l) && l != host { side_name(l) } else { "" }) }
+    let imports: Vec<str> = []
+    // Bricks in other languages, each as a function that asks for it.
+    let afar: Vec<str> = []
+    let known: Map<str, str> = Map.new()
+    let plain: Vec<str> = []
+    for i in 0..f.bricks.len() {
+        let b: view Brick = f.bricks[i]
+        // Two pieces can have the same name and still be different ones.
+        let side: str = w.sides[i].clone()
+        let inner: str = if !side.is_empty() && b.what == "direct" { "${b.slot}.${b.way}" } else { b.slot.clone() }
+        let key: str = if b.kind == .Own { "own|${b.ref}|${b.code}" } else { "${b.kind == .Plain}|${b.ref}|$inner" }
+        if known.lookup(key) is .Some(had) {
+            w.calls.push(had.clone())
+            continue
+        }
+        if b.kind == .Plain {
+            let n: str = if py { py_plain(b.ref) } else { js_plain(b.ref) }
+            let _ = taken.insert(n.clone())
+            if b.ref != "text" { add_once(mut plain, n) }
+            known.insert(key, n.clone())
+            w.calls.push(n)
+            continue
+        }
+        let n: str = ident(if b.kind == .Own { b.ref } else if b.slot == "default" { b.name } else { inner.replace(".", "_") })
+        let base: str = n.clone()
+        let more: u64 = 2
+        while !taken.insert(n.clone()) {
+            n = "$base$more"
+            more += 1
+        }
+        known.insert(key, n.clone())
+        w.calls.push(n.clone())
+        if b.kind == .Own {
+            let mine: bool = py || side == "python"
+            let file: str = own_file(b.ref, mine)
+            let same_: u64 = 2
+            while had_file(out, "${flow_home(mine)}/bricks/$file") {
+                file = own_file("${b.ref}$same_", mine)
+                same_ += 1
+            }
+            let note: str = origin_note(b, mine)
+            out.push(Source { path: "${flow_home(mine)}/bricks/$file", text: "$note${if note.is_empty() { "" } else { "\n" }}${b.code.trim().clone()}\n" })
+            if !side.is_empty() {
+                afar.push("const $n = other('python', 'wiring.bricks.${stem_of(file)}', '${b.ref}');")
+                continue
+            }
+            imports.push(if py { "from wiring.bricks.${stem_of(file)} import ${b.ref}${if n == b.ref { "" } else { " as $n" }}" } else { "import $n from './bricks/$file';" })
+            continue
+        }
+        let at_: Kit = k.beside(side)
+        let home: Option<u64> = .None
+        for j in 0..at_.homes.len() { if home.is_none() && at_.homes[j].0 == "${b.ref}|${b.slot}" { home = .Some(j) } }
+        let h: u64 = home ?? fail rl.Thrown { msg: "${b.name} isn't where it was in ${b.repo}; take it apart again" }
+        if !side.is_empty() {
+            afar.push("const $n = other('$side', '${at_.homes[h].2}', '$inner');")
+            continue
+        }
+        imports.push(if py {
+            "from ${k.homes[h].2} import ${b.slot}${if n == b.slot { "" } else { " as $n" }}"
+        } else if b.slot == "default" {
+            "import $n from '../${k.homes[h].1}';"
+        } else {
+            "import { ${b.slot}${if n == b.slot { "" } else { " as $n" }} } from '../${k.homes[h].1}';"
+        })
+    }
+    // The row itself.
+    let lines: Vec<str> = []
+    let ends: Vec<str> = []
+    let loops: bool = false
+    for i in 0..f.bricks.len() {
+        let b: view Brick = f.bricks[i]
+        if f.handed(b.id) { continue }
+        let call: str = w.call(f, i)
+        loops = loops || call.starts_with("each(")
+        let name: str = result_name(f, i)
+        let note: str = "${i + 1}. ${b.name}${if b.repo.is_empty() { "" } else { ", from ${b.repo}" }}${if b.about.is_empty() { "" } else { ": ${rl.one_line(b.about, 90)}" }}"
+        lines.push(if py { "    # $note\n    $name = step(${i + 1}, lambda: $call)" } else { "  // $note\n  const $name = await step(${i + 1}, ${if call.contains("await ") && !call.starts_with("each(") { "async " } else { "" }}() => $call);" })
+        if !f.taken(b.id) { ends.push(name) }
+    }
+    if f.loose() { plain.push("pasted") }
+    if loops { plain.push("each") }
+    let again: str = whens(f, py)
+    plain.push("just")
+    let title: str = if f.name.is_empty() { "A build" } else { f.name.clone() }
+    if py {
+        let head: str = "\"\"\"${title.replace("\\", "").replace("\"", "'")}. Made with ReapoLens: one line for each brick.\n\n`step` runs a brick; whoever calls `flow` may pass their own to watch what comes out of each.\n\"\"\"\n"
+        let all: str = std.text.join(lines, "\n")
+        for m in ["datetime", "json", "pathlib"] { if all.contains("$m.") { head.push("import $m\n") } }
+        for x in imports { head.push("$x\n") }
+        head.push("from wiring.plain import ${std.text.join(plain, ", ")}\n\n\ndef flow(step=just):\n$all\n    return ${if ends.len() == 1 { ends[0].clone() } else { py_ends(ends) }}\n${if again.is_empty() { "" } else { "\n\n# What sets it off, again and again.\nWHEN = $again\n" }}")
+        out.push(Source { path: "wiring/flow.py", text: head })
+        out.push(Source { path: "wiring/plain.py", text: plain_code(PY_PLAIN, plain, "# ") })
+        if !again.is_empty() { out.push(Source { path: "wiring/live.py", text: PY_LIVE.trim_start().clone() }) }
+        out.push(Source { path: "run.py", text: py_script(PY_RUN, k.roots).replace("LIMIT = 40", "LIMIT = 90").replace("ROOM = 20000", "ROOM = ${text_room(f)}") })
+        if !k.packs.is_empty() {
+            out.push(Source { path: "requirements.txt", text: pip_list(k.packs) })
+        }
+    } else {
+        let head: str = "// ${rl.one_line(title, 100)}. Made with ReapoLens: one line for each brick.\n// `step` runs a brick; whoever calls `flow` may pass their own to watch what comes out of each.\n"
+        for x in imports { head.push("$x\n") }
+        let all: str = std.text.join(lines, "\n")
+        if !afar.is_empty() {
+            let uses: Vec<str> = ["other"]
+            for x in ["named", "value", "method", "field"] { if all.contains("$x(") { uses.push(x.clone()) } }
+            head.push("import { ${std.text.join(uses, ", ")} } from './other.js';\n")
+        }
+        let far: str = if afar.is_empty() { "" } else { "\n// These run in a program of their own, next to this one.\n${std.text.join(afar, "\n")}\n" }
+        head.push("import { ${std.text.join(plain, ", ")} } from './plain.js';\n$far\nexport default async function flow(step = just) {\n${std.text.join(lines, "\n")}\n  return ${if ends.len() == 1 { ends[0].clone() } else { "{ ${std.text.join(ends, ", ")} }" }};\n}\n${if again.is_empty() { "" } else { "\n// What sets it off, again and again.\nexport const when = $again;\n" }}")
+        out.push(Source { path: "src/flow.js", text: head })
+        out.push(Source { path: "src/plain.js", text: plain_code(JS_PLAIN, plain, "// ") })
+        if !again.is_empty() { out.push(Source { path: "src/live.js", text: JS_LIVE.trim_start().clone() }) }
+        out.push(Source { path: "run.mjs", text: js_script(JS_RUN, k.types, k.alias).replace("LIMIT = 40", "LIMIT = 90").replace("ROOM = 20000", "ROOM = ${text_room(f)}") })
+        out.push(Source { path: "package.json", text: flow_package(f.name, k.packs, sides.contains("python") && !k.beside("python").homes.is_empty()) })
+        if !sides.is_empty() { out.push(Source { path: "src/other.js", text: JS_OTHER.trim_start().clone() }) }
+    }
+    if sides.contains("python") {
+        let side: Kit = k.beside("python")
+        out.push(Source { path: "python_side.py", text: py_script(PY_SIDE.trim_start().clone(), side.roots) })
+        out.push(Source { path: "wiring/plain.py", text: plain_code(PY_PLAIN, ["just"], "# ") })
+        if !side.packs.is_empty() { out.push(Source { path: "requirements.txt", text: pip_list(side.packs) }) }
+    }
+    if again.contains("screen") { out.push(Source { path: "${flow_home(py)}/screen.html", text: SCREEN_PAGE.trim_start().clone() }) }
+    out.push(Source { path: "build.json", text: "${rl.json_pretty(flow_json(f))}\n" })
+    // The secret part of its address stays on this Mac.
+    if f.shared() { out.push(Source { path: ".gitignore", text: ".code\nnode_modules/\n__pycache__/\n" }) }
+    let papers: str = origin_papers(f)
+    if !papers.is_empty() { out.push(Source { path: "${flow_home(py)}/bricks/NOTICE.md", text: papers }) }
+    out.push(Source { path: "README.md", text: flow_readme(f, k, whole_license(k.license, f)) })
+    out
+}
+
+/// How much text of a result the runner hands on. What was pasted is wanted back whole.
+priv fn text_room(f: Flow) -> u64 { if f.loose() { std.num.min(MOST_PASTED * 4 / 3, 3000000 / f.bricks.len()) } else { 20000 } }
+
+/// The longest text that can be pasted into a build, in bytes.
+pub const MOST_PASTED: u64 = 300000
+
+priv fn pip_list(packs: Vec<(Pack, str)>) -> str {
+    let r: str = ""
+    for p in packs { r.push("${pip_line(p.0)}\n") }
+    r
+}
+
+priv fn had_file(all: Vec<Source>, path: str) -> bool {
+    for x in all { if x.path == path { return true } }
+    false
+}
+
+priv fn own_file(name: str, py: bool) -> str { if py { "${std.text.ascii_lower_str(name)}.py" } else { "$name.js" } }
+
+priv fn py_ends(ends: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for e in ends { out.push("\"$e\": $e") }
+    "{${std.text.join(out, ", ")}}"
+}
+
+priv fn flow_package(name: str, packs: Vec<(Pack, str)>, both: bool) -> str {
+    let deps: Vec<str> = []
+    for p in packs { deps.push("    ${rl.jstr(p.0.name)}: ${rl.jstr(if p.0.version.is_empty() { "*" } else { p.0.version.clone() })}") }
+    let bits: Vec<str> = words_of(if name.is_empty() { "build" } else { name })
+    "{\n  \"name\": ${rl.jstr(if bits.is_empty() { "build" } else { std.text.join(bits, "-") })},\n  \"private\": true,\n  \"type\": \"module\",\n  \"scripts\": {\n    \"start\": \"node --no-warnings run.mjs\",\n    \"check\": \"node --no-warnings check.mjs${if both { " && python3 check.py" } else { "" }}\"\n  }${if deps.is_empty() { "" } else { ",\n  \"dependencies\": {\n${std.text.join(deps, ",\n")}\n  }" }}\n}\n"
+}
+
+/// Only the everyday steps that are used, out of a file with all of them. Each starts behind a line with its mark and name.
+priv fn plain_code(all: str, used: Vec<str>, mark: str) -> str {
+    let o: str = ""
+    let on: bool = true
+    for l in all.split("\n") {
+        if l.starts_with("$mark@") {
+            let names: str = l[mark.len() + 1..l.len()].clone()
+            on = false
+            for n in names.split(" ") { on = on || used.contains(n) }
+            continue
+        }
+        if on { o.push("$l\n") }
+    }
+    "${o.trim_end()}\n"
+}
+
+priv fn flow_readme(f: Flow, k: Kit, license: str) -> str {
+    let py: bool = k.py
+    let packs: Vec<(Pack, str)> = k.packs.clone()
+    let clash: Vec<str> = k.clash.clone()
+    for x in k.sides { for c in x.clash { add_once(mut clash, c) } }
+    let snakes: bool = f.sides().contains("python")
+    let o: str = "# ${if f.name.is_empty() { "Build" } else { rl.one_line(f.name, 100) }}\n\nPut together with ReapoLens from ${count(f.bricks.len(), "brick")}. The code is yours to read and change: every brick is one line in `${flow_home(py)}/flow.${if py { "py" } else { "js" }}`.\n\n"
+    let n: u64 = 0
+    for b in f.bricks {
+        n += 1
+        o.push("$n. **${rl.one_line(b.name, 80)}**${if b.repo.is_empty() { "" } else { "${if b.kind == .Own { ", written again" } else { "" }} from ${b.repo} (${if b.license.is_empty() { "no license found" } else { b.license.clone() }})" }}${if b.about.is_empty() { "" } else { ": ${rl.one_line(b.about, 140)}" }}\n")
+    }
+    o.push("\n## Run it\n\n```sh\n")
+    if py {
+        o.push("${if packs.is_empty() { "" } else { "pip install -r requirements.txt\n" }}python3 run.py\n```\n\nIn your own code: `from wiring.flow import flow`, then `flow()`.\n")
+    } else {
+        o.push("${if packs.is_empty() { "" } else { "npm install\n" }}${if snakes && !k.beside("python").packs.is_empty() { "pip install -r requirements.txt\n" } else { "" }}npm start\n```\n\nNeeds Node 22.15 or newer${if snakes { " and Python 3. The Python bricks run in a program of their own (`python_side.py`), which starts and stops with the build" } else { "" }}. In your own code, run it the way `run.mjs` does.\n")
+    }
+    if f.stays() {
+        o.push("\nIt stays on until you stop it with Ctrl-C, and says where its page or address is. Add `--once` to go through it a single time${if py { "" } else { ": `npm start -- --once`" }}.\n")
+        if f.shared() { o.push("\nIts page is open to everyone on your Wi-Fi who has the address. The secret part of that address is in `.code`, which git leaves out.\n") }
+    }
+    o.push("\n## Licenses\n\nLicense for the whole: **$license**. ${if f.parts().is_empty() { "" } else { "Where every file comes from is in `NOTICE.md`." }}${if f.parts().len() < f.origins().len() { " The papers of what was written again are in `${flow_home(py)}/bricks/NOTICE.md`." } else { "" }}\n")
+    for x in clash { o.push("\n- Two parts want different versions of $x") }
+    if !clash.is_empty() { o.push("\n") }
+    o
+}
+
+// ---- The everyday steps ----
+
+const JS_PLAIN: str = r#"
+// The everyday steps between the parts, by ReapoLens.
+
+/** Waits for a result, and collects what comes piece by piece into a list. */
+export async function settle(value) {
+  const got = await value;
+  if (!got || typeof got !== 'object' || Array.isArray(got) || got instanceof Map || got instanceof Set || ArrayBuffer.isView(got)) return got;
+  if (!got[Symbol.asyncIterator] && typeof got.next !== 'function') return got;
+  const list = [];
+  for await (const one of got) if (list.push(one) >= 1000) break;
+  return list;
+}
+
+/** Runs one brick. */
+export const just = (_, work) => settle(work());
+// @pasted
+
+import { readFileSync as readIn } from 'node:fs';
+/** The text that comes in from outside, through standard input. */
+export const pasted = readIn(0, 'utf8');
+// @each
+
+/** Does the same for every item of a list. More lists go along side by side. */
+export async function each(list, work, ...more) {
+  const all = [list, ...more].map((x) => [...(x ?? [])]);
+  const out = [];
+  for (let i = 0; i < Math.min(...all.map((x) => x.length)); i++) {
+    try {
+      out.push(await settle(work(...all.map((x) => x[i]))));
+    } catch (e) {
+      if (e instanceof Error) e.message = `item ${i + 1}: ${e.message}`;
+      throw e;
+    }
+  }
+  return out;
+}
+// @webPage webData
+
+async function get(address) {
+  const answer = await fetch(address, { signal: AbortSignal.timeout(20000) }).catch((e) => {
+    throw new Error(`could not reach ${address} (${e.cause?.code ?? e.cause?.message ?? e.message})`);
+  });
+  if (!answer.ok) throw new Error(`${address} answered ${answer.status}`);
+  return answer;
+}
+// @webPage
+
+/** Reads a page from the internet, as it is or only its words. */
+export async function webPage(address, onlyWords = false) {
+  const page = await (await get(address)).text();
+  if (!onlyWords) return page;
+  const signs = { amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'", nbsp: ' ' };
+  return page.replace(/<(script|style|noscript)\b[\s\S]*?<\/\1>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/&(amp|lt|gt|quot|#39|nbsp);/g, (_, s) => signs[s]).replace(/\s+/g, ' ').trim();
+}
+// @webData
+
+/** Reads data (JSON) from the internet. */
+export const webData = async (address) => (await get(address)).json();
+// @file
+
+/** Reads a file from this computer. */
+export const file = async (path) => (await import('node:fs/promises')).readFile(path, 'utf8');
+// @pick sort
+
+/** Takes one thing out of data: `items.0.title`, or `items.*.title` for that of every item. */
+export function pick(from, what) {
+  let at = from;
+  const way = String(what).split('.').filter(Boolean);
+  for (let i = 0; i < way.length; i++) {
+    if (way[i] === '*') return (Array.isArray(at) ? at : Object.values(at ?? {})).map((one) => pick(one, way.slice(i + 1).join('.')));
+    const next = at instanceof Map ? at.get(way[i]) : at?.[way[i]];
+    if (next === undefined) throw new Error(`there is no "${way[i]}" in it${at && typeof at === 'object' ? (Object.keys(at).length ? `, only ${Object.keys(at).slice(0, 12).join(', ')}` : ', it is empty') : ''}`);
+    at = next;
+  }
+  return at;
+}
+// @keep
+
+/** Keeps the items that have these words in them. With commas, any of them will do. */
+export function keep(list, words) {
+  const want = String(words).toLowerCase().split(',').map((w) => w.trim()).filter(Boolean);
+  return [...list].filter((one) => {
+    const text = (typeof one === 'string' ? one : JSON.stringify(one) ?? '').toLowerCase();
+    return want.some((w) => text.includes(w));
+  });
+}
+// @sort
+
+/** Puts a list in order, by one thing in its items when they have more than one. */
+export function sort(list, by, biggestFirst = false) {
+  const key = (one) => (by ? pick(one, by) : one);
+  const order = (a, b) => (typeof a === 'number' && typeof b === 'number' ? a - b : String(a).localeCompare(String(b), undefined, { numeric: true }));
+  return [...list].sort((a, b) => order(key(a), key(b)) * (biggestFirst ? -1 : 1));
+}
+// @first
+
+/** Keeps the first items of a list. */
+export const first = (list, howMany = 10) => [...list].slice(0, howMany);
+// @join
+
+/** Makes one text out of a list. */
+export const join = (list, between = '\n') => [...list].map((one) => (typeof one === 'object' ? JSON.stringify(one) : String(one))).join(between);
+// @fillIn
+
+/** Puts results into a text, where it says {a}, {b} and {c}. */
+export function fillIn(text, a, b, c) {
+  const all = { a, b, c };
+  return text.replace(/\{([abc])\}/g, (_, k) => (all[k] === undefined ? '' : typeof all[k] === 'object' ? JSON.stringify(all[k], null, 2) : String(all[k])));
+}
+// @every
+
+/** The time now. `when` in flow.js says how often the build runs. */
+export const every = () => new Date();
+// @changed
+
+/** What's in a file. The build runs again whenever it's saved. */
+export const changed = async (path) => (await import('node:fs/promises')).readFile(path, 'utf8');
+// @asked
+
+let question = {};
+export const ask = (what) => {
+  question = what;
+};
+
+/** What came with the web request that set the build off. */
+export const asked = () => question;
+// @agents
+
+const last = new Map();
+// A shorter note over a longer one can leave a bit of the old one at the end.
+const note = (text) => {
+  for (let end = text.length; end > 1; end = text.lastIndexOf('}', end - 2) + 1) {
+    try {
+      return JSON.parse(text.slice(0, end));
+    } catch {}
+  }
+  return null;
+};
+const alive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === 'EPERM';
+  }
+};
+
+/** The Claude Code sessions on this computer, the ones that wait for you first. Claude Code notes down how each is doing; no chat is read. */
+export async function agents() {
+  const { readdir, readFile } = await import('node:fs/promises');
+  const home = process.env.CLAUDE_CONFIG_DIR || `${(await import('node:os')).homedir()}/.claude`;
+  const files = await readdir(`${home}/sessions`).catch((e) => {
+    if (e.code === 'ENOENT') return [];
+    throw e;
+  });
+  const out = [];
+  for (const file of files.filter((f) => /^\d+\.json$/.test(f))) {
+    const text = await readFile(`${home}/sessions/${file}`, 'utf8').catch(() => '');
+    const got = note(text);
+    if (got) last.set(file, got);
+    const s = last.get(file);
+    if (!s?.status || !alive(s.pid)) continue;
+    const state = s.status === 'waiting' ? 'waiting' : s.status !== 'idle' ? 'working' : s.promptedAt ? 'done' : 'ready';
+    const why = String(s.waitingFor ?? '');
+    const place = String(s.cwd ?? '').split('/').pop();
+    out.push({
+      name: s.name || place || 'Claude Code',
+      state,
+      since: new Date(s.statusUpdatedAt ?? s.startedAt ?? Date.now()).toISOString(),
+      note: state !== 'waiting' ? place : /permission/.test(why) ? 'needs a yes' : /input/.test(why) ? 'has a question' : why || 'waiting for you',
+    });
+  }
+  const order = ['waiting', 'working', 'done', 'ready'];
+  return out.sort((a, b) => order.indexOf(a.state) - order.indexOf(b.state) || (a.since < b.since ? -1 : 1));
+}
+// @screen
+
+/** What's on the page now. */
+export const board = { title: '', what: null, at: 0, tell() {} };
+
+/** Shows something on the build's page. */
+export function screen(what, title = '') {
+  Object.assign(board, { what, title, at: Date.now() });
+  board.tell();
+  return what;
+}
+"#
+
+const PY_PLAIN: str = r#"
+"""The everyday steps between the parts, by ReapoLens."""
+import asyncio
+import inspect
+import itertools
+import json
+import re
+
+LOOP = asyncio.new_event_loop()
+
+
+def settle(value):
+    """Waits for a result, and collects what comes piece by piece into a list."""
+    if inspect.isawaitable(value):
+        async def wait():
+            return await value
+        value = LOOP.run_until_complete(wait())
+    if inspect.isasyncgen(value):
+        async def collect():
+            out = []
+            async for one in value:
+                out.append(one)
+                if len(out) >= 1000:
+                    break
+            return out
+        return LOOP.run_until_complete(collect())
+    if hasattr(value, "__next__"):
+        return list(itertools.islice(value, 1000))
+    return value
+
+
+def just(_, work):
+    """Runs one brick."""
+    return settle(work())
+# @pasted
+
+import sys
+
+# The text that comes in from outside, through standard input.
+pasted = sys.stdin.buffer.read().decode("utf-8", "replace")
+# @each
+
+
+def each(items, work, *more):
+    """Does the same for every item of a list. More lists go along side by side."""
+    out = []
+    for i, row in enumerate(zip(items, *more)):
+        try:
+            out.append(settle(work(*row)))
+        except Exception as e:
+            e.args = (f"item {i + 1}: {e}",)
+            raise
+    return out
+# @web_page web_data
+
+
+def get(address):
+    import urllib.request
+    ask = urllib.request.Request(address, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(ask, timeout=20) as answer:
+        return answer.read().decode(answer.headers.get_content_charset() or "utf-8", "replace")
+# @web_page
+
+
+def web_page(address, only_words=False):
+    """Reads a page from the internet, as it is or only its words."""
+    import html
+    page = get(address)
+    if not only_words:
+        return page
+    page = re.sub(r"<(script|style|noscript)\b[\s\S]*?</\1>", " ", page, flags=re.I)
+    return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", page)).split())
+# @web_data
+
+
+def web_data(address):
+    """Reads data (JSON) from the internet."""
+    return json.loads(get(address))
+# @file
+
+
+def file(path):
+    """Reads a file from this computer."""
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+# @pick sort
+
+
+def pick(source, what):
+    """Takes one thing out of data: `items.0.title`, or `items.*.title` for that of every item."""
+    way = [bit for bit in str(what).split(".") if bit]
+    for i, bit in enumerate(way):
+        if bit == "*":
+            rest = ".".join(way[i + 1:])
+            return [pick(one, rest) for one in (source.values() if isinstance(source, dict) else source)]
+        try:
+            source = source[int(bit)] if isinstance(source, (list, tuple)) else source[bit] if isinstance(source, dict) else getattr(source, bit)
+        except (KeyError, IndexError, ValueError, AttributeError):
+            has = (f", only {', '.join(map(str, list(source)[:12]))}" if source else ", it is empty") if isinstance(source, dict) else ""
+            raise KeyError(f'there is no "{bit}" in it{has}') from None
+    return source
+# @keep
+
+
+def keep(items, words):
+    """Keeps the items that have these words in them. With commas, any of them will do."""
+    want = [w.strip().lower() for w in str(words).split(",") if w.strip()]
+    return [one for one in items if any(w in (one if isinstance(one, str) else json.dumps(one, default=str, ensure_ascii=False)).lower() for w in want)]
+# @sort
+
+
+def sort(items, by=None, biggest_first=False):
+    """Puts a list in order, by one thing in its items when they have more than one."""
+    return sorted(items, key=(lambda one: pick(one, by)) if by else None, reverse=biggest_first)
+# @first
+
+
+def first(items, how_many=10):
+    """Keeps the first items of a list."""
+    return list(itertools.islice(items, how_many))
+# @join
+
+
+def join(items, between="\n"):
+    """Makes one text out of a list."""
+    return between.join(one if isinstance(one, str) else json.dumps(one, default=str, ensure_ascii=False) for one in items)
+# @fill_in
+
+
+def fill_in(text, a="", b="", c=""):
+    """Puts results into a text, where it says {a}, {b} and {c}."""
+    found = {"a": a, "b": b, "c": c}
+    return re.sub(r"\{([abc])\}", lambda m: found[m[1]] if isinstance(found[m[1]], str) else json.dumps(found[m[1]], default=str, indent=2, ensure_ascii=False), text)
+# @every
+
+
+def every(minutes=15):
+    """The time now. `WHEN` in flow.py says how often the build runs."""
+    import datetime
+    return datetime.datetime.now()
+# @changed
+
+
+def changed(path):
+    """What's in a file. The build runs again whenever it's saved."""
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+# @asked
+
+
+QUESTION = {}
+
+
+def ask(what):
+    QUESTION.clear()
+    QUESTION.update(what)
+
+
+def asked():
+    """What came with the web request that set the build off."""
+    return dict(QUESTION)
+# @agents
+
+
+LAST = {}
+
+
+def alive(pid):
+    import os
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except (OSError, TypeError):
+        return False
+    return True
+
+
+def agents():
+    """The Claude Code sessions on this computer, the ones that wait for you first. Claude Code notes down how each is doing; no chat is read."""
+    import datetime
+    import os
+    import pathlib
+    folder = pathlib.Path(os.environ.get("CLAUDE_CONFIG_DIR") or pathlib.Path.home() / ".claude") / "sessions"
+    try:
+        files = [f for f in os.listdir(folder) if re.fullmatch(r"\d+\.json", f)]
+    except FileNotFoundError:
+        files = []
+    out = []
+    for file in files:
+        try:
+            # A shorter note over a longer one can leave a bit of the old one at the end.
+            LAST[file] = json.JSONDecoder().raw_decode((folder / file).read_text(encoding="utf-8"))[0]
+        except (OSError, ValueError):
+            pass
+        s = LAST.get(file) or {}
+        if not s.get("status") or not alive(s.get("pid")):
+            continue
+        state = "waiting" if s["status"] == "waiting" else "working" if s["status"] != "idle" else "done" if s.get("promptedAt") else "ready"
+        why = str(s.get("waitingFor") or "")
+        place = str(s.get("cwd") or "").split("/")[-1]
+        when = (s.get("statusUpdatedAt") or s.get("startedAt") or 0) / 1000
+        out.append({
+            "name": s.get("name") or place or "Claude Code",
+            "state": state,
+            "since": datetime.datetime.fromtimestamp(when, datetime.timezone.utc).isoformat(),
+            "note": place if state != "waiting" else "needs a yes" if "permission" in why else "has a question" if "input" in why else why or "waiting for you",
+        })
+    return sorted(out, key=lambda a: (["waiting", "working", "done", "ready"].index(a["state"]), a["since"]))
+# @screen
+
+
+# What's on the page now.
+board = {"title": "", "what": None, "at": 0, "tell": lambda: None}
+
+
+def screen(what, title="", wifi=False):
+    """Shows something on the build's page."""
+    import time
+    board.update(what=what, title=title, at=round(time.time() * 1000))
+    board["tell"]()
+    return what
+"#

@@ -1,0 +1,294 @@
+namespace rl
+
+// JavaScript semantics, so ported modules behave exactly like RepoLens v3.
+// A JS value is an `Option<std.json.Cursor>`: `.None` is `undefined` (missing), a cursor of
+// kind Null is `null`.
+
+
+/// The i-th JS argument.
+pub fn arg(args: std.json.Cursor, i: u64) -> Option<std.json.Cursor> {
+    let .Ok(x) = try args.index(i) else { return .None }
+    .Some(x)
+}
+
+/// `v.key` (undefined when v isn't an object or has no such key).
+pub fn get(v: Option<std.json.Cursor>, key: str) -> Option<std.json.Cursor> {
+    let .Some(c) = v else { return .None }
+    if (c.kind() ?? .Null) != .Object {
+        return .None
+    }
+    c.get_field(key) ?? .None
+}
+
+pub fn kind_of(v: Option<std.json.Cursor>) -> Option<std.json.Kind> {
+    let .Some(c) = v else { return .None }
+    let .Ok(k) = try c.kind() else { return .None }
+    .Some(k)
+}
+
+pub fn is_nullish(v: Option<std.json.Cursor>) -> bool {
+    let .Some(k) = kind_of(v) else { return true }
+    k == .Null
+}
+
+/// JS truthiness.
+pub fn truthy(v: Option<std.json.Cursor>) -> bool {
+    let .Some(c) = v else { return false }
+    match c.kind() ?? .Null {
+        .Null => false,
+        .Bool => c.as_bool() ?? false,
+        .Number => {
+            let n: f64 = c.as_f64() ?? 0.0
+            n != 0.0 && n == n
+        },
+        .Str => !(c.as_str() ?? "").is_empty(),
+        .Array => true,
+        .Object => true,
+    }
+}
+
+/// `String(v)`: undefined -> "undefined", null -> "null", arrays join with ",".
+pub fn tpl(v: Option<std.json.Cursor>) -> str {
+    let .Some(c) = v else { return "undefined" }
+    match c.kind() ?? .Null {
+        .Null => "null",
+        .Bool => if c.as_bool() ?? false { "true" } else { "false" },
+        .Number => num_str(c.as_f64() ?? 0.0),
+        .Str => c.as_str() ?? "",
+        .Array => {
+            let parts: Vec<str> = []
+            let items = c
+            while true {
+                let .Some(x) = items.next_elem() ?? .None else { break }
+                parts.push(if is_nullish(.Some(x)) { "" } else { tpl(.Some(x)) })
+            }
+            std.text.join(parts, ",")
+        },
+        .Object => "[object Object]",
+    }
+}
+
+/// `String(v ?? '')`.
+pub fn text(v: Option<std.json.Cursor>) -> str {
+    if is_nullish(v) { "" } else { tpl(v) }
+}
+
+/// `Number(s)` for decimal text.
+fn num_of_str(raw: str) -> Option<f64> {
+    let s: str = js_trim(raw)
+    if s.is_empty() {
+        return .Some(0.0)
+    }
+    let .Ok(n) = try std.num.parse_f64(s) else { return .None }
+    .Some(n)
+}
+
+/// `Number(v)`; `.None` stands for NaN.
+pub fn num(v: Option<std.json.Cursor>) -> Option<f64> {
+    let .Some(c) = v else { return .None }
+    match c.kind() ?? .Null {
+        .Null => .Some(0.0),
+        .Bool => .Some(if c.as_bool() ?? false { 1.0 } else { 0.0 }),
+        .Number => {
+            let .Ok(n) = try c.as_f64() else { return .None }
+            .Some(n)
+        },
+        .Str => num_of_str(c.as_str() ?? ""),
+        .Array => num_of_str(tpl(v)),
+        .Object => .None,
+    }
+}
+
+/// `(v || []).length` for arrays and strings (0 otherwise).
+pub fn len_of(v: Option<std.json.Cursor>) -> u64 {
+    if !truthy(v) {
+        return 0
+    }
+    let .Some(c) = v else { return 0 }
+    match c.kind() ?? .Null {
+        .Array => {
+            let n: u64 = 0
+            let items = c
+            while true {
+                let .Some(_) = items.next_elem() ?? .None else { break }
+                n += 1
+            }
+            n
+        },
+        .Str => utf16_len(c.as_str() ?? ""),
+        _ => 0,
+    }
+}
+
+/// The elements of an array (empty for anything else).
+pub fn items(v: Option<std.json.Cursor>) -> Vec<std.json.Cursor> {
+    let out: Vec<std.json.Cursor> = []
+    let .Some(c) = v else { return out }
+    if (c.kind() ?? .Null) != .Array {
+        return out
+    }
+    // An element borrows the cursor that yields it, so walk once for the bounds (linear, where
+    // `c.index(i)` rescans from the start each time) and then slice them.
+    let src: [u8] = c.raw() ?? return out
+    let ends: Vec<(u64, u64)> = []
+    let walk = std.json.Cursor.new(src)
+    while true {
+        let n: u64 = match walk.next_elem() ?? .None {
+            .Some(x) => (x.raw() ?? break).len(),
+            .None => break,
+        }
+        let end: u64 = walk.offset()
+        ends.push((end - n, end))
+    }
+    for e in ends {
+        out.push(std.json.Cursor.new(src[e.0..e.1]))
+    }
+    out
+}
+
+/// JS string length counts UTF-16 code units.
+pub fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    for ch in s.chars() {
+        n += if ch >= 65536 { 2 } else { 1 }
+    }
+    n
+}
+
+/// `Number.prototype.toString()` for the values RepoLens prints.
+pub fn num_str(x: f64) -> str {
+    if x != x {
+        return "NaN"
+    }
+    if x == std.f64.floor(x) && x < 1e21 && x > -1e21 {
+        // Past 2^63 the integer cast would clamp.
+        return if x > -9e18 && x < 9e18 { std.text.show(x.to_i64()) } else { to_fixed(x, 0) }
+    }
+    js_exponent(std.text.show(x))
+}
+
+/// A shortest-digits number text in JS's form: plain down to 1e-6 and up to 1e21, else `1.5e-7`.
+priv fn js_exponent(s: str) -> str {
+    let e: u64 = s.find("e") ?? s.len()
+    if e == s.len() {
+        return s.clone()
+    }
+    let sign: str = if s.starts_with("-") { "-" } else { "" }
+    let mantissa: str = s[sign.len()..e].clone()
+    let digits: str = mantissa.replace(".", "")
+    let power: str = s[e + 1..s.len()].clone()
+    let down: bool = power.starts_with("-")
+    let n: u64 = 0
+    for i in 0..power.len() {
+        if power.byte(i) >= 48 && power.byte(i) <= 57 {
+            n = n * 10 + (power.byte(i) - 48).to_u64()
+        }
+    }
+    if down && n <= 6 {
+        return "${sign}0.${"000000"[0..n - 1]}$digits"
+    }
+    if !down && n < 21 && digits.len() <= n + 1 {
+        for _ in digits.len()..n + 1 {
+            digits.push("0")
+        }
+        return "$sign$digits"
+    }
+    "$sign${mantissa}e${if down { "-" } else { "+" }}$n"
+}
+
+/// `Math.round`.
+pub fn js_round(x: f64) -> f64 {
+    std.f64.floor(x + 0.5)
+}
+
+/// `x.toFixed(d)`.
+pub fn to_fixed(x: f64, d: u64) -> str {
+    std.text.fmt_f64_fixed(x, d)
+}
+
+/// A result that is plain text: it crosses to JavaScript as it is, behind a byte no JSON
+/// starts with, instead of being escaped here and parsed again there.
+pub fn as_text(s: str) -> str { "\u{1}$s" }
+
+/// JSON encoding of a string.
+pub fn jstr(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(34)
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c == 34 {
+            b.push_str("\\\"")
+        } else if c == 92 {
+            b.push_str("\\\\")
+        } else if c == 10 {
+            b.push_str("\\n")
+        } else if c == 13 {
+            b.push_str("\\r")
+        } else if c == 9 {
+            b.push_str("\\t")
+        } else if c == 8 {
+            b.push_str("\\b")
+        } else if c == 12 {
+            b.push_str("\\f")
+        } else if c < 32 {
+            b.push_str("\\u00")
+            b.push_byte(hex(c / 16))
+            b.push_byte(hex(c % 16))
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.push_byte(34)
+    b.to_str() ?? "\"\""
+}
+
+priv fn hex(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 87 + n }
+}
+
+/// JSON encoding of an optional string (`null` when absent).
+pub fn jstr_or_null(s: Option<str>) -> str {
+    let .Some(v) = s else { return "null" }
+    jstr(v)
+}
+
+/// JS `\s` (whitespace and line terminators) for one code point.
+pub fn is_js_space(ch: u32) -> bool {
+    ch == 9 || ch == 10 || ch == 11 || ch == 12 || ch == 13 || ch == 32 || ch == 160 || ch == 5760 || (ch >= 8192 && ch <= 8202) || ch == 8232 || ch == 8233 || ch == 8239 || ch == 8287 || ch == 12288 || ch == 65279
+}
+
+/// JS line terminators (what `.` in a regex won't match).
+pub fn is_line_term(ch: u32) -> bool {
+    ch == 10 || ch == 13 || ch == 8232 || ch == 8233
+}
+
+/// `String.prototype.trim()` (JS whitespace set).
+pub fn js_trim(s: str) -> str {
+    let start: u64 = 0
+    let end: u64 = s.len()
+    loop (i: u64 = 0) {
+        if i >= s.len() {
+            break
+        }
+        let d = std.text.decode_char(s, i)
+        if !is_js_space(d.c) {
+            start = i
+            break
+        }
+        start = i + d.len
+        continue(i + d.len)
+    }
+    let last: u64 = start
+    loop (i: u64 = start) {
+        if i >= s.len() {
+            break
+        }
+        let d = std.text.decode_char(s, i)
+        if !is_js_space(d.c) {
+            last = i + d.len
+        }
+        continue(i + d.len)
+    }
+    end = last
+    s[start..end].clone()
+}

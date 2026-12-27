@@ -1,0 +1,140 @@
+namespace app
+
+// "Make it a brick": one press has Claude write a part again that builds can't run. ReapoLens puts the checks to it and
+// keeps it only when every answer is right (see `cli/rewrite_run`). Nothing here starts by itself.
+
+/// Nobody waits longer than this for one brick.
+const BRICK_MINUTES: u64 = 12
+
+/// While Claude is at it. There's one at a time.
+pub struct Rewriting {
+    pub part: str,
+    pub lang: workshop.Lang,
+    pub steps: Vec<Step> = [],
+    pub stopping: bool = false,
+}
+
+pub enum Bricks {
+    Go { id: str, lang: workshop.Lang },
+    Stop,
+}
+
+/// How many bricks it had tested so far.
+pub fn Rewriting.tried(r: Rewriting) -> u64 {
+    let n: u64 = 0
+    for x in r.steps { if x.tool == "make_brick" && x.ended && !x.bad { n += 1 } }
+    n
+}
+
+/// What Claude is doing right now, in a few words.
+pub fn Rewriting.words(r: Rewriting) -> str {
+    if r.stopping { return "Stopping" }
+    if r.steps.is_empty() { return "Reading the original" }
+    let last: view Step = r.steps[r.steps.len() - 1]
+    if !last.ended { return step_words(last) }
+    match last.tool {
+        "make_brick" => if last.works { "Done" } else if last.bad { "Writing it again" } else { "Not right yet, writing it again" },
+        _ => if r.tried() == 0 { "Writing it in ${lang_word(r.lang)}" } else { "Thinking" },
+    }
+}
+
+/// The language as the user knows it: what builds call JavaScript/TypeScript.
+pub fn lang_word(l: workshop.Lang) -> str { if l == .Python { "Python" } else { "JavaScript" } }
+
+/// The language a new brick should be in: that of the build on the table, or JavaScript.
+pub fn State.brick_lang(s: State) -> workshop.Lang { if s.table.flow.lang() == .Some(workshop.Lang.Python) { .Python } else { .Js } }
+
+/// Which of a part's bricks to show and use: the one the build on the table can take, or the first.
+pub fn State.brick_of(s: State, p: workshop.Part) -> Option<workshop.Rewrite> {
+    if p.bricks.is_empty() { return .None }
+    for r in p.bricks { if r.lang == s.brick_lang() { return .Some(r.clone()) } }
+    .Some(p.bricks[0].clone())
+}
+
+pub fn State.rewrite(mut s: State, b: Bricks) {
+    match b {
+        .Go { id, lang } => {
+            // Claude does one thing at a time for the buttons, ideas included.
+            if s.ai.is_none() || s.rewriting.is_some() || s.making.is_some() || s.testing.is_some() { return }
+            let at: u64 = s.part(id) ?? return
+            if !workshop.cant_brick(s.parts[at]).is_empty() { return }
+            s.rewrite_bad = ""
+            s.rewrite_failed = ""
+            s.rewriting = .Some(Rewriting { part: id.clone(), lang })
+            s.send(.Rewrite { id: id.clone(), lang })
+        },
+        .Stop => {
+            let .Some(old) = s.rewriting else { return }
+            if old.stopping { return }
+            s.rewriting = .Some(Rewriting { stopping: true, ..old.clone() })
+            s.send(.StopMake, 0)
+        },
+    }
+}
+
+pub fn State.rewrote(mut s: State, news: News) {
+    match news {
+        .Bricking { heard } => {
+            let .Some(old) = s.rewriting else { return }
+            let r: Rewriting = old.clone()
+            match heard {
+                .Doing { step } => r.steps.push(step.clone()),
+                .Done { id, bad, text } => for i in 0..r.steps.len() { if r.steps[i].id == id && !r.steps[i].ended { r.steps[i].settle(bad, text) } },
+                _ => {},
+            }
+            s.rewriting = .Some(r)
+        },
+        .BrickOver { id, made, why } => {
+            s.answered()
+            let .Some(r) = s.rewriting else { return }
+            let was: Rewriting = r.clone()
+            s.rewriting = .None
+            if made is .Some(b) {
+                if s.part(id) is .Some(i) {
+                    let all: Vec<workshop.Rewrite> = [b.clone()]
+                    for x in s.parts[i].bricks { if x.lang != b.lang { all.push(x.clone()) } }
+                    s.parts[i].bricks = move all
+                    let more: u64 = s.shown
+                    s.sift()
+                    s.shown = more
+                }
+                // The workers look for what fits, too.
+                s.send(.Load)
+                return
+            }
+            if was.stopping { return }
+            let said: str = why.clone()
+            // Its own reason says the most.
+            for x in was.steps { if x.tool == "give_up" && x.ended && !x.bad && !x.said.is_empty() { said = "${s.ai_name()} says it can't be one: ${x.said}" } }
+            if said.is_empty() { said = if was.tried() == 0 { "${s.ai_name()} handed no brick in this time." } else { "${s.ai_name()} tried ${if was.tried() == 1 { "once" } else { "${was.tried()} times" }}, and it never gave all the right answers. Nothing was kept." } }
+            s.rewrite_bad = id.clone()
+            s.rewrite_failed = said
+        },
+        _ => {},
+    }
+}
+
+/// One brick, from the press to the end. Works on the same line as the ideas: one after the other.
+pub fn brick_job(job: Job, jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let .Rewrite { id, lang } = job else { return }
+    let since: u64 = now_s()
+    let why: str = have_written(id, lang, jobs, news) catch { rl.Thrown { msg } => sentence(msg) }
+    // What's kept counts, however the talk with Claude ended.
+    let made: Option<workshop.Rewrite> = .None
+    for r in repolen.read_rewrites(repolen.shelf_dir() ?? "") { if r.part == id && r.at >= since && (made.is_none() || r.lang == lang) { made = .Some(r.clone()) } }
+    let _ = news.send(.BrickOver { id: id.clone(), made, why })
+}
+
+/// Gives back what went wrong, if anything.
+priv fn have_written(id: str, lang: workshop.Lang, jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    not_from_a_chat()?
+    let ai: repolen.Ai = repolen.the_ai()?
+    let bad: Vec<str> = []
+    let parts: Vec<workshop.Part> = repolen.all_parts(repolen.read_shelf(repolen.shelf_dir()?, mut bad))
+    let at: u64 = workshop.part_named(parts, id) ?? fail rl.Thrown { msg: "that part isn't on the shelf any more" }
+    let no: str = workshop.cant_brick(parts[at])
+    if !no.is_empty() { fail rl.Thrown { msg: no } }
+    let o = Order { rules: workshop.MAKER, words: workshop.maker_words(parts[at], lang), round: "${now_s()}", part: parts[at].id.clone(), minutes: BRICK_MINUTES }
+    let end: Heard = ask_once(ai, o, jobs, news)?
+    if end is .Over { bad: broke, said } && broke { why_not(said) } else { "" }
+}

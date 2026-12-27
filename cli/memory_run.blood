@@ -1,0 +1,80 @@
+namespace repolen
+
+// Where the workshop's memory is kept: a small file for each thing that happened, next to the shelf. ReapoLens only ever
+// adds to it. What goes, goes because the user said so.
+
+pub fn memory_dir(shelf: str) -> str { "${workshop.folder_of(shelf)}/memory" }
+
+/// Writes down that something happened, and gives back its number.
+pub fn note_event(shelf: str, e: workshop.Event) -> str needs { std.sys.Fs, std.sys.Clock } fails { rl.Thrown } {
+    if shelf.is_empty() { fail thrown("don't know where the memory is") }
+    if workshop.kind_said(e.kind).is_empty() { fail thrown("there's no such note: ${e.kind}") }
+    let dir: str = memory_dir(shelf)
+    let now: u64 = (std.time.wall_ns() / 1000000000).to_u64()
+    let one: workshop.Event = e.clone()
+    if one.at == 0 { one.at = now }
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail thrown("could not make $dir: ${e.kind.message()}") }
+    one.id = free_id(dir, now)
+    try { std.sys.Fs.write_atomic("$dir/${one.id}.json", std.bytes.of_str("${workshop.event_json(one)}\n"))? } catch { e => fail thrown("could not write in $dir: ${e.kind.message()}") }
+    one.id.clone()
+}
+
+/// Everything that's remembered, the oldest first, and how many notes couldn't be read.
+pub fn read_events(shelf: str) -> (Vec<workshop.Event>, u64) needs { std.sys.Fs } {
+    let names: Vec<(u64, str)> = []
+    for e in std.sys.Fs.list(memory_dir(shelf)) ?? [] {
+        if !e.name.ends_with(".json") { continue }
+        names.push((std.num.parse_u64(e.name[0..e.name.len() - 5]) ?? continue, e.name.clone()))
+    }
+    names.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<workshop.Event> = []
+    let bad: u64 = 0
+    for n in names {
+        let (xs, worse) = workshop.events_from(std.sys.Fs.read_text("${memory_dir(shelf)}/${n.1}") ?? "?")
+        bad += worse
+        for x in xs { out.push(x.clone()) }
+    }
+    (out, bad)
+}
+
+/// Takes one note out, because the user said so.
+pub fn forget_event(shelf: str, id: str) needs { std.sys.Fs } fails { rl.Thrown } {
+    if !build_id(id) || !(std.sys.Fs.exists("${memory_dir(shelf)}/$id.json") ?? false) { fail thrown("there's no note $id. See them all with: repolen memory") }
+    try { std.sys.Fs.remove("${memory_dir(shelf)}/$id.json")? } catch { e => fail thrown("could not remove it: ${e.kind.message()}") }
+}
+
+/// `repolen memory`: look at it, take it along, take one note out, or begin again.
+pub fn memory_command(args: Vec<str>, shelf: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { rl.Thrown } {
+    let (all, bad) = read_events(shelf)
+    let gone: str = option(args, "--forget")
+    if !gone.is_empty() {
+        forget_event(shelf, gone)?
+        return "  Forgotten.\n"
+    }
+    let to: str = option(args, "--export")
+    if !to.is_empty() {
+        if std.sys.Fs.exists(to) ?? false { fail thrown("$to is already there") }
+        let o: str = ""
+        for e in all { o.push("${workshop.event_json(e)}\n") }
+        try { std.sys.write_text(to, o)? } catch { e => fail thrown("could not write $to: ${e.kind.message()}") }
+        return "  ${workshop.count(all.len(), "note")} written to $to\n"
+    }
+    if args.contains("--reset") {
+        if all.is_empty() && bad == 0 { return "  There's nothing remembered yet.\n" }
+        if !args.contains("--yes") { return "  This forgets ${workshop.count(all.len(), "note")} about what you liked and turned down. Your ideas and builds stay.\n  If you want that: repolen memory --reset --yes\n" }
+        // Put aside rather than thrown away.
+        let aside: str = "${memory_dir(shelf)}-until-${(std.time.wall_ns() / 1000000000).to_u64()}"
+        try { std.sys.Fs.rename(memory_dir(shelf), aside)? } catch { e => fail thrown("could not put it aside: ${e.kind.message()}") }
+        return "  Forgotten. The old notes are in $aside, in case you want them back.\n"
+    }
+    if args.contains("--json") {
+        let rows: Vec<str> = []
+        for e in all { rows.push(workshop.event_json(e)) }
+        return "${rl.json_arr(rows)}\n"
+    }
+    if all.is_empty() { return "\n  Nothing remembered yet. It begins when you say something about an idea.\n\n" }
+    let o: str = "\n  What the workshop remembers, the newest first\n\n${workshop.events_said(all)}\n"
+    if bad > 0 { o.push("  ${workshop.count(bad, "note")} can't be read and was left as it is.\n") }
+    o.push("  Take one out: repolen memory --forget <number>     All of it to a file: --export <file>     Begin again: --reset\n\n")
+    o
+}

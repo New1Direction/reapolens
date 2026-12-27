@@ -1,0 +1,433 @@
+namespace research
+
+// Frustration discovery, request-vs-noise classification, cross-platform engagement & freshness
+// normalization (adapted from last30days-skill), and strict Observed-vs-Inferred demand accounting.
+// Never invents audience sizes, market values, or customer willingness to pay. Pure core: no I/O.
+
+/// Specific categories of real human pain we actively search for.
+@derive(Copy, std.Eq, std.Show)
+pub enum PainTag {
+    Frustration,
+    Abandoned,
+    ExpensiveWorkaround,
+    RepetitiveManual,
+    MissingFeature,
+    SwitchingCost,
+    FailedAttempt,
+}
+
+const PAIN_TAGS: [(PainTag, str); 7] = [
+    (.Frustration, "frustration"),
+    (.Abandoned, "abandoned-project"),
+    (.ExpensiveWorkaround, "expensive-workaround"),
+    (.RepetitiveManual, "repetitive-manual"),
+    (.MissingFeature, "missing-feature"),
+    (.SwitchingCost, "switching-cost"),
+    (.FailedAttempt, "failed-attempt"),
+]
+
+pub fn PainTag.label(t: PainTag) -> str { for x in PAIN_TAGS { if x.0 == t { return x.1.clone() } }; "frustration" }
+
+/// Distinguishes real human problem requests from speculation, marketing, and shallow engagement.
+@derive(Copy, std.Eq, std.Show)
+pub enum SignalKind {
+    ActualRequest,
+    PainReport,
+    WorkaroundReport,
+    Speculation,
+    MarketingPromo,
+    ShallowEngagement,
+}
+
+pub fn SignalKind.label(k: SignalKind) -> str {
+    match k {
+        .ActualRequest => "actual-request",
+        .PainReport => "pain-report",
+        .WorkaroundReport => "workaround-report",
+        .Speculation => "speculation",
+        .MarketingPromo => "marketing-promo",
+        .ShallowEngagement => "shallow-engagement",
+    }
+}
+
+pub fn SignalKind.is_real_signal(k: SignalKind) -> bool {
+    k == .ActualRequest || k == .PainReport || k == .WorkaroundReport
+}
+
+/// Freshness decay mode adapted from last30days-skill `lib/dates.py`.
+@derive(Copy, std.Eq, std.Show)
+pub enum FreshMode { StrictRecent, BalancedRecent, Evergreen }
+
+/// One raw discovered post/issue/comment/review to evaluate for genuine human demand.
+pub struct DiscoveryItem {
+    pub id: str = "",
+    pub source: str,
+    pub url: str,
+    pub title: str,
+    pub text: str,
+    pub who: str = "",
+    /// Days since 1970 (0 when unknown).
+    pub day: u64 = 0,
+    pub date: str = "",
+    pub got: u64 = 0,
+    pub votes: u64 = 0,
+    pub replies: u64 = 0,
+    pub sort: Sort = .Thread,
+    pub axis: StrategyAxis = .Seed,
+    /// True if authored by a tool/product maker talking about their own tool.
+    pub own: bool = false,
+    pub is_repost: bool = false,
+    pub repost_of: str = "",
+}
+
+pub struct ClassifiedSignal {
+    pub item: DiscoveryItem,
+    pub kind: SignalKind,
+    pub pains: Vec<PainTag>,
+    pub urgency_markers: Vec<str>,
+    pub workaround_quote: str = "",
+    pub wtp_quote: str = "",
+    pub engagement: u64 = 0,
+    pub freshness: u64 = 0,
+    pub relevance: f64 = 0.0,
+    pub rank_score: f64 = 0.0,
+}
+
+/// Strictly observed fact tied to an exact evidence ID and source URL.
+pub struct ObservedFact {
+    pub evidence_id: str,
+    pub url: str,
+    pub source: str,
+    pub date: str,
+    pub who: str,
+    pub category: str,
+    pub statement: str,
+    pub quote: str,
+}
+
+/// Explicitly labeled inference derived from observed facts (never presented as observed truth).
+pub struct InferredNote {
+    pub category: str,
+    pub statement: str,
+    pub basis: str,
+    pub uncertainty: str,
+}
+
+/// Complete demand analysis cleanly separating observed facts from inferred demand.
+pub struct DemandLedger {
+    pub topic: str,
+    pub total_examined: u64 = 0,
+    pub real_signals: u64 = 0,
+    pub independent_authors: u64 = 0,
+    pub sources_with_real_signals: Vec<str> = [],
+    pub duplicates_collapsed: u64 = 0,
+    pub same_author_collapsed: u64 = 0,
+    pub marketing_filtered: u64 = 0,
+    pub speculation_filtered: u64 = 0,
+    pub engagement_noise_filtered: u64 = 0,
+    pub earliest_day: u64 = 0,
+    pub latest_day: u64 = 0,
+    pub trend: str = "insufficient-data",
+    pub pain_counts: Vec<(str, u64)> = [],
+    pub urgency_markers: Vec<str> = [],
+    pub workarounds: Vec<Proof> = [],
+    pub wtp_quotes: Vec<Proof> = [],
+    pub observed: Vec<ObservedFact> = [],
+    pub inferred: Vec<InferredNote> = [],
+    pub meets_confidence_floor: bool = false,
+    pub strategies_seen: Vec<StrategyAxis> = [],
+    pub classified: Vec<ClassifiedSignal> = [],
+}
+
+// ---- Signal patterns ----
+
+const FRUST_CUES: str = "frustrat|painful|annoying|nightmare|terrible|unusable|broken|drives me crazy|wasting hours|waste hours|headache|brittle|awful|horrible|struggling with|stuck on|pain point|kills my|keeps crashing|silently fails|silent fallback|silently|breaks down|flaky|memory leak|regression"
+const ABANDON_CUES: str = "abandoned|unmaintained|archived|no longer maintained|dead project|stopped maintaining|hasn't been updated|no commits in|deprecated without|author disappeared"
+const WORKAROUND_CUES: str = "workaround|hack around|duct tape|by hand|manually |manual spreadsheet|bash script|shell script|cron job|copy paste|copy-paste|kludge|ended up writing|currently have to|we have to manually|i just manually|costs $|paying $|overpriced|too expensive"
+const MANUAL_CUES: str = "every day|every week|repeatedly|manual process|repetitive|tedious|boilerplate|over and over|each time i|every single time|by hand every|hours a week|hours per week"
+const MISSING_CUES: str = "doesn't support|does not support|doesn't catch|does not catch|no support for|missing feature|lacks support|wish it had|is there a tool|is there any tool|still no way|no good way to|cannot |can't |unable to |why is there no|looking for a tool|need a tool|we need |need a |need an |need offline|only checks |without tracking"
+const SWITCH_CUES: str = "migrating from|locked into|vendor lock|switching from|switching cost|hard to migrate|rewrite everything|can't export|no export|trapped in|porting from|moving away from"
+const FAIL_CUES: str = "tried .* failed|didn't work|did not work|gave up on|keeps failing|out of memory|oom|crashes when|hangs on|freezes|fails to |deadlock|segfault|throttl|fallback to cpu|falls back to cpu|pass ci silently|passes silently|mask regressions|misses slow|corrupts|data loss"
+
+const PROMO_CUES: str = "show hn:|i built |we built |we launched |launching |announcing our|check out my|check out our|use promo|use code|discount code|join our waitlist|sign up now|try our new|proud to announce|introducing our"
+const SPECULATION_CUES: str = "what if someday|hypothetically|in 10 years|might eventually|i bet people would|i think people might|wouldn't it be cool if|just an idea i had|shower thought|pure speculation|i wonder if"
+const SHALLOW_EXACT: [str; 14] = ["+1", "same", "same here", "following", "bump", "me too", "interesting", "cool", "awesome", "nice", "subscribed", "watching", "this!", "agreed"]
+const URGENCY_CUES: str = "blocker|blocking|production|outage|oom|out of memory|crashes|losing hours|every day|deadline|cannot ship|can't train|unusable|corrupts|data loss|silent fallback"
+const WTP_CUES: str = "would pay|willing to pay|happy to pay|gladly pay|currently paying|we pay $|i pay $|paying $|budget for|shut up and take my money|paid tier|worth paying"
+
+/// Absolute log-reference engagement normalization (adapted from last30days-skill `lib/signals.py`).
+/// Returns 0..100 without per-batch min-max distortion.
+pub fn engagement_score(source: str, votes: u64, replies: u64) -> u64 {
+    let low: str = std.text.ascii_lower_str(source)
+    let (raw, ref_val): (f64, f64) = match low {
+        "reddit" => (0.55 * std.f64.ln(1.0 + votes.to_f64()) + 0.45 * std.f64.ln(1.0 + replies.to_f64()), 7.6),
+        "hacker news" => (0.55 * std.f64.ln(1.0 + votes.to_f64()) + 0.45 * std.f64.ln(1.0 + replies.to_f64()), 6.2),
+        "x" => (0.65 * std.f64.ln(1.0 + votes.to_f64()) + 0.35 * std.f64.ln(1.0 + replies.to_f64()), 9.2),
+        "github" => (0.55 * std.f64.ln(1.0 + votes.to_f64()) + 0.45 * std.f64.ln(1.0 + replies.to_f64()), 5.5),
+        "stack exchange" | "software recommendations" => (0.60 * std.f64.ln(1.0 + votes.to_f64()) + 0.40 * std.f64.ln(1.0 + replies.to_f64()), 5.2),
+        _ => (0.50 * std.f64.ln(1.0 + votes.to_f64()) + 0.50 * std.f64.ln(1.0 + replies.to_f64()), 5.0),
+    }
+    if votes == 0 && replies == 0 { return 0 }
+    std.num.clamp(raw / ref_val * 100.0, 0.0, 100.0).to_u64()
+}
+
+/// Mode-aware linear freshness score (0..100), adapted from last30days-skill `lib/dates.py`.
+pub fn freshness_score(day: u64, today: u64, max_days: u64, mode: FreshMode) -> u64 {
+    if day == 0 || today == 0 || max_days == 0 { return 0 }
+    let age: u64 = if today > day { today - day } else { 0 }
+    let base: u64 = if age >= max_days { 0 } else { (max_days - age) * 100 / max_days }
+    match mode {
+        .StrictRecent => base,
+        .BalancedRecent => std.num.min(base * 8 / 10 + 10, 100),
+        .Evergreen => std.num.min(base * 6 / 10 + 40, 100),
+    }
+}
+
+/// Detect specific pain categories in a text.
+pub fn detect_pains(text: str) -> Vec<PainTag> {
+    let low: str = " ${std.text.ascii_lower_str(text)} "
+    let out: Vec<PainTag> = []
+    if any_in(low, FRUST_CUES) { out.push(.Frustration) }
+    if any_in(low, ABANDON_CUES) { out.push(.Abandoned) }
+    if any_in(low, WORKAROUND_CUES) { out.push(.ExpensiveWorkaround) }
+    if any_in(low, MANUAL_CUES) { out.push(.RepetitiveManual) }
+    if any_in(low, MISSING_CUES) { out.push(.MissingFeature) }
+    if any_in(low, SWITCH_CUES) { out.push(.SwitchingCost) }
+    if any_in(low, FAIL_CUES) { out.push(.FailedAttempt) }
+    out
+}
+
+/// Extract first verbatim sentence matching a cue list (for workarounds or explicit WTP).
+priv fn first_matching_sentence(text: str, cues: str) -> str {
+    for s in sentences(prose(text)) {
+        let low: str = " ${std.text.ascii_lower_str(s)} "
+        if any_in(low, cues) && s.len() >= 16 && s.len() <= 320 { return rl.one_line(s, 280) }
+    }
+    ""
+}
+
+/// Classify a single discovery item into actual request / pain report / workaround vs
+/// marketing promo / speculation / shallow engagement.
+pub fn classify_signal(item: DiscoveryItem, topic: str, makers: Vec<str>, today: u64) -> ClassifiedSignal {
+    let combined: str = "${item.title}\n${item.text}"
+    let low: str = " ${std.text.ascii_lower_str(combined)} "
+    let title_low: str = std.text.ascii_lower_str(item.title.trim())
+    let body_norm: str = normalize_quote_text(item.text)
+    let author_low: str = std.text.ascii_lower_str(item.who.trim())
+    let is_maker: bool = item.own || (!author_low.is_empty() && makers.contains(author_low))
+    let pains: Vec<PainTag> = detect_pains(combined)
+    let work_q: str = first_matching_sentence(combined, WORKAROUND_CUES)
+    let wtp_q: str = first_matching_sentence(combined, WTP_CUES)
+    let urg: Vec<str> = []
+    for cue in URGENCY_CUES.split("|") {
+        if !cue.is_empty() && low.contains(cue) && !urg.contains(cue) { urg.push(cue.clone()) }
+    }
+    let kind: SignalKind = if is_maker || any_in(" $title_low ", PROMO_CUES) || any_in(low, PROMO_CUES) {
+        .MarketingPromo
+    } else if workshop.one_of(body_norm, SHALLOW_EXACT) || (polar_words(combined).len() < 6 && pains.is_empty()) {
+        .ShallowEngagement
+    } else if any_in(low, SPECULATION_CUES) && pains.is_empty() && work_q.is_empty() {
+        .Speculation
+    } else if !work_q.is_empty() {
+        .WorkaroundReport
+    } else if !pains.is_empty() {
+        if any_in(low, "is there |looking for |need a tool|wish it had|feature request|would love a") || item.title.contains("?") {
+            .ActualRequest
+        } else {
+            .PainReport
+        }
+    } else if item.title.contains("?") || any_in(low, "looking for|recommend|alternative to|how do you") {
+        .ActualRequest
+    } else {
+        .Speculation
+    }
+    let rel: f64 = if topic.trim().is_empty() { 0.5 } else { closeness(combined, topic, []) }
+    let eng: u64 = engagement_score(item.source, item.votes, item.replies)
+    let fresh: u64 = freshness_score(item.day, today, 365, .BalancedRecent)
+    let pain_boost: f64 = std.num.min(pains.len(), 4).to_f64() * 0.08
+    let score: f64 = if kind.is_real_signal() {
+        0.55 * rel + 0.20 * (fresh.to_f64() / 100.0) + 0.15 * (eng.to_f64() / 100.0) + pain_boost
+    } else {
+        0.05 * rel
+    }
+    ClassifiedSignal {
+        item: item.clone(), kind, pains, urgency_markers: urg, workaround_quote: work_q, wtp_quote: wtp_q,
+        engagement: eng, freshness: fresh, relevance: rel, rank_score: score,
+    }
+}
+
+/// Analyze a set of multi-source discovery items into an auditable DemandLedger that strictly
+/// separates observed facts (with EV IDs and URLs) from inferred demand, collapses reposts &
+/// single-author flooding, and NEVER fabricates market size or willingness to pay.
+pub fn analyze_demand(topic: str, items: Vec<DiscoveryItem>, makers: Vec<str>, today: u64) -> DemandLedger {
+    let ledger = DemandLedger { topic: rl.one_line(topic, 160), total_examined: items.len() }
+    let makers_low: Vec<str> = []
+    for m in makers { makers_low.push(std.text.ascii_lower_str(m.trim())) }
+
+    // 1. Classify every item and track strategies seen.
+    let real_proofs: Vec<Proof> = []
+    let signal_by_idx: Vec<ClassifiedSignal> = []
+    let ev_n: u64 = 1
+    for item in items {
+        if !ledger.strategies_seen.contains(item.axis) { ledger.strategies_seen.push(item.axis) }
+        let cs: ClassifiedSignal = classify_signal(item, topic, makers_low, today)
+        ledger.classified.push(cs.clone())
+        match cs.kind {
+            .MarketingPromo => { ledger.marketing_filtered += 1; continue },
+            .Speculation => { ledger.speculation_filtered += 1; continue },
+            .ShallowEngagement => { ledger.engagement_noise_filtered += 1; continue },
+            _ => {},
+        }
+        let excerpt: str = rl.one_line(if !cs.item.text.is_empty() { rl.clip(cs.item.text, 260) } else { cs.item.title.clone() }, 260)
+        let id: str = if cs.item.id.is_empty() { let s: str = ev_id(ev_n); ev_n += 1; s } else { cs.item.id.clone() }
+        real_proofs.push(Proof {
+            id: id.clone(),
+            source: cs.item.source.clone(),
+            url: cs.item.url.clone(),
+            date: if !cs.item.date.is_empty() { cs.item.date.clone() } else if cs.item.day > 0 { workshop.date_text(cs.item.day) } else { "" },
+            said: excerpt,
+            got: cs.item.got,
+            who: cs.item.who.clone(),
+            sort: cs.item.sort,
+            own: cs.item.own,
+            method: "exact-quote",
+            status: if cs.item.is_repost { "repost" } else { "verified" },
+            relation: if cs.item.is_repost { "repost-of" } else { cs.item.axis.label() },
+            related_to: cs.item.repost_of.clone(),
+            quote_only: true,
+        })
+        signal_by_idx.push(cs)
+    }
+
+    // 2. Deduplicate real signals (reposts, syndicated copies, same-author repeats).
+    let ded: DedupeReport = dedupe_proofs(real_proofs)
+    ledger.duplicates_collapsed = ded.reposts_collapsed
+    ledger.same_author_collapsed = ded.same_author_collapsed
+    ledger.independent_authors = ded.independent_authors
+    ledger.real_signals = ded.unique.len()
+
+    // Collect pain counts, temporal span, workarounds, WTP quotes, and strictly observed facts.
+    let pain_map: Vec<(str, u64)> = []
+    for t in PAIN_TAGS { pain_map.push((t.1.clone(), 0)) }
+    let recent_count: u64 = 0
+    let older_count: u64 = 0
+    for p in ded.unique {
+        if !p.source.is_empty() && !ledger.sources_with_real_signals.contains(p.source) { ledger.sources_with_real_signals.push(p.source.clone()) }
+        // Match back to its classified signal by canonical URL + excerpt.
+        let matched: Option<ClassifiedSignal> = .None
+        for cs in signal_by_idx {
+            if canonical_url(cs.item.url) == canonical_url(p.url) && std.text.ascii_lower_str(cs.item.who) == std.text.ascii_lower_str(p.who) {
+                matched = .Some(cs.clone())
+                break
+            }
+        }
+        let .Some(cs) = matched else { continue }
+        if cs.item.day > 0 {
+            if ledger.earliest_day == 0 || cs.item.day < ledger.earliest_day { ledger.earliest_day = cs.item.day }
+            if cs.item.day > ledger.latest_day { ledger.latest_day = cs.item.day }
+            if today > 0 && cs.item.day + 90 >= today { recent_count += 1 } else { older_count += 1 }
+        }
+        for pt in cs.pains {
+            let lbl: str = pt.label()
+            for k in 0..pain_map.len() { if pain_map[k].0 == lbl { pain_map[k].1 += 1 } }
+        }
+        for u in cs.urgency_markers { if !ledger.urgency_markers.contains(u) { ledger.urgency_markers.push(u.clone()) } }
+        ledger.observed.push(ObservedFact {
+            evidence_id: p.id.clone(), url: p.url.clone(), source: p.source.clone(), date: p.date.clone(), who: p.who.clone(),
+            category: cs.kind.label(), statement: rl.one_line(cs.item.title, 180), quote: p.said.clone(),
+        })
+        if !cs.workaround_quote.is_empty() && ledger.workarounds.len() < 8 {
+            let wp: Proof = p.clone()
+            wp.said = cs.workaround_quote.clone()
+            wp.relation = "workaround"
+            ledger.workarounds.push(wp)
+            ledger.observed.push(ObservedFact {
+                evidence_id: p.id.clone(), url: p.url.clone(), source: p.source.clone(), date: p.date.clone(), who: p.who.clone(),
+                category: "workaround", statement: "Observed manual/paid workaround", quote: cs.workaround_quote.clone(),
+            })
+        }
+        if !cs.wtp_quote.is_empty() && ledger.wtp_quotes.len() < 6 {
+            let qp: Proof = p.clone()
+            qp.said = cs.wtp_quote.clone()
+            qp.relation = "willingness-to-pay"
+            ledger.wtp_quotes.push(qp)
+            ledger.observed.push(ObservedFact {
+                evidence_id: p.id.clone(), url: p.url.clone(), source: p.source.clone(), date: p.date.clone(), who: p.who.clone(),
+                category: "willingness-to-pay", statement: "Explicitly stated willingness to pay (quote only; not verified spend)", quote: cs.wtp_quote.clone(),
+            })
+        }
+    }
+    for pm in pain_map { if pm.1 > 0 { ledger.pain_counts.push(pm.clone()) } }
+
+    // 3. Temporal trend and confidence floor (explicitly labeled as INFERRED).
+    let span: u64 = if ledger.latest_day > ledger.earliest_day { ledger.latest_day - ledger.earliest_day } else { 0 }
+    ledger.trend = if ledger.independent_authors < 2 {
+        "one-off-or-insufficient"
+    } else if recent_count > older_count && recent_count >= 2 {
+        if span >= 60 { "rising" } else { "recent-spike" }
+    } else if span >= 90 && recent_count >= 1 {
+        "persistent"
+    } else if older_count >= 2 && recent_count == 0 {
+        "cooling"
+    } else {
+        "observed-cluster"
+    }
+    ledger.meets_confidence_floor = (ledger.independent_authors >= 2 && ledger.sources_with_real_signals.len() >= 2) || ledger.independent_authors >= 3
+
+    // Build explicit INFERRED notes — never inventing audience sizes or market values!
+    ledger.inferred.push(InferredNote {
+        category: "demand-recurrence",
+        statement: "Inferred recurrence pattern: ${ledger.trend} (${ledger.independent_authors} independent author(s) across ${ledger.sources_with_real_signals.len()} source(s)).",
+        basis: "Deduplicated count after removing ${ledger.duplicates_collapsed} repost/duplicate(s), ${ledger.same_author_collapsed} same-author repeat(s), ${ledger.marketing_filtered} promo(s), ${ledger.speculation_filtered} speculation(s), and ${ledger.engagement_noise_filtered} shallow engagement(s).",
+        uncertainty: "Public posts are a convenience sample, not total market size; silent users are unobserved.",
+    })
+    if ledger.wtp_quotes.is_empty() {
+        ledger.inferred.push(InferredNote {
+            category: "willingness-to-pay",
+            statement: "No direct willingness-to-pay quotes were observed; monetization remains unvalidated.",
+            basis: "0 explicit WTP statements found in retrieved sources.",
+            uncertainty: "Do not assume willingness to pay without direct customer interviews or paid pilots.",
+        })
+    } else {
+        ledger.inferred.push(InferredNote {
+            category: "willingness-to-pay",
+            statement: "${ledger.wtp_quotes.len()} explicit willingness-to-pay statement(s) observed (stated intent only, not proven purchase).",
+            basis: "Direct quotations from independent authors.",
+            uncertainty: "Stated willingness to pay frequently overstates actual payment behavior.",
+        })
+    }
+    if !ledger.meets_confidence_floor {
+        ledger.inferred.push(InferredNote {
+            category: "confidence-floor",
+            statement: "Below independent-demand confidence floor (needs >=2 independent authors across >=2 sources, or >=3 independent authors).",
+            basis: "Observed ${ledger.independent_authors} independent author(s) across ${ledger.sources_with_real_signals.len()} source(s).",
+            uncertainty: "Evidence is too thin to treat this as recurring unmet demand.",
+        })
+    }
+    ledger
+}
+
+/// Human-readable demand report keeping Observed Facts strictly separate from Inferred Demand.
+pub fn demand_text(d: DemandLedger) -> str {
+    let o: str = "\n  Demand analysis: ${d.topic}\n"
+    o.push("  OBSERVED (verified quotes & counts — no fabricated market sizes):\n")
+    o.push("    Independent authors: ${d.independent_authors} across ${d.sources_with_real_signals.len()} source(s) (${std.text.join(d.sources_with_real_signals, ", ")})\n")
+    o.push("    Filtered out: ${d.duplicates_collapsed} repost/syndicated, ${d.same_author_collapsed} same-author repeat, ${d.marketing_filtered} promo, ${d.speculation_filtered} speculation, ${d.engagement_noise_filtered} shallow\n")
+    if !d.pain_counts.is_empty() {
+        let ps: Vec<str> = []
+        for x in d.pain_counts { ps.push("${x.0}=${x.1}") }
+        o.push("    Pain signals: ${std.text.join(ps, ", ")}\n")
+    }
+    if !d.urgency_markers.is_empty() { o.push("    Urgency markers observed: ${std.text.join(d.urgency_markers, ", ")}\n") }
+    if !d.workarounds.is_empty() {
+        o.push("    Observed workarounds (${d.workarounds.len()}):\n")
+        for w in d.workarounds { o.push("      [${w.id}] (${w.who}, ${w.source}): “${rl.clip(w.said, 140)}” — ${w.url}\n") }
+    }
+    if !d.wtp_quotes.is_empty() {
+        o.push("    Observed WTP quotes (${d.wtp_quotes.len()} — stated intent only):\n")
+        for q in d.wtp_quotes { o.push("      [${q.id}] (${q.who}): “${rl.clip(q.said, 140)}” — ${q.url}\n") }
+    }
+    o.push("\n  INFERRED (clearly separated from observed facts):\n")
+    for n in d.inferred { o.push("    - [${n.category}] ${n.statement} (Uncertainty: ${n.uncertainty})\n") }
+    o
+}

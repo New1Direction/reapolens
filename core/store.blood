@@ -1,0 +1,438 @@
+namespace rl
+
+// Ports of the logic in store.js, store/search.js, fetcher.js, runner.js, theme.js and
+// oauth-pkce.js. IndexedDB, fetch, crypto and the DOM stay on the JS side.
+
+pub fn store_call(f: str, a: V) -> Option<str> fails { Thrown } {
+    if f == "hashRepoId" {
+        if a.at(0).nullish() {
+            fail Thrown { msg: "A repo needs a repoId" }
+        }
+        return .Some(std.text.show(djb2(a.at(0).show())))
+    }
+    if f == "repoPayload" {
+        return .Some(repo_payload(a.at(0), a.at(1), a.at(2)))
+    }
+    if f == "libraryEntries" {
+        let out: Vec<str> = []
+        for p in a.at(0).list() {
+            let caps: V = p.get("capabilities")
+            let o = Obj.new()
+            o.val("repoId", p.get("repoId"))
+            o.text("name", repo_name(p.get("repoId"), ""))
+            o.raw("capabilities", if caps.is_list() && caps.len() > 0 { caps.json() } else { json_list(derive_capabilities(p, 5.0)) })
+            o.raw("eli5", p.get("eli5").json_or("\"\""))
+            out.push(o.done())
+        }
+        return .Some(json_arr(out))
+    }
+    if f == "buildEgoGraph" {
+        return .Some(build_ego_graph(a.at(0), a.at(1), a.at(2), a.at(3)))
+    }
+    .None
+}
+
+/// What the library keeps of an analysis, plus the fit it had before this scan.
+priv fn repo_payload(x: V, before: V, now: V) -> str {
+    let o = Obj.new()
+    o.val("repoId", x.get("repoId"))
+    for f in [
+        ("platform", "\"\""), ("language", "\"\""), ("license", "\"\""), ("stars", "0"), ("category", "\"\""),
+        ("tags", "[]"), ("description", "\"\""), ("saved_at", ""), ("eli5", "\"\""), ("compare_hooks", "\"\""),
+        ("capabilities", "[]"), ("health", "null"), ("red_flags", "[]"), ("pros", "[]"), ("cons", "[]"),
+        ("languages", "[]"),
+    ] {
+        o.raw(f.0, if f.0 == "saved_at" { now.json() } else { x.get(f.0).json_nn(f.1) })
+    }
+    o.raw("prevFitLevel", if before.truthy() { jstr(derive_fit(before.c).level) } else { "null" })
+    if x.get("__demo__").json() == "true" {
+        o.raw("__demo__", "true")
+    }
+    o.done()
+}
+
+const STOP: [str; 12] = ["the", "a", "an", "and", "or", "of", "for", "to", "in", "on", "with", "is"]
+
+pub fn search_call(f: str, a: V) -> Option<str> {
+    if f == "tokens" {
+        return .Some(json_list(tokens(a.at(0).or(""))))
+    }
+    if f == "rankRepos" {
+        return .Some(json_idx(rank_repos(a.at(0), a.at(1).or(""), a.at(2).get("excludeId"), a.at(2).get("topK"))))
+    }
+    .None
+}
+
+/// Lowercase words, keeping + # . for names like c++, c# and node.js; stopwords dropped.
+pub fn tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let t: str = std.text.lower(s)
+    let from: u64 = 0
+    for i in 0..t.len() + 1 {
+        let b: u8 = if i < t.len() { t.byte(i) } else { 32 }
+        let keep: bool = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 43 || b == 35 || b == 46
+        if keep {
+            continue
+        }
+        // A byte that isn't kept may sit inside a wider character; only ASCII spans are sliced.
+        if i > from {
+            let w: str = t[from..i].clone()
+            if !is_stop(w) {
+                out.push(w)
+            }
+        }
+        from = i + 1
+    }
+    out
+}
+
+priv fn is_stop(w: str) -> bool {
+    for s in STOP {
+        if s == w {
+            return true
+        }
+    }
+    false
+}
+
+/// How many times each field's words count towards a repo's term frequency.
+const FIELDS: [(str, u64); 6] = [("category", 3), ("capabilities", 3), ("tags", 3), ("language", 2), ("repoId", 2), ("eli5", 1)]
+
+const K1: f64 = 1.5
+const B: f64 = 0.75
+
+/// Indexes of the rows matching `query`, best first (BM25; ties keep the input order).
+pub fn rank_repos(rows: V, query: str, exclude: V, top: V) -> Vec<u64> {
+    let terms: Vec<str> = []
+    for t in tokens(query) {
+        if !terms.contains(t) {
+            terms.push(t.clone())
+        }
+    }
+    let out: Vec<u64> = []
+    if terms.is_empty() {
+        return out
+    }
+    // Per document: row index, length, and the frequency of each query term.
+    let docs: Vec<(u64, f64, Vec<f64>)> = []
+    let total: f64 = 0.0
+    let i: u64 = 0
+    for r in rows.list() {
+        let at: u64 = i
+        i += 1
+        let id: V = r.get("repoId")
+        if !id.truthy() || (exclude.truthy() && id.json() == exclude.json()) {
+            continue
+        }
+        let freq: Vec<f64> = []
+        for _ in terms {
+            freq.push(0.0)
+        }
+        let len: f64 = 0.0
+        for f in FIELDS {
+            let v: V = r.get(f.0)
+            let weight: f64 = f.1.to_f64()
+            for w in tokens(if v.is_list() { v.join(" ") } else { v.or("") }) {
+                len += weight
+                for k in 0..terms.len() {
+                    if terms[k] == w {
+                        freq[k] += weight
+                    }
+                }
+            }
+        }
+        total += len
+        docs.push((at, len, freq))
+    }
+    let n: f64 = docs.len().to_f64()
+    let avg: f64 = if total == 0.0 { 1.0 } else { total / n }
+    let idf: Vec<f64> = []
+    for k in 0..terms.len() {
+        let df: f64 = 0.0
+        for d in docs {
+            if d.2[k] > 0.0 {
+                df += 1.0
+            }
+        }
+        idf.push(std.f64.ln(1.0 + (n - df + 0.5) / (df + 0.5)))
+    }
+    let scored: Vec<(u64, f64)> = []
+    for d in docs {
+        let score: f64 = 0.0
+        for k in 0..terms.len() {
+            let f: f64 = d.2[k]
+            if f > 0.0 {
+                score += (idf[k] * (f * (K1 + 1.0))) / (f + K1 * (1.0 - B + (B * d.1) / avg))
+            }
+        }
+        if score > 0.0 {
+            scored.push((d.0, score))
+        }
+    }
+    scored.sort_by { x, y => if x.1 > y.1 { .Less } else if x.1 < y.1 { .Greater } else { .Equal } }
+    let max: f64 = top.num0()
+    for s in scored {
+        if out.len().to_f64() >= max {
+            break
+        }
+        out.push(s.0)
+    }
+    out
+}
+
+/// `fetcher_call` for the native tools: `args` are the JSON arguments of the platform's builder.
+pub fn fetched(platform: str, args: Vec<str>) -> str fails { Thrown } {
+    let j: str = json_arr(args)
+    let .Some(data) = fetcher_call(platform, V.of(j)) else { fail Thrown { msg: "Unsupported platform: $platform" } }
+    json_canon(data)?
+}
+
+pub fn fetcher_call(f: str, a: V) -> Option<str> {
+    if f == "github" {
+        let m: V = a.at(1)
+        return .Some(repo_data("github", a.at(0), m, m.get("stargazers_count"), m.get("license").get("spdx_id"), a.at(2), composition(a.at(3), true)))
+    }
+    if f == "gitlab" {
+        let m: V = a.at(1)
+        return .Some(repo_data("gitlab", a.at(0), m, m.get("star_count"), V { c: .None }, a.at(2), composition(a.at(3), false)))
+    }
+    if f == "npm" {
+        return .Some(npm_data(a.at(0), a.at(1), a.at(2)))
+    }
+    if f == "pypi" {
+        return .Some(pypi_data(a.at(0), a.at(1)))
+    }
+    if f == "signals" {
+        return .Some(maintenance_signals(a.at(0), a.at(1)))
+    }
+    .None
+}
+
+/// The top five languages as [{ name, pct }], from bytes or from percentages.
+priv fn composition(langs: V, bytes: bool) -> str {
+    let rows: Vec<(str, f64)> = []
+    let total: f64 = 0.0
+    for k in langs.keys() {
+        let n: f64 = langs.get(k).num0()
+        total += n
+        rows.push((k.clone(), n))
+    }
+    let out: Vec<str> = []
+    if bytes && total == 0.0 {
+        return "[]"
+    }
+    rows.sort_by { x, y => if x.1 > y.1 { .Less } else if x.1 < y.1 { .Greater } else { .Equal } }
+    for r in rows {
+        if out.len() >= 5 {
+            break
+        }
+        out.push(share(r.0, js_round(if bytes { r.1 / total * 100.0 } else { r.1 })))
+    }
+    json_arr(out)
+}
+
+priv fn share(name: str, pct: f64) -> str {
+    let o = Obj.new()
+    o.text("name", name)
+    o.num("pct", pct)
+    o.done()
+}
+
+priv fn repo_data(platform: str, id: V, m: V, stars: V, license: V, readme: V, langs: str) -> str {
+    let main: V = m.get("language")
+    let o = Obj.new()
+    o.text("platform", platform)
+    o.val("repoId", id)
+    o.raw("description", m.get("description").json_or("\"\""))
+    o.raw("language", main.json_or("\"Unknown\""))
+    o.raw("license", license.json_or("\"Unknown\""))
+    o.raw("stars", stars.json_or("0"))
+    o.text("readme", readme.text())
+    o.raw("languages", if langs == "[]" && main.truthy() { json_arr([share(main.show(), 100.0)]) } else { langs })
+    o.raw("dependencies", "[]")
+    o.done()
+}
+
+priv fn package_data(platform: str, id: V, desc: V, lang: str, license: V, readme: V, deps: Vec<str>) -> str {
+    let o = Obj.new()
+    o.text("platform", platform)
+    o.val("repoId", id)
+    o.raw("description", desc.json_or("\"\""))
+    o.text("language", lang)
+    o.raw("license", license.json_or("\"Unknown\""))
+    o.raw("stars", "0")
+    o.text("readme", slice16(readme.or(""), 8000))
+    o.raw("languages", json_arr([share(lang, 100.0)]))
+    o.raw("dependencies", json_arr(deps))
+    o.done()
+}
+
+const MAX_DEPS: u64 = 30
+
+priv fn dep(name: str, version: str) -> str {
+    let o = Obj.new()
+    o.text("name", name)
+    o.text("version", version)
+    o.done()
+}
+
+priv fn npm_data(id: V, data: V, latest: V) -> str {
+    let deps: Vec<str> = []
+    let from: V = latest.get("dependencies")
+    for k in from.keys() {
+        if deps.len() < MAX_DEPS {
+            deps.push(dep(k, from.get(k).show()))
+        }
+    }
+    package_data("npm", id, data.get("description"), "JavaScript", latest.get("license"), data.get("readme"), deps)
+}
+
+priv fn pypi_data(id: V, info: V) -> str {
+    let deps: Vec<str> = []
+    for s in info.get("requires_dist").list() {
+        if deps.len() < MAX_DEPS && py_dep(s.show()) is .Some(d) {
+            deps.push(d)
+        }
+    }
+    package_data("pypi", id, info.get("summary"), "Python", info.get("license"), info.get("description"), deps)
+}
+
+/// "numpy (>=1.20)", "requests>=2.0" or "x; extra=='dev'" as { name, version }.
+priv fn py_dep(spec: str) -> Option<str> {
+    let end: u64 = spec.find(";") ?? spec.len()
+    let head: str = js_trim(spec[0..end])
+    let i: u64 = 0
+    while i < head.len() {
+        let b: u8 = head.byte(i)
+        let word: bool = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 46 || b == 95 || b == 45
+        if !word {
+            break
+        }
+        i += 1
+    }
+    let rest: str = trim_start_js(head[i..head.len()])
+    for ch in rest.chars() {
+        if is_line_term(ch) {
+            return .None
+        }
+    }
+    if i == 0 {
+        return .None
+    }
+    .Some(dep(head[0..i], js_trim(rest.replace("(", "").replace(")", ""))))
+}
+
+priv fn maintenance_signals(m: V, contributors: V) -> str {
+    let top: Vec<str> = []
+    for c in contributors.list() {
+        if top.len() < 5 {
+            let o = Obj.new()
+            o.text("login", c.get("login").or(""))
+            o.num("contributions", c.get("contributions").num0())
+            top.push(o.done())
+        }
+    }
+    let o = Obj.new()
+    o.raw("pushedAt", m.get("pushed_at").json_or("null"))
+    o.bool("archived", m.get("archived").truthy())
+    o.raw("openIssues", m.get("open_issues_count").json_or("0"))
+    o.raw("forks", m.get("forks_count").json_or("0"))
+    o.raw("watchers", m.get("subscribers_count").json_or("0"))
+    o.raw("topContributors", json_arr(top))
+    o.done()
+}
+
+/// `(url || '').trim().replace(/\/+$/, '') || fallback`
+pub fn base_url(url: V, fallback: str) -> str {
+    let s: str = js_trim(url.or(""))
+    while s.ends_with("/") {
+        s = s[0..s.len() - 1].clone()
+    }
+    if s.is_empty() { fallback.clone() } else { s }
+}
+
+pub fn runner_call(f: str, a: V) -> Option<str> {
+    if f == "DEFAULT_RUNNER_URL" {
+        return .Some("\"http://localhost:9191\"")
+    }
+    if f == "normalizeRunnerUrl" {
+        return .Some(as_text(base_url(a.at(0), "http://localhost:9191")))
+    }
+    if f == "velesdbUrl" {
+        return .Some(as_text(base_url(a.at(0), "http://localhost:9090")))
+    }
+    if f == "health" {
+        let d: V = a.at(0)
+        let o = Obj.new()
+        o.bool("ok", d.get("status").is("ok"))
+        o.bool("docker", d.get("docker").truthy())
+        o.raw("version", d.get("version").json_or("\"\""))
+        return .Some(o.done())
+    }
+    if f == "scanRequest" {
+        let id: str = a.at(1).or("")
+        let slash: u64 = id.find("/") ?? 0
+        if slash < 1 || !(a.at(0).is("github") || a.at(0).is("gitlab")) {
+            return .Some("null")
+        }
+        let o = Obj.new()
+        o.val("platform", a.at(0))
+        o.text("owner", id[0..slash])
+        o.text("repo", id[slash + 1..id.len()])
+        return .Some(o.done())
+    }
+    .None
+}
+
+const THEMES: str = """
+[{"key":"monoink","label":"Mono Ink","swatch":"linear-gradient(135deg, #0f1115 50%, #2563eb 50%)"},
+{"key":"liquid","label":"Liquid Glass","swatch":"linear-gradient(135deg, #e0f7ff 0%, #7dd3fc 45%, #172554 100%)"},
+{"key":"command","label":"Command Blue","swatch":"linear-gradient(135deg, #07080a 55%, #56c2ff 55%)"},
+{"key":"aubergine","label":"Aubergine Trace","swatch":"linear-gradient(135deg, #1f1633, #7553ff)"},
+{"key":"emeralddb","label":"Emerald DB","swatch":"linear-gradient(135deg, #121212 55%, #3ecf8e 55%)"},
+{"key":"paperline","label":"Paperline","swatch":"linear-gradient(135deg, #ffffff 50%, #000000 50%)"},
+{"key":"toybox","label":"Toybox Red","swatch":"linear-gradient(135deg, #ffffff 55%, #e60012 55%)"},
+{"key":"aurora","label":"Gradient Aurora","swatch":"linear-gradient(135deg, #0f172a, #22d3ee, #a78bfa)"},
+{"key":"midnight","label":"Midnight","swatch":"#0a0a0f"},
+{"key":"paper","label":"Paper","swatch":"#f7f7fb"},
+{"key":"terminal","label":"Terminal","swatch":"#07100b"},
+{"key":"synthwave","label":"Synthwave","swatch":"linear-gradient(135deg, #e879f9, #22d3ee)"},
+{"key":"bmw","label":"BMW M","swatch":"linear-gradient(90deg, #0066b1 33%, #1c69d4 33% 66%, #e22718 66%)"},
+{"key":"xai","label":"xAI","swatch":"linear-gradient(135deg, #0a0a0a 50%, #f5f0e8 50%)"},
+{"key":"claude","label":"Claude","swatch":"#cc785c"},
+{"key":"apple","label":"Apple","swatch":"#0066cc"},
+{"key":"nord","label":"Nord","swatch":"linear-gradient(135deg, #5e81ac, #88c0d0)"},
+{"key":"gruvbox","label":"Gruvbox","swatch":"linear-gradient(135deg, #d65d0e, #fabd2f)"},
+{"key":"rosepine","label":"Rosé Pine","swatch":"linear-gradient(135deg, #ebbcba, #c4a7e7)"},
+{"key":"latte","label":"Catppuccin","swatch":"linear-gradient(135deg, #8839ef, #7287fd)"},
+{"key":"solarized","label":"Solarized","swatch":"linear-gradient(135deg, #fdf6e3 50%, #268bd2 50%)"}]
+"""
+
+pub fn theme_call(f: str, a: V) -> Option<str> {
+    if f == "DEFAULT_THEME" {
+        return .Some("\"monoink\"")
+    }
+    if f == "THEMES" {
+        return .Some(THEMES)
+    }
+    if f == "resolve" {
+        for t in V.of(THEMES).list() {
+            if a.at(0).is(t.get("key").text()) {
+                return .Some(t.get("key").json())
+            }
+        }
+        return .Some("\"monoink\"")
+    }
+    .None
+}
+
+pub fn oauth_pkce_call(f: str, a: V) -> Option<str> {
+    if f == "base64url" {
+        let bytes: Vec<u8> = []
+        for b in a.at(0).list() {
+            bytes.push(b.num0().to_u8())
+        }
+        return .Some(as_text(std.enc.base64_str(bytes, .UrlNoPad)))
+    }
+    .None
+}

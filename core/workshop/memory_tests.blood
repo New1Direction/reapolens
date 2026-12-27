@@ -1,0 +1,72 @@
+namespace workshop
+
+priv fn noted(kind: str, at: u64, parts: Vec<str>, name: str = "Quiet log") -> Event { Event { id: "$at", at, kind: kind.clone(), name: name.clone(), parts: parts.clone(), angle: "nature", shelf: 5 } }
+
+test "an event comes back as it was, and a line that can't be read is counted" {
+    let e = Event { id: "7", at: 7, kind: "obvious", name: "A \"b\"", made: "3", parts: ["a/b#c"], angle: "po", why: "everyone has it", shelf: 4 }
+    let (all, bad) = events_from("${event_json(e)}\n\nnot json\n{\"id\":\"1\",\"kind\":\"nonsense\"}\n")
+    assert all.len() == 1 && bad == 2
+    assert event_json(all[0]) == event_json(e)
+}
+
+test "a lean stays small however often something is said" {
+    let all: Vec<Event> = []
+    for i in 0..40 { all.push(noted("more", i, ["a/b#c"])) }
+    for i in 0..40 { all.push(noted("useless", 100 + i, ["d/e#f"])) }
+    let k: Known = learned(all, 200, 5)
+    assert k.parts == [("a/b#c", 15), ("d/e#f", -15)]
+    assert k.angles.len() == 1 && k.angles[0].1 >= -15
+}
+
+test "a no can be asked again when what it was about has changed" {
+    let now: u64 = 100 * ONE_DAY
+    let early: Vec<Event> = [noted("early", 1, ["a#1"])]
+    assert learned(early, 2, 5).tried.len() == 1 && learned(early, now, 5).tried.is_empty()
+    let costly: Vec<Event> = [noted("costly", 1, ["a#1"])]
+    assert learned(costly, now, 5).tried.len() == 1 && learned(costly, now, 6).tried.is_empty()
+    // That something is useless doesn't change by waiting.
+    assert learned([noted("useless", 1, ["a#1"])], now, 50).tried.len() == 1
+}
+
+test "what the user said last about an idea counts" {
+    let a: Event = noted("save", 1, [])
+    let b: Event = noted("useless", 2, [])
+    a.made = "9"
+    b.made = "9"
+    assert verdict_on([a.clone(), b.clone()], "9") == "useless" && verdict_on([b, a], "9") == "save" && verdict_on([], "9") == ""
+}
+
+test "the notes for the inventor give the reason, the newest first, and say what was left out" {
+    let all: Vec<Event> = []
+    for i in 0..30 { all.push(noted("exists", i, [], "Idea number $i")) }
+    all.push(noted("shown", 40, [], "Only shown"))
+    all[29].why = "Raycast does it"
+    let s: str = memory_text(all, 400)
+    assert s.starts_with("- Already exists: Idea number 29 (Raycast does it)\n") && s.contains("not shown here") && !s.contains("Only shown") && s.len() < 460
+}
+
+test "the same idea in other words is noticed, another one isn't" {
+    let before: Vec<(str, Vec<str>)> = [("Clean log for sharing: takes secrets out of a log before you share it", ["a#hide", "b#log"])]
+    assert seen_before("Clean logs before sharing: takes the secrets out of your log", ["c#x"], before) == .Some(0)
+    assert seen_before("Desk light: shows which coding agent waits for you", ["a#hide"], before).is_none()
+    assert seen_before("Share a log without secrets in a chat window", ["a#hide", "b#log"], before) == .Some(0)
+}
+
+test "extended invention memory prevents repeating unchanged rejections yet allows reconsideration on new evidence" {
+    let e1 = Event { id: "101", at: 10 * ONE_DAY, kind: "rejected", name: "MPS RL Fallback Watchdog", why: "Previously solved by profiler", shelf: 5, evidence_hash: "h-v1", rival_count: 3, metric: "overhead 18%" }
+    let e2 = Event { id: "102", at: 11 * ONE_DAY, kind: "benchmark", name: "MPS RL Fallback Watchdog", why: "Baseline measured", metric: "14ms, 9MB RSS" }
+    let (parsed, bad) = events_from("${event_json(e1)}\n${event_json(e2)}\n")
+    assert bad == 0 && parsed.len() == 2 && parsed[0].evidence_hash == "h-v1" && parsed[0].rival_count == 3 && parsed[1].metric == "14ms, 9MB RSS"
+    // Unchanged evidence -> Skip!
+    assert should_reconsider(parsed, "MPS RL Fallback Watchdog", [], 12 * ONE_DAY, 5, "h-v1") is .Skip { .. }
+    // Changed evidence fingerprint -> Reconsider!
+    assert should_reconsider(parsed, "MPS RL Fallback Watchdog", [], 12 * ONE_DAY, 5, "h-v2") is .Reconsider { .. }
+    // Explicit evidence_shift event after rejection -> Reconsider even with same hash!
+    parsed.push(Event { id: "103", at: 15 * ONE_DAY, kind: "evidence_shift", name: "MPS RL Fallback Watchdog", why: "PyTorch 2.6 regression introduced new silent CPU fallbacks" })
+    assert should_reconsider(parsed, "MPS RL Fallback Watchdog", [], 16 * ONE_DAY, 5, "h-v1") is .Reconsider { .. }
+    // Unrelated topic -> Fresh!
+    assert should_reconsider(parsed, "Markdown citation verifier", [], 16 * ONE_DAY, 5, "h-v1") is .Fresh
+    // Topic-filtered consultation surfaces benchmarks and evidence shifts within budget.
+    let notes: str = memory_consult(parsed, "MPS RL fallback watchdog", 500)
+    assert notes.contains("14ms, 9MB RSS") && notes.contains("New evidence changed decision")
+}

@@ -1,0 +1,171 @@
+namespace repolen
+
+// The research stage, for every way an idea can come up: a click, a command, an agent's tool. What it finds is kept in
+// `research/<idea>.json` next to the shelf.
+
+priv fn study_path(shelf: str, id: str) -> str { "${research_dir(shelf)}/${safe_name(id)}.json" }
+
+/// An id as the name of a file: nothing in it can lead out of the folder.
+priv fn safe_name(id: str) -> str {
+    let o: str = ""
+    for i in 0..id.len() {
+        let c: u8 = id.byte(i)
+        o.push(if std.text.is_ascii_alnum(c) || c == 45 || c == 95 { id[i..i + 1] } else { "-" })
+        if o.len() >= 80 { break }
+    }
+    if o.is_empty() { "none" } else { o }
+}
+
+pub fn read_study(shelf: str, id: str) -> Option<research.Study> needs { std.sys.Fs } {
+    let s: research.Study = research.study_from(std.sys.Fs.read_text(study_path(shelf, id)) ?? return .None)?? return .None
+    if s.id == id { .Some(s) } else { .None }
+}
+
+/// Keeps it. What was decided before stays in it.
+pub fn keep_study(shelf: str, s: research.Study) needs { std.sys.Fs } fails { rl.Thrown } {
+    let all: research.Study = s.clone()
+    if read_study(shelf, s.id) is .Some(old) {
+        let past: Vec<research.Ruling> = []
+        for r in old.rulings { if past.len() < 40 { past.push(r.clone()) } }
+        for r in s.rulings { let known: bool = false; for p in past { known = known || (p.at == r.at && p.verdict == r.verdict) }; if !known { past.push(r.clone()) } }
+        all.rulings = past
+    }
+    write_whole(study_path(shelf, s.id), "${research.study_json(all)}\n")?
+}
+
+/// Looks into one thing and keeps what came out. `on` says whether to go on, before each page.
+pub fn research_it(q: research.Subject, shelf: str, token: str, g: workshop.Guard, again: bool, on: (research.Fetch) -> bool) -> research.Looked needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs } fails { rl.Thrown } {
+    let now: u64 = now_secs()
+    sweep_pages(shelf, now)
+    let out: research.Looked = research.look_into(q, g, now, { f => if on(f) { research_page(f, shelf, token, again) } else { research.Fetched { came: .Skipped, note: "stopped" } } })
+    keep_study(shelf, out.study)?
+    out
+}
+
+/// `repolen research <address, or what's needed>`.
+pub fn research_command(args: Vec<str>, words: Vec<str>, set: Settings) -> str needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { rl.Thrown } {
+    let said: str = std.text.join(words, " ").trim().clone()
+    if said.is_empty() { fail thrown("usage: repolen research <address of a question, or what's needed> [--again] [--json]") }
+    // The number of an idea: what was found about it before.
+    if build_id(said) {
+        let .Some(s) = read_study(set.shelf, said) else { fail thrown("nobody looked into idea $said yet. “Build it” in the app does that first") }
+        return if args.contains("--json") { "${research.study_json(s)}\n" } else { research.study_text(s, now_secs()) }
+    }
+    let link: bool = said.starts_with("https://") || said.starts_with("http://")
+    let q = research.Subject { id: "look-${short_hash(said)[0..12]}", title: if link { "" } else { said.clone() }, link: if link { said.clone() } else { "" }, needs: if link { [] } else { [(said.clone(), said.clone())] } }
+    std.sys.Stdio.eprintln("repolen: reading what there is already. Only public pages, and nothing of yours is sent but the words you gave ...")
+    let last: str = ""
+    let r: research.Looked = research_it(q, set.shelf, set.github_token, own_guard(set.shelf, set.me), args.contains("--again"), { f => if f.place != last { last = f.place.clone(); std.sys.Stdio.eprintln("  ${f.place} ...") }; true })?
+    if args.contains("--json") { return "${research.study_json(r.study)}\n" }
+    research.study_text(r.study, now_secs())
+}
+
+/// Before it's looked up again: an old answer must not pass for a new one when that goes wrong.
+pub fn forget_study(shelf: str, id: str) needs { std.sys.Clock, std.sys.Fs } {
+    if read_study(shelf, id) is .Some(s) { let old: research.Study = s.clone(); old.at = 0; let _ = try keep_study(shelf, old) }
+}
+
+// ---- For ideas ----
+
+/// What's going on, for whoever waits.
+pub enum StudyStep { Names, Reading { place: str }, Second }
+
+const READER_MINUTES: u64 = 6
+
+/// What a look needs from outside: to read what there is (only the question when `short`), or an AI's answer to some words.
+pub enum Turn { Look { q: research.Subject, short: bool }, Say { step: StudyStep, rules: str, words: str } }
+/// What came of it. An AI's answer with the name of the AI, or "" and why it said nothing.
+pub enum Turned { Looked { l: research.Looked }, Said { text: str, who: str } }
+
+/// Looks into something with a second reader: asks it first what it knows by name, reads what there is, and has it read the
+/// same pages. None from `turn` means stop.
+pub fn study_with(q: research.Subject, turn: (Turn) -> Option<Turned>) -> Option<research.Looked> needs { std.sys.Clock } {
+    let .Some(.Looked { l: first }) = turn(.Look { q: q.clone(), short: true }) else { return .None }
+    let .Some(.Said { text, .. }) = turn(.Say { step: .Names, rules: research.NAMER, words: research.namer_words(first) }) else { return .None }
+    let more: research.Subject = q.clone()
+    for n in research.names_in(text) { if !more.like.contains(n) { more.like.push(n.clone()) } }
+    more.aside = research.aside_in(text, first)
+    let .Some(.Looked { l: found }) = turn(.Look { q: more.clone(), short: false }) else { return .None }
+    let l: research.Looked = found
+    let .Some(.Said { text: read, who }) = turn(.Say { step: .Second, rules: research.READER, words: research.reader_words(l) }) else { return .None }
+    let last: (str, str) = (read, who)
+    let names: Vec<str> = second_reading(last, mut l)
+    let new: bool = false
+    for n in names { if !more.like.contains(n) { more.like.push(n.clone()); new = true } }
+    if new && l.study.verdict(now_secs()) != .UseExisting {
+        // While reading it remembered more. That's worth one more look, and only one. What was read before is still here.
+        let .Some(.Looked { l: wider }) = turn(.Look { q: more.clone(), short: false }) else { return .None }
+        let other: bool = false
+        for r in wider.study.rivals { other = other || l.study.rival(r.id).is_none() }
+        l = wider
+        if other { let .Some(.Said { text: again, who: by }) = turn(.Say { step: .Second, rules: research.READER, words: research.reader_words(l) }) else { return .None }; last = (again, by) }
+        names = second_reading(last, mut l)
+    }
+    research.left_over(mut l.study, names, more.like, now_secs())
+    .Some(l)
+}
+
+/// Looks into an idea of the Workshop before anything is built for it. Kept under the idea's number. None when it was stopped.
+pub fn study_idea(ai: Ai, m: workshop.Made, set: Settings, again: bool, on: (StudyStep) -> bool) -> Option<research.Study> needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { rl.Thrown } {
+    let .Some(p) = m.pitch else { fail thrown("this idea is from before ReapoLens wrote down what it's for, so there's nothing to look into") }
+    let g: workshop.Guard = own_guard(set.shelf, set.me)
+    let q: research.Subject = research.subject_of(p, m.id, m.own)
+    let stopped: bool = false
+    if q.own {
+        let l: research.Looked = research_it(q, set.shelf, set.github_token, g, again, { f => stopped = stopped || !on(.Reading { place: f.place.clone() }); !stopped })?
+        return if stopped { .None } else { .Some(l.study) }
+    }
+    let now: u64 = now_secs()
+    sweep_pages(set.shelf, now)
+    // Asked anew only once: the second look finds the pages of the first.
+    let seen: Vec<str> = []
+    let r: Option<research.Looked> = study_with(q, { t => match t {
+        .Look { q: s, short } => {
+            let l: research.Looked = research.look_into(s, g, now, { f =>
+                stopped = stopped || !on(.Reading { place: f.place.clone() })
+                if stopped { research.Fetched { came: .Skipped, note: "stopped" } } else {
+                    let fresh: bool = again && !seen.contains(f.url)
+                    seen.push(f.url.clone())
+                    research_page(f, set.shelf, set.github_token, fresh)
+                }
+            }, short)
+            if stopped { .None } else { .Some(.Looked { l }) }
+        },
+        .Say { step, rules, words } => if ask_reader(ai, step, rules, words, set.shelf, { => on(step.clone()) }) is .Some(x) { .Some(.Said { text: x.0.clone(), who: x.1.clone() }) } else { .None },
+    } })
+    let .Some(l) = r else { return .None }
+    keep_study(set.shelf, l.study)?
+    .Some(l.study)
+}
+
+/// What the second reader answers, and which model it is. Its silence is no reason to throw away what was found: then the
+/// answer is empty, and nothing can be built on it.
+fn ask_reader(ai: Ai, step: StudyStep, rules: str, words: str, shelf: str, on: () -> bool) -> Option<(str, str)> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let quick: bool = step is .Names
+    let r: Option<Reply> = ask_alone(ai, rules, words, if quick { 2 } else { READER_MINUTES }, "${research_dir(shelf)}/room", if quick { "low" } else { "medium" }, on) catch { rl.Thrown { msg } => return .Some(("", msg)) }
+    if r is .Some(x) { .Some((x.text.clone(), x.model.clone())) } else { .None }
+}
+
+priv fn second_reading(r: (str, str), mut l: research.Looked) -> Vec<str> needs { std.sys.Clock } {
+    research.reader_in(r.0, mut l, r.1, now_secs()) catch { rl.Thrown { msg } => { research.no_reader(mut l.study, if r.0.is_empty() { r.1 } else { msg }, now_secs()); [] } }
+}
+
+// ---- The gate ----
+
+priv fn leave_path(shelf: str) -> str { "${research_dir(shelf)}/anyway.json" }
+
+/// The user pressed "Build it anyway", or wrote `--anyway`. Only a click or a command gets here: no tool that an AI has
+/// can call this.
+pub fn give_leave(shelf: str, idea: str, now: u64) needs { std.sys.Fs } fails { rl.Thrown } { write_whole(leave_path(shelf), "${research.leave_json(research.Leave { idea: idea.clone(), at: now })}\n")? }
+
+priv fn read_leave(shelf: str) -> Option<research.Leave> needs { std.sys.Fs } { research.leave_from(std.sys.Fs.read_text(leave_path(shelf)) ?? return .None) }
+
+pub fn permit_for(shelf: str, idea: str) -> research.Permit needs { std.sys.Clock, std.sys.Fs } {
+    if idea.is_empty() { return .No { why: "It isn't one of the ideas that were picked, so nobody looked whether it exists already." } }
+    research.may_build_with_spec(idea, read_study(shelf, idea), read_spec_audit(shelf, idea), false, read_leave(shelf), now_secs())
+}
+
+/// Everything that builds or repairs an idea asks here first, each time. Gives back whether it's only an experiment.
+pub fn need_permit(shelf: str, idea: str) -> bool needs { std.sys.Clock, std.sys.Fs } fails { rl.Thrown } {
+    match permit_for(shelf, idea) { .Yes => false, .Trial => true, .No { why } => fail thrown("this isn't built: $why") }
+}

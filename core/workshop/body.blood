@@ -1,0 +1,699 @@
+namespace workshop
+
+// What goes into a function and what comes out of it, for code that doesn't write that down. The body says it:
+// `for m in messages: m.get("role")` takes a list of tables with a `role`, `return ", ".join(names)` gives text.
+// Only what the code itself shows is written down. When it shows nothing, or two things at once, it stays open.
+
+/// What using something in a certain way says about it: `x.strip()` is only done to text.
+const DOES: str = """
+py. text: strip lstrip rstrip startswith endswith lower upper splitlines casefold isdigit isalpha isspace partition rpartition removeprefix removesuffix encode title capitalize zfill
+py. list: append extend insert sort
+py. table: get items keys values setdefault popitem
+py. address: exists is_file is_dir read_text write_text read_bytes write_bytes mkdir iterdir glob rglob relative_to with_suffix with_name unlink expanduser as_posix is_absolute joinpath
+py. bytes: decode hex
+py. time: isoformat strftime timestamp astimezone weekday date
+js. text: trim trimStart trimEnd startsWith endsWith toLowerCase toUpperCase charCodeAt codePointAt charAt padStart padEnd matchAll match replaceAll substring substr localeCompare normalize split replace
+js. list: map filter forEach reduce push some every find findIndex findLast sort flatMap flat join shift unshift splice reverse pop
+js. number: toFixed toPrecision
+js. time: getTime toISOString getFullYear getMonth getDate getHours toLocaleDateString toLocaleTimeString
+py( list: sorted enumerate reversed sum any all
+py( number: abs round range
+py( address: open Path
+py( text: json.loads
+py( table: dict
+js( text: JSON.parse encodeURIComponent decodeURIComponent parseInt parseFloat
+js( table: Object.keys Object.values Object.entries
+js( list: Array.isArray Array.from
+js( number: Math.floor Math.round Math.ceil Math.abs Math.sqrt Math.min Math.max Math.sin Math.cos Math.pow Math.trunc Number.isFinite Number.isInteger
+js( address: readFileSync existsSync statSync readdirSync readFile writeFileSync writeFile fs.readFileSync fs.existsSync fs.statSync fs.readdirSync fs.readFile fs.writeFile
+"""
+
+/// What comes out of a call.
+const GIVES: str = """
+py. str: strip lstrip rstrip lower upper replace join format decode title read_text hexdigest isoformat strftime capitalize casefold zfill removeprefix removesuffix group as_posix
+py. list: split splitlines keys values items readlines findall
+py. bool: startswith endswith isdigit exists is_file is_dir
+py. bytes: encode read_bytes digest tobytes
+py. int: count index find
+py. float: timestamp total_seconds
+py. datetime: now utcnow fromisoformat fromtimestamp astimezone
+py. Path: with_suffix with_name joinpath expanduser
+py( str: str repr json.dumps os.path.join
+py( int: len int ord
+py( float: float time.time time.monotonic
+py( list: list sorted
+py( set: set
+py( tuple: tuple
+py( dict: dict
+py( bool: bool any all isinstance hasattr callable
+py( Path: Path
+py( bytes: bytes
+js. string: trim trimStart trimEnd toString toLowerCase toUpperCase replace replaceAll join padStart padEnd toFixed substring toISOString repeat normalize toLocaleString toLocaleDateString toLocaleTimeString
+js. unknown[]: map filter split flatMap sort flat
+js. boolean: some every includes startsWith endsWith test
+js. number: indexOf findIndex getTime charCodeAt localeCompare lastIndexOf
+js( string: String JSON.stringify encodeURIComponent decodeURIComponent
+js( number: Number parseInt parseFloat Date.now Math.floor Math.round Math.ceil Math.abs Math.sqrt Math.min Math.max Math.sin Math.cos Math.pow Math.trunc performance.now
+js( boolean: Boolean Array.isArray existsSync Number.isFinite Number.isInteger
+js( unknown[]: Object.keys Object.values Object.entries Array.from
+"""
+
+/// The two tables above, turned round.
+pub struct Habits { does: Map<str, str>, gives: Map<str, str> }
+
+pub fn Habits.new() -> Habits {
+    let h = Habits { does: Map.new(), gives: Map.new() }
+    for r in table_rows(DOES) {
+        let at: u64 = std.text.find(r.0, " ") ?? continue
+        h.does.insert("${r.0[0..at]}${r.1}", r.0[at + 1..r.0.len()].clone())
+    }
+    for r in table_rows(GIVES) {
+        let at: u64 = std.text.find(r.0, " ") ?? continue
+        h.gives.insert("${r.0[0..at]}${r.1}", r.0[at + 1..r.0.len()].clone())
+    }
+    h
+}
+
+/// What the uses of one value say it is.
+priv struct Signs {
+    says: Map<str, u64>,
+    /// What is read from it by name, and what the code does with that.
+    fields: Vec<(str, str)>,
+    /// Parts of something that isn't plain data.
+    attrs: Vec<str>,
+    /// What its items are.
+    each: str,
+}
+
+priv fn Signs.new() -> Signs { Signs { says: Map.new(), fields: [], attrs: [], each: "" } }
+
+priv fn Signs.say(mut l: Signs, what: str, sure: u64) { l.says.insert(what.clone(), (l.says.lookup(what) ?? 0) + sure) }
+
+priv fn Signs.field(mut l: Signs, name: str, ty: str) {
+    for f in mut l.fields {
+        if f.0 == name {
+            if f.1.is_empty() { f.1 = ty.clone() }
+            return
+        }
+    }
+    if l.fields.len() < 8 { l.fields.push((name.clone(), ty.clone())) }
+}
+
+/// Its type, in the words of the language; "" when it isn't clear.
+priv fn Signs.ty(l: Signs, py: bool) -> str {
+    if !l.attrs.is_empty() {
+        let some: Vec<str> = []
+        for a in l.attrs { if some.len() < 4 { some.push(".$a") } }
+        return "something with ${std.text.join(some, ", ")}"
+    }
+    let best: str = ""
+    let (top, next): (u64, u64) = (0, 0)
+    for what in ["text", "list", "table", "number", "yes/no", "address", "bytes", "time", "function"] {
+        let n: u64 = l.says.lookup(what) ?? 0
+        if n > top {
+            next = top
+            top = n
+            best = what.clone()
+        } else if n > next {
+            next = n
+        }
+    }
+    if top < 2 || top == next { return "" }
+    match best {
+        "text" => if py { "str" } else { "string" },
+        "number" => if py { "float" } else { "number" },
+        "yes/no" => if py { "bool" } else { "boolean" },
+        "bytes" => if py { "bytes" } else { "Uint8Array" },
+        "address" => if py { "Path" } else { "string" },
+        "time" => if py { "datetime" } else { "Date" },
+        "function" => if py { "Callable" } else { "Function" },
+        "list" => if py { if l.each.is_empty() { "list" } else { "list[${l.each}]" } } else if l.each.is_empty() { "unknown[]" } else { "${l.each}[]" },
+        _ => {
+            if l.fields.is_empty() { return if py { "dict" } else { "object" } }
+            let rows: Vec<str> = []
+            for f in l.fields { rows.push("${f.0}: ${if f.1.is_empty() { if py { "Any" } else { "unknown" } } else { f.1.clone() }}") }
+            "{${if py { "" } else { " " }}${std.text.join(rows, if py { ", " } else { "; " })}${if py { "" } else { " " }}}"
+        },
+    }
+}
+
+priv struct Reader { h: Habits, py: bool }
+
+priv fn Reader.key(r: Reader, how: str, name: str) -> str { "${if r.py { "py" } else { "js" }}$how$name" }
+
+/// The dotted name that ends at token `i`: `json.loads`.
+priv fn dotted_name(c: Code, i: u64) -> str {
+    let s: str = c.text(i)
+    let k: u64 = i
+    while k >= 2 && c.sym(k - 1, 46) && c.is_word(k - 2) {
+        s = "${c.text(k - 2)}.$s"
+        k -= 2
+    }
+    if k >= 1 && c.sym(k - 1, 46) { "" } else { s }
+}
+
+priv fn is_number(c: Code, i: u64) -> bool { c.is_word(i) && std.text.is_ascii_digit(c.src.byte(c.toks[i].a)) }
+
+/// What the tokens behind something say about it: `k` is the first one after it.
+priv fn Reader.after(r: Reader, c: Code, k: u64, mut l: Signs) {
+    let at: u64 = if c.sym(k, 63) && c.sym(k + 1, 46) { k + 1 } else { k }
+    if c.sym(at, 46) && c.is_word(at + 1) {
+        let m: str = c.text(at + 1)
+        let call: bool = c.sym(at + 2, 40)
+        if call {
+            if m == "get" && r.py && c.is_str(at + 3) {
+                let f = Signs.new()
+                r.after(c, c.past(at + 2), mut f)
+                l.say("table", 3)
+                l.field(c.text(at + 3), f.ty(true))
+                return
+            }
+            if r.py && one_of(m, ["startswith", "endswith", "split", "strip"]) && c.is_str(at + 3) && c.toks[at + 3].a >= 2 && (c.src.byte(c.toks[at + 3].a - 2) == 98) {
+                l.say("bytes", 4)
+                return
+            }
+            if r.h.does.lookup(r.key(".", m)) is .Some(w) { l.say(w, 3) } else if !one_of(m, ["copy", "pop", "toString", "slice", "includes", "indexOf", "concat", "index", "count", "find", "format", "join", "replace", "split", "update", "resolve", "at", "clear", "remove", "hasOwnProperty", "then", "catch"]) { if !l.attrs.contains(m) { l.attrs.push("$m()") } }
+            if one_of(m, ["split", "replace", "format", "join"]) && r.py { l.say("text", 2) }
+            if one_of(m, ["slice", "includes", "indexOf", "at", "concat", "index", "count"]) { l.say("text", 1); l.say("list", 1) }
+            return
+        }
+        if m == "length" && !r.py {
+            l.say("text", 1)
+            l.say("list", 1)
+            return
+        }
+        if r.py {
+            if one_of(m, ["parent", "stem", "suffix"]) { l.say("address", 3) } else if m == "name" || m == "parts" { l.say("address", 1) } else if !l.attrs.contains(m) { l.attrs.push(m) }
+            return
+        }
+        let f = Signs.new()
+        r.after(c, at + 2, mut f)
+        l.say("table", 2)
+        l.field(m, f.ty(false))
+        return
+    }
+    if c.sym(k, 91) {
+        if c.is_str(k + 1) && c.sym(k + 2, 93) {
+            let f = Signs.new()
+            r.after(c, k + 3, mut f)
+            l.say("table", 3)
+            l.field(c.text(k + 1), f.ty(r.py))
+        } else if is_number(c, k + 1) || c.sym(k + 1, 58) {
+            l.say("list", 1)
+            l.say("text", 1)
+        }
+        return
+    }
+    if c.sym(k, 40) {
+        l.say("function", 4)
+        return
+    }
+    // Compared with, or added to, something written out.
+    let eq: u64 = if (c.sym(k, 61) || c.sym(k, 33)) && c.sym(k + 1, 61) { if c.sym(k + 2, 61) { k + 3 } else { k + 2 } } else { 0 }
+    if eq > 0 {
+        if c.is_str(eq) { l.say("text", 3) } else if is_number(c, eq) { l.say("number", 2) }
+        return
+    }
+    if c.sym(k, 47) && c.is_str(k + 1) && r.py {
+        l.say("address", 3)
+        return
+    }
+    if (c.sym(k, 60) || c.sym(k, 62)) && (is_number(c, k + 1) || (c.sym(k + 1, 61) && is_number(c, k + 2))) { l.say("number", 2) }
+    // In Python, `/` also puts paths together.
+    if c.sym(k, 47) && r.py { l.say("address", 1); l.say("number", 1) }
+    if c.sym(k, 42) && !c.sym(k + 1, 42) || (c.sym(k, 47) && !r.py) || (c.sym(k, 45) && !c.sym(k + 1, 45)) { l.say("number", 2) }
+    if c.sym(k, 43) && c.is_str(k + 1) { l.say("text", 2) } else if c.sym(k, 43) && is_number(c, k + 1) { l.say("number", 2) }
+}
+
+/// Everything tokens `a..b` do with `name`.
+priv fn Reader.look(r: Reader, c: Code, a: u64, b: u64, name: str, deep: u64) -> Signs {
+    let l = Signs.new()
+    let stop: u64 = b
+    let j: u64 = a
+    while j < stop {
+        let i: u64 = j
+        j += 1
+        if !c.word(i, name) { continue }
+        let p: u64 = i - std.num.min(i, 1)
+        if i > 0 && c.sym(p, 46) && !(i > 2 && c.sym(i - 2, 46)) { continue }
+        // A field or an argument that's only called the same.
+        if !r.py && c.sym(i + 1, 58) && (c.sym(p, 123) || c.sym(p, 44)) { continue }
+        if r.py && c.sym(i + 1, 61) && !c.sym(i + 2, 61) && (c.sym(p, 40) || c.sym(p, 44)) { continue }
+        if c.sym(i + 1, 61) && !c.sym(i + 2, 61) && !c.sym(i + 2, 62) && (c.toks[i].first || (!r.py && !c.sym(p, 46))) {
+            // From here on it's something else, unless it's made from itself.
+            if !c.word(i + 2, name) {
+                let e: u64 = expr_end(c, i + 2, b, r.py)
+                stop = std.num.min(stop, e)
+            }
+            continue
+        }
+        r.after(c, i + 1, mut l)
+        if c.sym(p, 40) && c.is_word(p - std.num.min(p, 1)) {
+            let f: str = dotted_name(c, p - 1)
+            if f == "isinstance" && c.sym(i + 1, 44) {
+                match c.text(i + 2) {
+                    "str" => l.say("text", 5),
+                    "dict" => l.say("table", 5),
+                    "list" => l.say("list", 5),
+                    "bytes" => l.say("bytes", 5),
+                    "int" => l.say("number", 5),
+                    "float" => l.say("number", 5),
+                    "bool" => l.say("yes/no", 5),
+                    _ => {},
+                }
+            } else if r.h.does.lookup(r.key("(", f)) is .Some(w) {
+                l.say(w, 3)
+            } else if f == "len" {
+                l.say("text", 1)
+                l.say("list", 1)
+            }
+        }
+        if c.word(p, "typeof") && c.sym(i + 1, 61) {
+            let k: u64 = if c.sym(i + 3, 61) { i + 4 } else { i + 3 }
+            match c.text(k) {
+                "string" => l.say("text", 5),
+                "number" => l.say("number", 5),
+                "boolean" => l.say("yes/no", 5),
+                "function" => l.say("function", 5),
+                "object" => l.say("table", 3),
+                _ => {},
+            }
+        }
+        if c.sym(p, 42) && c.sym(p - std.num.min(p, 1), 42) && r.py { l.say("table", 3) }
+        // `for x in rows`, `for (const x of rows)`, `rows.map((x) => …)`: what's done to each is what the items are.
+        let one: str = ""
+        let (from, to): (u64, u64) = (i, b)
+        if (r.py && c.word(p, "in")) || (!r.py && c.word(p, "of")) {
+            let k: u64 = p
+            let n: u64 = 0
+            while k > a && n < 8 && !c.word(k, "for") {
+                k -= 1
+                n += 1
+            }
+            if c.word(k, "for") {
+                l.say("list", 2)
+                if n == 2 || (!r.py && n <= 4 && !c.sym(p - 1, 93) && !c.sym(p - 1, 125)) { one = c.text(p - 1) }
+                // `[f(x) for x in rows]` uses it before.
+                if r.py && !c.toks[k].first {
+                    from = k - std.num.min(k - a, 30)
+                    to = expr_end(c, k, b, true)
+                }
+            } else if r.py && c.is_str(p - std.num.min(p, 1)) {
+                l.say("table", 1)
+                l.say("text", 1)
+            }
+        } else if !r.py && c.sym(i + 1, 46) && c.any(i + 2, ["map", "filter", "forEach", "some", "every", "find", "flatMap", "findIndex"]) && c.sym(i + 3, 40) {
+            let k: u64 = if c.sym(i + 4, 40) { i + 5 } else { i + 4 }
+            if c.is_word(k) && (c.sym(k + 1, 41) || c.sym(k + 1, 44) || c.sym(k + 1, 61)) {
+                one = c.text(k)
+                from = k + 1
+                to = c.past(i + 3)
+            }
+        }
+        if !one.is_empty() && deep < 2 && l.each.is_empty() { l.each = r.look(c, from, std.num.min(to, b), one, deep + 1).ty(r.py) }
+    }
+    // Its parts are plain data when only fields are read from it.
+    if !r.py && !l.attrs.is_empty() && !l.fields.is_empty() { for f in l.fields { if !l.attrs.contains(f.0) { l.attrs.push(f.0.clone()) } } }
+    l
+}
+
+/// Where the expression that starts at `i` ends.
+priv fn expr_end(c: Code, i: u64, b: u64, py: bool) -> u64 {
+    let depth: u64 = 0
+    let k: u64 = i
+    while k < b {
+        if c.toks[k].kind == .Sym {
+            let x: u8 = c.src.byte(c.toks[k].a)
+            if x == 40 || x == 91 || x == 123 {
+                depth += 1
+            } else if x == 41 || x == 93 || x == 125 {
+                if depth == 0 { return k }
+                depth -= 1
+            } else if x == 59 && depth == 0 {
+                return k
+            }
+        }
+        if depth == 0 && k > i && c.toks[k].first {
+            if py { return k }
+            // A line that goes on: `.then(…)`, `? a`, `: b`, `&& c`.
+            let joins: bool = c.toks[k].kind == .Sym && !c.sym(k, 40) && !c.sym(k, 91) && !c.sym(k, 123) && !c.sym(k, 125)
+            let open: bool = c.toks[k - 1].kind == .Sym && !c.sym(k - 1, 41) && !c.sym(k - 1, 93) && !c.sym(k - 1, 125)
+            if !joins && !open { return k }
+        }
+        k += 1
+    }
+    b
+}
+
+/// Where symbol `x` first stands between `i` and `e` outside of all brackets.
+priv fn outside(c: Code, i: u64, e: u64, x: u8) -> Option<u64> {
+    let depth: u64 = 0
+    for k in i..e {
+        if c.toks[k].kind != .Sym { continue }
+        let b: u8 = c.src.byte(c.toks[k].a)
+        if depth == 0 && b == x { return .Some(k) }
+        if b == 40 || b == 91 || b == 123 { depth += 1 } else if (b == 41 || b == 93 || b == 125) && depth > 0 { depth -= 1 }
+    }
+    .None
+}
+
+priv fn word_outside(c: Code, i: u64, e: u64, w: str) -> Option<u64> {
+    let depth: u64 = 0
+    for k in i..e {
+        if c.toks[k].kind == .Sym {
+            let b: u8 = c.src.byte(c.toks[k].a)
+            if b == 40 || b == 91 || b == 123 { depth += 1 } else if (b == 41 || b == 93 || b == 125) && depth > 0 { depth -= 1 }
+            continue
+        }
+        if depth == 0 && c.word(k, w) { return .Some(k) }
+    }
+    .None
+}
+
+const EMPTY: str = "nothing at all"
+
+/// One type for two ways out; "" when they don't agree.
+priv fn either(a: str, b: str) -> str {
+    if a == b || b == EMPTY { return a.clone() }
+    if a == EMPTY { return b.clone() }
+    if a.is_empty() || b.is_empty() { return "" }
+    let (x, y): (str, str) = (a[0..std.text.find(a, "[") ?? a.len()].clone(), b[0..std.text.find(b, "[") ?? b.len()].clone())
+    if x == y && one_of(x, ["list", "tuple", "dict", "set"]) { return x }
+    if a.ends_with("[]") && b.ends_with("[]") { return "unknown[]" }
+    if a.starts_with("{") && b.starts_with("{") { return if a.len() >= b.len() { a.clone() } else { b.clone() } }
+    if (a == "int" && b == "float") || (a == "float" && b == "int") { return "float" }
+    ""
+}
+
+/// The type of tokens `i..e`; `a..b` is the body they're in.
+priv fn Reader.type_of(r: Reader, c: Code, i: u64, e: u64, a: u64, b: u64, deep: u64) -> str {
+    if i >= e { return EMPTY }
+    if deep > 4 { return "" }
+    let last: u64 = e - 1
+    if c.word(i, "await") { return r.type_of(c, i + 1, e, a, b, deep) }
+    if e == i + 1 {
+        if c.is_str(i) { return if r.py { "str" } else { "string" } }
+        let w: str = c.text(i)
+        if one_of(w, ["None", "null", "undefined"]) { return EMPTY }
+        if one_of(w, ["True", "False", "true", "false"]) { return if r.py { "bool" } else { "boolean" } }
+        if is_number(c, i) { return if !r.py { "number" } else if w.contains(".") { "float" } else { "int" } }
+        if !c.is_word(i) { return "" }
+        return r.local(c, w, i, a, b, deep)
+    }
+    // `a ? b : c` and `b if x else c`.
+    if r.py {
+        if word_outside(c, i, e, "if") is .Some(k) && word_outside(c, k, e, "else") is .Some(m) && word_outside(c, i, e, "for").is_none() { return either(r.type_of(c, i, k, a, b, deep + 1), r.type_of(c, m + 1, e, a, b, deep + 1)) }
+        if outside(c, i, e, 44).is_some() { return "tuple" }
+        if c.word(i, "not") || word_outside(c, i, e, "in").is_some() && word_outside(c, i, e, "for").is_none() || word_outside(c, i, e, "is").is_some() { return "bool" }
+        if word_outside(c, i, e, "or") is .Some(k) { return either(r.type_of(c, i, k, a, b, deep + 1), r.type_of(c, k + 1, e, a, b, deep + 1)) }
+        if word_outside(c, i, e, "and").is_some() || c.word(i, "lambda") { return "" }
+    } else {
+        if outside(c, i, e, 61) is .Some(k) && c.sym(k + 1, 62) { return "Function" }
+        if outside(c, i, e, 63) is .Some(k) && !c.sym(k + 1, 46) && !c.sym(k + 1, 63) {
+            let m: u64 = outside(c, k + 1, e, 58) ?? return ""
+            return either(r.type_of(c, k + 1, m, a, b, deep + 1), r.type_of(c, m + 1, e, a, b, deep + 1))
+        }
+        if outside(c, i, e, 124) is .Some(k) && c.sym(k + 1, 124) { return either(r.type_of(c, i, k, a, b, deep + 1), r.type_of(c, k + 2, e, a, b, deep + 1)) }
+        if outside(c, i, e, 63) is .Some(k) && c.sym(k + 1, 63) { return either(r.type_of(c, i, k, a, b, deep + 1), r.type_of(c, k + 2, e, a, b, deep + 1)) }
+        if outside(c, i, e, 38).is_some() { return "" }
+        if c.sym(i, 33) && outside(c, i + 1, e, 61).is_none() { return "boolean" }
+        if word_outside(c, i, e, "as") is .Some(k) && k > i && k + 1 < e { return if c.word(k + 1, "const") { r.type_of(c, i, k, a, b, deep + 1) } else { c.slice(k + 1, e) } }
+    }
+    if outside(c, i, e, 61) is .Some(k) && c.sym(k + 1, 61) { return if r.py { "bool" } else { "boolean" } }
+    if outside(c, i, e, 60) is .Some(k) && c.is_word(k - 1) && (c.is_word(k + 1) || c.sym(k + 1, 61)) && outside(c, i, e, 40).is_none() { return if r.py { "bool" } else { "boolean" } }
+    if c.sym(i, 91) && c.past(i) == e {
+        if e == i + 2 { return if r.py { "list" } else { "unknown[]" } }
+        let end: u64 = if r.py { word_outside(c, i + 1, last, "for") ?? outside(c, i + 1, last, 44) ?? last } else { outside(c, i + 1, last, 44) ?? last }
+        let one: str = r.type_of(c, i + 1, end, a, b, deep + 1)
+        if one.is_empty() || one == EMPTY || one.starts_with("something") { return if r.py { "list" } else { "unknown[]" } }
+        return if r.py { "list[$one]" } else if one.contains(" | ") || one.contains("=>") { "($one)[]" } else { "$one[]" }
+    }
+    if c.sym(i, 123) && c.past(i) == e { return r.table_in(c, i + 1, last, a, b, deep) }
+    if c.sym(i, 40) && c.past(i) == e {
+        if r.py && (e == i + 2 || outside(c, i + 1, last, 44).is_some()) { return "tuple" }
+        return if r.py && word_outside(c, i + 1, last, "for").is_some() { "Iterator" } else { r.type_of(c, i + 1, last, a, b, deep + 1) }
+    }
+    if outside(c, i, e, 43).is_some() {
+        // Adding text to anything gives text in JavaScript.
+        for k in i..e { if c.is_str(k) && outside(c, i, k, 40).is_none() { return if r.py { "str" } else { "string" } } }
+        return ""
+    }
+    if r.py && c.is_str(i) && c.sym(i + 1, 37) { return "str" }
+    if outside(c, i, e, 47) is .Some(k) { return if r.py && c.is_str(k + 1) { "Path" } else if r.py { "" } else { "number" } }
+    if outside(c, i, e, 42).is_some() || (outside(c, i + 1, e, 45).is_some() && !r.py) { return if r.py { "" } else { "number" } }
+    if !r.py && c.word(i, "new") && c.is_word(i + 1) {
+        // `new Map<string, number>()` as written.
+        let k: u64 = outside(c, i + 1, e, 40) ?? e
+        return if e == last + 1 && c.sym(last, 41) && c.past(k) == e { c.slice(i + 1, k) } else { "" }
+    }
+    if c.word(last, "length") && c.sym(last - 1, 46) { return "number" }
+    if c.sym(last, 41) {
+        // The call it ends with.
+        let k: u64 = i
+        let open: Option<u64> = .None
+        while k < e {
+            if c.sym(k, 40) || c.sym(k, 91) || c.sym(k, 123) {
+                let past: u64 = c.past(k)
+                if past == e {
+                    if c.sym(k, 40) { open = .Some(k) }
+                    break
+                }
+                k = past
+            } else {
+                k += 1
+            }
+        }
+        let o: u64 = open ?? return ""
+        if o <= i || !c.is_word(o - 1) { return "" }
+        let m: str = c.text(o - 1)
+        let whole: str = dotted_name(c, o - 1)
+        if r.h.gives.lookup(r.key("(", whole)) is .Some(w) { return w }
+        if o >= i + 2 && c.sym(o - 2, 46) { return r.h.gives.lookup(r.key(".", m)) ?? "" }
+        // Python makes things of a class by calling it.
+        if r.py && !m.is_empty() && std.text.is_ascii_upper(m.byte(0)) && m.len() > 1 && !one_of(m, ["TypeVar", "NamedTuple"]) { return m }
+    }
+    ""
+}
+
+/// `{ a: 1, b }` with what's in it.
+priv fn Reader.table_in(r: Reader, c: Code, i: u64, e: u64, a: u64, b: u64, deep: u64) -> str {
+    if r.py {
+        if i >= e { return "dict" }
+        let k: u64 = outside(c, i, e, 58) ?? return if word_outside(c, i, e, "for").is_some() || !c.sym(i, 42) { "set" } else { "dict" }
+        if !c.is_str(i) || k != i + 1 { return "dict" }
+    }
+    let rows: Vec<str> = []
+    let k: u64 = i
+    while k < e && rows.len() < 8 {
+        let end: u64 = outside(c, k, e, 44) ?? e
+        if c.sym(k, 46) || (r.py && c.sym(k, 42)) {
+            k = end + 1
+            continue
+        }
+        if !c.is_str(k) && (r.py || !c.is_word(k)) { break }
+        let name: str = c.text(k)
+        let ty: str = if c.sym(k + 1, 58) { r.type_of(c, k + 2, end, a, b, deep + 1) } else if end == k + 1 { r.type_of(c, k, end, a, b, deep + 1) } else { "" }
+        let plain: bool = !name.is_empty()
+        for x in 0..name.len() { plain = plain && is_word_byte(name.byte(x)) }
+        let kept: str = if ty == EMPTY || ty.is_empty() || ty.starts_with("something") { if r.py { "Any" } else { "unknown" } } else { ty }
+        rows.push("${if plain { name } else { rl.jstr(name) }}: $kept")
+        k = end + 1
+    }
+    if rows.is_empty() { return if r.py { "dict" } else { "object" } }
+    if r.py { "{${std.text.join(rows, ", ")}}" } else { "{ ${std.text.join(rows, "; ")} }" }
+}
+
+/// What a name of the body stands for at token `i`: what was put in it first.
+priv fn Reader.local(r: Reader, c: Code, name: str, i: u64, a: u64, b: u64, deep: u64) -> str {
+    for k in a..i {
+        if !c.word(k, name) || (k > 0 && c.sym(k - 1, 46)) { continue }
+        let fresh: bool = if r.py { c.toks[k].first } else { k > 0 && c.any(k - 1, ["const", "let", "var"]) }
+        if !fresh { continue }
+        if c.sym(k + 1, 58) {
+            // It says so itself.
+            let e: u64 = expr_end(c, k + 2, b, r.py)
+            let eq: u64 = outside(c, k + 2, e, 61) ?? e
+            return c.slice(k + 2, eq)
+        }
+        if c.sym(k + 1, 61) && !c.sym(k + 2, 61) { return r.type_of(c, k + 2, expr_end(c, k + 2, b, r.py), a, b, deep + 1) }
+    }
+    ""
+}
+
+/// What the body `a..b` hands back.
+priv fn Reader.returned(r: Reader, c: Code, a: u64, b: u64) -> str {
+    let all: Option<str> = .None
+    let empty: bool = false
+    let j: u64 = a
+    while j < b {
+        // Functions inside it return something else.
+        if r.py && c.word(j, "def") {
+            let col: u64 = c.toks[j].col
+            for x in a..=j { if c.toks[x].line == c.toks[j].line && c.toks[x].first { col = c.toks[x].col } }
+            j += 1
+            while j < b && !(c.toks[j].first && c.toks[j].col <= col) { j += 1 }
+            continue
+        }
+        if !r.py && ((c.arrow(j, 61) && c.sym(j + 2, 123)) || c.word(j, "function")) {
+            let k: u64 = if c.word(j, "function") { j + 1 } else { j + 2 }
+            while k < b && !c.sym(k, 123) { k = if c.sym(k, 40) { c.past(k) } else { k + 1 } }
+            j = c.past(k)
+            continue
+        }
+        if c.word(j, "yield") && !(j > 0 && c.sym(j - 1, 46)) { return if r.py { "Iterator" } else { "" } }
+        if !c.word(j, "return") || (j > 0 && c.sym(j - 1, 46)) || c.sym(j + 1, 58) {
+            j += 1
+            continue
+        }
+        // `return` alone on its line.
+        let bare: bool = j + 1 >= b || c.toks[j + 1].line != c.toks[j].line && !c.sym(j + 1, 40)
+        let e: u64 = if bare { j + 1 } else { expr_end(c, j + 1, b, r.py) }
+        let one: str = r.type_of(c, j + 1, e, a, b, 0)
+        if one == EMPTY {
+            empty = true
+        } else {
+            all = if all is .Some(x) { .Some(either(x, one)) } else { .Some(one) }
+        }
+        j = std.num.max(e, j + 1)
+    }
+    let .Some(ty) = all else { return if r.py { "None" } else { "void" } }
+    if ty.is_empty() || !empty { return ty }
+    "$ty | ${if r.py { "None" } else { "null" }}"
+}
+
+/// The body of the function whose name is token `i`: from where, to where, and whether it's just an expression.
+priv fn body_of(c: Code, i: u64, e: u64, py: bool) -> Option<(u64, u64, bool)> {
+    let k: u64 = i + 1
+    if py {
+        if !c.sym(k, 40) { return .None }
+        let colon: u64 = outside(c, c.past(k), e, 58) ?? return .None
+        let col: u64 = 0
+        for x in 0..=std.num.min(i, 3) { if c.toks[i - x].first && c.toks[i - x].line == c.toks[i].line { col = c.toks[i - x].col } }
+        let end: u64 = colon + 1
+        while end < e && !(c.toks[end].first && c.toks[end].col <= col) { end += 1 }
+        return .Some((colon + 1, end, false))
+    }
+    if c.sym(k, 61) { k += 1 }
+    if c.word(k, "async") { k += 1 }
+    if c.word(k, "function") {
+        k += 1
+        if c.sym(k, 42) { k += 1 }
+        if c.is_word(k) { k += 1 }
+    }
+    if c.sym(k, 60) {
+        let depth: u64 = 0
+        while k < e {
+            if c.sym(k, 60) { depth += 1 }
+            if c.sym(k, 62) && !c.sym(k - 1, 61) { depth -= 1 }
+            k += 1
+            if depth == 0 { break }
+        }
+    }
+    let p: u64 = if c.sym(k, 40) { c.past(k) } else if c.is_word(k) && c.arrow(k + 1, 61) { k + 1 } else { return .None }
+    // A written return type stands between; an object type there would look like a body.
+    if c.sym(p, 58) {
+        p += 1
+        while p < e && !c.sym(p, 123) && !c.arrow(p, 61) { p = if c.sym(p, 40) || c.sym(p, 91) { c.past(p) } else { p + 1 } }
+        if c.sym(p, 123) && c.past(p) < e && (c.sym(c.past(p), 123) || c.arrow(c.past(p), 61)) { p = c.past(p) }
+    }
+    if c.arrow(p, 61) {
+        if !c.sym(p + 2, 123) { return .Some((p + 2, expr_end(c, p + 2, e, false), true)) }
+        p += 2
+    }
+    if !c.sym(p, 123) { return .None }
+    .Some((p + 1, c.past(p) - 1, false))
+}
+
+priv fn is_name(s: str) -> bool {
+    for i in 0..s.len() { if !is_word_byte(s.byte(i)) && s.byte(i) != 36 { return false } }
+    !s.is_empty() && !std.text.is_ascii_digit(s.byte(0))
+}
+
+/// Fills in what `takes` and `gives` leave open.
+priv fn Reader.fill(r: Reader, c: Code, body: (u64, u64, bool), was: Vec<Port>, back: Port) -> (Vec<Port>, Port) {
+    let (takes, gives): (Vec<Port>, Port) = (was.clone(), back.clone())
+    for p in mut takes {
+        if !p.ty.is_empty() || !is_name(p.name) || p.rest { continue }
+        let l: Signs = r.look(c, body.0, body.1, p.name, 0)
+        // What it is when left out.
+        let base: str = p.base.trim()
+        if !base.is_empty() {
+            let first: u8 = base.byte(0)
+            if first == 34 || first == 39 { l.say("text", 4) } else if one_of(base, ["True", "False", "true", "false"]) { l.say("yes/no", 4) } else if std.text.is_ascii_digit(first) { l.say("number", 4) } else if first == 91 || base == "()" { l.say("list", 4) } else if first == 123 { l.say("table", 3) }
+        }
+        let ty: str = l.ty(r.py)
+        if ty.is_empty() { continue }
+        p.ty = ty
+        p.worked = true
+    }
+    if gives.ty.is_empty() {
+        let ty: str = if body.2 { r.type_of(c, body.0, body.1, body.0, body.1, 0) } else { r.returned(c, body.0, body.1) }
+        if ty == EMPTY { ty = if r.py { "None" } else { "void" } }
+        if !ty.is_empty() && ty.len() <= 200 {
+            gives.ty = ty
+            gives.worked = true
+        }
+    }
+    (takes, gives)
+}
+
+/// Works out the types a JavaScript or Python file doesn't write down.
+pub fn work_out(c: Code, h: Habits, mut f: FileFacts) {
+    if f.lang != .Js && f.lang != .Python { return }
+    let r = Reader { h: h.clone(), py: f.lang == .Python }
+    for g in mut f.gives {
+        if g.kind != "function" && g.kind != "class" { continue }
+        let i: u64 = 0
+        while i < c.toks.len() && c.toks[i].line < g.line { i += 1 }
+        while i < c.toks.len() && c.toks[i].line == g.line && !(c.word(i, g.name) && !(i > 0 && c.sym(i - 1, 46))) { i += 1 }
+        if !c.word(i, g.name) { continue }
+        if g.kind == "function" {
+            if open_plugs(g.takes, g.gives) && body_of(c, i, c.toks.len(), r.py) is .Some(body) {
+                let (takes, gives): (Vec<Port>, Port) = r.fill(c, body, g.takes, g.gives)
+                g.takes = takes
+                g.gives = gives
+            }
+            continue
+        }
+        // Its methods, one level in.
+        let (from, to): (u64, u64) = (i + 1, c.toks.len())
+        if r.py {
+            to = from
+            while to < c.toks.len() && !(c.toks[to].first && c.toks[to].col == 0) { to += 1 }
+        } else {
+            while from < c.toks.len() && !c.sym(from, 123) { from += 1 }
+            to = c.past(from)
+            from += 1
+        }
+        let k: u64 = from
+        while k < to {
+            if !r.py && (c.sym(k, 123) || c.sym(k, 40) || c.sym(k, 91)) {
+                k = c.past(k)
+                continue
+            }
+            if !c.is_word(k) || !c.sym(k + 1, 40) || (r.py && !c.word(k - 1, "def")) {
+                k += 1
+                continue
+            }
+            let name: str = c.text(k)
+            for w in mut g.ways {
+                if w.name != name || !(open_plugs(w.takes, w.gives)) { continue }
+                if body_of(c, k, to, r.py) is .Some(body) {
+                    let (takes, gives): (Vec<Port>, Port) = r.fill(c, body, w.takes, w.gives)
+                    w.takes = takes
+                    w.gives = gives
+                }
+            }
+            if name == (if r.py { "__init__" } else { "constructor" }) && open_plugs(g.takes, Port.of("", "x")) && body_of(c, k, to, r.py) is .Some(body) {
+                g.takes = r.fill(c, body, g.takes, Port.of("", "x")).0.clone()
+            }
+            k += 1
+        }
+    }
+}
+
+priv fn open_plugs(takes: Vec<Port>, gives: Port) -> bool {
+    if gives.ty.is_empty() { return true }
+    for p in takes { if p.ty.is_empty() { return true } }
+    false
+}

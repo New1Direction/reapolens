@@ -1,0 +1,1029 @@
+namespace research
+
+// Evidence integrity: exact normalized quotation matching, numeric/unit/currency preservation,
+// polarity/negation/qualifier preservation, multi-script quote extraction, X oEmbed verification,
+// and canonical URL + shingle-based deduplication. Pure core: no I/O, no network, no disk.
+
+/// Outcome of verifying a claimed quote or paraphrase against a source text.
+@derive(Copy, std.Eq, std.Show)
+pub enum QuoteStatus {
+    ExactMatch,
+    NormalizedMatch,
+    ParaphraseLabeled,
+    NumericalMismatch,
+    PolarityMismatch,
+    UnorderedEllipsis,
+    QuoteMismatch,
+    EmptyOrTooShort,
+}
+
+pub fn QuoteStatus.label(s: QuoteStatus) -> str {
+    match s {
+        .ExactMatch => "verified-exact",
+        .NormalizedMatch => "verified-normalized",
+        .ParaphraseLabeled => "paraphrase",
+        .NumericalMismatch => "numeric-mismatch",
+        .PolarityMismatch => "polarity-mismatch",
+        .UnorderedEllipsis => "unordered-ellipsis",
+        .QuoteMismatch => "mismatch",
+        .EmptyOrTooShort => "too-short",
+    }
+}
+
+pub struct QuoteCheck {
+    pub status: QuoteStatus,
+    pub ok: bool,
+    pub is_direct_quote: bool,
+    pub reason: str = "",
+    pub numeric_diffs: Vec<str> = [],
+    pub polarity_diffs: Vec<str> = [],
+    pub matched_excerpt: str = "",
+}
+
+/// Strip bidi override and hidden control characters from untrusted external text.
+pub fn strip_bidi_controls(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() {
+        let bad: bool = (c < 32 && c != 9 && c != 10) || (c >= 127 && c < 160) || (c >= 8203 && c <= 8207) || (c >= 8234 && c <= 8238) || (c >= 8294 && c <= 8297) || c == 65279
+        if !bad { out.push_char(c) }
+    }
+    out
+}
+
+/// Normalize typography (smart quotes, dashes, spaces) while preserving numbers, units,
+/// currencies, negations and punctuation meaningful to quantities.
+pub fn normalize_quote_text(s: str) -> str {
+    let clean: str = strip_bidi_controls(s)
+    // Normalize smart quotes, dashes, and non-breaking spaces to ASCII equivalents.
+    let norm: str = clean
+        .replace("“", "\"")
+        .replace("”", "\"")
+        .replace("„", "\"")
+        .replace("«", "\"")
+        .replace("»", "\"")
+        .replace("‘", "'")
+        .replace("’", "'")
+        .replace("‚", "'")
+        .replace("–", "-")
+        .replace("—", "-")
+        .replace("−", "-")
+        .replace("\u{00A0}", " ")
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .replace("\t", " ")
+    let out: str = ""
+    let space: bool = false
+    for c in std.text.lower(norm).chars() {
+        if c == 32 || c == 10 {
+            if !out.is_empty() { space = true }
+            continue
+        }
+        if space { out.push(" "); space = false }
+        out.push_char(c)
+    }
+    out
+}
+
+/// Strip Markdown decoration around prose while keeping exact words, numbers, and signs.
+pub fn strip_md_inline(s: str) -> str {
+    let o: str = ""
+    for l in s.lines() { o.push("${bare_links(l)}\n") }
+    o.replace("**", "").replace("__", "").replace("`", "")
+}
+
+/// Whether a byte is part of a word or numeric token boundary.
+priv fn is_token_byte(b: u8) -> bool {
+    b >= 128 || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+/// Whether a byte can continue a numeric expression (digit, comma/dot followed by digit, or currency/percent).
+priv fn is_num_edge(s: str, i: u64, forward: bool) -> bool {
+    if i >= s.len() { return false }
+    let b: u8 = s.byte(i)
+    if b >= 48 && b <= 57 { return true }
+    if (b == 44 || b == 46) && forward && i + 1 < s.len() && s.byte(i + 1) >= 48 && s.byte(i + 1) <= 57 { return true }
+    if (b == 44 || b == 46) && !forward && i > 0 && s.byte(i - 1) >= 48 && s.byte(i - 1) <= 57 { return true }
+    false
+}
+
+/// Find `needle` in `haystack` starting at `from`, enforcing word and numeric boundaries so
+/// "$100" never matches inside "$100,000" and "safe" never matches inside "unsafe".
+pub fn find_bounded(haystack: str, needle: str, from: u64 = 0) -> Option<u64> {
+    if needle.is_empty() || from >= haystack.len() { return .None }
+    let pos: u64 = from
+    let n_first: u8 = needle.byte(0)
+    let n_last: u8 = needle.byte(needle.len() - 1)
+    let first_word: bool = is_token_byte(n_first)
+    let last_word: bool = is_token_byte(n_last)
+    let first_digit: bool = n_first >= 48 && n_first <= 57
+    let last_digit: bool = n_last >= 48 && n_last <= 57
+    loop {
+        let at: u64 = haystack.find_from(needle, pos) ?? return .None
+        let end: u64 = at + needle.len()
+        let left_ok: bool = if at == 0 {
+            true
+        } else {
+            let lb: u8 = haystack.byte(at - 1)
+            if first_digit && is_num_edge(haystack, at - 1, false) { false } else if first_word && is_token_byte(lb) { false } else { true }
+        }
+        let right_ok: bool = if end >= haystack.len() {
+            true
+        } else {
+            let rb: u8 = haystack.byte(end)
+            if last_digit && is_num_edge(haystack, end, true) { false } else if last_word && is_token_byte(rb) { false } else { true }
+        }
+        if left_ok && right_ok { return .Some(at) }
+        pos = at + 1
+        if pos >= haystack.len() { return .None }
+    }
+    .None
+}
+
+// ---- Numeric, unit, currency, and multiplier extraction ----
+
+const KNOWN_UNITS: [str; 30] = [
+    "%", "x", "ms", "us", "ns", "s", "sec", "secs", "second", "seconds",
+    "min", "mins", "minute", "minutes", "hr", "hrs", "hour", "hours",
+    "day", "days", "week", "weeks", "month", "months", "mo", "year", "years", "yr",
+    "gb", "mb",
+]
+
+const MORE_UNITS: [str; 22] = [
+    "kb", "tb", "b", "bytes", "hz", "khz", "mhz", "ghz", "fps", "tps", "qps", "rps",
+    "cores", "core", "threads", "agents", "agent", "users", "user", "tokens", "token", "items",
+]
+
+priv fn is_unit_word(w: str) -> bool {
+    workshop.one_of(w, KNOWN_UNITS) || workshop.one_of(w, MORE_UNITS)
+}
+
+/// Canonicalize a numeric literal with optional currency/sign/suffix (e.g., "$10,000/mo" -> "$10000/mo", "10k" -> "10000").
+priv fn canon_number(currency: str, raw_digits: str, suffix: str) -> str {
+    let clean: str = raw_digits.replace(",", "")
+    // Strip leading zeros on integer part unless it is "0" or "0.x".
+    let dot: Option<u64> = place_of(clean, ".")
+    let int_part: str = if dot is .Some(d) { clean[0..d].clone() } else { clean.clone() }
+    let frac_part: str = if dot is .Some(d) { clean[d + 1..clean.len()].clone() } else { "" }
+    while int_part.len() > 1 && int_part.starts_with("0") { int_part = int_part[1..int_part.len()].clone() }
+    while !frac_part.is_empty() && frac_part.ends_with("0") { frac_part = frac_part[0..frac_part.len() - 1].clone() }
+    let num_str: str = if frac_part.is_empty() { int_part.clone() } else { "$int_part.$frac_part" }
+    // Expand unambiguous k/m/b shorthand when pure integer or simple decimal.
+    let suf: str = suffix.clone()
+    if (suf == "k" || suf == "m" || suf == "b") && frac_part.is_empty() {
+        let zeros: str = if suf == "k" { "000" } else if suf == "m" { "000000" } else { "000000000" }
+        num_str = "$int_part$zeros"
+        suf = ""
+    }
+    "$currency$num_str$suf"
+}
+
+/// Extract canonical quantitative expressions (numbers, currencies, percentages, multipliers, units).
+pub fn extract_quantities(text: str) -> Vec<str> {
+    let s: str = normalize_quote_text(text)
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        let currency: str = ""
+        let start: u64 = i
+        let clen: u64 = 0
+        if b == 36 {
+            clen = 1
+        } else if i + 1 < s.len() && b == 194 && (s.byte(i + 1) == 163 || s.byte(i + 1) == 165) {
+            clen = 2
+        } else if i + 2 < s.len() && b == 226 && s.byte(i + 1) == 130 && s.byte(i + 2) == 172 {
+            clen = 3
+        }
+        if clen > 0 && i + clen < s.len() && s.byte(i + clen) >= 48 && s.byte(i + clen) <= 57 {
+            currency = s[i..i + clen].clone()
+            i += clen
+        }
+        if i < s.len() && s.byte(i) >= 48 && s.byte(i) <= 57 {
+            // Skip digits embedded inside alphanumeric identifiers like "v2" or "sha256" unless currency present.
+            if currency.is_empty() && start > 0 && is_alpha_byte(s.byte(start - 1)) {
+                while i < s.len() && (s.byte(i) >= 48 && s.byte(i) <= 57) { i += 1 }
+                continue
+            }
+            let num_start: u64 = i
+            while i < s.len() {
+                let c: u8 = s.byte(i)
+                if c >= 48 && c <= 57 {
+                    i += 1
+                } else if (c == 44 || c == 46) && i + 1 < s.len() && s.byte(i + 1) >= 48 && s.byte(i + 1) <= 57 {
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            let digits: str = s[num_start..i].clone()
+            // Capture immediately attached unit/suffix (e.g., %, x, k, m, b, ms, gb, /mo).
+            let suf_start: u64 = i
+            if i < s.len() && s.byte(i) == 37 {
+                i += 1
+            } else {
+                while i < s.len() && (is_alpha_byte(s.byte(i)) || s.byte(i) == 47) { i += 1 }
+            }
+            let attached: str = s[suf_start..i].clone()
+            let suffix: str = ""
+            if attached == "%" || attached == "k" || attached == "m" || attached == "b" || attached == "x" || is_unit_word(attached) || attached.starts_with("/") {
+                suffix = attached
+            } else if attached.is_empty() && i + 1 < s.len() && s.byte(i) == 32 {
+                // Look ahead one word for a unit or counted noun like "agents", "ms", "gb".
+                let w_start: u64 = i + 1
+                let w_end: u64 = w_start
+                while w_end < s.len() && is_alpha_byte(s.byte(w_end)) { w_end += 1 }
+                let next_w: str = s[w_start..w_end].clone()
+                if is_unit_word(next_w) { suffix = " $next_w" }
+            }
+            out.push(canon_number(currency, digits, suffix))
+            continue
+        }
+        i = start + 1
+        while i < s.len() && s.floor_char_boundary(i) != i { i += 1 }
+    }
+    out
+}
+
+priv fn is_alpha_byte(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+
+/// Compare quantities in a claimed excerpt against quantities in a matched source span.
+/// Returns a list of discrepancy descriptions; empty means all quantities are faithfully preserved.
+pub fn compare_quantities(claimed: str, source_span: str) -> Vec<str> {
+    let cq: Vec<str> = extract_quantities(claimed)
+    let sq: Vec<str> = extract_quantities(source_span)
+    let diffs: Vec<str> = []
+    if cq.is_empty() && sq.is_empty() { return diffs }
+    // Every quantity in the claim must exist with the exact same canonical value in the source span.
+    let used: Vec<bool> = []
+    for _ in 0..sq.len() { used.push(false) }
+    for q in cq {
+        let found: bool = false
+        for j in 0..sq.len() {
+            if !used[j] && sq[j] == q { used[j] = true; found = true; break }
+        }
+        if !found {
+            // Also try matching bare number if unit wasn't repeated identically, only if exact numeric part matches AND unit doesn't conflict.
+            diffs.push("claimed quantity \"$q\" not matched in source (source has: ${if sq.is_empty() { "none" } else { std.text.join(sq, ", ") }})")
+        }
+    }
+    diffs
+}
+
+// ---- Polarity, negation, and qualifier preservation ----
+
+const NEGATION_TOKENS: [str; 39] = [
+    "not", "no", "never", "none", "nothing", "neither", "nor", "without",
+    "cannot", "can't", "cant", "won't", "wont", "don't", "dont", "doesn't", "doesnt",
+    "didn't", "didnt", "isn't", "isnt", "aren't", "arent", "wasn't", "wasnt",
+    "weren't", "werent", "shouldn't", "shouldnt", "wouldn't", "wouldnt",
+    "couldn't", "couldnt", "hasn't", "hasnt", "haven't", "havent", "hadn't", "hadnt",
+]
+
+const QUALIFIER_TOKENS: [str; 32] = [
+    "only", "always", "every", "all", "must", "hardly", "barely", "scarcely",
+    "rarely", "seldom", "zero", "fail", "fails", "failed", "refuse", "refuses",
+    "deny", "denies", "prevent", "prevents", "unsafe", "insecure", "invalid",
+    "impossible", "unsupported", "disabled", "deprecated", "broken", "false",
+    "incorrect", "wrong", "unverified",
+]
+
+const POSITIVE_POLAR_TOKENS: [str; 14] = [
+    "safe", "secure", "valid", "possible", "supported", "enabled", "true",
+    "correct", "verified", "recommend", "recommended", "allows", "allow", "prevents",
+]
+
+const JA_POLAR_MARKERS: [str; 12] = [
+    "ません", "ない", "なかった", "ず", "非", "未", "不", "無", "のみ", "だけ", "必ず", "絶対",
+]
+
+/// Word tokens keeping apostrophes inside contractions ("don't", "can't").
+pub fn polar_words(text: str) -> Vec<str> {
+    let s: str = normalize_quote_text(text)
+    let out: Vec<str> = []
+    let cur: str = ""
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let keep: bool = is_alpha_byte(b) || (b >= 48 && b <= 57) || (b == 39 && !cur.is_empty() && i + 1 < s.len() && is_alpha_byte(s.byte(i + 1)))
+        if keep {
+            cur.push(s[i..i + 1])
+        } else {
+            if !cur.is_empty() { out.push(cur); cur = "" }
+        }
+    }
+    if !cur.is_empty() { out.push(cur) }
+    out
+}
+
+/// Extract polarity, negation, and qualifier tokens (EN + JA) from text.
+pub fn extract_polarity(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in polar_words(text) {
+        if workshop.one_of(w, NEGATION_TOKENS) || workshop.one_of(w, QUALIFIER_TOKENS) || workshop.one_of(w, POSITIVE_POLAR_TOKENS) {
+            out.push(w.clone())
+        }
+    }
+    let norm: str = normalize_quote_text(text)
+    for m in JA_POLAR_MARKERS {
+        let from: u64 = 0
+        loop {
+            let at: u64 = norm.find_from(m, from) ?? break
+            out.push("ja:$m")
+            from = at + m.len()
+        }
+    }
+    out
+}
+
+priv fn has_negation_cue(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in polar_words(text) {
+        if workshop.one_of(w, NEGATION_TOKENS) || workshop.one_of(w, ["hardly", "barely", "scarcely", "rarely", "seldom", "zero", "fail", "fails", "failed", "refuse", "refuses", "deny", "denies", "unsafe", "impossible", "unsupported", "disabled", "invalid", "false"]) {
+            if !out.contains(w) { out.push(w.clone()) }
+        }
+    }
+    let norm: str = normalize_quote_text(text)
+    for m in ["ません", "ない", "なかった", "非", "未", "不", "無"] {
+        if norm.contains(m) && !out.contains("ja:$m") { out.push("ja:$m") }
+    }
+    out
+}
+
+/// Compare polarity/negation/qualifier multisets between claimed text and source span.
+pub fn compare_polarity(claimed: str, source_span: str) -> Vec<str> {
+    let cp: Vec<str> = extract_polarity(claimed)
+    let sp: Vec<str> = extract_polarity(source_span)
+    let diffs: Vec<str> = []
+    let used: Vec<bool> = []
+    for _ in 0..sp.len() { used.push(false) }
+    for t in cp {
+        let matched: bool = false
+        for j in 0..sp.len() {
+            if !used[j] && sp[j] == t { used[j] = true; matched = true; break }
+        }
+        if !matched { diffs.push("added/changed polarity token \"$t\"") }
+    }
+    for j in 0..sp.len() {
+        if !used[j] { diffs.push("dropped polarity token \"${sp[j]}\"") }
+    }
+    diffs
+}
+
+/// Check the prefix window (up to 5 words before a substring match, within the same sentence)
+/// for negation cues that invert the matched substring.
+priv fn prefix_negations(source_norm: str, match_start: u64) -> Vec<str> {
+    if match_start == 0 { return [] }
+    let look_from: u64 = source_norm.floor_char_boundary(if match_start > 80 { match_start - 80 } else { 0 })
+    let prefix: str = source_norm[look_from..match_start].clone()
+    // Stop at sentence boundary (., !, ?, newline, semicolon).
+    let cut: u64 = 0
+    for i in 0..prefix.len() {
+        let b: u8 = prefix.byte(i)
+        if b == 46 || b == 33 || b == 63 || b == 59 || b == 10 { cut = i + 1 }
+    }
+    let clause: str = prefix[cut..prefix.len()].clone()
+    let ws: Vec<str> = polar_words(clause)
+    let tail_from: u64 = if ws.len() > 5 { ws.len() - 5 } else { 0 }
+    let tail: Vec<str> = []
+    for i in tail_from..ws.len() { tail.push(ws[i].clone()) }
+    has_negation_cue(std.text.join(tail, " "))
+}
+
+// ---- Core quote verification ----
+
+/// Split a quote on ellipsis markers ("...", "…", "[...]").
+priv fn split_ellipsis(s: str) -> Vec<str> {
+    let unified: str = s.replace("[...]", "\u{1}").replace("[…]", "\u{1}").replace("...", "\u{1}").replace("…", "\u{1}")
+    let out: Vec<str> = []
+    for p in unified.split("\u{1}") {
+        let t: str = p.trim().clone()
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+/// Verify a claimed quote (or paraphrase when `allow_paraphrase == true`) against `source`.
+/// Direct quotes require exact normalized bounded substring matching (or monotonic ellipsis spans
+/// with zero excised negations/numbers) and NEVER pass via loose fuzzy ratio.
+pub fn verify_quote(claimed: str, source: str, allow_paraphrase: bool = false) -> QuoteCheck {
+    let c_raw: str = strip_bidi_controls(claimed).trim().clone()
+    let s_raw: str = strip_bidi_controls(source).trim().clone()
+    let c_norm: str = normalize_quote_text(strip_md_inline(c_raw))
+    let s_norm: str = normalize_quote_text(strip_md_inline(s_raw))
+    if c_norm.len() < 4 || s_norm.is_empty() {
+        return QuoteCheck { status: .EmptyOrTooShort, ok: false, is_direct_quote: false, reason: "quote or source is empty or too short" }
+    }
+    // Check if the quote uses ellipsis spans.
+    let parts: Vec<str> = split_ellipsis(c_norm)
+    if parts.len() > 1 {
+        let cursor: u64 = 0
+        let first_at: u64 = 0
+        let last_end: u64 = 0
+        let short_frag: str = ""
+        for idx in 0..parts.len() {
+            let frag: str = parts[idx].clone()
+            if frag.len() < 4 && extract_quantities(frag).is_empty() && short_frag.is_empty() { short_frag = frag.clone() }
+            let found_at: Option<u64> = find_bounded(s_norm, frag, cursor)
+            let .Some(at) = found_at else {
+                // Check whether it exists earlier (unordered ellipsis).
+                if cursor > 0 && find_bounded(s_norm, frag, 0).is_some() {
+                    return QuoteCheck { status: .UnorderedEllipsis, ok: false, is_direct_quote: false, reason: "ellipsis fragment \"$frag\" appears out of order in the source" }
+                }
+                return classify_mismatch(c_norm, s_norm, allow_paraphrase)
+            }
+            if idx == 0 {
+                first_at = at
+            } else {
+                // Inspect the excised gap for hidden negations or numeric reversals.
+                let gap: str = s_norm[last_end..at].clone()
+                let gap_neg: Vec<str> = has_negation_cue(gap)
+                if !gap_neg.is_empty() {
+                    return QuoteCheck { status: .PolarityMismatch, ok: false, is_direct_quote: false, reason: "ellipsis omits negation/qualifier: ${std.text.join(gap_neg, ", ")}", polarity_diffs: gap_neg }
+                }
+            }
+            last_end = at + frag.len()
+            cursor = last_end
+        }
+        if !short_frag.is_empty() {
+            return QuoteCheck { status: .EmptyOrTooShort, ok: false, is_direct_quote: false, reason: "ellipsis fragment \"$short_frag\" is too short to ground safely" }
+        }
+        let pref: Vec<str> = prefix_negations(s_norm, first_at)
+        if !pref.is_empty() && has_negation_cue(c_norm).is_empty() {
+            return QuoteCheck { status: .PolarityMismatch, ok: false, is_direct_quote: false, reason: "quote drops preceding clause negation: ${std.text.join(pref, ", ")}", polarity_diffs: pref }
+        }
+        let span: str = s_norm[first_at..last_end].clone()
+        return QuoteCheck { status: .NormalizedMatch, ok: true, is_direct_quote: true, reason: "verified ordered ellipsis quote", matched_excerpt: rl.clip(span, 300) }
+    }
+    // Direct bounded match.
+    if find_bounded(s_norm, c_norm, 0) is .Some(at) {
+        let span: str = s_norm[at..at + c_norm.len()].clone()
+        let qdiffs: Vec<str> = compare_quantities(c_norm, span)
+        if !qdiffs.is_empty() {
+            return QuoteCheck { status: .NumericalMismatch, ok: false, is_direct_quote: false, reason: qdiffs[0].clone(), numeric_diffs: qdiffs }
+        }
+        // Check preceding clause negation (e.g., quoting "we support X" from "No, we do not support X").
+        let pref: Vec<str> = prefix_negations(s_norm, at)
+        if !pref.is_empty() && has_negation_cue(c_norm).is_empty() {
+            return QuoteCheck { status: .PolarityMismatch, ok: false, is_direct_quote: false, reason: "quote drops preceding clause negation: ${std.text.join(pref, ", ")}", polarity_diffs: pref }
+        }
+        // Check immediate trailing Japanese negation (e.g. "推奨しています" vs "推奨していません").
+        let after_end: u64 = s_norm.floor_char_boundary(std.num.min(at + c_norm.len() + 18, s_norm.len()))
+        let trailing: str = s_norm[at + c_norm.len()..after_end].clone()
+        for m in ["ません", "ない", "なかった"] {
+            if trailing.starts_with(m) {
+                return QuoteCheck { status: .PolarityMismatch, ok: false, is_direct_quote: false, reason: "quote cuts off trailing negation \"$m\"", polarity_diffs: ["ja:$m"] }
+            }
+        }
+        let exact: bool = s_raw.contains(c_raw)
+        return QuoteCheck {
+            status: if exact { .ExactMatch } else { .NormalizedMatch },
+            ok: true,
+            is_direct_quote: true,
+            reason: if exact { "exact verbatim match" } else { "exact normalized match" },
+            matched_excerpt: rl.clip(span, 300),
+        }
+    }
+    classify_mismatch(c_norm, s_norm, allow_paraphrase)
+}
+
+/// Diagnose why a non-exact quote failed (numeric alteration, polarity inversion, or paraphrase).
+priv fn classify_mismatch(c_norm: str, s_norm: str, allow_paraphrase: bool) -> QuoteCheck {
+    // Check numeric mismatch first (catches "10 agents" -> "10,000 agents" deterministically).
+    let qdiffs: Vec<str> = compare_quantities(c_norm, s_norm)
+    if !qdiffs.is_empty() {
+        return QuoteCheck { status: .NumericalMismatch, ok: false, is_direct_quote: false, reason: qdiffs[0].clone(), numeric_diffs: qdiffs }
+    }
+    // Find best matching sentence in source for polarity and paraphrase comparison.
+    let best_sent: str = best_source_sentence(c_norm, s_norm)
+    let ref_text: str = if best_sent.is_empty() { s_norm.clone() } else { best_sent }
+    let pdiffs: Vec<str> = compare_polarity(c_norm, ref_text)
+    if !pdiffs.is_empty() {
+        return QuoteCheck { status: .PolarityMismatch, ok: false, is_direct_quote: false, reason: pdiffs[0].clone(), polarity_diffs: pdiffs }
+    }
+    if allow_paraphrase {
+        let overlap: f64 = token_overlap_ratio(c_norm, ref_text)
+        if overlap >= 0.65 {
+            return QuoteCheck { status: .ParaphraseLabeled, ok: true, is_direct_quote: false, reason: "paraphrase verified (numbers and polarity preserved; not a direct quote)", matched_excerpt: rl.clip(ref_text, 300) }
+        }
+    }
+    QuoteCheck { status: .QuoteMismatch, ok: false, is_direct_quote: false, reason: "direct quotation not found in source text" }
+}
+
+priv fn best_source_sentence(c_norm: str, s_norm: str) -> str {
+    let best: str = ""
+    let top: f64 = 0.0
+    for seg in sentences(s_norm) {
+        let sc: f64 = token_overlap_ratio(c_norm, seg)
+        if sc > top { top = sc; best = seg.clone() }
+    }
+    if top >= 0.35 { best } else { "" }
+}
+
+priv fn token_overlap_ratio(a: str, b: str) -> f64 {
+    let wa: Vec<str> = polar_words(a)
+    let wb: Vec<str> = polar_words(b)
+    if wa.is_empty() || wb.is_empty() { return 0.0 }
+    let hits: u64 = 0
+    for w in wa { if wb.contains(w) { hits += 1 } }
+    hits.to_f64() / wa.len().to_f64()
+}
+
+// ---- Multi-script quote extraction & Markdown report auditing ----
+
+pub struct ExtractedQuote {
+    pub line: u64,
+    pub text: str,
+    pub style: str,
+}
+
+/// Remove triple-backtick and triple-tilde code fences while preserving line count.
+pub fn strip_code_fences_preserve_lines(md: str) -> str {
+    let out: Vec<str> = []
+    let in_fence: bool = false
+    let fence_mark: str = ""
+    for raw in md.lines() {
+        let t: str = raw.trim().clone()
+        if !in_fence {
+            if t.starts_with("```") { in_fence = true; fence_mark = "```"; out.push(""); continue }
+            if t.starts_with("~~~") { in_fence = true; fence_mark = "~~~"; out.push(""); continue }
+            out.push(raw.clone())
+        } else {
+            if t.starts_with(fence_mark) { in_fence = false; fence_mark = "" }
+            out.push("")
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+/// Extract quotes across Markdown blockquotes (>), ASCII "...", smart “...”, single '...'/'…',
+/// and Japanese 「...」 / 『...』, skipping code fences consistently.
+/// Short quotes containing numbers or negation/polarity cues are NEVER skipped.
+pub fn extract_quotes(md: str) -> Vec<ExtractedQuote> {
+    let clean: str = strip_code_fences_preserve_lines(strip_bidi_controls(md))
+    let out: Vec<ExtractedQuote> = []
+    let lines: Vec<str> = clean.lines()
+    for i in 0..lines.len() {
+        let line_no: u64 = i + 1
+        let raw: str = lines[i].trim().clone()
+        if raw.is_empty() { continue }
+        if raw.starts_with(">") {
+            let body: str = raw[1..raw.len()].trim().clone()
+            if body.len() >= 4 { out.push(ExtractedQuote { line: line_no, text: body, style: "blockquote" }) }
+            continue
+        }
+        // Extract delimited quotes on this line.
+        extract_delimited(raw, "\"", "\"", "ascii-double", line_no, mut out)
+        extract_delimited(raw, "“", "”", "curly-double", line_no, mut out)
+        extract_delimited(raw, "「", "」", "ja-kagi", line_no, mut out)
+        extract_delimited(raw, "『", "』", "ja-double-kagi", line_no, mut out)
+        extract_single_quotes(raw, line_no, mut out)
+    }
+    out
+}
+
+priv fn should_keep_quote(inner: str) -> bool {
+    let n: str = normalize_quote_text(inner)
+    if n.len() < 4 { return false }
+    // Never skip short quotes that carry numeric claims or polarity/negation cues!
+    if !extract_quantities(n).is_empty() || !has_negation_cue(n).is_empty() { return true }
+    let ws: Vec<str> = polar_words(n)
+    ws.len() >= 3 || n.len() >= 14
+}
+
+priv fn extract_delimited(line: str, open: str, close: str, style: str, line_no: u64, mut out: Vec<ExtractedQuote>) {
+    let pos: u64 = 0
+    loop {
+        let a: u64 = line.find_from(open, pos) ?? break
+        let start: u64 = a + open.len()
+        if start >= line.len() { break }
+        let b: u64 = line.find_from(close, start) ?? break
+        let inner: str = line[start..b].trim().clone()
+        if should_keep_quote(inner) { out.push(ExtractedQuote { line: line_no, text: inner, style: style.clone() }) }
+        pos = b + close.len()
+    }
+}
+
+priv fn extract_single_quotes(line: str, line_no: u64, mut out: Vec<ExtractedQuote>) {
+    // Only capture '...' when bounded by non-word characters so contractions ("don't", "it's") are skipped.
+    let pos: u64 = 0
+    loop {
+        let a: u64 = line.find_from("'", pos) ?? break
+        let left_ok: bool = a == 0 || !is_token_byte(line.byte(a - 1))
+        if !left_ok { pos = a + 1; continue }
+        let start: u64 = a + 1
+        if start >= line.len() { break }
+        let search: u64 = start
+        let closed: Option<u64> = .None
+        loop {
+            let b: u64 = line.find_from("'", search) ?? break
+            let right_ok: bool = b + 1 >= line.len() || !is_token_byte(line.byte(b + 1))
+            if right_ok { closed = .Some(b); break }
+            search = b + 1
+        }
+        let .Some(end) = closed else { pos = start; continue }
+        let inner: str = line[start..end].trim().clone()
+        if should_keep_quote(inner) { out.push(ExtractedQuote { line: line_no, text: inner, style: "single" }) }
+        pos = end + 1
+    }
+}
+
+pub struct ReportViolation {
+    pub line: u64,
+    pub kind: str,
+    pub quote: str,
+    pub reason: str,
+}
+
+/// Audit all extracted quotes in a Markdown report against saved source texts `(url, official_text)`.
+pub fn audit_report_quotes(md: str, sources: Vec<(str, str)>) -> Vec<ReportViolation> {
+    let clean: str = strip_code_fences_preserve_lines(md)
+    let quotes: Vec<ExtractedQuote> = extract_quotes(clean)
+    let out: Vec<ReportViolation> = []
+    for q in quotes {
+        let best: Option<QuoteCheck> = .None
+        let ok: bool = false
+        for s in sources {
+            let chk: QuoteCheck = verify_quote(q.text, s.1, false)
+            if chk.ok { ok = true; break }
+            // Keep the most specific failure (numeric or polarity before generic mismatch).
+            if best is .None || chk.status == .NumericalMismatch || chk.status == .PolarityMismatch { best = .Some(chk) }
+        }
+        if !ok {
+            let b: QuoteCheck = best ?? QuoteCheck { status: .QuoteMismatch, ok: false, is_direct_quote: false, reason: "no saved source matched quote" }
+            out.push(ReportViolation { line: q.line, kind: b.status.label(), quote: rl.clip(q.text, 160), reason: b.reason.clone() })
+        }
+    }
+    out
+}
+
+// ---- X / Twitter URL parsing & zero-auth oEmbed 7-status verification ----
+
+@derive(Copy, std.Eq, std.Show)
+pub enum XVerifyStatus {
+    Verified,
+    Repost,
+    HandleMismatch,
+    TextMismatch,
+    DeletedOrPrivate,
+    Unreachable,
+    InvalidUrl,
+}
+
+pub fn XVerifyStatus.label(s: XVerifyStatus) -> str {
+    match s {
+        .Verified => "VERIFIED",
+        .Repost => "REPOST",
+        .HandleMismatch => "HANDLE_MISMATCH",
+        .TextMismatch => "TEXT_MISMATCH",
+        .DeletedOrPrivate => "DELETED_OR_PRIVATE",
+        .Unreachable => "UNREACHABLE",
+        .InvalidUrl => "INVALID_URL",
+    }
+}
+
+pub struct XPostRef {
+    pub handle: str,
+    pub post_id: str,
+    pub canonical_url: str,
+}
+
+pub struct XOEmbedResult {
+    pub status: XVerifyStatus,
+    pub url: str,
+    pub post_id: str = "",
+    pub claimed_handle: str = "",
+    pub official_handle: str = "",
+    pub official_text: str = "",
+    pub date: str = "",
+    pub repost_of: str = "",
+    pub detail: str = "",
+    pub quote_check: Option<QuoteCheck> = .None,
+}
+
+priv fn is_valid_x_handle(h: str) -> bool {
+    if h.is_empty() || h.len() > 15 { return false }
+    for i in 0..h.len() {
+        let b: u8 = h.byte(i)
+        if !(is_alpha_byte(b) || (b >= 48 && b <= 57) || b == 95) { return false }
+    }
+    true
+}
+
+priv fn is_digits_only(s: str) -> bool {
+    if s.is_empty() || s.len() > 25 { return false }
+    for i in 0..s.len() { if !(s.byte(i) >= 48 && s.byte(i) <= 57) { return false } }
+    true
+}
+
+/// Strictly parse and canonicalize an X / Twitter post URL (supports /i/web/status/<id> consistently).
+pub fn parse_x_url(raw: str) -> Option<XPostRef> {
+    let u: str = raw.trim().clone()
+    if !u.starts_with("https://") { return .None }
+    if u.contains("@") { return .None }
+    let rest: str = u[8..u.len()].clone()
+    if place_of(rest, "#") is .Some(a) { rest = rest[0..a].clone() }
+    if place_of(rest, "?") is .Some(a) { rest = rest[0..a].clone() }
+    let bits: Vec<str> = []
+    for b in rest.split("/") { if !b.is_empty() { bits.push(b.clone()) } }
+    if bits.len() < 3 { return .None }
+    let host: str = std.text.ascii_lower_str(bits[0])
+    if !workshop.one_of(host, ["x.com", "www.x.com", "mobile.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"]) { return .None }
+    // Handle /i/web/status/<id> consistently -> handle="i", post_id=<id>.
+    if bits.len() == 4 && bits[1] == "i" && bits[2] == "web" && bits[3] == "status" { return .None }
+    if bits.len() == 5 && bits[1] == "i" && bits[2] == "web" && bits[3] == "status" && is_digits_only(bits[4]) {
+        return .Some(XPostRef { handle: "i", post_id: bits[4].clone(), canonical_url: "https://x.com/i/status/${bits[4]}" })
+    }
+    if bits.len() == 4 && bits[2] == "status" && is_valid_x_handle(bits[1]) && is_digits_only(bits[3]) {
+        return .Some(XPostRef { handle: bits[1].clone(), post_id: bits[3].clone(), canonical_url: "https://x.com/${bits[1]}/status/${bits[3]}" })
+    }
+    .None
+}
+
+/// Build the documented zero-auth oEmbed endpoint URL for a canonical X post URL.
+pub fn x_oembed_url(canonical_post_url: str) -> str {
+    "https://publish.twitter.com/oembed?omit_script=true&url=${rl.encode_uri(canonical_post_url)}"
+}
+
+/// Verify an X post from its HTTP status and oEmbed JSON payload, implementing imozuru-x's
+/// 7-status model (REPOST before HANDLE_MISMATCH, official_text omitted on REPOST) plus our
+/// hardened exact/numeric/polarity quote verification.
+pub fn verify_x_oembed(url: str, http_status: u64, oembed_json: str, claimed_text: str = "") -> XOEmbedResult {
+    let .Some(href) = parse_x_url(url) else {
+        return XOEmbedResult { status: .InvalidUrl, url: url.clone(), detail: "invalid X/Twitter status URL" }
+    }
+    if http_status == 401 || http_status == 403 || http_status == 404 {
+        return XOEmbedResult { status: .DeletedOrPrivate, url: href.canonical_url, post_id: href.post_id, claimed_handle: href.handle, detail: "HTTP $http_status" }
+    }
+    if http_status != 200 {
+        return XOEmbedResult { status: .Unreachable, url: href.canonical_url, post_id: href.post_id, claimed_handle: href.handle, detail: "HTTP $http_status" }
+    }
+    let v = rl.V.of(rl.json_parse(oembed_json) ?? return XOEmbedResult { status: .Unreachable, url: href.canonical_url, post_id: href.post_id, claimed_handle: href.handle, detail: "invalid oEmbed JSON" })
+    let author_url: str = v.get("author_url").text()
+    let html: str = v.get("html").text()
+    let official_handle: str = x_handle_from_author_url(author_url)
+    let (body_text, sig_url, sig_date) = parse_oembed_html(html)
+    if official_handle.is_empty() || sig_url.is_empty() {
+        return XOEmbedResult { status: .Unreachable, url: href.canonical_url, post_id: href.post_id, claimed_handle: href.handle, detail: "oEmbed payload missing author or signature link" }
+    }
+    let .Some(sig_ref) = parse_x_url(sig_url) else {
+        return XOEmbedResult { status: .Unreachable, url: href.canonical_url, post_id: href.post_id, claimed_handle: href.handle, detail: "unparseable signature URL" }
+    }
+    // REPOST check runs BEFORE HANDLE_MISMATCH; official_text stays empty so reposted text is never misattributed.
+    if sig_ref.post_id != href.post_id && std.text.ascii_lower_str(sig_ref.handle) != std.text.ascii_lower_str(official_handle) {
+        return XOEmbedResult {
+            status: .Repost,
+            url: href.canonical_url,
+            post_id: href.post_id,
+            claimed_handle: href.handle,
+            official_handle,
+            repost_of: sig_ref.canonical_url,
+            detail: "repost of ${sig_ref.canonical_url}; body omitted to prevent misattribution",
+        }
+    }
+    // Self-repost resolves canonical URL to the original post so original post_id is visible.
+    let resolved_url: str = if sig_ref.post_id != href.post_id { sig_ref.canonical_url.clone() } else { href.canonical_url.clone() }
+    if std.text.ascii_lower_str(href.handle) != "i" && std.text.ascii_lower_str(official_handle) != std.text.ascii_lower_str(href.handle) {
+        return XOEmbedResult {
+            status: .HandleMismatch,
+            url: resolved_url,
+            post_id: href.post_id,
+            claimed_handle: href.handle,
+            official_handle,
+            official_text: body_text,
+            date: sig_date,
+            detail: "claimed @${href.handle}, official @$official_handle",
+        }
+    }
+    if !claimed_text.trim().is_empty() {
+        let chk: QuoteCheck = verify_quote(claimed_text, body_text, false)
+        if !chk.ok {
+            return XOEmbedResult {
+                status: .TextMismatch,
+                url: resolved_url,
+                post_id: href.post_id,
+                claimed_handle: href.handle,
+                official_handle,
+                official_text: body_text,
+                date: sig_date,
+                detail: chk.reason.clone(),
+                quote_check: .Some(chk),
+            }
+        }
+        return XOEmbedResult {
+            status: .Verified,
+            url: resolved_url,
+            post_id: href.post_id,
+            claimed_handle: href.handle,
+            official_handle,
+            official_text: body_text,
+            date: sig_date,
+            detail: chk.reason.clone(),
+            quote_check: .Some(chk),
+        }
+    }
+    XOEmbedResult {
+        status: .Verified,
+        url: resolved_url,
+        post_id: href.post_id,
+        claimed_handle: href.handle,
+        official_handle,
+        official_text: body_text,
+        date: sig_date,
+        detail: "verified via oEmbed",
+    }
+}
+
+priv fn x_handle_from_author_url(u: str) -> str {
+    let c: str = clean_link(u)
+    let bits: Vec<str> = []
+    for b in c.replace("https://", "").split("/") { if !b.is_empty() { bits.push(b.clone()) } }
+    if bits.len() >= 2 && is_valid_x_handle(bits[1]) { bits[1].clone() } else { "" }
+}
+
+priv fn parse_oembed_html(html: str) -> (str, str, str) {
+    // Extract first <p ...>...</p> as tweet body and last <a href="...">date</a> after </p> as signature.
+    let p_start: u64 = std.text.find(html, "<p") ?? return ("", "", "")
+    let p_gt: u64 = html.find_from(">", p_start) ?? return ("", "", "")
+    let p_end: u64 = html.find_from("</p>", p_gt) ?? return ("", "", "")
+    let body_html: str = html[p_gt + 1..p_end].clone().replace("<br>", "\n").replace("<br/>", "\n").replace("<br />", "\n")
+    let body: str = strip_bidi_controls(workshop.plain_ask(body_html))
+    let rest: str = html[p_end + 4..html.len()].clone()
+    // Find last href="..." in the signature trailer.
+    let sig_url: str = ""
+    let sig_date: str = ""
+    let pos: u64 = 0
+    loop {
+        let a: u64 = rest.find_from("<a ", pos) ?? break
+        let href_at: u64 = rest.find_from("href=\"", a) ?? break
+        let href_end: u64 = rest.find_from("\"", href_at + 6) ?? break
+        let gt: u64 = rest.find_from(">", href_end) ?? break
+        let close: u64 = rest.find_from("</a>", gt) ?? break
+        sig_url = rest[href_at + 6..href_end].clone().replace("&amp;", "&")
+        sig_date = workshop.plain_ask(rest[gt + 1..close])
+        pos = close + 4
+    }
+    (body, sig_url, sig_date)
+}
+
+// ---- Canonical URL & Shingle-Based Deduplication (last30days + imozuru-x) ----
+
+/// Normalize a URL for cross-source deduplication (strips www/old/m, utm/ref tracking params, fragments).
+pub fn canonical_url(raw: str) -> str {
+    let u: str = raw.trim().clone()
+    if u.starts_with("http://") { u = "https://${u[7..u.len()]}" }
+    if !u.starts_with("https://") { return std.text.ascii_lower_str(u) }
+    if place_of(u, "#") is .Some(a) { u = u[0..a].clone() }
+    let rest: str = u[8..u.len()].clone()
+    let slash: u64 = place_of(rest, "/") ?? rest.len()
+    let host: str = std.text.ascii_lower_str(rest[0..slash].clone())
+    for pref in ["www.", "old.", "m.", "mobile."] { if host.starts_with(pref) { host = host[pref.len()..host.len()].clone() } }
+    if host == "twitter.com" { host = "x.com" }
+    let tail: str = if slash < rest.len() { rest[slash..rest.len()].clone() } else { "" }
+    let path: str = tail.clone()
+    let query: str = ""
+    if place_of(tail, "?") is .Some(q) { path = tail[0..q].clone(); query = tail[q + 1..tail.len()].clone() }
+    while path.len() > 1 && path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    if path.ends_with(".git") { path = path[0..path.len() - 4].clone() }
+    // Keep only non-tracking query parameters, sorted deterministically.
+    let kept: Vec<str> = []
+    if !query.is_empty() {
+        for kv in query.split("&") {
+            let low: str = std.text.ascii_lower_str(kv)
+            if kv.is_empty() || low.starts_with("utm_") || low.starts_with("ref=") || low.starts_with("fbclid=") || low.starts_with("gclid=") || low.starts_with("s=") || low.starts_with("t=") { continue }
+            kept.push(kv.clone())
+        }
+        kept.sort()
+    }
+    let out: str = "https://$host$path"
+    if !kept.is_empty() { out.push("?${std.text.join(kept, "&")}") }
+    out
+}
+
+/// 64-bit FNV-1a hash for deterministic shingle fingerprinting.
+priv fn fnv1a_64(s: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..s.len() {
+        h = (h ^ s.byte(i).to_u64()).wrapping_mul(1099511628211)
+    }
+    h
+}
+
+priv fn sorted_unique_hashes(items: Vec<str>) -> Vec<u64> {
+    let hs: Vec<u64> = []
+    for s in items { hs.push(fnv1a_64(s)) }
+    hs.sort()
+    let out: Vec<u64> = []
+    for h in hs { if out.is_empty() || out[out.len() - 1] != h { out.push(h) } }
+    out
+}
+
+priv fn sorted_jaccard(a: Vec<u64>, b: Vec<u64>) -> f64 {
+    if a.is_empty() || b.is_empty() { return 0.0 }
+    let (i, j, inter): (u64, u64, u64) = (0, 0, 0)
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] { inter += 1; i += 1; j += 1 } else if a[i] < b[j] { i += 1 } else { j += 1 }
+    }
+    let uni: u64 = a.len() + b.len() - inter
+    if uni == 0 { 0.0 } else { inter.to_f64() / uni.to_f64() }
+}
+
+priv fn char_3grams(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.len() < 3 { return out }
+    let i: u64 = 0
+    while i + 3 <= s.len() {
+        let end: u64 = s.floor_char_boundary(i + 3)
+        if end > i && end <= s.len() { out.push(s[i..end].clone()) }
+        i += 1
+        while i < s.len() && s.floor_char_boundary(i) != i { i += 1 }
+    }
+    out
+}
+
+/// Hybrid similarity = max(token_jaccard, char_3gram_jaccard), adapted from last30days-core.
+pub fn hybrid_similarity(a: str, b: str) -> f64 {
+    let na: str = normalize_quote_text(a)
+    let nb: str = normalize_quote_text(b)
+    if na.is_empty() || nb.is_empty() { return 0.0 }
+    if na == nb { return 1.0 }
+    let ta: Vec<u64> = sorted_unique_hashes(polar_words(na))
+    let tb: Vec<u64> = sorted_unique_hashes(polar_words(nb))
+    let tok: f64 = sorted_jaccard(ta, tb)
+    let ga: Vec<u64> = sorted_unique_hashes(char_3grams(na))
+    let gb: Vec<u64> = sorted_unique_hashes(char_3grams(nb))
+    let gram: f64 = sorted_jaccard(ga, gb)
+    std.num.max(tok, gram)
+}
+
+/// Whether two complaints or posts are syndicated copies or near-duplicate reposts.
+pub fn near_duplicate(a: str, b: str) -> bool {
+    let na: str = normalize_quote_text(a)
+    let nb: str = normalize_quote_text(b)
+    if na.is_empty() || nb.is_empty() { return false }
+    if na == nb { return true }
+    if std.num.min(na.len(), nb.len()) >= 36 && (na.contains(nb) || nb.contains(na)) { return true }
+    hybrid_similarity(na, nb) >= 0.70
+}
+
+pub struct DedupeReport {
+    /// Independent, unique supporting proofs (one per independent author, reposts & copypasta removed).
+    pub unique: Vec<Proof>,
+    /// Duplicates, reposts, syndicated copies, or same-author repeats (kept with relation="repost-of" for auditability).
+    pub duplicates: Vec<Proof>,
+    pub independent_authors: u64,
+    pub same_author_collapsed: u64,
+    pub reposts_collapsed: u64,
+}
+
+/// Deduplicate proofs across URLs, authors, explicit reposts, and near-duplicate/syndicated complaints.
+/// Never counts repeated statements from one person or copied text under different handles as independent demand.
+pub fn dedupe_proofs(proofs: Vec<Proof>) -> DedupeReport {
+    let rep = DedupeReport { unique: [], duplicates: [], independent_authors: 0, same_author_collapsed: 0, reposts_collapsed: 0 }
+    let seen_urls: Vec<str> = []
+    let seen_authors: Vec<str> = []
+    let kept_texts: Vec<(str, str)> = []
+    for p in proofs {
+        if p.against || p.own { continue }
+        if p.status == "repost" || p.relation == "repost-of" {
+            rep.reposts_collapsed += 1
+            rep.duplicates.push(p.clone())
+            continue
+        }
+        let cu: str = canonical_url(p.url)
+        let author: str = std.text.ascii_lower_str(p.who.trim())
+        let url_key: str = if cu.is_empty() { "" } else if author.is_empty() { cu.clone() } else { "$cu|$author" }
+        if !url_key.is_empty() && seen_urls.contains(url_key) {
+            let dup: Proof = p.clone()
+            dup.relation = "repost-of"
+            dup.status = "repost"
+            rep.reposts_collapsed += 1
+            rep.duplicates.push(dup)
+            continue
+        }
+        if !author.is_empty() && seen_authors.contains(author) {
+            let dup: Proof = p.clone()
+            dup.relation = "same-author-repeat"
+            rep.same_author_collapsed += 1
+            rep.duplicates.push(dup)
+            continue
+        }
+        let dup_of: str = ""
+        for prev in kept_texts {
+            if near_duplicate(prev.1, p.said) { dup_of = prev.0.clone(); break }
+        }
+        if !dup_of.is_empty() {
+            let dup: Proof = p.clone()
+            dup.relation = "repost-of"
+            dup.related_to = dup_of
+            dup.status = "repost"
+            rep.reposts_collapsed += 1
+            rep.duplicates.push(dup)
+            continue
+        }
+        if !url_key.is_empty() { seen_urls.push(url_key) }
+        if !author.is_empty() { seen_authors.push(author); rep.independent_authors += 1 }
+        let label_id: str = if p.id.is_empty() { p.url.clone() } else { p.id.clone() }
+        kept_texts.push((label_id, p.said.clone()))
+        rep.unique.push(p.clone())
+    }
+    rep
+}

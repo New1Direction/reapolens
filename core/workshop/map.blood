@@ -1,0 +1,856 @@
+namespace workshop
+
+// The map of a repo: its few big assemblies, the pieces inside them, and what passes between them.
+//
+// It starts from two plain facts. Any program does five things: it deals with the outside, works something
+// out, remembers, shows, and something has to run the rest. And one piece of code can use another in only a
+// few ways: ask it something, tell it something, get something, make one, have it call back, or build on it.
+
+/// What a piece is there for.
+@derive(Copy, std.Eq, std.Show)
+pub enum Duty { Runs, Outside, Works, Keeps, Shows }
+
+pub fn Duty.label(d: Duty) -> str {
+    match d { .Runs => "driver", .Outside => "door", .Works => "engine", .Keeps => "memory", .Shows => "face" }
+}
+
+/// The same as a sentence about "it".
+pub fn Duty.says(d: Duty) -> str {
+    match d {
+        .Runs => "runs the others", .Outside => "deals with the outside: files, the network, other programs", .Works => "works things out",
+        .Keeps => "remembers things", .Shows => "shows things",
+    }
+}
+
+pub fn duty_named(s: str) -> Duty { match s { "driver" => .Runs, "door" => .Outside, "memory" => .Keeps, "face" => .Shows, _ => .Works } }
+
+/// How one piece uses another.
+@derive(Copy, std.Eq, std.Show)
+pub enum Joint { Asks, Tells, Makes, Listens, Gets, Starts, Grows, Shares }
+
+const JOINTS: [(Joint, str); 8] = [
+    (.Asks, "asks"), (.Tells, "tells"), (.Makes, "makes"), (.Listens, "listens to"), (.Gets, "gets from"), (.Starts, "starts"), (.Grows, "is built on"), (.Shares, "shares types with"),
+]
+
+pub fn Joint.label(j: Joint) -> str {
+    for x in JOINTS { if x.0 == j { return x.1.clone() } }
+    ""
+}
+
+pub fn joint_named(s: str) -> Joint {
+    for x in JOINTS { if x.1 == s { return x.0 } }
+    .Asks
+}
+
+/// One name through which a piece uses another.
+pub struct Use {
+    pub name: str,
+    pub how: Joint,
+    /// What goes in, and what comes back.
+    pub goes: Shape = .Nothing,
+    pub comes: Shape = .Nothing,
+}
+
+pub struct Link {
+    pub from: u64,
+    pub to: u64,
+    /// The most telling one first.
+    pub uses: Vec<Use>,
+    /// How many names in all.
+    pub weight: u64,
+}
+
+/// A piece on the map. Not all of them are parts on the shelf: what only holds others together is here too.
+pub struct Cog {
+    pub name: str,
+    pub path: str,
+    /// The part's id; "" when it didn't make the shelf.
+    pub part: str,
+    pub duty: Duty,
+    /// Which assembly it belongs to.
+    pub home: u64,
+    pub lines: u64,
+    pub about: str,
+}
+
+pub struct Assembly {
+    pub name: str,
+    pub duty: Duty,
+    pub about: str,
+    /// How many pieces and lines it really has; the map may show fewer.
+    pub cogs: u64,
+    pub lines: u64,
+}
+
+pub struct RepoMap {
+    pub homes: Vec<Assembly> = [],
+    /// Between assemblies.
+    pub between: Vec<Link> = [],
+    pub cogs: Vec<Cog> = [],
+    /// Between pieces.
+    pub links: Vec<Link> = [],
+}
+
+const MOST_HOMES: u64 = 8
+
+/// Files that all need each other are shown one by one from this many lines.
+const BIG_KNOT: u64 = 900
+
+/// Pieces kept for one assembly. More than this can't be read.
+const MOST_COGS: u64 = 24
+
+/// One unit to draw: some files that stay together.
+struct Unit { files: Vec<u64>, main: u64, part: str, name: str, about: str, does: Vec<str>, driver: bool }
+
+/// What `x` uses, seen from one of its names.
+priv fn use_of(y: Yard, x: u64, to: u64, name: str, soft: bool) -> Use {
+    for raw in y.files[to].gives {
+        // `V.of` is a way of `V`.
+        let own: bool = name.len() > raw.name.len() && name.starts_with(raw.name) && name.byte(raw.name.len()) == 46
+        if raw.slot != name && raw.name != name && !own {
+            continue
+        }
+        let g: Give = shaped(y, raw)
+        if own {
+            for w in g.ways { if name.ends_with(".${w.name}") { return a_call(name, w.takes, w.gives.shape) } }
+        }
+        if g.kind == "type" || soft { return Use { name: g.name.clone(), how: .Shares } }
+        if g.kind == "class" {
+            for k in y.files[x].known {
+                if k.1 == g.name { return Use { name: g.name.clone(), how: .Grows } }
+            }
+            // Naming a type in Rust, Go or Blood is speaking it. Making one goes through `new` and its like.
+            if y.files[to].lang != .Js && y.files[to].lang != .Python {
+                let made: bool = false
+                for w in g.ways { made = made || one_of(w.name, ["new", "open", "create", "start", "connect"]) }
+                if !made { return Use { name: g.name.clone(), how: .Shares } }
+            }
+            return Use { name: g.name.clone(), how: .Makes, goes: first_shape(g.takes), comes: .Own }
+        }
+        if g.kind == "value" { return Use { name: g.name.clone(), how: .Gets, comes: g.gives.shape } }
+        return a_call(g.name, g.takes, g.gives.shape)
+    }
+    Use { name: name.clone(), how: if soft { .Shares } else { .Asks }, goes: .Unknown, comes: .Unknown }
+}
+
+/// What a call does, from what the function takes and gives back.
+priv fn a_call(name: str, takes: Vec<Port>, back: Shape) -> Use {
+    let words: Vec<str> = words_of(name)
+    let calls: bool = false
+    for t in takes { calls = calls || t.shape == .Function }
+    let goes: Shape = first_shape(takes)
+    // Something that takes a function and gives nothing back, or says so itself, will call later.
+    if calls && (back == .Nothing || back == .Function || any_word(words, ["on", "watch", "subscribe", "listen", "observe", "listener"])) { return Use { name: name.clone(), how: .Listens, goes: .Function, comes: back } }
+    if takes.is_empty() { return Use { name: name.clone(), how: if back == .Nothing { .Starts } else { .Gets }, comes: back } }
+    Use { name: name.clone(), how: if back == .Nothing { .Tells } else { .Asks }, goes, comes: back }
+}
+
+/// The first input that says what it is.
+priv fn first_shape(ps: Vec<Port>) -> Shape {
+    for p in ps { if p.shape != .Unknown && p.shape != .Settings && p.shape != .Function { return p.shape } }
+    if ps.is_empty() { .Nothing } else { ps[0].shape }
+}
+
+/// How much a use tells about how two pieces work together.
+priv fn telling(u: Use) -> u64 {
+    let s: u64 = match u.how { .Asks => 60, .Tells => 56, .Listens => 54, .Makes => 50, .Grows => 48, .Gets => 40, .Starts => 38, .Shares => 5 }
+    for x in [u.goes, u.comes] {
+        s += match x { .Unknown | .Nothing => 0, .Own | .Settings => 3, _ => 9 }
+    }
+    if u.name.is_empty() { s / 2 } else { s }
+}
+
+/// What everybody uses says little about the two at hand.
+priv fn rare(u: Use, common: Map<str, u64>) -> u64 { 24 - std.num.min((common.lookup(u.name) ?? 1) * 3, 24) }
+
+/// Everything unit `a`'s files use, as (unit, use).
+priv fn uses_from(y: Yard, u: Unit, unit_of: Vec<u64>, me: u64, none: u64) -> Vec<(u64, Use)> {
+    let out: Vec<(u64, Use)> = []
+    for x in u.files {
+        let f: view FileFacts = y.files[x]
+        let met: Vec<u64> = []
+        for k in 0..f.imports.len() {
+            if f.imports[k].spec.starts_with("mod::") { continue }
+            for h in y.hits[x][k] {
+                let found: Vec<u64> = []
+                y.providers(h.1, h.0, 0, mut found)
+                for t in found {
+                    met.push(t)
+                    if unit_of[t] == none || unit_of[t] == me { continue }
+                    // Everything at once says nothing about what for.
+                    let soft: bool = f.imports[k].soft || f.imports[k].never
+                    out.push((unit_of[t], if h.0.is_empty() { Use { name: "", how: if soft { .Shares } else { .Asks }, goes: .Unknown, comes: .Unknown } } else { use_of(y, x, t, h.0, soft) }))
+                }
+            }
+        }
+        // Go and Blood: names of the same package need no import.
+        for t in y.links[x] {
+            if met.contains(t) || unit_of[t] == none || unit_of[t] == me { continue }
+            for n in f.uses {
+                let name: str = inner_name(n.clone(), f.space, y.files[t].space).clone()
+                if !name.is_empty() && y.files[t].defines.contains(name) { out.push((unit_of[t], use_of(y, x, t, name, false))) }
+            }
+        }
+    }
+    out
+}
+
+/// `rl.V.of`, seen from another name space, is `V.of` of `rl`. "" when it's about something else.
+priv fn inner_name(n: str, here: str, there: str) -> str {
+    if n.len() > there.len() + 1 && n.starts_with(there) && n.byte(there.len()) == 46 { return n[there.len() + 1..n.len()].clone() }
+    if here == there { return n.clone() }
+    let dot: u64 = n.find(".") ?? 0
+    if dot > 0 && file_name(there) == n[0..dot] { n[dot + 1..n.len()].clone() } else { "" }
+}
+
+/// One link per pair, with its most telling uses.
+priv fn link_up(from: u64, all: Vec<(u64, Use)>, common: Map<str, u64>) -> Vec<Link> {
+    let out: Vec<Link> = []
+    for a in all {
+        let at: Option<u64> = .None
+        for i in 0..out.len() { if out[i].to == a.0 { at = .Some(i) } }
+        let i: u64 = if at is .Some(i) { i } else {
+            out.push(Link { from, to: a.0, uses: [], weight: 0 })
+            out.len() - 1
+        }
+        let known: bool = false
+        for u in out[i].uses { known = known || u.name == a.1.name }
+        if !known {
+            out[i].uses.push(a.1.clone())
+            out[i].weight += if a.1.how == .Shares { 1 } else { 3 }
+        }
+    }
+    for l in mut out {
+        l.uses.sort_by { a, b => (telling(b) + rare(b, common)).cmp(telling(a) + rare(a, common)) }
+        // A name beats "everything".
+        if l.uses.len() > 1 && l.uses[l.uses.len() - 1].name.is_empty() { let _ = l.uses.pop() ?? Use { name: "", how: .Asks } }
+        l.uses.truncate(8)
+    }
+    out
+}
+
+const MEMORY_WORDS: [str; 14] = ["store", "storage", "cache", "state", "db", "database", "history", "session", "registry", "repository", "memory", "persist", "journal", "snapshot"]
+const FACE_WORDS: [str; 16] = ["view", "views", "ui", "component", "components", "page", "pages", "screen", "render", "renderer", "widget", "canvas", "display", "theme", "layout", "icon"]
+const DOOR_WORDS: [str; 16] = ["client", "server", "api", "http", "fetch", "input", "io", "socket", "transport", "rpc", "loader", "reader", "writer", "adapter", "bridge", "ipc"]
+const DRIVER_WORDS: [str; 9] = ["main", "app", "cli", "index", "run", "runner", "bootstrap", "entry", "orchestrator"]
+
+priv fn any_word(words: Vec<str>, xs: [str]) -> bool {
+    for w in words { if one_of(w, xs) { return true } }
+    false
+}
+
+/// What a unit is there for: from what it touches, then from its name, then from who uses it.
+priv fn duty_of(y: Yard, u: Unit, needs: u64, users: u64) -> Duty {
+    let touches: Vec<str> = []
+    let jsx: bool = false
+    let element: bool = false
+    for x in u.files {
+        for t in y.files[x].touches { if !touches.contains(t) { touches.push(t.clone()) } }
+        jsx = jsx || one_of(extension(y.files[x].path), ["tsx", "jsx"])
+        for g in y.files[x].gives { element = element || one_of_shape(g.gives.shape, [.Element, .Drawing]) }
+    }
+    let words: Vec<str> = words_of(u.name)
+    let last: str = file_name(folder_of(y.files[u.main].path))
+    for w in words_of(last) { words.push(w.clone()) }
+    if u.driver || (needs >= 6 && users <= 1) || (users == 0 && needs >= 4) || (any_word(words_of(file_name(y.files[u.main].path)), DRIVER_WORDS) && users <= 1 && needs >= 3) { return .Runs }
+    if touches.contains("database") || touches.contains("browser storage") || any_word(words, MEMORY_WORDS) { return .Keeps }
+    if jsx || element || touches.contains("window") || touches.contains("sound") || touches.contains("graphics card") || (touches.contains("web page") && any_word(words, FACE_WORDS)) { return .Shows }
+    if touches.contains("network") || touches.contains("files") || touches.contains("other programs") || touches.contains("browser extension") || any_word(words, DOOR_WORDS) { return .Outside }
+    if touches.contains("web page") || any_word(words, FACE_WORDS) { return .Shows }
+    .Works
+}
+
+priv fn one_of_shape(s: Shape, xs: [Shape]) -> bool {
+    for x in xs { if x == s { return true } }
+    false
+}
+
+/// Which assembly each unit belongs to. It starts from the folders, because that's how the authors saw it, and
+/// joins the smallest to what it works with most until only a few are left.
+priv fn gather(y: Yard, units: Vec<Unit>, links: Vec<Link>, weights: Vec<u64>) -> Vec<u64> {
+    let n: u64 = units.len()
+    let whole: u64 = 0
+    for w in weights { whole += w }
+    let want: u64 = if n <= 4 { n } else { std.num.clamp(n / 3 + 1, 3, MOST_HOMES) }
+    let folders: Vec<str> = []
+    let of: Map<str, u64> = Map.new()
+    let group: Vec<u64> = []
+    for u in units {
+        let at: str = folder_of(y.files[u.main].path)
+        let g: u64 = of.lookup(at) ?? folders.len()
+        if g == folders.len() {
+            of.insert(at.clone(), g)
+            folders.push(at)
+        }
+        group.push(g)
+    }
+    let many: Vec<u64> = fill(folders.len(), 0)
+    let size: Vec<u64> = fill(folders.len(), 0)
+    for i in 0..n {
+        many[group[i]] += 1
+        size[group[i]] += weights[i]
+    }
+    // A flat repo has no folders to go by: its biggest one is opened up.
+    let count: u64 = folders.len()
+    for g in 0..count {
+        if (many[g] * 2 > n || size[g] * 2 > whole) && count < want + 2 {
+            let first: bool = true
+            for i in 0..n {
+                if group[i] == g {
+                    if !first {
+                        group[i] = folders.len()
+                        folders.push(folders[g].clone())
+                        size.push(weights[i])
+                    } else { size[g] = weights[i] }
+                    first = false
+                }
+            }
+        }
+    }
+    let pull: Map<u64, u64> = Map.new()
+    let k: u64 = folders.len()
+    let near: Vec<Vec<u64>> = []
+    for _ in 0..k { near.push([]) }
+    for l in links {
+        let a: u64 = group[l.from]
+        let b: u64 = group[l.to]
+        if a == b { continue }
+        for p in [(a, b), (b, a)] {
+            pull.insert(p.0 * k + p.1, (pull.lookup(p.0 * k + p.1) ?? 0) + l.weight)
+            if !near[p.0].contains(p.1) { near[p.0].push(p.1) }
+        }
+    }
+    let left: u64 = 0
+    for g in 0..k { left += if size[g] > 0 { 1 } else { 0 } }
+    let into: Vec<u64> = []
+    for g in 0..k { into.push(g) }
+    while left > want {
+        let small: u64 = k
+        for g in 0..k { if size[g] > 0 && (small == k || size[g] < size[small]) { small = g } }
+        // Who to join: the one it's most tied to, folders first. The big ones shouldn't swallow everything.
+        let best: u64 = k
+        let most: u64 = 0
+        for g in 0..k {
+            if g == small || size[g] == 0 { continue }
+            let tie: u64 = (pull.lookup(small * k + g) ?? 0) * 20 / (8 + size[g])
+            let kin: u64 = shared_depth(folders[small], folders[g]) * 14
+            let s: u64 = 1 + tie + kin + (if size[g] * 5 > whole * 2 { 0 } else { 20 })
+            if s > most {
+                most = s
+                best = g
+            }
+        }
+        if best == k { break }
+        size[best] += size[small]
+        size[small] = 0
+        folders[best] = shared_folder(folders[best], folders[small])
+        for g in near[small].clone() {
+            if g == best { continue }
+            let w: u64 = pull.lookup(small * k + g) ?? 0
+            pull.insert(best * k + g, (pull.lookup(best * k + g) ?? 0) + w)
+            pull.insert(g * k + best, (pull.lookup(g * k + best) ?? 0) + w)
+            if !near[best].contains(g) { near[best].push(g) }
+            if !near[g].contains(best) { near[g].push(best) }
+        }
+        into[small] = best
+        left -= 1
+    }
+    let out: Vec<u64> = []
+    for i in 0..n {
+        let g: u64 = group[i]
+        while into[g] != g { g = into[g] }
+        out.push(g)
+    }
+    out
+}
+
+priv fn shared_folder(a: str, b: str) -> str {
+    let out: Vec<str> = []
+    let xs: Vec<str> = []
+    for p in a.split("/") { xs.push(p.clone()) }
+    let i: u64 = 0
+    for p in b.split("/") {
+        if i >= xs.len() || xs[i] != p { break }
+        out.push(p.clone())
+        i += 1
+    }
+    std.text.join(out, "/")
+}
+
+priv fn shared_depth(a: str, b: str) -> u64 {
+    let s: str = shared_folder(a, b)
+    if s.is_empty() { return 0 }
+    let n: u64 = 0
+    for _ in s.split("/") { n += 1 }
+    n
+}
+
+const PLAIN_FOLDERS: [str; 18] = ["src", "lib", "source", "core", "app", "apps", "packages", "package", "internal", "pkg", "crates", "main", "index", "common", "shared", "utils", "util", "helpers"]
+
+/// `index` in `sync/` is the sync.
+priv fn plain_name(path: str) -> str {
+    let name: str = name_from(path)
+    let up: str = file_name(folder_of(path))
+    if one_of(std.text.ascii_lower_str(name), DULL) && !up.is_empty() && !one_of(up, PLAIN_FOLDERS) { up } else { name }
+}
+
+/// "tack tack" is "tack".
+priv fn said_once(s: str) -> str {
+    let out: Vec<str> = []
+    for w in s.split(" ") { if !out.contains(w) { out.push(w.clone()) } }
+    std.text.join(out, " ")
+}
+
+/// The folder most of an assembly lives in, if that says something: the authors' own name for it.
+priv fn own_folder(y: Yard, units: Vec<Unit>, mine: Vec<u64>, sizes: Vec<u64>, plain: [str]) -> str {
+    let paths: Vec<str> = []
+    let in_it: Vec<u64> = []
+    let all: u64 = 0
+    for i in mine {
+        all += sizes[i] + 60
+        let at: str = folder_of(y.files[units[i].main].path)
+        while !at.is_empty() {
+            let k: u64 = 0
+            while k < paths.len() && paths[k] != at { k += 1 }
+            if k == paths.len() {
+                paths.push(at.clone())
+                in_it.push(0)
+            }
+            in_it[k] += sizes[i] + 60
+            at = folder_of(at)
+        }
+    }
+    let best: str = ""
+    for k in 0..paths.len() {
+        if in_it[k] * 10 < all * 6 || one_of(file_name(paths[k]), plain) || paths[k].len() <= best.len() { continue }
+        // A folder that also holds most of the others doesn't tell them apart.
+        let inside: u64 = 0
+        for u in units { if y.files[u.main].path.starts_with("${paths[k]}/") { inside += 1 } }
+        if inside > mine.len() * 2 { continue }
+        best = paths[k].clone()
+    }
+    file_name(best)
+}
+
+/// Draws the map: `groups` are the files that stay together, `frame` says which of them only hold others.
+pub fn map_repo(y: Yard, repo: str, parts: Vec<Part>, groups: Vec<Vec<u64>>, frame: Vec<bool>) -> RepoMap {
+    let none: u64 = groups.len()
+    let part_at: Map<str, u64> = Map.new()
+    // Of several parts out of one file, the best one stands for it.
+    let many: Map<str, u64> = Map.new()
+    for i in 0..parts.len() {
+        let at: str = parts[i].files[0].path.clone()
+        many.insert(at.clone(), (many.lookup(at) ?? 0) + 1)
+        if !part_at.contains(at) { part_at.insert(at, i) }
+    }
+    let units: Vec<Unit> = []
+    let unit_of: Vec<u64> = fill(y.files.len(), none)
+    for g in 0..groups.len() {
+        if groups[g].is_empty() { continue }
+        let main: u64 = main_file(y, groups[g])
+        let all: u64 = 0
+        for x in groups[g] { all += y.files[x].lines }
+        if groups[g].len() >= 4 && all > BIG_KNOT {
+            // Files that all need each other come out as one part, but on the map they can still be told apart.
+            let part: str = ""
+            for x in groups[g] { if part_at.lookup(y.files[x].path) is .Some(p) { part = parts[p].id.clone() } }
+            for x in groups[g] {
+                unit_of[x] = units.len()
+                units.push(Unit { files: [x], main: x, part: part.clone(), name: plain_name(y.files[x].path), about: y.files[x].doc.clone(), does: [], driver: y.files[x].starts })
+            }
+            continue
+        }
+        let u = Unit { files: groups[g].clone(), main, part: "", name: name_from(y.files[main].path), about: y.files[main].doc.clone(), does: [], driver: frame[g] || y.files[main].starts }
+        for x in groups[g] {
+            if part_at.lookup(y.files[x].path) is .Some(p) {
+                u.part = parts[p].id.clone()
+                if parts[p].cut {
+                    u.name = file_title(y.files[x], offered(y, groups[g], x, name_from(y.files[x].path)), repo)
+                    u.about = if y.files[x].doc.is_empty() && (many.lookup(y.files[x].path) ?? 1) == 1 { parts[p].about.clone() } else { y.files[x].doc.clone() }
+                } else {
+                    u.name = parts[p].name.clone()
+                    u.about = parts[p].about.clone()
+                }
+                u.does = parts[p].does.clone()
+                u.main = x
+            }
+        }
+        // `index` in `sync/` is the sync.
+        if u.part.is_empty() { u.name = plain_name(y.files[main].path) }
+        for x in groups[g] { unit_of[x] = units.len() }
+        units.push(move u)
+    }
+    let links: Vec<Link> = []
+    let needs: Vec<u64> = fill(units.len(), 0)
+    let users: Vec<u64> = fill(units.len(), 0)
+    let used: Vec<Vec<(u64, Use)>> = []
+    let common: Map<str, u64> = Map.new()
+    for i in 0..units.len() {
+        let mine: Vec<(u64, Use)> = uses_from(y, units[i], unit_of, i, none)
+        let met: Vec<str> = []
+        for u in mine {
+            if met.contains(u.1.name) { continue }
+            met.push(u.1.name.clone())
+            common.insert(u.1.name.clone(), (common.lookup(u.1.name) ?? 0) + 1)
+        }
+        used.push(move mine)
+    }
+    for i in 0..units.len() {
+        for l in link_up(i, used[i], common) {
+            needs[l.from] += 1
+            users[l.to] += 1
+            links.push(l.clone())
+        }
+    }
+    let duties: Vec<Duty> = []
+    let sizes: Vec<u64> = []
+    let weights: Vec<u64> = []
+    for i in 0..units.len() {
+        duties.push(duty_of(y, units[i], needs[i], users[i]))
+        let n: u64 = 0
+        for x in units[i].files { n += y.files[x].lines }
+        sizes.push(n)
+        weights.push(2 + std.num.min(n, 1600) / 200)
+    }
+    let home: Vec<u64> = gather(y, units, links, weights)
+    let m = RepoMap {}
+    // Assemblies, the biggest first.
+    let order: Vec<(u64, u64)> = []
+    for i in 0..units.len() {
+        let at: Option<u64> = .None
+        for k in 0..order.len() { if order[k].1 == home[i] { at = .Some(k) } }
+        if at is .Some(k) { order[k].0 += sizes[i] } else { order.push((sizes[i], home[i])) }
+    }
+    order.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) } }
+    let spot: Vec<u64> = fill(units.len(), 0)
+    let taken: Vec<str> = []
+    for k in 0..order.len() {
+        let mine: Vec<u64> = []
+        for i in 0..units.len() {
+            if home[i] == order[k].1 {
+                spot[i] = k
+                mine.push(i)
+            }
+        }
+        let a: Assembly = assembled(y, repo, units, mine, duties, sizes, needs, users, taken)
+        taken.push(std.text.ascii_lower_str(a.name))
+        m.homes.push(move a)
+    }
+    // Between assemblies, every unit counts, also those that won't be drawn.
+    for k in 0..order.len() {
+        let all: Vec<(u64, Use)> = []
+        for l in links {
+            if spot[l.from] == k && spot[l.to] != k {
+                for u in l.uses { all.push((spot[l.to], u.clone())) }
+            }
+        }
+        for l in link_up(k, all, common) { m.between.push(l.clone()) }
+    }
+    // The pieces that matter most in each assembly.
+    let drawn: Vec<u64> = fill(units.len(), units.len())
+    for k in 0..order.len() {
+        let mine: Vec<(u64, u64)> = []
+        for i in 0..units.len() {
+            if spot[i] == k { mine.push(((if units[i].part.is_empty() { 0 } else { 40 }) + std.num.min(needs[i] + users[i] * 2, 60) + std.num.min(sizes[i] / 40, 20), i)) }
+        }
+        mine.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) } }
+        for j in 0..std.num.min(mine.len(), MOST_COGS) {
+            let i: u64 = mine[j].1
+            drawn[i] = m.cogs.len()
+            m.cogs.push(Cog { name: units[i].name.clone(), path: y.files[units[i].main].path.clone(), part: units[i].part.clone(), duty: duties[i], home: k, lines: sizes[i], about: rl.one_line(units[i].about, 160) })
+        }
+    }
+    for l in links {
+        if drawn[l.from] < units.len() && drawn[l.to] < units.len() {
+            let one = Link { from: drawn[l.from], to: drawn[l.to], uses: l.uses.clone(), weight: l.weight }
+            one.uses.truncate(5)
+            m.links.push(move one)
+        }
+    }
+    m
+}
+
+priv fn duty_place(d: Duty) -> u64 { match d { .Runs => 0, .Outside => 1, .Works => 2, .Keeps => 3, .Shows => 4 } }
+
+priv fn duty_weight(lines: u64) -> u64 { 20 + std.num.min(lines, 2000) / 10 }
+
+/// Names an assembly and says what it's for.
+priv fn assembled(y: Yard, repo: str, units: Vec<Unit>, mine: Vec<u64>, duties: Vec<Duty>, sizes: Vec<u64>, needs: Vec<u64>, users: Vec<u64>, taken: Vec<str>) -> Assembly {
+    let lines: u64 = 0
+    let ranked: Vec<(u64, u64)> = []
+    let tally: Vec<u64> = fill(5, 0)
+    for i in mine {
+        lines += sizes[i]
+        ranked.push((std.num.min(sizes[i], 1200) / 10 + users[i] * 12 + needs[i] * 6 + (if units[i].part.is_empty() { 0 } else { 30 }), i))
+        tally[duty_place(duties[i])] += duty_weight(sizes[i])
+    }
+    ranked.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) } }
+    let lead: u64 = ranked[0].1
+    let name: str = own_folder(y, units, mine, sizes, PLAIN_FOLDERS)
+    if name.is_empty() { name = own_folder(y, units, mine, sizes, ["src", "lib", "source", "apps", "packages", "package", "internal", "pkg", "crates", "main", "index"]) }
+    if name.is_empty() || taken.contains(std.text.ascii_lower_str(name)) {
+        name = ""
+        for r in ranked {
+            let one: str = plain_name(y.files[units[r.1].main].path)
+            if one_of(std.text.ascii_lower_str(one), DULL) || one_of(one, PLAIN_FOLDERS) { one = if units[r.1].part.is_empty() { file_name(repo) } else { said_once(units[r.1].name) } }
+            if name.is_empty() && !taken.contains(std.text.ascii_lower_str(one)) { name = one }
+        }
+        if name.is_empty() { name = "${units[lead].name} ${taken.len() + 1}" }
+    }
+    // What sets it apart, not what every assembly of this repo does as well.
+    let common: Vec<u64> = fill(5, 0)
+    let whole: u64 = 0
+    for i in 0..units.len() {
+        common[duty_place(duties[i])] += duty_weight(sizes[i])
+        whole += duty_weight(sizes[i])
+    }
+    let best: u64 = 0
+    let most: u64 = 0
+    for d in 0..5u64 {
+        // Nearly every piece works something out.
+        let score: u64 = tally[d] * (if d == 2 { 1000 } else { 1600 }) / (25 + 100 * common[d] / std.num.max(whole, 1))
+        if score > most {
+            best = d
+            most = score
+        }
+    }
+    let duty: Duty = match best { 0 => .Runs, 1 => .Outside, 2 => .Works, 3 => .Keeps, _ => .Shows }
+    Assembly { name, duty, about: rl.one_line(units[lead].about, 160), cogs: mine.len(), lines }
+}
+
+// ---- In words ----
+
+/// "text", "a list", "its own type": a shape inside a sentence.
+pub fn a_shape(s: Shape) -> str {
+    match s {
+        .Own => "something of its own", .Unknown => "something", .Nothing => "nothing", .List => "a list", .Table => "a table", .Number => "a number", .Flag => "yes or no",
+        .Function => "a function", .Stream => "a stream", .Element => "a page element", .Drawing => "a drawing surface", .Image => "a picture", .Time => "a time", .Address => "an address", .Web => "a web request",
+        _ => s.label(),
+    }
+}
+
+/// How `a` uses `b`, as one sentence.
+pub fn use_text(a: str, b: str, u: Use) -> str {
+    let by: str = if u.name.is_empty() { "" } else { " (`${u.name}`)" }
+    match u.how {
+        .Asks => if u.goes == .Unknown && u.comes == .Unknown { "$a uses $b$by" } else { "$a gives $b ${a_shape(u.goes)} and gets ${if u.comes == .Unknown { "an answer" } else { a_shape(u.comes) }} back$by" },
+        .Tells => "$a hands $b ${a_shape(u.goes)}$by",
+        .Gets => "$a gets ${a_shape(u.comes)} from $b$by",
+        .Starts => "$a sets off $b$by",
+        .Makes => "$a makes its own `${u.name}` with $b",
+        .Listens => "$b calls $a back$by",
+        .Grows => "$a is built on `${u.name}` from $b",
+        .Shares => "$a and $b use the same type$by",
+    }
+}
+
+priv fn tells_much(s: Shape) -> bool { s != .Unknown && s != .Nothing && s != .Own }
+
+/// A few words for the wire itself: what goes through it, or else the name it goes by.
+pub fn wire_words(u: Use) -> str {
+    let there: bool = tells_much(u.goes)
+    let back: bool = tells_much(u.comes)
+    match u.how {
+        .Asks => if there && back { "${u.goes.label()} → ${u.comes.label()}" } else if back { "gets ${u.comes.label()}" } else if there { "sends ${u.goes.label()}" } else { u.name.clone() },
+        .Tells => if there { "sends ${u.goes.label()}" } else { u.name.clone() },
+        .Gets => if back { "gets ${u.comes.label()}" } else { u.name.clone() },
+        .Starts => "starts ${u.name}",
+        .Makes => "makes ${u.name}",
+        .Listens => "calls back",
+        .Grows => "built on ${u.name}",
+        .Shares => u.name.clone(),
+    }
+}
+
+/// The whole map in words, for reading and for agents.
+pub fn repo_map_text(repo: str, m: RepoMap) -> str {
+    let o: str = "How $repo works: ${m.homes.len()} ${if m.homes.len() == 1 { "assembly" } else { "assemblies" }}.\n"
+    for h in 0..m.homes.len() {
+        let a: view Assembly = m.homes[h]
+        o.push("\n## ${a.name} (${a.duty.label()}: ${a.duty.says()})\n${count(a.cogs, "piece")}, ${grouped(a.lines)} lines.${if a.about.is_empty() { "" } else { " ${a.about}" }}\n")
+        for l in m.between { if l.from == h { o.push("- ${use_text(a.name, m.homes[l.to].name, l.uses[0])}${others(l)}\n") } }
+        o.push("Pieces:\n")
+        let n: u64 = 0
+        let named: Vec<str> = []
+        for c in 0..m.cogs.len() {
+            let p: view Cog = m.cogs[c]
+            if p.home != h || n >= 12 { continue }
+            n += 1
+            o.push("- ${if p.part.is_empty() || named.contains(p.part) { "${p.name} (${p.path})" } else { "`${p.part}`" }}, ${p.duty.label()}")
+            named.push(p.part.clone())
+            let said: u64 = 0
+            for l in m.links {
+                if l.from == c && said < 3 && l.uses[0].how != .Shares {
+                    o.push("${if said == 0 { ": " } else { "; " }}${use_text("it", m.cogs[l.to].name, l.uses[0])}")
+                    said += 1
+                }
+            }
+            o.push("\n")
+        }
+    }
+    o
+}
+
+priv fn others(l: Link) -> str {
+    let names: Vec<str> = []
+    for i in 1..std.num.min(l.uses.len(), 4) { if !l.uses[i].name.is_empty() { names.push("`${l.uses[i].name}`") } }
+    if names.is_empty() { "" } else { "; also ${std.text.join(names, ", ")}" }
+}
+
+// ---- Laying it out ----
+
+/// Where each of `n` boxes goes: (column, row), in at most `widest` columns of `tallest`. Whoever uses the others
+/// stands left of them, as far as there's room.
+pub fn lay_map(n: u64, links: Vec<Link>, tallest: u64, widest: u64) -> Vec<(u64, u64)> {
+    // Strong links decide; a weaker one that would close a circle is left out of the sorting.
+    let sorted: Vec<(u64, u64, u64)> = []
+    for l in links { if l.from != l.to { sorted.push((l.weight, l.from, l.to)) } }
+    sorted.sort_by { a, b => if a.0 == b.0 { (a.1 * n + a.2).cmp(b.1 * n + b.2) } else { b.0.cmp(a.0) } }
+    let next: Vec<Vec<u64>> = []
+    for _ in 0..n { next.push([]) }
+    for l in sorted { if !leads(next, l.2, l.1) { next[l.1].push(l.2) } }
+    let col: Vec<u64> = fill(n, 0)
+    for _ in 0..n {
+        let moved: bool = false
+        for a in 0..n { for b in next[a] { if col[b] < col[a] + 1 { col[b] = col[a] + 1; moved = true } } }
+        if !moved { break }
+    }
+    let wide: u64 = 1
+    for c in col { wide = std.num.max(wide, c + 1) }
+    if wide > widest {
+        for i in 0..n { col[i] = col[i] * widest / wide }
+        wide = widest
+    }
+    // What doesn't fit in its column goes to the nearest one with room, the ones that need the least first.
+    for c in 0..std.num.max(wide, 1) {
+        let here: Vec<u64> = []
+        for i in 0..n { if col[i] == c { here.push(i) } }
+        here.sort_by { a, b => if next[a].len() == next[b].len() { a.cmp(b) } else { next[b].len().cmp(next[a].len()) } }
+        for k in tallest..std.num.max(here.len(), tallest) {
+            let best: u64 = c
+            let least: u64 = 1000
+            for to in 0..widest {
+                let held: u64 = 0
+                for i in 0..n { if col[i] == to { held += 1 } }
+                // To the right first: that's where things go that others use.
+                let far: u64 = if to > c { (to - c) * 2 } else { (c - to) * 2 + 1 }
+                if to != c && held < tallest && far < least {
+                    best = to
+                    least = far
+                }
+            }
+            col[here[k]] = best
+        }
+    }
+    for c in col { wide = std.num.max(wide, c + 1) }
+    // Inside a column: near the ones they're tied to.
+    let row: Vec<u64> = fill(n, 0)
+    for k in 0..wide {
+        let r: u64 = 0
+        for i in 0..n { if col[i] == k { row[i] = r; r += 1 } }
+    }
+    for pass in 0..6u64 {
+        for step in 0..wide {
+            let k: u64 = if pass % 2 == 0 { step } else { wide - 1 - step }
+            let here: Vec<(u64, u64)> = []
+            for i in 0..n {
+                if col[i] != k { continue }
+                let sum: u64 = 0
+                let many: u64 = 0
+                for l in links {
+                    let o: u64 = if l.from == i { l.to } else if l.to == i { l.from } else { continue }
+                    if col[o] == k { continue }
+                    sum += (row[o] * 100 + 50) * l.weight
+                    many += l.weight
+                }
+                here.push((if many == 0 { row[i] * 100 + 50 } else { sum / many }, i))
+            }
+            here.sort_by { a, b => if a.0 == b.0 { row[a.1].cmp(row[b.1]) } else { a.0.cmp(b.0) } }
+            for r in 0..here.len() { row[here[r].1] = r }
+        }
+    }
+    let out: Vec<(u64, u64)> = []
+    for i in 0..n { out.push((col[i], row[i])) }
+    out
+}
+
+priv fn leads(next: Vec<Vec<u64>>, from: u64, to: u64) -> bool {
+    let seen: Vec<u64> = [from]
+    let i: u64 = 0
+    while i < seen.len() {
+        if seen[i] == to { return true }
+        for x in next[seen[i]] { if !seen.contains(x) { seen.push(x) } }
+        i += 1
+    }
+    false
+}
+
+// ---- On the shelf ----
+
+priv fn link_json(l: Link) -> str {
+    let uses: Vec<str> = []
+    for u in l.uses { uses.push("[${rl.jstr(u.name)},${rl.jstr(u.how.label())},${rl.jstr(u.goes.label())},${rl.jstr(u.comes.label())}]") }
+    "[${l.from},${l.to},${l.weight},${rl.json_arr(uses)}]"
+}
+
+priv fn link_from(v: rl.V, n: u64) -> Option<Link> {
+    let xs: Vec<rl.V> = v.list()
+    if xs.len() < 4 { return .None }
+    let l = Link { from: whole(xs[0]), to: whole(xs[1]), weight: whole(xs[2]), uses: [] }
+    for u in xs[3].list() {
+        let p: Vec<str> = u.strs()
+        if p.len() == 4 { l.uses.push(Use { name: p[0].clone(), how: joint_named(p[1]), goes: shape_named(p[2]), comes: shape_named(p[3]) }) }
+    }
+    if l.from >= n || l.to >= n || l.uses.is_empty() { .None } else { .Some(l) }
+}
+
+pub fn repo_map_json(m: RepoMap) -> str {
+    let homes: Vec<str> = []
+    for h in m.homes {
+        let o = rl.Obj.new()
+        o.text("name", h.name)
+        o.text("duty", h.duty.label())
+        o.text("about", h.about)
+        o.int("pieces", h.cogs)
+        o.int("lines", h.lines)
+        homes.push(o.done())
+    }
+    let cogs: Vec<str> = []
+    for c in m.cogs {
+        let o = rl.Obj.new()
+        o.text("name", c.name)
+        o.text("path", c.path)
+        if !c.part.is_empty() { o.text("part", c.part) }
+        o.text("duty", c.duty.label())
+        o.int("in", c.home)
+        o.int("lines", c.lines)
+        if !c.about.is_empty() { o.text("about", c.about) }
+        cogs.push(o.done())
+    }
+    let between: Vec<str> = []
+    for l in m.between { between.push(link_json(l)) }
+    let links: Vec<str> = []
+    for l in m.links { links.push(link_json(l)) }
+    let o = rl.Obj.new()
+    o.raw("assemblies", rl.json_arr(homes))
+    o.raw("between", rl.json_arr(between))
+    o.raw("pieces", rl.json_arr(cogs))
+    o.raw("links", rl.json_arr(links))
+    o.done()
+}
+
+pub fn repo_map_from(v: rl.V) -> RepoMap {
+    let m = RepoMap {}
+    for h in v.get("assemblies").list() {
+        m.homes.push(Assembly { name: h.get("name").text(), duty: duty_named(h.get("duty").text()), about: h.get("about").text(), cogs: whole(h.get("pieces")), lines: whole(h.get("lines")) })
+    }
+    for l in v.get("between").list() { if link_from(l, m.homes.len()) is .Some(x) { m.between.push(x) } }
+    for c in v.get("pieces").list() {
+        m.cogs.push(Cog {
+            name: c.get("name").text(), path: c.get("path").text(), part: c.get("part").text(), duty: duty_named(c.get("duty").text()),
+            home: std.num.min(whole(c.get("in")), if m.homes.is_empty() { 0 } else { m.homes.len() - 1 }), lines: whole(c.get("lines")), about: c.get("about").text(),
+        })
+    }
+    for l in v.get("links").list() { if link_from(l, m.cogs.len()) is .Some(x) { m.links.push(x) } }
+    m
+}

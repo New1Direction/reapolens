@@ -1,0 +1,62 @@
+namespace repolen
+
+// A box for repos that are needed again within minutes. While ideas are tried, one repo is opened for idea after idea,
+// and a big one is a download of 100 MB. At one commit a repo never changes, so what was read of it can be read again
+// from here. Whoever fills a box empties it.
+
+/// Opens `owner/name` at a commit, from the box when it's in there. With "" for the box it's always fetched.
+pub fn open_boxed(slug: str, commit: str, token: str, also: Vec<str>, box: str) -> Opened needs { http.Client, std.sys.Fs } fails { rl.Thrown } {
+    if box.is_empty() || !is_commit(commit) || !also.is_empty() { return open_github(slug, commit, token, also)? }
+    let path: str = "$box/${sum_of("$slug $commit")}.txt"
+    if from_box(std.sys.Fs.read_text(path) ?? "", slug, commit) is .Some(o) { return o }
+    let o: Opened = open_github(slug, commit, token, also)?
+    // Without room on the disk it's fetched again next time, that's all.
+    try {
+        std.sys.Fs.make_dir_all(box)?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(boxed(o)))?
+    } catch { _ => {} }
+    o
+}
+
+/// Whether a repo is in the box, whole.
+pub fn in_box(slug: str, commit: str, box: str) -> bool needs { std.sys.Fs } { !box.is_empty() && is_commit(commit) && (std.sys.Fs.exists("$box/${sum_of("$slug $commit")}.txt") ?? false) }
+
+/// One line about the repo, then one for each file.
+pub fn boxed(o: Opened) -> str {
+    let head = rl.Obj.new()
+    head.text("repo", o.repo)
+    head.text("commit", o.commit)
+    head.text("license", o.license)
+    head.text("about", o.about)
+    head.raw("all", rl.json_list(o.all))
+    let unread: Vec<str> = []
+    for u in o.unread { unread.push(rl.json_list([u.0.clone(), "${u.1}"])) }
+    head.raw("unread", rl.json_arr(unread))
+    head.int("files", o.sources.len() + o.papers.len() + o.licenses.len())
+    let out: str = "${head.done()}\n"
+    for f in o.sources { out.push(rl.json_list(["s", f.path.clone(), f.text.clone()])); out.push("\n") }
+    for f in o.papers { out.push(rl.json_list(["p", f.path.clone(), f.text.clone()])); out.push("\n") }
+    for f in o.licenses { out.push(rl.json_list(["l", f.path.clone(), f.text.clone()])); out.push("\n") }
+    out
+}
+
+/// None when it isn't whole, or is about something else.
+pub fn from_box(text: str, slug: str, commit: str) -> Option<Opened> {
+    let end: u64 = std.text.find(text, "\n") ?? return .None
+    let head = rl.V.of(rl.json_parse(text[0..end].clone()) ?? return .None)
+    if head.get("repo").text() != slug || head.get("commit").text() != commit { return .None }
+    let o = Opened { repo: slug.clone(), commit: commit.clone(), sources: [], papers: [], all: head.get("all").strs(), license: head.get("license").text(), about: head.get("about").text(), licenses: [], extra: [], unread: [], readme: "", text: 0 }
+    for u in head.get("unread").list() { o.unread.push((u.at(0).text(), std.num.parse_u64(u.at(1).text()) ?? 0)) }
+    let n: u64 = 0
+    for l in text[end + 1..text.len()].lines() {
+        if l.is_empty() { continue }
+        let v = rl.V.of(rl.json_parse(l.clone()) ?? return .None)
+        let f = workshop.Source { path: v.at(1).text(), text: v.at(2).text() }
+        match v.at(0).text() { "s" => o.sources.push(f), "p" => o.papers.push(f), "l" => o.licenses.push(f), _ => return .None }
+        n += 1
+    }
+    if n == head.get("files").num0().to_u64() { .Some(o) } else { .None }
+}
+
+/// Throws the box away.
+pub fn empty_box(box: str) needs { std.sys.Fs } { if box.ends_with("/box") { let _ = try std.sys.Fs.remove_tree(box) } }

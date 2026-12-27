@@ -1,0 +1,788 @@
+namespace workshop
+
+// Splits code of any language in tongues.blood into words, strings and symbols, by what its row says. Comments are kept
+// aside in the form the rest of the workshop knows: `// like this`.
+
+/// What a language's comments look like, taken apart once per file.
+priv struct Marks { line: Vec<str>, open: Vec<str>, close: Vec<str>, long: Vec<str> }
+
+priv fn marks_of(t: Tongue) -> Marks {
+    let m = Marks { line: [], open: [], close: [], long: [] }
+    for w in t.line.split(" ") { if !w.is_empty() { m.line.push(w.clone()) } }
+    let k: u64 = 0
+    for w in t.block.split(" ") {
+        if w.is_empty() { continue }
+        if k % 2 == 0 { m.open.push(w.clone()) } else { m.close.push(w.clone()) }
+        k += 1
+    }
+    for w in t.long.split(" ") { if !w.is_empty() { m.long.push(w.clone()) } }
+    m
+}
+
+/// `( ) [ ] { } " ;`
+priv fn ends_name(c: u8) -> bool { c == 40 || c == 41 || c == 91 || c == 93 || c == 123 || c == 125 || c == 34 || c == 59 }
+
+priv fn is_blank(c: u8) -> bool { c == 32 || c == 9 || c == 10 || c == 13 || c == 0 }
+
+fn lex_tongue(src: str, lang: Lang, t: Tongue) -> Code {
+    let m: Marks = marks_of(t)
+    let toks: Vec<Tok> = []
+    let notes: Vec<Note> = []
+    let pulls: Vec<Pull> = []
+    let macros: Vec<str> = []
+    let conds: Vec<bool> = []
+    let n: u64 = src.len()
+    let (i, line, start): (u64, u64, u64) = (0, 1, 0)
+    let fresh: bool = true
+    let (lines, counted): (u64, u64) = (0, 0)
+    // The end of the last comment, to put the ones below each other together.
+    let last: u64 = 0
+    // `<<EOF`: the text starts on the next line.
+    let docs: Vec<str> = []
+    let lisp: bool = t.how == .Lisp
+    let ruby: bool = t.name == "Ruby" || t.name == "Crystal"
+    let perl: bool = t.name == "Perl"
+    let shell: bool = t.how == .Shell
+    // Where `#` is only a comment after a blank: `$#`, `${x#y}`.
+    let spaced: bool = shell || perl || t.name == "PowerShell" || t.name == "Tcl"
+    while i < n {
+        let c: u8 = src.byte(i)
+        if c == 10 {
+            line += 1
+            i += 1
+            for d in docs {
+                let e: u64 = heredoc_end(src, i, d)
+                line += newlines(src, i, e)
+                i = e
+            }
+            docs.clear()
+            start = i
+            fresh = true
+            continue
+        }
+        if c == 32 || c == 9 || c == 13 {
+            i += 1
+            continue
+        }
+        // The rest of a Perl or Ruby file after this is data or documentation.
+        if fresh && i == start && (perl || ruby) && (starts_at(src, i, "__END__") || starts_at(src, i, "__DATA__")) {
+            if perl {
+                let z: u64 = src.find_from("\n=", i) ?? n
+                if z < n { pod_notes(src[z + 1..n].clone(), toks.len(), mut notes) }
+            }
+            break
+        }
+        if perl && fresh && i == start && c == 61 && std.text.is_ascii_alpha(at(src, i + 1)) {
+            let e: u64 = src.find_from("\n=cut", i) ?? n
+            e = line_end(src, std.num.min(e + 1, n))
+            pod_notes(src[i..e].clone(), toks.len(), mut notes)
+            line += newlines(src, i, e)
+            i = e
+            continue
+        }
+        if t.hash && fresh && c == 35 && for_compiler(src, i, t) {
+            let h: Hash = hash_line(src, i, mut pulls, mut macros, mut conds)
+            line += newlines(src, i, h.end)
+            lines += h.lines
+            i = h.end
+            continue
+        }
+        // Verilog's own lines for the compiler.
+        if t.name == "Verilog" && c == 96 && fresh && !starts_at(src, i, "`uvm") {
+            i = hash_end(src, i)
+            continue
+        }
+        if i == 0 && c == 35 && at(src, 1) == 33 {
+            i = line_end(src, i)
+            continue
+        }
+        let e: u64 = comment_end(src, i, t, m, fresh && i == start, spaced)
+        // `{-# LANGUAGE CPP #-}` is for the compiler.
+        if e > i && starts_at(src, i, "{-#") {
+            line += newlines(src, i, e)
+            i = e
+            continue
+        }
+        if e > i {
+            let text: str = plain_note(src[i..e].clone(), t)
+            let own: bool = !fresh
+            // `int a;  // about a` says nothing about what's on the next line.
+            let next: u64 = if own { NO_TOKEN } else { toks.len() }
+            let k: u64 = notes.len()
+            let blank: bool = newlines(src, last, i) > 1
+            if k > 0 && !own && notes[k - 1].next == next && !blank && last > 0 && is_line_note(src, i, m) && !notes[k - 1].text.starts_with("/*") {
+                notes[k - 1].text.push("\n")
+                notes[k - 1].text.push(text)
+            } else {
+                notes.push(Note { text, next })
+            }
+            line += newlines(src, i, e)
+            i = e
+            last = e
+            continue
+        }
+        if counted != line {
+            counted = line
+            lines += 1
+        }
+        let tok = Tok { kind: .Sym, a: i, b: i + 1, line, first: fresh, col: i - start }
+        fresh = false
+        let s: Option<(u64, u64, u64)> = string_in(src, i, t, m, toks, tok.first)
+        if s is .Some(q) {
+            toks.push(Tok { kind: .Str, a: q.0, b: q.1, ..tok })
+            line += newlines(src, i, q.2)
+            i = q.2
+            continue
+        }
+        if lisp && !is_blank(c) && c != 40 && c != 41 && c != 91 && c != 93 && c != 123 && c != 125 && c != 39 && c != 96 && c != 44 && c != 34 {
+            let e: u64 = i + 1
+            // `\(` and `#\"` are characters.
+            if c == 92 || (c == 35 && at(src, i + 1) == 92) { e = std.num.min(n, i + (if c == 92 { 2 } else { 3 })) }
+            while e < n && !is_blank(src.byte(e)) && !ends_name(src.byte(e)) { e += 1 }
+            toks.push(Tok { kind: .Word, b: e, ..tok })
+            i = e
+            continue
+        }
+        // `${x#y}` in one piece.
+        if shell && c == 36 && (at(src, i + 1) == 123 || at(src, i + 1) == 35 || at(src, i + 1) == 64 || at(src, i + 1) == 42 || at(src, i + 1) == 63) {
+            let e: u64 = if at(src, i + 1) == 123 { hole_end(src, i + 1) } else { i + 2 }
+            toks.push(Tok { kind: .Word, b: e, ..tok })
+            line += newlines(src, i, e)
+            i = e
+            continue
+        }
+        if is_word_byte(c) {
+            let e: u64 = i + 1
+            let letter: bool = std.text.is_ascii_alpha(c) || c == 95 || c == 36
+            while e < n {
+                let x: u8 = src.byte(e)
+                if is_word_byte(x) {
+                    e += 1
+                    continue
+                }
+                if t.word.is_empty() || !letter { break }
+                let more: bool = false
+                for k in 0..t.word.len() { more = more || t.word.byte(k) == x }
+                if !more { break }
+                if x == 63 || x == 33 {
+                    // `empty?`, not `a!=b` or `a ?b`.
+                    if at(src, e + 1) != 61 || at(src, e + 2) == 61 { e += 1 }
+                    break
+                }
+                // `Get-Item`, but `$a-1`.
+                if !std.text.is_ascii_alpha(at(src, e + 1)) && !(x == 39 || (x == 58 && at(src, e + 1) == 58) || (x == 35 && std.text.is_ascii_alpha(at(src, e + 1)))) { break }
+                if x == 45 && c == 36 { break }
+                e += 1
+            }
+            toks.push(Tok { kind: .Word, b: e, ..tok })
+            i = e
+            continue
+        }
+        // `<<EOF`, `<<~SQL` and `<<<'HTML'`.
+        if c == 60 && at(src, i + 1) == 60 && (shell || ruby || perl || t.name == "PHP") {
+            let z: Option<(str, u64)> = heredoc_at(src, i, t)
+            if z is .Some(h) {
+                docs.push(h.0.clone())
+                toks.push(Tok { kind: .Str, a: i, b: i, ..tok })
+                i = h.1
+                continue
+            }
+        }
+        // `a)` of a `case` closes nothing.
+        if shell && c == 41 && !opened_here(src, toks) {
+            i += 1
+            continue
+        }
+        toks.push(tok)
+        i += 1
+    }
+    if t.name == "Pascal" { notes = joined_notes(notes) }
+    for n in mut notes { n.text = tidy_note(n.text, ruby) }
+    Code { src: src.clone(), lang, toks, notes, lines, pulls, macros }
+}
+
+/// Words at the start of a comment line that are for a tool, not for a reader.
+const FOR_TOOLS: [str; 41] = [
+    "cython:", "distutils:", "brew install", "pip install", "npm install", "conda install", "apt-get",
+    "frozen_string_literal", "encoding:", "coding:", "typed:", "rubocop", "nocov", "nolint", "vim:", "$$id", "$$netbsd", "$$freebsd", "$$openbsd", "$$header", "$$revision", "shellcheck", "swiftlint", "swift-tools-version", "noinspection", "pragma", "mark:", "mark -", ":nodoc", "warn_indent", "@formatter", "credo:", "elvis", "ktlint", "detekt", "stylua", "luacheck", "selene", "solhint", "resharper", "contributors:",
+]
+
+priv fn boxed(note: str) -> bool { note.trim().starts_with("{") || note.trim().starts_with("// {") }
+
+/// Pascal draws a box around a header with one `{ … }` a line. That's one comment.
+priv fn joined_notes(notes: Vec<Note>) -> Vec<Note> {
+    let out: Vec<Note> = []
+    for n in notes {
+        let last: u64 = out.len()
+        if last > 0 && out[last - 1].next == n.next && boxed(out[last - 1].text) && boxed(n.text) {
+            out[last - 1].text.push("\n${n.text.trim()}")
+        } else { out.push(n.clone()) }
+    }
+    out
+}
+
+/// A comment without what's in it for tools, and without the lines Xcode puts on top of every file.
+priv fn tidy_note(note: str, ruby: bool) -> str {
+    let rows: Vec<str> = []
+    for r in note.lines() { rows.push(r.clone()) }
+    let from: u64 = 0
+    if note.contains("Created by ") { for i in 0..std.num.min(rows.len(), 14) { if rows[i].contains("Created by ") || rows[i].contains("Copyright") || rows[i].contains("ll rights reserved") { from = i + 1 } } }
+    let out: str = ""
+    // `description: Draws a circle`, among other settings of a shader library.
+    let keyed: bool = note.contains("description:") && (note.contains("contributors:") || note.contains("use:"))
+    let inside: bool = !keyed
+    for i in from..rows.len() {
+        let l: str = rows[i].trim()
+        while l.starts_with("////") { l = l[1..l.len()].clone() }
+        // `{   DUnitX   }`: Pascal draws a box around its header, one comment a line.
+        if l.starts_with("// {") && l.ends_with("}") { l = l[3..l.len()].clone() }
+        if l.starts_with("{") && l.ends_with("}") && l.len() > 1 { l = "// ${l[1..l.len() - 1].trim()}" }
+        let plain: str = unframed(l)
+        if plain.len() < l.len() {
+            // `USERS ////////`: the name of a section, not what the next function does.
+            if rows.len() > 1 && !l.contains("  ") { continue }
+            l = move plain
+        }
+        let bare: str = l.clone()
+        while !bare.is_empty() && !std.text.is_ascii_alnum(bare.byte(0)) && bare.byte(0) != 36 && bare.byte(0) != 58 && bare.byte(0) != 64 && bare.byte(0) != 61 && bare.byte(0) < 128 { bare = bare[1..bare.len()].clone() }
+        let low: str = std.text.ascii_lower_str(bare)
+        let tool: bool = false
+        for w in FOR_TOOLS { tool = tool || low.starts_with(w) }
+        if tool && !(keyed && low.starts_with("contributors:")) { continue }
+        // One line of rights in a note that has more to say.
+        if rows.len() < 7 && (low.starts_with("copyright") || low.starts_with("(c)") || low.starts_with("©") || low.starts_with("spdx-") || low.starts_with("author") || low.starts_with("@author") || low.starts_with("all rights reserved") || low.starts_with("license:") || low.contains("released under") || low.contains("licensed under") || low.contains("distributed under") || low.starts_with("see license") || (low.contains("copyright") && low.contains("all rights reserved"))) { continue }
+        // `OpenZeppelin Contracts v5.0 (utils/Math.sol)`
+        if bare.ends_with(")") {
+            let from_open: str = bare[bare.rfind("(") ?? 0..bare.len()].clone()
+            if from_open.contains("/") && from_open.contains(".") && !from_open.contains(" ") { continue }
+        }
+        // `= Sinatra::CustomLogger`
+        if ruby && bare.starts_with("=") { continue }
+        // `Supported browsers:: all`
+        if ruby && (bare.ends_with("::") || bare.contains(":: ")) { continue }
+        // Only an address.
+        if !bare.contains(" ") && (bare.contains("@") && bare.contains(".") || low.starts_with("http")) { continue }
+        if keyed {
+            if low.starts_with("description:") {
+                inside = true
+                let rest: str = bare[12..bare.len()].trim().clone()
+                if rest.starts_with("|") { rest = rest[1..rest.len()].trim().clone() }
+                if !rest.is_empty() { out.push("// $rest\n") }
+                continue
+            }
+            let colon: u64 = low.find(":") ?? 0
+            if colon > 1 && !low[0..colon].contains(" ") { inside = false }
+            if !inside { continue }
+        }
+        let row: str = if l.starts_with("/") || l.starts_with("*") || l.starts_with("#") { l } else { rows[i].clone() }
+        // Solidity: `/// @notice Moves tokens.`
+        for m in ["@notice ", "@title ", "@dev "] { if low.starts_with(m) { row = "// ${bare[m.len()..bare.len()]}" } }
+        for m in ["@c ", "@p ", "\\c ", "\\p "] { row = row.replace(m, "") }
+        // `irregex.scm -- Regular expressions`
+        let stop: u64 = bare.find(" ") ?? 0
+        if stop > 0 && lang_of(bare[0..stop]).is_some() && !extension(bare[0..stop]).is_empty() {
+            let rest: str = bare[stop..bare.len()].trim().clone()
+            if rest.starts_with("-") {
+                while rest.starts_with("-") { rest = rest[1..rest.len()].clone() }
+                row = "// ${rest.trim()}"
+            }
+        }
+        out.push(row)
+        out.push("\n")
+    }
+    // A single word is a heading.
+    let said: u64 = 0
+    let on: bool = false
+    for i in 0..out.len() {
+        let is: bool = std.text.is_ascii_alnum(out.byte(i)) || out.byte(i) > 127 || (on && (out.byte(i) == 39 || out.byte(i) == 45))
+        if is && !on { said += 1 }
+        on = is
+        // Languages that don't put spaces between words.
+        if out.byte(i) > 127 { said += 1 }
+    }
+    // `@export` and `@internal` say something else.
+    if said < 2 && !out.contains("@") { return "" }
+    out.trim_end()
+}
+
+/// A comment's line without the row of signs after it, as in `Users ------` and `* Users      *`.
+priv fn unframed(l: str) -> str {
+    let end: u64 = l.len()
+    if end < 8 { return l.clone() }
+    let b: u8 = l.byte(end - 1)
+    // * # - / = ~ ;
+    if b != 42 && b != 35 && b != 45 && b != 47 && b != 61 && b != 126 && b != 59 { return l.clone() }
+    while end > 0 && l.byte(end - 1) == b { end -= 1 }
+    let many: u64 = l.len() - end
+    if end < 3 || l.byte(end - 1) != 32 { return l.clone() }
+    // One sign closes a box only when there's room before it, and `*/` closes a comment.
+    if many < 4 && !(many == 1 && b != 47 && l.byte(end - 2) == 32) { return l.clone() }
+    let out: str = l[0..end].trim_end().clone()
+    let words: bool = false
+    for i in 0..out.len() { words = words || std.text.is_ascii_alnum(out.byte(i)) }
+    if words { out } else { l.clone() }
+}
+
+/// Whether there's a `(` waiting for this `)`: looks back as far as the statement goes.
+priv fn opened_here(s: str, toks: Vec<Tok>) -> bool {
+    let depth: u64 = 0
+    let k: u64 = toks.len()
+    let left: u64 = 4000
+    while k > 0 && left > 0 {
+        k -= 1
+        left -= 1
+        if toks[k].kind != .Sym { continue }
+        let b: u8 = s.byte(toks[k].a)
+        if b == 41 { depth += 1 } else if b == 40 {
+            if depth == 0 { return true }
+            depth -= 1
+        } else if b == 123 || b == 125 { return false }
+    }
+    false
+}
+
+/// Whether a line with `#` is for the compiler. In Swift `#Preview` and `#selector` are code.
+priv fn for_compiler(s: str, i: u64, t: Tongue) -> bool {
+    if t.name != "Swift" && t.name != "F#" && t.name != "Haxe" { return true }
+    one_of(hash_word(s, i), ["if", "else", "elseif", "endif", "warning", "error", "sourceLocation", "nowarn", "r", "load", "light", "end"])
+}
+
+priv fn is_line_note(s: str, i: u64, m: Marks) -> bool {
+    for o in m.open { if starts_at(s, i, o) { return false } }
+    for l in m.line { if starts_at(s, i, l) { return true } }
+    false
+}
+
+/// Where the comment that starts at `i` ends, or `i` when none does.
+priv fn comment_end(s: str, i: u64, t: Tongue, m: Marks, head: bool, spaced: bool) -> u64 {
+    // `--[[ … ]]` and `--[==[ … ]==]`.
+    if t.name == "Lua" && starts_at(s, i, "--[") { if long_bracket(s, i + 2) is .Some(q) { return q.2 } }
+    for k in 0..m.open.len() {
+        if !starts_at(s, i, m.open[k]) { continue }
+        // `=begin` only at the start of a line; `{$R *.dfm}` is for Pascal's compiler, but nobody needs it either.
+        if m.open[k] == "=begin" && !head { continue }
+        // `(*)` is an operator.
+        if m.open[k] == "(*" && at(s, i + 2) == 41 { continue }
+        let depth: u64 = 1
+        let j: u64 = i + m.open[k].len()
+        while j < s.len() {
+            if starts_at(s, j, m.close[k]) {
+                depth -= 1
+                j += m.close[k].len()
+                if depth == 0 { return if m.open[k] == "=begin" { line_end(s, j) } else { j } }
+            } else if t.nest && starts_at(s, j, m.open[k]) {
+                depth += 1
+                j += m.open[k].len()
+            } else {
+                j += 1
+            }
+        }
+        return s.len()
+    }
+    for l in m.line {
+        if !starts_at(s, i, l) { continue }
+        if spaced && i > 0 && !is_blank(s.byte(i - 1)) && s.byte(i - 1) != 59 && s.byte(i - 1) != 123 { continue }
+        // `#[Pure]` in PHP is code. So is `-->` in Haskell, and a `"` in the middle of a line of Vim.
+        if l == "#" && t.name == "PHP" && at(s, i + 1) == 91 { continue }
+        if l == "#" && t.name == "Crystal" && at(s, i + 1) == 123 { continue }
+        if l == "--" && t.how == .Sums {
+            let j: u64 = i
+            while at(s, j) == 45 { j += 1 }
+            if j < s.len() && s.byte(j) < 128 && has(" ! # $ % & * + . / < = > ? @ ^ | ~ : ", s[j..j + 1]) { continue }
+        }
+        if l == "\"" {
+            let k: u64 = i
+            while k > 0 && (s.byte(k - 1) == 32 || s.byte(k - 1) == 9) { k -= 1 }
+            if k > 0 && s.byte(k - 1) != 10 { continue }
+        }
+        return line_end(s, i)
+    }
+    i
+}
+
+/// A comment in the form `// like this`, without the marks of its language, and without the tags of XML and Javadoc.
+priv fn plain_note(note: str, t: Tongue) -> str {
+    let usual: bool = note.starts_with("//") || note.starts_with("/*")
+    if usual && !note.contains("<") && !note.contains("{@") { return note.clone() }
+    let body: str = note.clone()
+    for p in ["=begin", "{-|", "{-", "(**", "(*", "#=", "#[", "#|", "<#", "/+", "/-!", "/--", "/-", "%{", "###", "--[["] { if !usual && body.starts_with(p) {
+        body = body[p.len()..body.len()].clone()
+        for q in ["=end", "-}", "**)", "*)", "=#", "]#", "|#", "#>", "+/", "-/", "%}", "###", "]]"] { if body.ends_with(q) {
+            body = body[0..body.len() - q.len()].clone()
+            break
+        } }
+        break
+    } }
+    let xml: bool = note.contains("<summary>")
+    let inside: bool = !xml
+    let out: str = ""
+    for raw in body.lines() {
+        let l: str = raw.trim()
+        for p in ["/**", "/*!", "/*", "*/", "///", "//!", "//", "--- |", "-- |", "-- ^", "---", "--", ";;;;", ";;;", ";;", ";", "%%%", "%%", "%", "##", "#'", "#", "!>", "!!", "!<", "!", "'''", "'", "\"", "*"] {
+            if l.starts_with(p) {
+                l = l[p.len()..l.len()].trim()
+                break
+            }
+        }
+        if l.ends_with("*/") { l = l[0..l.len() - 2].trim() }
+        if xml {
+            if l.contains("<summary>") { inside = true }
+            let end: bool = l.contains("</summary>")
+            let text: str = if inside { untagged(l) } else { "" }
+            if end { inside = false }
+            if !text.is_empty() { out.push("// $text\n") }
+            continue
+        }
+        // Emacs: `;;; name.el --- What it is  -*- lexical-binding: t; -*-`
+        if t.name == "Emacs Lisp" && l.contains(" --- ") { l = l[(l.find(" --- ") ?? 0) + 5..l.len()].trim() }
+        if spot(l, "-*-") is .Some(z) { l = l[0..z].trim() }
+        // PowerShell and R say what a paragraph is about on a line of its own.
+        if l == ".SYNOPSIS" || l == ".DESCRIPTION" || l == "Commentary:" || l == "Code:" { continue }
+        if t.name == "PowerShell" && l.starts_with(".") { break }
+        if l.starts_with("@title ") || l.starts_with("@description ") || l.starts_with("@brief ") { l = l[(l.find(" ") ?? 0)..l.len()].trim() }
+        out.push("// ${untagged(l)}\n")
+    }
+    out.trim_end()
+}
+
+/// `Reads a <see cref="File"/> with {@code read}` as `Reads a File with read`.
+fn untagged(s: str) -> str {
+    if !s.contains("<") && !s.contains("{@") { return s.clone() }
+    let out: str = ""
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 123 && at(s, i + 1) == 64 {
+            let e: u64 = s.find_from("}", i) ?? break
+            let sp: u64 = s.find_from(" ", i) ?? e
+            out.push(s[from..i])
+            if sp < e { out.push(s[sp + 1..e].clone().replace("#", ".")) }
+            i = e + 1
+            from = i
+            continue
+        }
+        let d: u8 = at(s, i + 1)
+        if s.byte(i) == 60 && (std.text.is_ascii_alpha(d) || d == 47) {
+            let e: u64 = s.find_from(">", i) ?? break
+            let tag: str = s[i + 1..e].clone()
+            let first: str = tag[0..tag.find(" ") ?? tag.len()].clone()
+            let word: str = std.text.ascii_lower_str(first.replace("/", ""))
+            // `List<String>` in a sentence isn't a tag.
+            if !has(" summary see seealso c code p br para i b em strong ul li ol a pre tt remarks paramref typeparamref param returns value example exception inheritdoc typeparam list item description h1 h2 h3 h4 h5 blockquote sup sub table tr td div span ", word) {
+                i += 1
+                continue
+            }
+            out.push(s[from..i])
+            for k in ["cref=\"", "name=\"", "langword=\""] {
+                let a: u64 = (tag.find(k) ?? continue) + k.len()
+                let z: u64 = tag.find_from("\"", a) ?? continue
+                let about: str = tag[a..z].clone()
+                if about.len() > 2 && about.byte(1) == 58 { about = about[2..about.len()].clone() }
+                if !has(" param typeparam exception ", word) { out.push(head_of(about)) }
+            }
+            i = e + 1
+            from = i
+            continue
+        }
+        i += 1
+    }
+    if from < s.len() { out.push(s[from..s.len()]) }
+    squeeze(out)
+}
+
+/// Perl keeps its documentation between the code: `=head2 parse` and what's below it.
+priv fn pod_notes(pod: str, next: u64, mut notes: Vec<Note>) {
+    pod_methods(pod, mut notes)
+    let top: bool = pod.contains("=head1 NAME")
+    let out: str = ""
+    let named: bool = false
+    for raw in pod.lines() {
+        let l: str = raw.trim()
+        if l.starts_with("=") {
+            if named && !out.is_empty() { break }
+            named = l.starts_with("=head1 DESCRIPTION") || l.starts_with("=head1 NAME") || l.starts_with("=head2") || l.starts_with("=item")
+            out = ""
+            continue
+        }
+        if !named || l.is_empty() {
+            if !out.is_empty() { break }
+            continue
+        }
+        // `Foo::Bar - reads bars`
+        if spot(l, " - ") is .Some(z) { if !l[0..z].contains(" ") { l = l[z + 3..l.len()].trim() } }
+        out.push("// $l\n")
+    }
+    if !out.is_empty() { notes.push(Note { text: out.trim_end(), next: if top { TOP_TOKEN } else { next } }) }
+}
+
+/// `=head2 emit`, some code, `Emit event.`: often far away from the code itself. Kept as a note that begins with the name.
+priv fn pod_methods(pod: str, mut notes: Vec<Note>) {
+    let name: str = ""
+    for raw in pod.lines() {
+        let l: str = raw.trim()
+        if l.starts_with("=head2 ") || l.starts_with("=item ") {
+            let rest: str = l[(l.find(" ") ?? 0) + 1..l.len()].trim().clone()
+            let e: u64 = 0
+            while e < rest.len() && is_word_byte(rest.byte(e)) { e += 1 }
+            name = rest[0..e].clone()
+            continue
+        }
+        if l.starts_with("=") {
+            name = ""
+            continue
+        }
+        if name.is_empty() || l.is_empty() || raw.starts_with(" ") || raw.starts_with("\t") { continue }
+        notes.push(Note { text: "=pod $name\n// $l", next: NO_TOKEN })
+        name = ""
+    }
+}
+
+/// The text that starts at `i`: where it begins and ends, and where the code goes on.
+priv fn string_in(s: str, i: u64, t: Tongue, m: Marks, toks: Vec<Tok>, first: bool) -> Option<(u64, u64, u64)> {
+    let c: u8 = s.byte(i)
+    let d: u8 = at(s, i + 1)
+    for q in m.long {
+        if !starts_at(s, i, q) { continue }
+        let j: u64 = i + q.len()
+        while j < s.len() {
+            if s.byte(j) == 92 && t.name != "Kotlin" && t.name != "Scala" && t.name != "C#" {
+                j += 2
+                continue
+            }
+            if starts_at(s, j, q) {
+                // `""""` ends with a quote of its own.
+                while at(s, j + q.len()) == q.byte(0) { j += 1 }
+                return .Some((i + q.len(), j, j + q.len()))
+            }
+            j += 1
+        }
+        return .Some((std.num.min(i + q.len(), s.len()), s.len(), s.len()))
+    }
+    match t.name {
+        "C#" => if (c == 64 || c == 36) && (d == 34 || ((d == 64 || d == 36) && at(s, i + 2) == 34)) {
+            let from: u64 = if d == 34 { i + 1 } else { i + 2 }
+            if starts_at(s, from, "\"\"\"") {
+                let e: u64 = s.find_from("\"\"\"", from + 3) ?? s.len()
+                return .Some((from + 3, e, std.num.min(e + 3, s.len())))
+            }
+            return .Some(quoted(s, from, if c == 36 || d == 36 { "{" } else { "" }, c == 64 || d == 64, c == 64 || d == 64))
+        },
+        "Swift" => if c == 35 && raw_opens(s, i) { return raw_string(s, i) },
+        "Lua" => if c == 91 && (d == 91 || d == 61) { return long_bracket(s, i) },
+        "Zig" => if c == 92 && d == 92 { return .Some((i + 2, line_end(s, i), line_end(s, i))) },
+        "Dart" | "Nim" => if c == 114 && (d == 34 || d == 39) && !(i > 0 && is_word_byte(s.byte(i - 1))) {
+            let e: u64 = i + 2
+            while e < s.len() && s.byte(e) != d && s.byte(e) != 10 { e += 1 }
+            return .Some((i + 2, e, std.num.min(e + 1, s.len())))
+        },
+        "Ruby" | "Crystal" => {
+            if c == 37 && regex_may_start(s, toks) {
+                let from: u64 = if std.text.is_ascii_alpha(d) { i + 2 } else { i + 1 }
+                if (from == i + 1 && has(" ( [ { | ", s[from..std.num.min(from + 1, s.len())])) || (from == i + 2 && has(" w W i I q Q r s x ", s[i + 1..i + 2]) && closer_of(at(s, from)) != 0) { return .Some(fenced_by(s, from)) }
+            }
+            if c == 47 && (regex_may_start(s, toks) || (i > 0 && s.byte(i - 1) == 32 && !is_blank(d) && d != 61)) { return pattern_at(s, i) }
+        },
+        "Perl" => {
+            if c == 47 && regex_may_start(s, toks) { return pattern_at(s, i) }
+            for w in ["qw", "qq", "qr", "tr", "q", "m", "s", "y"] {
+                if !starts_at(s, i, w) || (i > 0 && (is_word_byte(s.byte(i - 1)) || s.byte(i - 1) == 62 || s.byte(i - 1) == 123)) { continue }
+                let from: u64 = i + w.len()
+                let x: u8 = at(s, from)
+                if x == 0 || is_word_byte(x) || x == 44 || x == 59 || x == 41 || x == 61 || is_blank(x) || x == 125 { continue }
+                let one: (u64, u64, u64) = fenced_by(s, from)
+                // `s/a/b/`
+                if one_of(w, ["s", "tr", "y"]) {
+                    let e: u64 = if closer_of(x) == x { fenced_by(s, one.2 - 1).2 } else {
+                        let k: u64 = one.2
+                        while k < s.len() && is_blank(s.byte(k)) { k += 1 }
+                        if k < s.len() { fenced_by(s, k).2 } else { k }
+                    }
+                    return .Some((one.0, one.1, e))
+                }
+                return .Some(one)
+            }
+        },
+        "Elixir" => if c == 126 && std.text.is_ascii_alpha(d) && closer_of(at(s, i + 2)) != 0 {
+            if starts_at(s, i + 2, "\"\"\"") {
+                let e: u64 = s.find_from("\"\"\"", i + 5) ?? s.len()
+                return .Some((i + 5, e, std.num.min(e + 3, s.len())))
+            }
+            return .Some(fenced_by(s, i + 2))
+        },
+        "Erlang" => if c == 36 && d != 0 { return .Some((i + 1, i + 2, i + (if d == 92 { 3 } else { 2 }))) },
+        "MATLAB" => if c == 39 && !toks.is_empty() && toks[toks.len() - 1].b == i && toks[toks.len() - 1].kind != .Str && !has(" ( [ { , ; = ", s[i - 1..i]) { return .None },
+        "Clojure" => if c == 35 && d == 34 { return .Some(quoted(s, i + 1, "", true, false)) },
+        "Groovy" => if c == 47 && regex_may_start(s, toks) && !first { return pattern_at(s, i) },
+        _ => {},
+    }
+    let is_quote: bool = false
+    for k in 0..t.quotes.len() { is_quote = is_quote || t.quotes.byte(k) == c }
+    if is_quote {
+        // A single quote takes everything as it is.
+        let plain: bool = c == 39 && has(" Shell PowerShell ", t.name)
+        let double: bool = has(" Pascal SQL PowerShell Fortran MATLAB Ada VHDL Verilog Apex ", t.name) || t.name == "Visual Basic" || t.name == "Vim Script"
+        let slash: bool = !plain && !(double && t.name != "Verilog" && t.name != "Apex") && !(c == 96 && t.name != "ReScript")
+        let hole: str = if c == 39 && t.name != "Dart" { "" } else { t.hole.clone() }
+        // `"${a:-"b"}"` and `"$(cat "$f")"`.
+        let shell: bool = t.how == .Shell && c == 34
+        return .Some(quoted(s, i, if shell { "$" } else { hole }, t.many, double, slash))
+    }
+    // 'x' and '\n' are characters; 'a in a type and x' aren't.
+    if t.chars && c == 39 {
+        let j: u64 = i + 1
+        if d == 92 {
+            j += 2
+            let to: u64 = j + 10
+            while j < to && j < s.len() && s.byte(j) != 39 { j += 1 }
+            if at(s, j) == 39 { return .Some((i + 1, j, j + 1)) }
+            return .None
+        }
+        let k: u64 = j + 1
+        while k < s.len() && s.byte(k) >= 128 && s.byte(k) < 192 { k += 1 }
+        if at(s, k) == 39 && d != 39 { return .Some((i + 1, k, k + 1)) }
+    }
+    .None
+}
+
+/// The string whose quote stands at `i`. `hole` opens code in it, which can hold strings of its own.
+priv fn quoted(s: str, i: u64, hole: str, many: bool, double: bool, slash: bool = true) -> (u64, u64, u64) {
+    let q: u8 = s.byte(i)
+    let j: u64 = i + 1
+    while j < s.len() {
+        let x: u8 = s.byte(j)
+        if !hole.is_empty() && x == hole.byte(0) && (hole.len() > 1 || hole == "{") && starts_at(s, j, hole) && !(hole == "{" && at(s, j + 1) == 123) {
+            j = hole_end(s, j + hole.len() - (if hole == r"{$" { 2 } else { 1 }))
+            continue
+        }
+        if hole == "$" && x == 36 && (at(s, j + 1) == 123 || at(s, j + 1) == 40) {
+            j = hole_end(s, j + 1)
+            continue
+        }
+        if x == 92 && slash && !(double && many && hole.is_empty() && q == 34) {
+            j += 2
+            continue
+        }
+        if x == q {
+            if double && at(s, j + 1) == q {
+                j += 2
+                continue
+            }
+            return (i + 1, j, j + 1)
+        }
+        if x == 10 && !many { return (i + 1, j, j) }
+        j += 1
+    }
+    (std.num.min(i + 1, s.len()), s.len(), s.len())
+}
+
+/// Past the bracket at `open` and all in it. When it never closes, just past it.
+priv fn hole_end(s: str, open: u64) -> u64 {
+    let b: u8 = at(s, open)
+    let shut: u8 = closer_of(b)
+    let depth: u64 = 0
+    let j: u64 = open
+    let most: u64 = std.num.min(s.len(), open + 4000)
+    while j < most {
+        let x: u8 = s.byte(j)
+        if x == 92 {
+            j += 2
+            continue
+        }
+        if x == b { depth += 1 } else if x == shut {
+            depth -= 1
+            if depth == 0 { return j + 1 }
+        } else if x == 34 || (x == 39 && b == 40) {
+            let k: u64 = j + 1
+            while k < most && s.byte(k) != x && s.byte(k) != 10 { k += if s.byte(k) == 92 { 2 } else { 1 } }
+            if k < most && s.byte(k) == x { j = k }
+        }
+        j += 1
+    }
+    std.num.min(open + 1, s.len())
+}
+
+priv fn closer_of(b: u8) -> u8 {
+    match b { 40 => 41, 91 => 93, 123 => 125, 60 => 62, 47 | 124 | 33 | 34 | 39 | 35 | 126 | 44 | 64 | 37 | 94 | 43 | 58 => b, _ => 0 }
+}
+
+/// `(…)`, `{…}` or `/…/` from the mark at `from` to the one that closes it.
+priv fn fenced_by(s: str, from: u64) -> (u64, u64, u64) {
+    let b: u8 = at(s, from)
+    let shut: u8 = closer_of(b)
+    if shut == 0 { return (from, from, std.num.min(from + 1, s.len())) }
+    let depth: u64 = 1
+    let j: u64 = from + 1
+    while j < s.len() {
+        let x: u8 = s.byte(j)
+        if x == 92 {
+            j += 2
+            continue
+        }
+        if x == shut {
+            depth -= 1
+            if depth == 0 { return (from + 1, j, j + 1) }
+        } else if x == b { depth += 1 }
+        j += 1
+    }
+    (std.num.min(from + 1, s.len()), s.len(), s.len())
+}
+
+/// `/a+b/` on one line.
+priv fn pattern_at(s: str, i: u64) -> Option<(u64, u64, u64)> {
+    let j: u64 = i + 1
+    let set: bool = false
+    while j < s.len() && s.byte(j) != 10 {
+        let x: u8 = s.byte(j)
+        if x == 92 {
+            j += 2
+            continue
+        }
+        if x == 91 { set = true } else if x == 93 { set = false } else if x == 47 && !set { return .Some((i + 1, j, j + 1)) }
+        j += 1
+    }
+    .None
+}
+
+/// `[[ … ]]` and `[==[ … ]==]` of Lua.
+priv fn long_bracket(s: str, i: u64) -> Option<(u64, u64, u64)> {
+    let j: u64 = i + 1
+    while at(s, j) == 61 { j += 1 }
+    if at(s, i) != 91 || at(s, j) != 91 { return .None }
+    let close: str = "]${s[i + 1..j]}]"
+    let e: u64 = s.find_from(close, j + 1) ?? return .Some((j + 1, s.len(), s.len()))
+    .Some((j + 1, e, e + close.len()))
+}
+
+/// The word that ends the text after `<<`, and where the code goes on behind it.
+priv fn heredoc_at(s: str, i: u64, t: Tongue) -> Option<(str, u64)> {
+    let j: u64 = i + 2
+    if t.name == "PHP" {
+        if at(s, j) != 60 { return .None }
+        j += 1
+        while at(s, j) == 32 { j += 1 }
+    }
+    if at(s, j) == 126 || at(s, j) == 45 { j += 1 }
+    // `<<<` hands a word to a program in a shell.
+    if t.how == .Shell { while at(s, j) == 32 { j += 1 } }
+    let q: u8 = at(s, j)
+    if q == 34 || q == 39 || q == 92 { j += 1 }
+    let e: u64 = j
+    while e < s.len() && is_word_byte(s.byte(e)) && s.byte(e) != 36 { e += 1 }
+    // `1 << n` and `list << item` are sums and additions.
+    if e == j || !(s.byte(j) == 95 || std.text.is_ascii_alpha(s.byte(j))) || (t.how != .Shell && q != 34 && q != 39 && t.name != "PHP" && (s.byte(j) > 90 || at(s, i + 2) == 32)) { return .None }
+    .Some((s[j..e].clone(), if q == 34 || q == 39 { std.num.min(e + 1, s.len()) } else { e }))
+}
+
+/// Past the line that only holds `word`.
+priv fn heredoc_end(s: str, from: u64, word: str) -> u64 {
+    let i: u64 = from
+    while i < s.len() {
+        let e: u64 = line_end(s, i)
+        let l: str = s[i..e].trim()
+        // PHP can go on behind it: `EOT);`
+        if l == word || (l.starts_with(word) && l.len() > word.len() && !is_word_byte(l.byte(word.len())) && l.len() < word.len() + 4) { return if l == word { e } else { i + (s[i..e].find(word) ?? 0) + word.len() } }
+        i = std.num.min(e + 1, s.len())
+    }
+    // It never ends, so it wasn't one.
+    from
+}

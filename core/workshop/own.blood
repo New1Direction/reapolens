@@ -1,0 +1,346 @@
+namespace workshop
+
+// Does a part do what it says? Its author has already said what has to come out: in the repo's tests, and in the
+// examples of its comments. ReapoLens runs those against the part it cut out, alone, and keeps what came of it. A test
+// that needs more of the project than the part says nothing about the part, and isn't counted for or against it.
+
+/// One of the author's own checks.
+pub struct OwnCheck {
+    pub file: str,
+    pub name: str,
+    /// "+" held, "x" gave something else, "?" can't be told here.
+    pub how: str,
+    pub why: str = "",
+}
+
+/// How a part did in what its author wrote about it.
+pub struct Own {
+    pub held: u64 = 0,
+    pub missed: u64 = 0,
+    /// Those that couldn't tell, because they need more than the part.
+    pub unsure: u64 = 0,
+    /// A few of them, the ones that were missed first.
+    pub rows: Vec<OwnCheck> = [],
+}
+
+/// Kept for each part.
+const MOST_ROWS: u64 = 6
+
+/// Test files run for one part, and files that only help them.
+const MOST_TESTS: u64 = 6
+const MOST_HELPERS: u64 = 16
+
+/// A test file with where its imports lead. A helper only holds what tests share.
+pub struct OwnTest {
+    pub path: str,
+    pub text: str,
+    pub links: Vec<(str, str)> = [],
+    pub helper: bool = false,
+    /// Python: the module it is.
+    pub module: str = "",
+}
+
+/// Finds out where the imports of a repo's tests lead. Made once for a repo, because that takes looking at all of it.
+pub struct OwnFinder { finder: Finder, texts: Map<str, u64> }
+
+pub fn OwnFinder.new(s: Stock) -> OwnFinder {
+    let all: Vec<str> = []
+    for p in s.yard.all.items_view() { all.push(p.clone()) }
+    let texts: Map<str, u64> = Map.new()
+    for i in 0..s.sources.len() { texts.insert(s.sources[i].path.clone(), i) }
+    OwnFinder { finder: Finder.new(s.yard, all), texts }
+}
+
+const JS_ENDINGS: [str; 9] = ["", ".ts", ".tsx", ".js", ".mjs", ".mts", ".jsx", "/index.ts", "/index.js"]
+
+/// The files `./helpers` can mean, seen from a test.
+priv fn beside(from: str, spec: str) -> Vec<str> {
+    let at: Vec<str> = []
+    for x in folder_of(from).split("/") { if !x.is_empty() { at.push(x.clone()) } }
+    for x in spec.split("/") { if x == ".." { let _ = try at.pop() } else if x != "." && !x.is_empty() { at.push(x.clone()) } }
+    let path: str = std.text.join(at, "/")
+    // `./a.js` is written for `./a.ts`.
+    if path.ends_with(".js") { return [path.clone(), "${path[0..path.len() - 3]}.ts", "${path[0..path.len() - 3]}.tsx"] }
+    if lang_of(path) == .Some(.Js) { return [path] }
+    let out: Vec<str> = []
+    for e in JS_ENDINGS { out.push("$path$e") }
+    out
+}
+
+const HELPING: [str; 12] = ["test", "spec", "fixture", "mock", "helper", "util", "support", "shared", "common", "setup", "fake", "stub"]
+
+/// Files that only tests share. The rest of the project stays out: a part has to do without it.
+priv fn helps(path: str) -> bool {
+    if role_of(path, true) == .Test { return true }
+    let low: str = std.text.ascii_lower_str(file_name(path))
+    for w in HELPING { if low.contains(w) { return true } }
+    false
+}
+
+/// Where pytest looks for what tests are given: in files of a fixed name, in a test's folder and those around it.
+priv fn conftests(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: str = folder_of(path)
+    loop {
+        out.push(if at.is_empty() { "conftest.py" } else { "$at/conftest.py" })
+        if at.is_empty() { return out }
+        at = folder_of(at)
+    }
+}
+
+/// The files to ask for before these parts' tests can run, as long as `s` doesn't have them. Asked again with the tests
+/// themselves in it, it names what they share. Not all of them have to be there.
+pub fn missing_tests(s: Stock, parts: Vec<Part>) -> Vec<str> {
+    let have: Map<str, u64> = Map.new()
+    for i in 0..s.sources.len() { have.insert(s.sources[i].path.clone(), i) }
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for p in parts {
+        if p.lang.compiled() || !not_here(p).is_empty() { continue }
+        for t in p.tests {
+            if lang_of(t) != .Some(p.lang) || !seen.insert(t.clone()) || !safe_path(t) { continue }
+            let .Some(n) = have.lookup(t) else {
+                out.push(t.clone())
+                if p.lang == .Python { for x in conftests(t) { if !have.contains(x) { add_once(mut out, x) } } }
+                continue
+            }
+            if p.lang != .Js { continue }
+            for m in read_file(t, s.sources[n].text, p.lang, s.yard.tables, true).imports {
+                if !m.spec.starts_with(".") { continue }
+                let ways: Vec<str> = beside(t, m.spec)
+                if ways.any(|x| have.contains(x)) { continue }
+                for x in ways { if helps(x) && safe_path(x) { add_once(mut out, x) } }
+            }
+        }
+    }
+    out
+}
+
+/// The tests of a part as far as they can run here, with what they share among each other.
+pub fn OwnFinder.tests(w: OwnFinder, s: Stock, p: Part) -> Vec<OwnTest> {
+    let out: Vec<OwnTest> = []
+    let had: Set<str> = Set.new()
+    let queue: Vec<(str, bool)> = []
+    let mine: Set<str> = Set.new()
+    for f in p.files { let _ = mine.insert(f.path.clone()) }
+    for f in p.carries { let _ = mine.insert(f.path.clone()) }
+    for t in p.tests { if queue.len() < MOST_TESTS && lang_of(t) == .Some(p.lang) { queue.push((t.clone(), false)) } }
+    if p.lang == .Python { for t in p.tests { for x in conftests(t) { queue.push((x.clone(), true)) } } }
+    let i: u64 = 0
+    while i < queue.len() && out.len() < MOST_TESTS + MOST_HELPERS {
+        let (path, helper): (str, bool) = queue[i].clone()
+        i += 1
+        let n: u64 = w.texts.lookup(path) ?? continue
+        if !had.insert(path.clone()) || !safe_path(path) { continue }
+        let text: str = s.sources[n].text.clone()
+        let f: FileFacts = read_file(path, text, p.lang, s.yard.tables, true)
+        let t = OwnTest { path: path.clone(), text, helper, module: if p.lang == .Python { dotted(python_root(s.yard, path), path) } else { "" } }
+        if t.module.is_empty() && p.lang == .Python { t.module = stem_of(file_name(path)) }
+        for m in f.imports {
+            let (assets, kept): (Vec<str>, Vec<str>) = ([], [])
+            let hits: Vec<(str, u64)> = w.finder.find(s.yard, f, m, mut assets, mut kept)
+            if !hits.is_empty() {
+                let to: str = s.yard.files[hits[0].1].path.clone()
+                t.links.push((m.spec.clone(), to.clone()))
+                // Data and helpers the tests share can lie among the code.
+                if helps(to) && !mine.contains(to) && w.texts.contains(to) { queue.push((to, true)) }
+            } else if p.lang == .Js && m.spec.starts_with(".") {
+                for x in beside(path, m.spec) { if w.texts.contains(x) && helps(x) { t.links.push((m.spec.clone(), x.clone())); queue.push((x.clone(), true)); break } }
+            } else if p.lang == .Python {
+                let name: str = m.spec.replace(".", "/")
+                for x in ["$name.py", "${folder_of(path)}/$name.py", "${folder_of(path)}${if name.starts_with("/") { "" } else { "/" }}$name.py"] { if w.texts.contains(x) && helps(x) { queue.push((x.clone(), true)) } }
+            }
+        }
+        out.push(move t)
+    }
+    out
+}
+
+/// What the runner has to know: what the part offers, and the tests.
+pub fn own_json(p: Part, k: Kit, tests: Vec<OwnTest>) -> str {
+    let base: str = part_folder(p.repo)
+    let gives: Vec<str> = []
+    for g in tried_gives(p, k) {
+        let o = rl.Obj.new()
+        o.text("slot", g.0.slot)
+        o.text("name", g.0.name)
+        o.text("kind", g.0.kind)
+        o.text("path", g.1)
+        o.text("module", g.2)
+        let ways: Vec<str> = []
+        for x in g.0.ways {
+            let y = rl.Obj.new()
+            y.text("name", x.name)
+            y.bool("field", x.field)
+            y.bool("direct", x.direct)
+            ways.push(y.done())
+        }
+        o.raw("ways", rl.json_arr(ways))
+        gives.push(o.done())
+    }
+    let rows: Vec<str> = []
+    for t in tests {
+        let o = rl.Obj.new()
+        o.text("path", "$base/${t.path}")
+        o.text("module", t.module)
+        o.bool("helper", t.helper)
+        let links: Vec<str> = []
+        for l in t.links { links.push(rl.json_list([l.0.clone(), "$base/${l.1}"])) }
+        o.raw("links", rl.json_arr(links))
+        rows.push(o.done())
+    }
+    "{\"gives\":${rl.json_arr(gives)},\"tests\":${rl.json_arr(rows)}}"
+}
+
+const EXAMPLES: [str; 6] = ["// =>", "// ->", "// →", "// ⇒", "// returns", "// Returns"]
+
+/// Whether the comments of a part show what comes out of it.
+pub fn has_examples(p: Part, files: Vec<Source>, py: bool) -> bool {
+    for f in files {
+        let ours: bool = false
+        for x in p.files { ours = ours || f.path == "${part_folder(p.repo)}/${x.path}" }
+        if !ours { continue }
+        if py && f.text.contains(">>> ") { return true }
+        if !py { for x in EXAMPLES { if f.text.contains(x) { return true } } }
+    }
+    false
+}
+
+pub fn own_script(k: Kit) -> str { if k.py { py_script(PY_AUTHOR.trim_start().clone(), k.roots) } else { js_script(JS_AUTHOR.trim_start().clone(), k.types, k.alias) } }
+
+/// What a part doesn't get while it's tested.
+const OUTSIDE: [str; 12] = ["files", "network", "other programs", "window", "graphics card", "sound", "camera", "web page", "browser storage", "browser extension", "database", "Bun"]
+
+/// What a run of the author's tests said.
+pub struct OwnHeard {
+    pub rows: Vec<OwnCheck> = [],
+    /// What was called in the ones that held, with what came out.
+    pub gives: Vec<TriedGive> = [],
+    pub now: u64 = 0,
+    pub started: bool = false,
+    pub done: bool = false,
+}
+
+pub fn hear_own(out: str, mark: str, p: Part, tests: Vec<OwnTest>) -> OwnHeard {
+    let h = OwnHeard {}
+    if mark.is_empty() || p.gives.is_empty() { return h }
+    let main: str = p.gives[0].slot.clone()
+    let base: str = "${part_folder(p.repo)}/"
+    let kept: str = ""
+    for x in p.touches { if kept.is_empty() && one_of(x, OUTSIDE) { kept = x.clone() } }
+    for line in out.split("\n") {
+        if !line.starts_with(mark) { continue }
+        let v = rl.V.of(rl.json_parse(line[mark.len()..line.len()].clone()) ?? continue)
+        if v.get("done").truthy() { h.done = true; break }
+        if !v.get("now").undef() { h.now = whole(v.get("now")); h.started = true; continue }
+        let how: str = v.get("how").text()
+        if !one_of(how, ["+", "x", "?"]) { continue }
+        // A part that was cut out for one job is only proven by tests of that job.
+        let ours: bool = false
+        for u in v.get("used").list() { ours = ours || !p.cut || u.get("slot").text() == main }
+        if !ours || (how == "+" && whole(v.get("checks")) == 0) { continue }
+        let n: u64 = whole(v.get("n"))
+        let doc: str = v.get("doc").text()
+        let file: str = if !doc.is_empty() { if doc.starts_with(base) { doc[base.len()..doc.len()].clone() } else { doc.clone() } } else if n < tests.len() { tests[n].path.clone() } else { continue }
+        let why: str = rl.one_line(v.get("why").text(), 300)
+        // Here it gets no files, no programs and no connection. A part that uses them may only fail for that reason.
+        if how == "x" && !kept.is_empty() { how = "?"; why = "uses $kept, which it doesn't get here" }
+        h.rows.push(OwnCheck { file, name: rl.one_line(v.get("name").text(), 160), how: how.clone(), why })
+        if how != "+" { continue }
+        for u in v.get("used").list() {
+            let g = TriedGive {
+                slot: u.get("slot").text(), way: rl.one_line(u.get("way").text(), 80), how: "+", gave: shape_named(u.get("gave").text()), made: rl.one_line(u.get("made").text(), 60),
+                given: rl.one_line(u.get("given").text(), 160), got: rl.one_line(u.get("got").text(), 160), own: true,
+            }
+            if u.get("gave").text() == "nothing" { g.how = "." }
+            // One of each is enough: the first with something to show.
+            let at: Option<u64> = .None
+            for i in 0..h.gives.len() { if h.gives[i].slot == g.slot && h.gives[i].way == g.way { at = .Some(i) } }
+            if at is .Some(i) { if (h.gives[i].how == "." && g.how == "+") || (one_of(h.gives[i].got, ["", "[]", "{}", "\"\"", "null"]) && g.got.len() > 2) { h.gives[i] = g } } else if h.gives.len() < 40 { h.gives.push(g) }
+        }
+    }
+    h
+}
+
+pub fn own_of(rows: Vec<OwnCheck>) -> Own {
+    let o = Own {}
+    for want in ["x", "+", "?"] {
+        for r in rows {
+            if r.how != want { continue }
+            match want { "x" => { o.missed += 1 }, "+" => { o.held += 1 }, _ => { o.unsure += 1 } }
+            if o.rows.len() < MOST_ROWS && want != "?" { o.rows.push(r.clone()) }
+        }
+    }
+    o
+}
+
+/// The result of trying a part, with what its author's own checks say. A test that holds shows how the part wants to be
+/// called, so one that couldn't be called with made-up input works after all.
+pub fn TriedPart.with_own(t: TriedPart, h: OwnHeard) -> TriedPart {
+    if h.rows.is_empty() { return t.clone() }
+    let out: TriedPart = t.clone()
+    let o: Own = own_of(h.rows)
+    if o.held > 0 {
+        let gives: Vec<TriedGive> = []
+        for g in t.gives {
+            let again: bool = false
+            for x in h.gives { again = again || (x.slot == g.slot && x.way == g.way && (x.how == "+" || g.how != "+")) }
+            if !again { gives.push(g.clone()) }
+        }
+        for x in h.gives { if x.how == "+" || !gives.any(|g| g.slot == x.slot && g.way == x.way) { gives.push(x.clone()) } }
+        out.gives = gives
+        out.fared = .Works
+        out.why = ""
+    }
+    out.own = .Some(o)
+    out
+}
+
+/// How sure one can be that a part does what it says, from the least to the most.
+@derive(Copy, std.Eq, std.Show)
+pub enum Sure { Untried, Fails, Runs, Wrong, Mostly, Proven }
+
+pub fn sure_of(p: Part) -> Sure {
+    if p.own is .Some(o) {
+        if o.held > 0 && o.missed == 0 { return .Proven }
+        if o.held > o.missed { return .Mostly }
+        if o.missed > 0 { return .Wrong }
+    }
+    match p.fared { .None => .Untried, .Some(f) => if f == .Works { .Runs } else { .Fails } }
+}
+
+/// The same in a sentence. "" for a part nobody tried.
+pub fn sure_words(p: Part) -> str {
+    match sure_of(p) {
+        .Proven => if p.own is .Some(o) { "Does what it says: ${if o.unsure > 0 { "${o.held} of its author's tests ${if o.held == 1 { "holds" } else { "hold" }}, ${o.unsure} more ${if o.unsure == 1 { "needs" } else { "need" }} the whole project" } else if o.held == 1 { "its author's own test holds" } else { "all ${o.held} of its author's own tests hold" }}" } else { "" },
+        .Mostly | .Wrong => if p.own is .Some(o) { "${o.held} of ${o.held + o.missed} of its author's own tests hold" } else { "" },
+        .Runs => if p.own is .Some(o) && o.unsure > 0 { "Runs. Its author's tests need the whole project, so they can't say more here" } else { "Runs. Nobody checked whether what comes out is right" },
+        .Fails => sentence(fared_words(p)),
+        .Untried => "",
+    }
+}
+
+pub fn own_result_json(o: Own) -> str {
+    let y = rl.Obj.new()
+    y.int("held", o.held)
+    y.int("missed", o.missed)
+    y.int("unsure", o.unsure)
+    let rows: Vec<str> = []
+    for r in o.rows {
+        let x = rl.Obj.new()
+        x.text("file", r.file)
+        x.text("name", r.name)
+        x.text("how", r.how)
+        if !r.why.is_empty() { x.text("why", r.why) }
+        rows.push(x.done())
+    }
+    y.raw("rows", rl.json_arr(rows))
+    y.done()
+}
+
+pub fn own_result_from(v: rl.V) -> Option<Own> {
+    if v.get("held").undef() { return .None }
+    let o = Own { held: whole(v.get("held")), missed: whole(v.get("missed")), unsure: whole(v.get("unsure")) }
+    for r in v.get("rows").list() { o.rows.push(OwnCheck { file: r.get("file").text(), name: r.get("name").text(), how: r.get("how").text(), why: r.get("why").text() }) }
+    .Some(o)
+}

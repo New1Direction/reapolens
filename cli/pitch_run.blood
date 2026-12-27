@@ -1,0 +1,213 @@
+namespace repolen
+
+// A round of inventing, up to the point where something gets built: the engine goes through the whole shelf without an
+// AI, one Claude writes the best combinations up as problems of real people, another one that doesn't know where they
+// come from tries to knock them down, and the rules in `workshop.choose_pitches` say which ones are built.
+
+/// The longest that one of the two may take.
+pub const PITCH_MINUTES: u64 = 12
+
+/// What a round found, and what it took.
+pub struct Court {
+    pub mode: workshop.Mode,
+    pub funnel: workshop.Funnel,
+    /// How many combinations were handed on.
+    pub picked: u64,
+    pub pitches: Vec<workshop.Pitch> = [],
+    pub chosen: Vec<u64> = [],
+    /// Pitches that couldn't be used.
+    pub lost: u64 = 0,
+    pub calls: u64 = 0,
+    pub tokens: u64 = 0,
+    pub model: str = "",
+}
+
+/// How far a round is.
+pub enum CourtStep {
+    Combining,
+    Pitching { picked: u64, made: u64 },
+    Judging { pitches: u64 },
+    Finishing { n: u64 },
+    Chosen { n: u64 },
+}
+
+/// How many pitches are asked for, and how many combinations are shown as sparks.
+pub fn pitches_of(m: workshop.Mode) -> (u64, u64) {
+    match m { .Fast => (6, 20), .Deep => (14, 60), .Wild => (10, 50), .Practical => (8, 30), .Personal => (10, 40), .Local => (0, 60) }
+}
+
+/// Each project with what it says about itself.
+pub fn repo_abouts(shelf: Vec<Shelved>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for s in shelf { out.push((s.teardown.repo.clone(), s.teardown.about.clone())) }
+    out
+}
+
+/// Everything up to the choice. None when it was stopped. Nothing is kept: the caller does that.
+pub fn run_court(ai: Ai, parts: Vec<workshop.Part>, shelf: str, wish: str, mode: workshop.Mode, seed: u64, build: u64, on: (CourtStep) -> bool, abouts: Vec<(str, str)> = []) -> Option<Court> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { rl.Thrown } {
+    let parts: Vec<workshop.Part> = workshop.may_show(parts, mode, read_openly(shelf))
+    if !on(.Combining) { return .None }
+    let now: u64 = (std.time.wall_ns() / 1000000000).to_u64()
+    let (all_events, _) = read_events(shelf)
+    let events: Vec<workshop.Event> = []
+    let open: workshop.Openly = read_openly(shelf)
+    for e in all_events { if e.may_go(mode, open) { events.push(e.clone()) } }
+    let repos: Set<str> = Set.new()
+    for p in parts { repos.insert(p.repo.clone()) }
+    let known: workshop.Known = workshop.learned(events, now, repos.len())
+    let f: workshop.Facts = workshop.facts_of(parts)
+    let pairs: Vec<workshop.Alike> = workshop.alike_pairs(parts, f, workshop.KIN)
+    let t: workshop.Tournament = workshop.tournament(parts, f, mode, seed, known, [], 0, 0, pairs)
+    let wanted: Vec<u64> = workshop.parts_for_wish(parts, wish)
+    if !wanted.is_empty() { t = workshop.with_surprises(workshop.tournament(parts, f, mode, seed, known, wanted, 0, 0, pairs), t) }
+    let r = Court { mode, funnel: t.funnel.clone(), picked: t.kept.len() }
+    // Combinations are only sparks: a small shelf without any can still help somebody.
+    if t.kept.is_empty() && (mode == .Local || mode == .Personal || parts.is_empty()) { fail thrown(if mode == .Personal { "none of your own projects is on the shelf yet" } else { "not enough on the shelf for that yet. Take apart two repos that do different things" }) }
+    if mode == .Local { return .Some(r) }
+    let (most, shown) = pitches_of(mode)
+    let some = workshop.Tournament { kept: [], ..t.clone() }
+    for i in 0..std.num.min(shown, t.kept.len()) { some.kept.push(t.kept[i]) }
+    if !on(.Pitching { picked: some.kept.len(), made: t.funnel.made }) { return .None }
+    let room: str = "${workshop.folder_of(shelf)}/chats"
+    let asked: bool = !wish.trim().is_empty()
+    let list: str = workshop.whole_shelf(abouts, parts, true, if mode == .Deep { 110000 } else if asked { 100000 } else { 75000 }, seed)
+    let words: str = if asked { workshop.answer_words(parts, wish, mode, list) } else { workshop.pitch_words(some, parts, f, "${workshop.memory_text(events, 3000)}${turned_away(shelf, 40, mode)}", most, 20000, list) }
+    let .Some(first) = ask_alone(ai, if asked { workshop.ANSWERER } else { workshop.PITCHER }, words, PITCH_MINUTES, room, "medium", || on(.Pitching { picked: some.kept.len(), made: t.funnel.made }))? else { return .None }
+    let (pitches, lost) = workshop.pitches_from(first.text, some, parts, most)?
+    r.lost = lost
+    r.calls = 1
+    r.tokens = first.tokens
+    r.model = first.model.clone()
+    // The same idea as one from before isn't looked at again, unless its reason has gone.
+    let before: Vec<(str, Vec<str>)> = []
+    for e in events { if !e.name.is_empty() { before.push(("${e.name} ${e.why}", e.parts.clone())) } }
+    for i in 0..pitches.len() {
+        if workshop.seen_before("${pitches[i].name} ${pitches[i].does}", pitches[i].parts, before) is .Some(b) { let p: workshop.Pitch = pitches[i].clone(); p.out = "You've had this one: “${rl.clip(before[b].0, 60)}”."; pitches[i] = p }
+    }
+    if pitches.is_empty() { r.pitches = pitches; return .Some(r) }
+    if !on(.Judging { pitches: pitches.len() }) { return .None }
+    let old: Vec<str> = []
+    for p in pitches { old.push(p.out.clone()) }
+    let n: u64 = pitches.len()
+    let .Some(second) = ask_alone(ai, workshop.PANEL, workshop.panel_words(pitches, parts, [], wish), PITCH_MINUTES, room, "medium", || on(.Judging { pitches: n }))? else { return .None }
+    workshop.heard_panel(mut pitches, second.text)?
+    for i in 0..pitches.len() { if !old[i].is_empty() { let p: workshop.Pitch = pitches[i].clone(); p.out = old[i].clone(); pitches[i] = p } }
+    r.calls = 2
+    r.tokens += second.tokens
+    r.chosen = workshop.choose_pitches(mut pitches, build, asked)
+    if r.chosen.is_empty() { r.pitches = pitches; return .Some(r) }
+    let k: u64 = r.chosen.len()
+    if !on(.Finishing { n: k }) { return .None }
+    // When this step fails, what was picked is still good.
+    let last: Option<Reply> = ask_alone(ai, workshop.FINISHER, workshop.finish_words(pitches, r.chosen, parts, wish), PITCH_MINUTES, room, "medium", || on(.Finishing { n: k })) catch { rl.Thrown { .. } => .Some(Reply { text: "" }) }
+    let .Some(third) = last else { return .None }
+    let _ = workshop.heard_finish(mut pitches, r.chosen, third.text, parts)
+    r.calls = 3
+    r.tokens += third.tokens
+    workshop.own_names(mut pitches)
+    r.pitches = pitches
+    if !on(.Chosen { n: r.chosen.len() }) { return .None }
+    .Some(r)
+}
+
+pub fn rounds_dir(shelf: str) -> str { "${workshop.folder_of(shelf)}/rounds" }
+
+/// Writes a round down, with everything that was turned away and why.
+pub fn keep_round(shelf: str, id: str, r: Court, looked: Vec<str> = []) needs { std.sys.Fs } fails { rl.Thrown } {
+    if !build_id(id) || shelf.is_empty() { fail thrown("can't keep a round under that name") }
+    let o = rl.Obj.new()
+    o.int("v", 1)
+    o.text("mode", r.mode.label())
+    o.int("combined", r.funnel.made)
+    o.int("picked", r.picked)
+    o.int("lost", r.lost)
+    o.int("calls", r.calls)
+    o.int("tokens", r.tokens)
+    o.text("model", r.model)
+    let ps: Vec<str> = []
+    for p in r.pitches { ps.push(workshop.pitch_json(p)) }
+    o.raw("pitches", rl.json_arr(ps))
+    if !looked.is_empty() { o.raw("looked", rl.json_list(looked)) }
+    let cs: Vec<str> = []
+    for c in r.chosen { cs.push("$c") }
+    o.raw("chosen", rl.json_arr(cs))
+    try {
+        std.sys.Fs.make_dir_all(rounds_dir(shelf))?
+        std.sys.Fs.write_atomic("${rounds_dir(shelf)}/$id.json", std.bytes.of_str("${o.done()}\n"))?
+    } catch { e => fail thrown("could not keep the round: ${e.kind.message()}") }
+}
+
+/// What earlier rounds turned away and why, the newest first, so that nobody pitches it once more as it was.
+pub fn turned_away(shelf: str, most: u64, mode: workshop.Mode) -> str needs { std.sys.Fs } {
+    let ids: Vec<str> = []
+    for e in std.sys.Fs.list(rounds_dir(shelf)) ?? [] { if e.name.ends_with(".json") { ids.push(e.name[0..e.name.len() - 5].clone()) } }
+    ids.sort_by { a, b => b.cmp(a) }
+    let o: str = ""
+    let n: u64 = 0
+    for id in ids {
+        if mode != .Personal && own_round(shelf, id) { continue }
+        for p in read_pitches(shelf, id) {
+            if p.out.is_empty() || n >= most || !workshop.may_mention(p.parts, mode, read_openly(shelf)) { continue }
+            n += 1
+            o.push("- ${p.name}: ${rl.clip(p.out, 120)}\n")
+        }
+    }
+    if o.is_empty() { "" } else { "\nTurned away in earlier rounds. Bring one back only when you have an answer to the reason:\n$o" }
+}
+
+/// The pitches of a round, by its number.
+/// Whether a round is about the user's own projects, so that Claude may read them.
+/// Whether an idea is about the owner's own projects: made of their parts, or from a round that was about them. Code
+/// that was written for it has no part to go by, so the round counts, too.
+pub fn about_own(shelf: str, round: str, parts: Vec<str>) -> bool needs { std.sys.Fs } {
+    !workshop.may_mention(parts, .Fast, read_openly(shelf)) || own_round(shelf, round)
+}
+
+/// The same, but only when it's known.
+pub fn surely_own(shelf: str, round: str, parts: Vec<str>) -> bool needs { std.sys.Fs } {
+    let open: workshop.Openly = read_openly(shelf)
+    for id in parts { if open.is_shut(id) { return true } }
+    build_id(round) && round_mode(shelf, round) == .Personal
+}
+
+/// Whether a round was about the user's own projects. One that nobody can tell about counts as if it was.
+pub fn own_round(shelf: str, id: str) -> bool needs { std.sys.Fs } {
+    if !build_id(id) { return true }
+    let label: str = rl.V.of(rl.json_parse(std.sys.Fs.read_text("${rounds_dir(shelf)}/$id.json") ?? "{}") ?? "{}").get("mode").text()
+    for m in workshop.all_modes() { if m.label() == label { return m == .Personal } }
+    true
+}
+
+pub fn round_mode(shelf: str, id: str) -> workshop.Mode needs { std.sys.Fs } {
+    let label: str = rl.V.of(rl.json_parse(std.sys.Fs.read_text("${rounds_dir(shelf)}/$id.json") ?? "{}") ?? "{}").get("mode").text()
+    for m in workshop.all_modes() { if m.label() == label { return m } }
+    .Fast
+}
+
+pub fn read_pitches(shelf: str, id: str) -> Vec<workshop.Pitch> needs { std.sys.Fs } {
+    if !build_id(id) { return [] }
+    let text: str = std.sys.Fs.read_text("${rounds_dir(shelf)}/$id.json") ?? { return [] }
+    let out: Vec<workshop.Pitch> = []
+    for x in rl.V.of(rl.json_parse(text) ?? "{}").get("pitches").list() { if workshop.pitch_from(x) is .Some(p) { out.push(p) } }
+    workshop.own_names(mut out)
+    out
+}
+
+/// `repolen invent --ask`: the round on the command line, up to the choice.
+pub fn round_command(args: Vec<str>, words: Vec<str>, parts: Vec<workshop.Part>, shelf: str, mode: workshop.Mode, seed: u64) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { rl.Thrown } {
+    let ai: Ai = the_ai()?
+    std.sys.Stdio.eprintln("repolen: going through the shelf, then ${ai.name()} pitches and seven critics answer. It uses ${ai.bill()} ...")
+    let from: u64 = (std.time.wall_ns() / 1000000000).to_u64()
+    let bad: Vec<str> = []
+    let .Some(r) = run_court(ai, parts, shelf, std.text.join(words, " "), mode, seed, 3, { s => true }, repo_abouts(read_shelf(shelf, mut bad)))? else { fail thrown("stopped") }
+    let now: u64 = (std.time.wall_ns() / 1000000000).to_u64()
+    keep_round(shelf, "$now", r)?
+    if args.contains("--json") { return "${std.sys.Fs.read_text("${rounds_dir(shelf)}/$now.json") ?? "{}"}" }
+    let o: str = "\n  ${r.funnel.text(r.picked)}\n"
+    for k in 0..r.chosen.len() { o.push(workshop.pitch_text(r.pitches[r.chosen[k]], k + 1)) }
+    let rest: str = ""
+    for i in 0..r.pitches.len() { if !r.chosen.contains(i) { rest.push("\n  ${r.pitches[i].name}: ${if r.pitches[i].out.is_empty() { "others were better" } else { r.pitches[i].out }}") } }
+    if !rest.is_empty() { o.push("\n  Turned away:$rest\n") }
+    o.push("\n  ${workshop.count(r.calls, "question")} to ${ai.name()}, ${r.tokens / 1000}k tokens, ${now - from} s. Nothing of this is built or checked yet.\n\n")
+    o
+}

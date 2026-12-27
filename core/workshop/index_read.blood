@@ -1,0 +1,146 @@
+namespace workshop
+
+// Teardowns read back quickly. `teardown_from` asks a `V` for one field after another, and every question goes through
+// the whole text of the object again: for a large shelf that's nearly all of the time. Here the text is taken in once.
+// Both have to give the same (index_read_tests.blood).
+
+priv fn has_text(n: std.json.DocNode, key: str) -> str {
+    let .Some(x) = n.get(key) else { return "" }
+    // Only text is ever written there. Anything else is read the way it always was.
+    x.as_str() ?? rl.V.of(std.text.from_utf8_lossy(x.raw_bytes())).text()
+}
+
+priv fn has_true(n: std.json.DocNode, key: str) -> bool {
+    let .Some(x) = n.get(key) else { return false }
+    x.as_bool() ?? rl.V.of(std.text.from_utf8_lossy(x.raw_bytes())).truthy()
+}
+
+priv fn has_whole(n: std.json.DocNode, key: str) -> u64 {
+    let .Some(x) = n.get(key) else { return 0 }
+    whole(rl.V.of(std.text.from_utf8_lossy(x.raw_bytes())))
+}
+
+priv fn has_texts(n: std.json.DocNode, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(x) = n.get(key) else { return out }
+    let it = x.elems()
+    while it.next(x) is .Some(e) { out.push(e.as_str() ?? rl.V.of(std.text.from_utf8_lossy(e.raw_bytes())).show()) }
+    out
+}
+
+priv fn port_in(n: std.json.DocNode) -> Port {
+    Port { name: has_text(n, "name"), ty: has_text(n, "type"), shape: shape_named(has_text(n, "shape")), guess: has_true(n, "guess"),
+        free: has_true(n, "optional"), rest: has_true(n, "rest"), named: has_true(n, "byName"), worked: has_true(n, "workedOut"), base: has_text(n, "default") }
+}
+
+priv fn port_at(n: std.json.DocNode, key: str) -> Port {
+    let .Some(x) = n.get(key) else { return port_from(rl.V.of("{}")) }
+    port_in(x)
+}
+
+priv fn ports_at(n: std.json.DocNode, key: str) -> Vec<Port> {
+    let out: Vec<Port> = []
+    let .Some(x) = n.get(key) else { return out }
+    let it = x.elems()
+    while it.next(x) is .Some(e) { out.push(port_in(e)) }
+    out
+}
+
+priv fn give_in(n: std.json.DocNode) -> Give {
+    let ways: Vec<Way> = []
+    if n.get("methods") is .Some(x) {
+        let it = x.elems()
+        while it.next(x) is .Some(w) { ways.push(Way { name: has_text(w, "name"), takes: ports_at(w, "takes"), gives: port_at(w, "gives"), field: has_true(w, "field"), direct: has_true(w, "direct") }) }
+    }
+    Give {
+        name: has_text(n, "name"), slot: has_text(n, "slot"), kind: has_text(n, "kind"), sig: has_text(n, "signature"), line: has_whole(n, "line"),
+        doc: has_text(n, "doc"), takes: ports_at(n, "takes"), gives: port_at(n, "gives"), ways,
+    }
+}
+
+priv fn files_at(n: std.json.DocNode, key: str) -> Vec<PartFile> {
+    let out: Vec<PartFile> = []
+    let .Some(x) = n.get(key) else { return out }
+    let it = x.elems()
+    while it.next(x) is .Some(f) { out.push(PartFile { path: has_text(f, "path"), lines: has_whole(f, "lines") }) }
+    out
+}
+
+priv fn part_in(n: std.json.DocNode, verdict: str) -> Part {
+    let gives: Vec<Give> = []
+    if n.get("offers") is .Some(x) {
+        let it = x.elems()
+        while it.next(x) is .Some(g) { gives.push(give_in(g)) }
+    }
+    let packs: Vec<Pack> = []
+    if n.get("packages") is .Some(x) {
+        let it = x.elems()
+        while it.next(x) is .Some(k) { packs.push(Pack { name: has_text(k, "name"), version: has_text(k, "version") }) }
+    }
+    Part {
+        id: has_text(n, "id"), name: has_text(n, "name"), repo: has_text(n, "repo"), lang: lang_named(has_text(n, "language")), about: has_text(n, "about"),
+        telling: split_words(has_text(n, "words")), does: has_texts(n, "looksLike"), field: has_text(n, "field"), license: has_text(n, "license"), gives, files: files_at(n, "files"),
+        carries: files_at(n, "brings"), packs, touches: has_texts(n, "uses"), assets: has_texts(n, "assets"), tests: has_texts(n, "tests"),
+        used_by: has_whole(n, "usedBy"), removal: has_text(n, "removal"), why: has_texts(n, "why"), cut: has_true(n, "cut"), verdict: verdict.clone(),
+    }
+}
+
+/// One part from its own piece of a teardown, and what was said about its project.
+pub fn read_part(text: [u8], verdict: str) -> Option<Part> {
+    let .Ok(d) = try std.json.Doc.parse_bytes(text) else { return .None }
+    let n = d.root()
+    if !n.is_object() || has_text(n, "id").is_empty() { return .None }
+    .Some(part_in(n, verdict))
+}
+
+/// A teardown and the folder it came from, or nothing when the text isn't one.
+pub fn read_teardown(text: str) -> Option<(Teardown, str)> {
+    let .Ok(d) = try std.json.Doc.parse(text) else { return .None }
+    let n = d.root()
+    let .Some(all) = n.get("parts") else { return .None }
+    let .Some(repo) = n.get("repo") else { return .None }
+    if !all.is_array() || !repo.is_str() { return .None }
+    let verdict: str = has_text(n, "verdict")
+    let parts: Vec<Part> = Vec.with_capacity(all.len())
+    let it = all.elems()
+    while it.next(all) is .Some(p) { parts.push(part_in(p, verdict)) }
+    let unread: Vec<(str, u64)> = []
+    if n.get("unread") is .Some(x) {
+        let us = x.elems()
+        while us.next(x) is .Some(u) { unread.push((has_text(u, "ending"), has_whole(u, "files"))) }
+    }
+    let map: str = if n.get("map") is .Some(m) { std.text.from_utf8_lossy(m.raw_bytes()) } else { "{}" }
+    let t = Teardown {
+        repo: has_text(n, "repo"), commit: has_text(n, "commit"), license: has_text(n, "license"), about: has_text(n, "about"), field: has_text(n, "field"),
+        parts, frame: has_texts(n, "frame"), files: has_whole(n, "files"), lines: has_whole(n, "lines"), more: has_whole(n, "more"), unread,
+        verdict, verdict_why: has_text(n, "verdictWhy"), found: has_text(n, "found"), day: has_whole(n, "day"), map: repo_map_from(rl.V.of(map)),
+    }
+    .Some((t, has_text(n, "source")))
+}
+
+/// Where each part of a teardown is in its text: from which byte to which. Nothing when the text isn't one.
+pub fn part_places(text: [u8]) -> Option<Vec<(u64, u64)>> {
+    let c = std.json.Cursor.new(text)
+    let (list, found): (u64, bool) = (0, false)
+    while !found {
+        let .Some(f) = c.next_field() ?? .None else { return .None }
+        found = (f.key_str() ?? "") == "parts"
+        let .Ok(raw) = try f.value.raw() else { return .None }
+        list = raw.len
+    }
+    // A cursor is behind what it gave last.
+    let start: u64 = c.offset() - list
+    let out: Vec<(u64, u64)> = []
+    let all = std.json.Cursor.new(text[start..start + list])
+    while true {
+        let one: u64 = match all.next_elem() ?? .None {
+            .Some(p) => {
+                let .Ok(raw) = try p.raw() else { return .None }
+                raw.len
+            },
+            .None => break,
+        }
+        out.push((start + all.offset() - one, start + all.offset()))
+    }
+    .Some(out)
+}

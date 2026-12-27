@@ -1,0 +1,124 @@
+namespace decision
+
+priv fn healthy() -> RepoFacts {
+    RepoFacts {
+        full_name: "acme/rocket",
+        description: "Fast rockets",
+        stars: 5000,
+        forks: 300,
+        open_issues: 12,
+        license: "MIT",
+        language: "Rust",
+        archived: false,
+        is_fork: false,
+        pushed_at: "2026-12-20T00:00:00Z",
+        created_at: "2023-01-01T00:00:00Z",
+        homepage: "",
+    }
+}
+
+priv fn today() -> i64 {
+    civil_days(2026, 12, 23)
+}
+
+test "civil days match known dates" {
+    assert civil_days(1970, 1, 1) == 0
+    assert civil_days(2000, 3, 1) == 11017
+    assert civil_days(2026, 12, 23) - civil_days(2026, 12, 20) == 3
+}
+
+test "days_since reads RFC 3339 dates and rejects junk" {
+    assert days_since("2026-12-20T00:00:00Z", today()) == 3
+    assert days_since("", today()) == -1
+    assert days_since("not-a-date", today()) == -1
+    assert days_since("2027-01-01T00:00:00Z", today()) == 0
+}
+
+test "a healthy, licensed, active repo is a USE" {
+    let a = assess(healthy(), "x".repeat(2000), today())
+    assert a.call == .Use
+    assert a.signals.len() >= 4
+}
+
+test "archived always means AVOID" {
+    let f = healthy()
+    f.archived = true
+    assert assess(f, "x".repeat(2000), today()).call == .Avoid
+}
+
+test "no license, stale and no README sinks the call" {
+    let f = healthy()
+    f.license = ""
+    f.pushed_at = "2023-01-01T00:00:00Z"
+    f.stars = 3
+    let a = assess(f, "", today())
+    assert a.call == .Avoid
+    assert a.risk > 50
+}
+
+test "the author's own pre-alpha warning caps the call at CAUTION" {
+    let readme = "# Blood\n> **Blood is early pre-alpha.** Do not use them in production.\n".repeat(20)
+    let a = assess(healthy(), readme, today())
+    assert a.call == .Caution
+    assert maturity_warning(readme) == "do not use them in production"
+}
+
+test "a normal README raises no maturity warning" {
+    assert maturity_warning("# Rocket\nBattle-tested since 2019.") == ""
+}
+
+test "a deprecation mentioned deep in the README is not a status banner" {
+    let readme = "# Fetcher\nGreat HTTP client.\n${"Usage docs. ".repeat(200)}\nThe `legacy` option is deprecated."
+    assert maturity_warning(readme) == ""
+}
+
+test "a sunset in the sky is not the end of a project" {
+    assert status_banner("SunCalc calculates sunlight phases (sunrise, sunset, dusk, etc.).").kind == .None
+    assert status_banner("> This service has been sunset. Please move on.").kind == .Deprecated
+    assert status_banner("We are sunsetting this library in May.").kind == .Deprecated
+}
+
+priv const EXPRESS: str = "{\"full_name\":\"expressjs/express\",\"stargazers_count\":68000,\"forks_count\":20000,\"license\":{\"spdx_id\":\"MIT\"},\"pushed_at\":\"2026-12-20T00:00:00Z\",\"created_at\":\"2009-06-26T18:56:01Z\"}"
+
+/// Express's evidence of 23 December 2026, with a made-up line in its README.
+priv fn express(line: str) -> Assessment fails { std.json.Bad } {
+    let e: Evidence = Evidence.unknown(EXPRESS, today())
+    e.recent_authors = 26
+    e.top_share_pct = 69
+    e.human_contributors = 29
+    e.last_release_days = 75
+    e.ecosystem = "npm"
+    e.package = "express"
+    e.version = "5.3.0"
+    e.vulns_current = 0
+    e.malicious_ever = 0
+    decide(parse_facts(std.bytes.of_str(EXPRESS))?, "# express\n\nFast, unopinionated, minimalist web framework.\n\n$line\n\n${"Usage. ".repeat(200)}", e, Profile.production())
+}
+
+test "a README line only moves the call when it is about the project" {
+    assert express("We support Node.js 22.")?.call == .Use
+    assert express("We recommend using Node.js 22.")?.call == .Use
+    assert express("The old CLI flag is deprecated.")?.call == .Use
+    assert express("This project is deprecated.")?.call == .Avoid
+    assert express("We recommend using Node.js 22.")?.risk == express("We support Node.js 22.")?.risk
+    // Not clear what is meant: the call stands, and the line is something to check.
+    let a = express("Koa is deprecated.")?
+    assert a.call == .Use
+    assert a.checks.any { c => c.contains("Koa is deprecated.") }
+}
+
+test "a release in the registry counts as a release" {
+    let e: Evidence = Evidence.unknown("", today())
+    e.last_release_days = 3158
+    assert decide(healthy(), "x".repeat(900), e, Profile.production()).signals.any { s => s.text == "No release in 3158 days" }
+    e.last_publish_days = 12
+    assert e.released_days() == 12
+    assert !decide(healthy(), "x".repeat(900), e, Profile.production()).signals.any { s => s.text.contains("No release") }
+}
+
+test "a withdrawn package is avoided" {
+    let e: Evidence = Evidence.unknown("", today())
+    e.package = "rocket"
+    e.yanked = true
+    assert decide(healthy(), "x".repeat(900), e, Profile.production()).call == .Avoid
+}

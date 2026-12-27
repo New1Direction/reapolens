@@ -1,0 +1,671 @@
+namespace workshop
+
+// The invention engine. In a moment and without any AI it goes through tens of thousands of combinations of a whole
+// shelf, throws out what's double, doesn't fit or is too thin, and leaves a varied few that are worth thinking about.
+// It doesn't say that any of them is a good idea: that takes somebody who knows what people need, and after that a test.
+
+/// What the user wants this time.
+@derive(Copy, std.Eq, std.Show)
+pub enum Mode { Fast, Deep, Wild, Practical, Personal, Local }
+
+const MODES: [(Mode, str, str); 6] = [
+    (.Fast, "fast", "A quick look"), (.Deep, "deep", "Takes its time and looks at more"), (.Wild, "wild", "Far-fetched on purpose"), (.Practical, "practical", "Only what can be built from parts that run"),
+    (.Personal, "personal", "With parts of your own projects"), (.Local, "local", "Nothing that needs the internet"),
+]
+
+pub fn mode_named(name: str) -> Option<Mode> {
+    for m in MODES { if m.1 == name { return .Some(m.0) } }
+    .None
+}
+
+pub fn Mode.label(m: Mode) -> str {
+    for x in MODES { if x.0 == m { return x.1.clone() } }
+    ""
+}
+
+pub fn Mode.says(m: Mode) -> str {
+    for x in MODES { if x.0 == m { return x.2.clone() } }
+    ""
+}
+
+pub fn all_modes() -> Vec<Mode> {
+    let out: Vec<Mode> = []
+    for m in MODES { out.push(m.0) }
+    out
+}
+
+/// How many combinations to look at, and how many to leave.
+pub fn Mode.looks(m: Mode) -> u64 { if m == .Fast { 12000 } else { 30000 } }
+
+pub fn Mode.leaves(m: Mode) -> u64 { if m == .Fast { 60 } else { 200 } }
+
+/// What counts, out of 100: how much is in the parts, how unusual it is, how soon it could run.
+priv fn Mode.weights(m: Mode) -> (u64, u64, u64) {
+    match m { .Wild => (20, 65, 15), .Practical => (35, 15, 50), _ => (40, 35, 25) }
+}
+
+/// From a folder on this Mac, not from GitHub.
+pub fn is_mine(id: str) -> bool { id.starts_with("local/") }
+
+/// The parts a round may show to an AI. Folders of this Mac and repos that aren't known to be public stay here, unless the
+/// round is about the user's own projects: that's what "My projects" is for, and it says so.
+pub fn may_show(parts: Vec<Part>, mode: Mode, open: Openly) -> Vec<Part> {
+    if mode == .Personal { return parts.clone() }
+    let out: Vec<Part> = []
+    for p in parts { if open.has(p.repo) { out.push(p.clone()) } }
+    out
+}
+
+/// Whether something from an earlier round may be mentioned in this one. A part that nobody knows about says no.
+pub fn may_mention(parts: Vec<str>, mode: Mode, open: Openly) -> bool {
+    if mode != .Personal { for id in parts { if !id.is_empty() && !open.has(id) { return false } } }
+    true
+}
+
+const NOBODY: u64 = 999999999
+/// How many are drawn for a slot; the one that has most to do with the others gets it.
+const TRIES: u64 = 10
+
+/// One combination. Its marks go from 0 to 100 and say nothing about whether anybody wants it.
+@derive(Copy, std.Eq, std.Show)
+pub struct Cand {
+    pub rule: u64,
+    pub a: u64,
+    pub b: u64 = NOBODY,
+    pub c: u64 = NOBODY,
+    pub worth: u64 = 0,
+    pub odd: u64 = 0,
+    pub ready: u64 = 0,
+    /// How much its parts are about the same things.
+    pub link: u64 = 0,
+    /// From what the user liked and didn't: 50 is neither, and it never goes far.
+    pub liked: u64 = 50,
+    pub total: u64 = 0,
+    /// Kept for being unusual although it isn't ready.
+    pub wild: bool = false,
+}
+
+pub fn Cand.parts(c: Cand) -> Vec<u64> {
+    let out: Vec<u64> = [c.a]
+    if c.b != NOBODY { out.push(c.b) }
+    if c.c != NOBODY { out.push(c.c) }
+    out
+}
+
+/// What was learned from earlier rounds: see memory.blood.
+pub struct Known {
+    /// Part or strategy -> how much more (or less) of it.
+    pub parts: Vec<(str, i64)> = [],
+    pub angles: Vec<(str, i64)> = [],
+    /// Combinations that were already tried or turned down.
+    pub tried: Vec<Vec<str>> = [],
+}
+
+/// Where the combinations went.
+pub struct Funnel {
+    pub made: u64 = 0,
+    pub doubles: u64 = 0,
+    /// Already tried or turned down.
+    pub known: u64 = 0,
+    /// Too thin, or against what this mode wants.
+    pub unfit: u64 = 0,
+    pub left: u64 = 0,
+}
+
+pub struct Tournament {
+    pub mode: Mode,
+    pub funnel: Funnel,
+    pub kept: Vec<Cand>,
+    /// Strategy -> how many it made and how many of them were kept.
+    pub by_angle: Vec<(str, u64, u64)>,
+    pub rules: Vec<Rule>,
+}
+
+/// The parts that can take a slot, in the order of the shelf, and where each project starts.
+priv struct Pool { ids: Vec<u64>, starts: Vec<u64> }
+
+priv fn pool_for(f: Facts, a: Ask, allowed: Vec<bool>) -> Pool {
+    let p = Pool { ids: [], starts: [] }
+    let last: u64 = NOBODY
+    for i in 0..f.rows.len() {
+        let r: Fact = f.rows[i]
+        if !allowed[i] || !a.takes_on(r) { continue }
+        if r.repo != last { p.starts.push(p.ids.len()); last = r.repo }
+        p.ids.push(i)
+    }
+    p
+}
+
+/// How good a part is to begin with, before it meets others.
+priv fn Fact.weight(r: Fact) -> u64 { r.depth + r.common / 2 + (if r.traits & RAN != 0 { 25 } else if r.traits & CAN_RUN != 0 { 12 } else { 0 }) }
+
+/// Picks one: first a project, each with the same chance however small or late on the shelf it is, then one of its
+/// parts, mostly a good one and now and then any.
+priv fn Pool.draw(p: Pool, f: Facts, mut d: Dice) -> u64 {
+    let s: u64 = d.roll(p.starts.len())
+    let from: u64 = p.starts[s]
+    let to: u64 = if s + 1 < p.starts.len() { p.starts[s + 1] } else { p.ids.len() }
+    let best: u64 = p.ids[from + d.roll(to - from)]
+    if d.roll(4) == 0 { return best }
+    for _ in 0..3 {
+        let x: u64 = p.ids[from + d.roll(to - from)]
+        if f.rows[x].weight() > f.rows[best].weight() { best = x }
+    }
+    best
+}
+
+priv fn apart(a: Fact, b: Fact, how: Apart) -> bool {
+    match how { .Repo => a.repo != b.repo, .Field => a.repo != b.repo && a.field != b.field, .Any => true }
+}
+
+/// Whether what `a` gives can go into `b`, as it is or by a known way of changing it.
+priv fn feeds(a: Fact, b: Fact, reach: Vec<u64>) -> bool {
+    let can: u64 = 0
+    for s in 0..reach.len() { if a.gives & bit(s) != 0 && s < 16 { can = can | reach[s] } }
+    // Its own types, nothing and unknown don't count as a fit.
+    can & b.takes & 65535 != 0
+}
+
+priv fn also_holds(also: str, a: Fact, b: Fact, f: Facts, reach: Vec<u64>) -> bool {
+    if also.is_empty() { return true }
+    for w in also.split(" ") {
+        let ok: bool = match w {
+            "same_job" => a.job < JOBS_ROOM && a.job == b.job,
+            "tenth" => a.lines * 8 <= b.lines,
+            "newjob" => a.job < JOBS_ROOM && f.field_jobs[b.field] & bit(a.job) == 0,
+            "nofit" => !feeds(a, b, reach) && b.takes & PLAIN_SHAPES != 0,
+            "mirrored" => feeds(b, a, reach) || a.main_in == b.main_out,
+            "lang" => a.lang != b.lang,
+            _ => true,
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+/// How different two parts are in what they do.
+priv fn unlike(a: Fact, b: Fact) -> u64 {
+    let both: u64 = (a.jobs & b.jobs).popcount()
+    let any: u64 = (a.jobs | b.jobs).popcount()
+    if any == 0 { 50 } else { 100 - both * 100 / any }
+}
+
+priv fn Fact.readiness(r: Fact) -> u64 {
+    if r.traits & RAN != 0 { 100 } else if r.traits & CAN_RUN != 0 { 65 } else if r.traits & PLAIN_OUT != 0 && r.traits & PLAIN_IN != 0 { 40 } else if r.traits & PLAIN_OUT != 0 { 28 } else { 10 }
+}
+
+/// How well a part suits its slot: 100 when that's what it's called or what it does first, less when it's only mentioned.
+priv fn suits(r: Fact, a: Ask) -> u64 {
+    if (a.jobs | a.words) == 0 { return 80 }
+    if r.named & a.words != 0 { 100 } else if r.job < JOBS_ROOM && a.jobs & bit(r.job) != 0 { 90 } else { 40 }
+}
+
+priv fn marked(c: Cand, f: Facts, mode: Mode, nudges: Vec<i64>, angle: i64, rule: Rule) -> Cand {
+    let ids: Vec<u64> = c.parts()
+    let n: u64 = ids.len()
+    let (worth, ready, odd, pairs, link): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
+    let liked: i64 = 50 + angle
+    let least: u64 = 100
+    let at: u64 = 0
+    for i in ids {
+        let r: Fact = f.rows[i]
+        // What's in it, whether it means anything outside its project, and whether it's right for this slot.
+        let own: u64 = (r.depth * 45 + r.common * 25 + suits(r, rule.slots[at]) * 30) / 100
+        at += 1
+        worth += own
+        least = std.num.min(least, own)
+        ready += r.readiness()
+        liked += nudges[i]
+    }
+    for i in 0..n { for j in i + 1..n {
+        let (x, y): (Fact, Fact) = (f.rows[ids[i]], f.rows[ids[j]])
+        link += f.link(ids[i], ids[j])
+        odd += (f.rare(x.job, y.job) * 45 + (if x.field != y.field { 100 } else if x.repo != y.repo { 30 } else { 0 }) * 25 + unlike(x, y) * 30) / 100
+        pairs += 1
+    } }
+    let out = Cand { worth: (worth / n + least) / 2, ready: if rule.tie == .Beside { ready / n * 9 / 10 } else { ready / n }, odd: if pairs == 0 { 45 } else { odd / pairs }, link: if pairs == 0 { 40 } else { link / pairs }, liked: std.num.clamp(liked, 30, 70).to_u64(), ..c }
+    let w: (u64, u64, u64) = mode.weights()
+    // Parts that share a subject have something to say to each other. In the wild mode that counts for less.
+    let near: u64 = if mode == .Wild { 10 } else { 25 }
+    out.total = ((out.worth * w.0 + out.odd * w.1 + out.ready * w.2) * (90 - near) / 100 + out.link * near + out.liked * 10) / 100
+    out
+}
+
+/// The same parts, whatever their order.
+priv fn key_of(c: Cand) -> u64 {
+    let v: Vec<u64> = c.parts()
+    v.sort()
+    let k: u64 = 0
+    for x in v { k = k.wrapping_mul(1000003).wrapping_add(x + 1) }
+    k
+}
+
+/// Whether it's no worse in all marks and better in one.
+priv fn beats(a: Cand, b: Cand) -> bool {
+    a.worth >= b.worth && a.odd >= b.odd && a.ready >= b.ready && a.link >= b.link && (a.worth > b.worth || a.odd > b.odd || a.ready > b.ready || a.link > b.link)
+}
+
+/// The whole of it: many combinations by every strategy, then fewer and fewer. The same seed gives the same ones.
+/// `focus`: parts of which each combination must have at least one.
+pub fn tournament(parts: Vec<Part>, f: Facts, mode: Mode, seed: u64, known: Known = Known {}, focus: Vec<u64> = [], looks: u64 = 0, leaves: u64 = 0, pairs: Vec<Alike> = []) -> Tournament {
+    let rules: Vec<Rule> = rules_of()
+    let t = Tournament { mode, funnel: Funnel {}, kept: [], by_angle: [], rules: rules.clone() }
+    if f.rows.is_empty() || rules.is_empty() { return t }
+    let want: u64 = if looks == 0 { mode.looks() } else { looks }
+    let keep: u64 = if leaves == 0 { mode.leaves() } else { leaves }
+    let shapes: Vec<Shape> = shapes_by_place()
+    let reach: Vec<u64> = []
+    for i in 0..shapes.len() { reach.push(reach_of(i, shapes)) }
+    let at: Map<str, u64> = Map.new()
+    if !known.parts.is_empty() || !known.tried.is_empty() { for i in 0..parts.len() { at.insert(parts[i].id.clone(), i) } }
+    let nudges: Vec<i64> = []
+    let allowed: Vec<bool> = []
+    for r in f.rows {
+        nudges.push(0)
+        allowed.push(!(mode == .Local && r.traits & ONLINE != 0) && !(mode == .Practical && r.traits & CAN_RUN == 0) && r.depth >= 12 && r.common >= 25)
+    }
+    for x in known.parts { if at.lookup(x.0) is .Some(i) { nudges[i] = x.1 } }
+    // Parts that somebody asked for aren't hit by chance: they're drawn on purpose, for one place in each combination.
+    let wanted: Vec<bool> = []
+    if !focus.is_empty() {
+        for a in allowed { wanted.push(false) }
+        for i in focus { if i < wanted.len() { wanted[i] = allowed[i] } }
+    }
+    let tried: Set<u64> = Set.new()
+    for c in known.tried {
+        let k = Cand { rule: 0, a: NOBODY }
+        let ids: Vec<u64> = []
+        for id in c { if at.lookup(id) is .Some(i) { ids.push(i) } }
+        if ids.len() != c.len() || ids.is_empty() || ids.len() > 3 { continue }
+        k.a = ids[0]
+        if ids.len() > 1 { k.b = ids[1] }
+        if ids.len() > 2 { k.c = ids[2] }
+        tried.insert(key_of(k))
+    }
+    // Each strategy gets the same share, however many mechanisms it has.
+    let names: Vec<str> = []
+    let shares: Vec<u64> = []
+    for r in rules {
+        let hit: bool = false
+        for i in 0..names.len() { if names[i] == r.angle { shares[i] += 1; hit = true } }
+        if !hit { names.push(r.angle.clone()); shares.push(1) }
+    }
+    let share: u64 = want / names.len() + 1
+    let d: Dice = Dice.new(seed)
+    let all: Vec<Cand> = []
+    let place: Map<u64, u64> = Map.new()
+    for ri in 0..rules.len() {
+        let rule: view Rule = rules[ri]
+        let ai: u64 = 0
+        for i in 0..names.len() { if names[i] == rule.angle { ai = i } }
+        let quota: u64 = share / shares[ai] + 1
+        let nudge: i64 = 0
+        for x in known.angles { if x.0 == rule.angle { nudge = x.1 } }
+        let pools: Vec<Pool> = []
+        let empty: bool = false
+        for s in rule.slots {
+            let p: Pool = pool_for(f, s, allowed)
+            empty = empty || p.ids.is_empty()
+            pools.push(p)
+        }
+        if empty { continue }
+        // The places of this mechanism that a wanted part can take.
+        let aimed: Vec<Pool> = []
+        let seats: Vec<u64> = []
+        if !focus.is_empty() {
+            for k in 0..rule.slots.len() {
+                aimed.push(pool_for(f, rule.slots[k], wanted))
+                if !aimed[k].ids.is_empty() { seats.push(k) }
+            }
+            if seats.is_empty() { continue }
+        }
+        let got: u64 = 0
+        // Two of the mechanisms don't draw lots: what they put together is in the pairs of parts that are alike.
+        let given: Vec<Vec<u64>> = if one_of(rule.also, ["twins", "middle"]) { from_pairs(rule.also, pairs, f) } else { [] }
+        if given.is_empty() && one_of(rule.also, ["twins", "middle"]) { continue }
+        for turn in 0..quota * 6 {
+            if got >= quota || (!given.is_empty() && turn >= given.len()) { break }
+            let seat: u64 = if seats.is_empty() { 9 } else { seats[turn % seats.len()] }
+            let c = Cand { rule: ri, a: if !given.is_empty() { given[turn][0] } else if seat == 0 { aimed[0].draw(f, mut d) } else { pools[0].draw(f, mut d) } }
+            if !given.is_empty() {
+                c.b = given[turn][1]
+                if given[turn].len() > 2 { c.c = given[turn][2] }
+                let fine: bool = true
+                for i in c.parts() { fine = fine && allowed[i] }
+                if !fine { continue }
+            }
+            let a: Fact = f.rows[c.a]
+            let ok: bool = true
+            if given.is_empty() && pools.len() > 1 {
+                ok = false
+                let best: u64 = 0
+                for _ in 0..TRIES {
+                    let j: u64 = if seat == 1 { aimed[1].draw(f, mut d) } else { pools[1].draw(f, mut d) }
+                    let b: Fact = f.rows[j]
+                    let near: u64 = f.link(c.a, j)
+                    if ok && near <= best { continue }
+                    if j != c.a && apart(a, b, rule.apart) && also_holds(rule.also, a, b, f, reach) && (rule.tie != .Row || feeds(a, b, reach)) { c.b = j; ok = true; best = near }
+                }
+            }
+            if given.is_empty() && ok && pools.len() > 2 {
+                ok = false
+                let b: Fact = f.rows[c.b]
+                let best: u64 = 0
+                for _ in 0..TRIES {
+                    let j: u64 = if seat == 2 { aimed[2].draw(f, mut d) } else { pools[2].draw(f, mut d) }
+                    let e: Fact = f.rows[j]
+                    let near: u64 = f.link(c.b, j) + f.link(c.a, j)
+                    if ok && near <= best { continue }
+                    if j != c.a && j != c.b && apart(a, e, rule.apart) && apart(b, e, rule.apart) && (rule.tie != .Row || feeds(b, e, reach)) { c.c = j; ok = true; best = near }
+                }
+            }
+            if !ok { continue }
+            got += 1
+            t.funnel.made += 1
+            if !focus.is_empty() {
+                let has: bool = false
+                for i in c.parts() { has = has || focus.contains(i) }
+                if !has { t.funnel.unfit += 1; continue }
+            }
+            let k: u64 = key_of(c)
+            if tried.contains(k) { t.funnel.known += 1; continue }
+            if !fits_mode(c, f, mode) { t.funnel.unfit += 1; continue }
+            let m: Cand = marked(c, f, mode, nudges, nudge, rule)
+            // The same parts under another heading are the same combination: the better one stays.
+            if place.lookup(k) is .Some(had) {
+                t.funnel.doubles += 1
+                if m.total > all[had].total { all[had] = m }
+                continue
+            }
+            place.insert(k, all.len())
+            all.push(m)
+        }
+    }
+    t.funnel.left = all.len()
+    t.kept = varied(all, f, rules, names, keep)
+    for n in names {
+        let (made, kept): (u64, u64) = (0, 0)
+        for c in all { if rules[c.rule].angle == n { made += 1 } }
+        for c in t.kept { if rules[c.rule].angle == n { kept += 1 } }
+        t.by_angle.push((n.clone(), made, kept))
+    }
+    t
+}
+
+/// Parts for what somebody typed: all of it at once, and each sentence of it by itself.
+pub fn parts_for_wish(parts: Vec<Part>, wish: str, most: u64 = MOST_WANTED) -> Vec<u64> {
+    let text: str = rl.one_line(wish, 1200)
+    let whole: str = wish_words(text)
+    if whole.is_empty() { return [] }
+    let asked: Vec<str> = [whole]
+    for s in text.replace("? ", ". ").replace("; ", ". ").replace(": ", ". ").split(". ") {
+        let q: str = wish_words(s)
+        if q.contains(" ") && asked.len() < 8 { asked.push(q) }
+    }
+    look_up_any(parts, asked, most).0
+}
+
+/// Words that people use about themselves and about any tool at all. No part does "answer" or "want".
+const ASKERS_WORDS: str = " a able about after again all already also always am an and another any anybody anyone anything app are as ask asks at away back bad be because been before being better between but by can can't cannot care check clear come cost could day days did didn't do does doesn't doing don't done each easily easy either else enough even ever every everybody everything exactly few find first for from get gets getting give gives go goes going good got had happen happens hard has have having he help helps her here him his hour hours how i i'd i'll i'm i've idea if in instead into is isn't it it's its just keep keeps kind know knows last later least less let like list little long look looks lot made make makes making many may maybe me mean means might minute minutes more most much must my myself need needs never new next no nobody not nothing now of off often on once one only or other our out over own people per person plain problem put quick quickly rather really right same say says see seems sees she should show shows simple since so some somebody someone something sometimes still such take takes tell tells than that that's the their them themselves then there these they they're thing things this those time times to today together too tool try trying two until up us use used user users using very want wanted wants was way we week weeks well were what what's when where whether which while who whole whose why will with within without won't work working works would wrong yet you your answer answers ";
+
+/// What's left of a wish when only the words that say something about the matter stay.
+pub fn wish_words(s: str) -> str {
+    let out: Vec<str> = []
+    for w in s.replace("’", "'").split(" ") {
+        let a: u64 = 0
+        let z: u64 = w.len()
+        while a < z && !word_byte(w.byte(a)) { a += 1 }
+        while z > a && !word_byte(w.byte(z - 1)) { z -= 1 }
+        if z - a < 2 || ASKERS_WORDS.contains(" ${std.text.lower(w[a..z].clone())} ") { continue }
+        out.push(w[a..z].clone())
+    }
+    std.text.join(out, " ")
+}
+
+priv fn word_byte(b: u8) -> bool { b >= 128 || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+
+/// How many parts a wish may bring to the front.
+pub const MOST_WANTED: u64 = 48
+
+/// Two tournaments in one: two from the one that was aimed at a wish, then one from the whole shelf, because what somebody
+/// needs may lie where they wouldn't have looked.
+pub fn with_surprises(aimed: Tournament, open: Tournament) -> Tournament {
+    let t: Tournament = aimed.clone()
+    t.kept = []
+    t.funnel.made += open.funnel.made
+    t.funnel.doubles += open.funnel.doubles
+    t.funnel.known += open.funnel.known
+    t.funnel.unfit += open.funnel.unfit
+    t.funnel.left += open.funnel.left
+    let seen: Set<u64> = Set.new()
+    let (i, j): (u64, u64) = (0, 0)
+    let most: u64 = std.num.max(aimed.kept.len(), open.kept.len())
+    while t.kept.len() < most && (i < aimed.kept.len() || j < open.kept.len()) {
+        let from_open: bool = i >= aimed.kept.len() || (j < open.kept.len() && t.kept.len() % 3 == 2)
+        let c: Cand = if from_open { open.kept[j] } else { aimed.kept[i] }
+        if from_open { j += 1 } else { i += 1 }
+        let k: u64 = key_of(c)
+        if seen.contains(k) { continue }
+        seen.insert(k)
+        t.kept.push(c)
+    }
+    t
+}
+
+/// What a mode insists on, and the least that has to be there for anybody to build it.
+priv fn fits_mode(c: Cand, f: Facts, mode: Mode) -> bool {
+    let (mine, heavy, usable, n): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    for i in c.parts() {
+        let r: Fact = f.rows[i]
+        n += 1
+        if r.traits & MINE != 0 { mine += 1 }
+        if r.traits & HEAVY != 0 { heavy += 1 }
+        if r.traits & (CAN_RUN | PLAIN_OUT) != 0 { usable += 1 }
+    }
+    if mode == .Personal && mine == 0 { return false }
+    // In the wild mode a far-fetched one may ask for a lot; otherwise somebody has to be able to begin.
+    if mode == .Wild { usable > 0 } else { usable * 2 >= n && heavy < n }
+}
+
+/// Picks a varied few. Every strategy gives its best in turn, first those that no other of its kind beats in all marks.
+/// One part or one pair of projects can't take over, and some places are only for the unusual.
+priv fn varied(all: Vec<Cand>, f: Facts, rules: Vec<Rule>, names: Vec<str>, keep: u64) -> Vec<Cand> {
+    let out: Vec<Cand> = []
+    if all.is_empty() { return out }
+    let lines: Vec<Vec<u64>> = []
+    for n in names {
+        let mine: Vec<u64> = []
+        for i in 0..all.len() { if rules[all[i].rule].angle == n { mine.push(i) } }
+        mine.sort_by { x, y => if all[x].total == all[y].total { x.cmp(y) } else { all[y].total.cmp(all[x].total) } }
+        // Only as many as could ever be picked are compared with each other.
+        let near: Vec<u64> = []
+        for k in 0..std.num.min(mine.len(), keep * 3) { near.push(mine[k]) }
+        let order: Vec<(u64, u64)> = []
+        let turn: Map<u64, u64> = Map.new()
+        for i in near {
+            let under: u64 = 0
+            for j in near { if beats(all[j], all[i]) { under += 1 } }
+            // A mechanism that already had its turn waits for the others.
+            let had: u64 = turn.lookup(all[i].rule) ?? 0
+            turn.insert(all[i].rule, had + 1)
+            order.push((had * 1000 + std.num.min(under * 4, 400) + (100 - std.num.min(all[i].total, 100)), i))
+        }
+        order.sort_by { x, y => if x.0 == y.0 { x.1.cmp(y.1) } else { x.0.cmp(y.0) } }
+        let line: Vec<u64> = []
+        for o in order { line.push(o.1) }
+        lines.push(line)
+    }
+    let used: Map<u64, u64> = Map.new()
+    let pairs: Map<u64, u64> = Map.new()
+    let taken: Set<u64> = Set.new()
+    let wild: u64 = keep * 15 / 100
+    let most_part: u64 = std.num.max(2, keep / 30)
+    let most_pair: u64 = std.num.max(3, keep / 10)
+    // Twice: the second time with more room, for shelves that don't have more to offer.
+    for loose in 1..4 {
+        let next: Vec<u64> = []
+        for _ in 0..lines.len() { next.push(0) }
+        loop {
+            let moved: bool = false
+            for l in 0..lines.len() {
+                if out.len() + wild >= keep { break }
+                while next[l] < lines[l].len() {
+                    let i: u64 = lines[l][next[l]]
+                    next[l] += 1
+                    if taken.contains(i) || !room_for(all[i], f, used, pairs, most_part * loose, most_pair * loose) { continue }
+                    take(all[i], f, mut used, mut pairs)
+                    taken.insert(i)
+                    out.push(all[i])
+                    moved = true
+                    break
+                }
+            }
+            if !moved { break }
+        }
+        if out.len() + wild >= keep { break }
+    }
+    let far: Vec<u64> = []
+    for i in 0..all.len() { if !taken.contains(i) { far.push(i) } }
+    far.sort_by { x, y => if all[x].odd * 2 + all[x].worth == all[y].odd * 2 + all[y].worth { x.cmp(y) } else { (all[y].odd * 2 + all[y].worth).cmp(all[x].odd * 2 + all[x].worth) } }
+    let lucky: u64 = 0
+    for i in far {
+        if lucky >= wild || out.len() >= keep { break }
+        if !room_for(all[i], f, used, pairs, most_part, most_pair) { continue }
+        take(all[i], f, mut used, mut pairs)
+        let c: Cand = all[i]
+        c.wild = true
+        out.push(c)
+        lucky += 1
+    }
+    out
+}
+
+priv fn pair_key(c: Cand, f: Facts) -> u64 {
+    let v: Vec<u64> = []
+    for i in c.parts() { v.push(f.rows[i].repo) }
+    v.sort()
+    let k: u64 = 0
+    for x in v { k = k.wrapping_mul(1000003).wrapping_add(x + 1) }
+    k
+}
+
+priv fn room_for(c: Cand, f: Facts, used: Map<u64, u64>, pairs: Map<u64, u64>, most: u64, most_pair: u64) -> bool {
+    for i in c.parts() { if (used.lookup(i) ?? 0) >= most { return false } }
+    (pairs.lookup(pair_key(c, f)) ?? 0) < most_pair
+}
+
+priv fn take(c: Cand, f: Facts, mut used: Map<u64, u64>, mut pairs: Map<u64, u64>) {
+    for i in c.parts() { used.insert(i, (used.lookup(i) ?? 0) + 1) }
+    let k: u64 = pair_key(c, f)
+    pairs.insert(k, (pairs.lookup(k) ?? 0) + 1)
+}
+
+// ---- In words ----
+
+/// The question a candidate puts, with the names of its parts.
+pub fn asks_of(c: Cand, parts: Vec<Part>, rules: Vec<Rule>) -> str {
+    let s: str = rules[c.rule].asks.clone()
+    let ids: Vec<u64> = c.parts()
+    let slots: [str; 3] = ["{A}", "{B}", "{C}"]
+    for i in 0..ids.len() { s = s.replace(slots[i], parts[ids[i]].name) }
+    s
+}
+
+/// The subjects its parts share, each once.
+pub fn shared_by(c: Cand, f: Facts) -> Vec<str> {
+    let out: Vec<str> = []
+    let ids: Vec<u64> = c.parts()
+    for i in 0..ids.len() { for j in i + 1..ids.len() { for w in f.shared(ids[i], ids[j]) { if !out.contains(w) && out.len() < 5 { out.push(w.clone()) } } } }
+    out
+}
+
+/// How far a part is, in a word or two.
+pub fn stage_of(r: Fact) -> str {
+    if r.traits & RAN != 0 { "ran here" } else if r.traits & CAN_RUN != 0 { "can be run here" } else if r.traits & PLAIN_OUT != 0 { "would need writing again" } else { "needs its own project" }
+}
+
+/// The numbers of a round, in one line.
+pub fn Funnel.text(x: Funnel, kept: u64) -> str {
+    let o: str = "${grouped(x.made)} combinations looked at, ${grouped(x.doubles)} double, ${grouped(x.unfit)} don't fit or are too thin"
+    if x.known > 0 { o.push(", ${grouped(x.known)} already tried") }
+    o.push(", ${grouped(x.left)} left, ${grouped(kept)} picked")
+    o
+}
+
+/// The candidates as a list for whoever thinks further: what they'd ask, of which parts, and what would kill it.
+pub fn picked_text(t: Tournament, parts: Vec<Part>, f: Facts, room: u64) -> str {
+    let o: str = ""
+    let told: Set<u64> = Set.new()
+    for n in 0..t.kept.len() {
+        let c: Cand = t.kept[n]
+        let r: view Rule = t.rules[c.rule]
+        let line: str = "\n${n + 1}. ${angle_name(r.angle)}, ${r.name}${if c.wild { " (far-fetched)" } else { "" }}: ${asks_of(c, parts, t.rules)}\n"
+        for i in c.parts() {
+            let p: view Part = parts[i]
+            line.push("   ${p.id} (${stage_of(f.rows[i])})")
+            // What a part is gets said once.
+            if !told.contains(i) { line.push(": ${rl.clip(rl.one_line(p.about, 200), 150)}") }
+            line.push("\n")
+        }
+        let common: Vec<str> = shared_by(c, f)
+        if !common.is_empty() { line.push("   Both are about: ${std.text.join(common, ", ")}\n") }
+        line.push("   It's nothing if: ${r.kill}\n")
+        if o.len() + line.len() > room { break }
+        for i in c.parts() { told.insert(i) }
+        o.push(line)
+    }
+    o
+}
+
+pub fn angle_name(id: str) -> str { if angle_named(id) is .Some(a) { a.name } else { id.clone() } }
+
+pub fn tournament_json(t: Tournament, parts: Vec<Part>, f: Facts, max: u64) -> str {
+    let o = rl.Obj.new()
+    o.text("mode", t.mode.label())
+    let x = rl.Obj.new()
+    x.int("lookedAt", t.funnel.made)
+    x.int("double", t.funnel.doubles)
+    x.int("alreadyTried", t.funnel.known)
+    x.int("dontFit", t.funnel.unfit)
+    x.int("left", t.funnel.left)
+    x.int("picked", t.kept.len())
+    o.raw("counts", x.done())
+    let ways: Vec<str> = []
+    for a in t.by_angle {
+        let w = rl.Obj.new()
+        w.text("strategy", a.0)
+        w.int("made", a.1)
+        w.int("picked", a.2)
+        ways.push(w.done())
+    }
+    o.raw("strategies", rl.json_arr(ways))
+    let out: Vec<str> = []
+    for n in 0..std.num.min(max, t.kept.len()) {
+        let c: Cand = t.kept[n]
+        let r: view Rule = t.rules[c.rule]
+        let y = rl.Obj.new()
+        y.text("strategy", r.angle)
+        y.text("mechanism", r.name)
+        y.text("asks", asks_of(c, parts, t.rules))
+        let ps: Vec<str> = []
+        for i in c.parts() {
+            let z = rl.Obj.new()
+            z.text("id", parts[i].id)
+            z.text("about", parts[i].about)
+            z.text("stage", stage_of(f.rows[i]))
+            z.text("license", parts[i].license)
+            ps.push(z.done())
+        }
+        y.raw("parts", rl.json_arr(ps))
+        y.raw("inCommon", rl.json_list(shared_by(c, f)))
+        y.text("nothingIf", r.kill)
+        y.int("inTheParts", c.worth)
+        y.int("unusual", c.odd)
+        y.int("ready", c.ready)
+        y.int("related", c.link)
+        if c.wild { y.raw("farFetched", "true") }
+        out.push(y.done())
+    }
+    o.raw("candidates", rl.json_arr(out))
+    o.done()
+}

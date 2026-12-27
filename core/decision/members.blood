@@ -1,0 +1,213 @@
+namespace decision
+
+// Repositories that hold several packages. The root manifest then names none, so ReapoLens has to
+// find the one people install. Guesses cost nothing on GitHub's hourly limit; one look at a folder
+// costs one request.
+
+/// Whether the root package.json only holds other packages together.
+pub fn is_npm_workspace(package_json: str) -> bool {
+    let v: rl.V = rl.V.of(package_json)
+    v.get("workspaces").truthy() || v.get("private").truthy() || (v.is_obj() && v.get("name").text().is_empty())
+}
+
+/// The folders a workspace names, such as "packages/*" and "tokio". Only plain relative ones.
+pub fn workspace_folders(package_json: str, cargo_toml: str) -> Vec<str> {
+    let named: Vec<str> = []
+    let v: rl.V = rl.V.of(package_json).get("workspaces")
+    for w in (if v.is_obj() { v.get("packages") } else { v }).strs() {
+        named.push(w.clone())
+    }
+    let inside: bool = false
+    for raw in cargo_toml.lines() {
+        let line: str = raw[0..raw.find("#") ?? raw.len()].trim()
+        if line.starts_with("members") && line.contains("[") {
+            inside = true
+        }
+        if inside {
+            let bits: Vec<str> = line.replace("'", "\"").split("\"")
+            for i in 0..bits.len() {
+                if i % 2 == 1 {
+                    named.push(bits[i].clone())
+                }
+            }
+            if line.contains("]") {
+                inside = false
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for n in named {
+        let w: str = if n.starts_with("./") { n[2..n.len()].clone() } else { n.clone() }
+        while w.ends_with("/") {
+            w = w[0..w.len() - 1].clone()
+        }
+        if plain_path(w) && !out.contains(w) {
+            out.push(w)
+        }
+    }
+    out
+}
+
+/// No `..`, no address tricks: the manifest's text is its author's.
+priv fn plain_path(p: str) -> bool {
+    if p.is_empty() || p.starts_with("/") || p.starts_with("!") || p.contains("..") || p.contains("**") {
+        return false
+    }
+    for i in 0..p.len() {
+        let c: u8 = p.byte(i)
+        let ok: bool = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 45 || c == 95 || c == 46 || c == 47 || c == 42 || c == 64
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// What the main package's folder may be called: the repository's name, with and without the
+/// language in it, then its owner's ("vue", in vuejs/core).
+priv fn likely_names(slug: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bits: Vec<str> = slug.split("/")
+    for i in 0..bits.len() {
+        let name: str = bits[bits.len() - 1 - i].clone()
+        let low: str = std.text.ascii_lower_str(name)
+        let all: Vec<str> = [name, low.clone()]
+        for tail in [".js", "-js", "js", "-rs", ".rs", "-rust", "-monorepo"] {
+            if low.ends_with(tail) && low.len() > tail.len() + 1 {
+                all.push(low[0..low.len() - tail.len()].clone())
+                break
+            }
+        }
+        for n in all {
+            if !out.contains(n) {
+                out.push(n.clone())
+            }
+        }
+    }
+    out
+}
+
+/// The folders in pnpm's own list: `  - "packages/*"`.
+pub fn pnpm_folders(yaml: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let inside: bool = false
+    for raw in yaml.lines() {
+        let line: str = raw[0..raw.find("#") ?? raw.len()].trim()
+        if line.starts_with("packages:") {
+            inside = true
+        } else if inside && line.starts_with("- ") {
+            let w: str = line[2..line.len()].clone().replace("\"", "").replace("'", "").trim()
+            if plain_path(w) && !out.contains(w) {
+                out.push(w)
+            }
+        } else if !line.is_empty() {
+            inside = false
+        }
+    }
+    out
+}
+
+/// The manifests most likely to be the main package's, best first.
+pub fn member_paths(slug: str, package_json: str, cargo_toml: str) -> Vec<str> {
+    let npm: bool = !package_json.is_empty() && is_npm_workspace(package_json)
+    let cargo: bool = cargo_toml.contains("[workspace]")
+    let names: Vec<str> = likely_names(slug)
+    let root: str = rl.V.of(package_json).get("name").text()
+    let own: str = root[(if (try root.rfind("/")) is .Ok(i) { i + 1 } else { 0 })..root.len()].clone()
+    if npm && !own.is_empty() && plain_path(own) && !names.contains(own) {
+        names.push(own)
+    }
+    let out: Vec<str> = []
+    if npm {
+        let folders: Vec<str> = workspace_folders(package_json, "")
+        // pnpm and lerna keep their list in another file; nearly all of them use this folder.
+        if folders.is_empty() {
+            folders.push("packages/*")
+        }
+        add_members(mut out, folders, names, "package.json")
+    }
+    if cargo {
+        let folders: Vec<str> = workspace_folders("", cargo_toml)
+        folders.push("crates/*")
+        add_members(mut out, folders, names, "Cargo.toml")
+    }
+    if out.len() > 6 {
+        out.truncate(6)
+    }
+    out
+}
+
+priv fn add_members(mut out: Vec<str>, folders: Vec<str>, names: Vec<str>, file: str) {
+    for n in names {
+        for f in folders {
+            let last: str = f[(if (try f.rfind("/")) is .Ok(i) { i + 1 } else { 0 })..f.len()].clone()
+            let path: str = if f.ends_with("/*") { "${f[0..f.len() - 1]}$n/$file" } else if last == n && !f.contains("*") { "$f/$file" } else { "" }
+            if !path.is_empty() && !out.contains(path) {
+                out.push(path)
+            }
+        }
+    }
+}
+
+/// The folder most of the packages are in, or "" when the repository isn't a workspace. `pnpm` is
+/// what pnpm-workspace.yaml says, if it has one.
+pub fn member_folder(package_json: str, cargo_toml: str, pnpm: str = "") -> str {
+    let npm: bool = !package_json.is_empty() && is_npm_workspace(package_json)
+    let first: str = ""
+    let folders: Vec<str> = workspace_folders(if npm { package_json } else { "" }, cargo_toml)
+    for f in pnpm_folders(if npm { pnpm } else { "" }) {
+        folders.push(f.clone())
+    }
+    for f in folders {
+        if f.ends_with("/*") && !f[0..f.len() - 2].contains("*") {
+            let folder: str = f[0..f.len() - 2].clone()
+            if folder == "packages" || folder == "crates" {
+                return folder
+            }
+            if first.is_empty() {
+                first = folder
+            }
+        }
+    }
+    if !first.is_empty() {
+        return first
+    }
+    // A private root without a list may be an app. Only a name that says so counts.
+    if npm && (rl.V.of(package_json).get("workspaces").truthy() || rl.V.of(package_json).get("name").text().contains("monorepo")) { "packages" } else { "" }
+}
+
+/// The folders in GitHub's listing of a folder.
+pub fn folders_in(listing: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in rl.V.of(listing).list() {
+        let name: str = x.get("name").text()
+        if x.get("type").text() == "dir" && plain_path(name) && !name.starts_with(".") {
+            out.push(name)
+        }
+    }
+    out
+}
+
+/// Up to three folders that sound most like the main package: the repository's name in them, then
+/// "core", "cli" and the like, then the shortest.
+pub fn likely_members(slug: str, folders: Vec<str>) -> Vec<str> {
+    let names: Vec<str> = likely_names(slug)
+    let out: Vec<str> = []
+    for round in 0..4u64 {
+        let left: Vec<str> = folders.filter { f => !out.contains(f) }
+        left.sort_by { (a: str, b: str) -> Ordering => if a.len() == b.len() { a.cmp(b) } else { a.len().cmp(b.len()) } }
+        for f in left {
+            let low: str = std.text.ascii_lower_str(f)
+            let fits: bool = match round {
+                0 => names.contains(low),
+                1 => low == "core" || names.any { n => low == "$n-core" },
+                2 => names.any { n => low.starts_with(n) },
+                _ => low == "cli" || low == "main" || low == "lib" || low == "react" || low == "client" || low == "sdk",
+            }
+            if fits && out.len() < 3 && !out.contains(f) {
+                out.push(f.clone())
+            }
+        }
+    }
+    if out.is_empty() && folders.len() > 0 && folders.len() <= 3 { folders.clone() } else { out }
+}

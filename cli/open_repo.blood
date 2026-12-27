@@ -1,0 +1,643 @@
+namespace repolen
+
+// Opens a repo for the workshop: from GitHub as one archive, or from a folder on this computer.
+// Everything stays in memory. Nothing from the repo is run, installed or written to disk.
+
+/// The archive as sent. Bigger ones are refused rather than half read.
+const MAX_ARCHIVE: u64 = 209715200
+
+/// How much of an archive comes before ReapoLens asks what is in it. Models, videos and data often make up the rest.
+const FIRST_LOOK: u64 = 25165824
+
+/// Files fetched one by one. Past this the archive is quicker.
+const MOST_FETCHED: u64 = 1500
+
+/// The same when the archive is too big to have at all.
+const MOST_PATIENT: u64 = 6000
+
+/// Files asked for at once.
+const SIDE_BY_SIDE: u64 = 32
+
+/// The archive unpacked, all files together.
+const MAX_UNPACKED: u64 = 2147483648
+
+/// One source file. Longer ones are data or generated.
+const MAX_FILE: u64 = 1572864
+
+/// One picture, sound or compiled file that a part needs.
+const MAX_ASSET: u64 = 20971520
+
+/// All source text kept.
+const MAX_TEXT: u64 = 268435456
+
+/// The same for the languages of core/workshop/tongues.blood, so that a repo's Kotlin never takes the room of its JavaScript.
+const MAX_FAR_TEXT: u64 = 100663296
+
+const DOWNLOAD_MS: u64 = 120000
+
+pub struct Opened {
+    pub repo: str,
+    pub commit: str,
+    pub sources: Vec<workshop.Source>,
+    pub papers: Vec<workshop.Source>,
+    /// Every path in the repo.
+    pub all: Vec<str>,
+    pub license: str,
+    pub about: str,
+    /// License texts as they are, to go along with copied parts.
+    pub licenses: Vec<workshop.Source>,
+    /// Files asked for by path: pictures, sounds, compiled code.
+    pub extra: Vec<(str, Vec<u8>)>,
+    /// Source files in languages the workshop can't read: ending and how many.
+    pub unread: Vec<(str, u64)>,
+    readme: str,
+    text: u64,
+    /// How much of it is in the languages of core/workshop/tongues.blood.
+    far: u64 = 0,
+}
+
+/// Code that isn't read at all. The languages that are stand in core/workshop/tongues.blood.
+const OTHER_CODE: [str; 18] = ["asm", "s", "S", "cob", "cbl", "pro", "abap", "as", "ahk", "applescript", "bat", "nix", "sas", "apl", "e", "f", "f77", "agda"]
+
+priv fn Opened.empty(repo: str) -> Opened {
+    Opened { repo: repo.clone(), commit: "", sources: [], papers: [], all: [], license: "", about: "", licenses: [], extra: [], unread: [], readme: "", text: 0 }
+}
+
+priv fn is_license(path: str) -> bool {
+    let low: str = std.text.ascii_lower_str(path)
+    !low.contains("/") && (low.starts_with("license") || low.starts_with("licence") || low.starts_with("copying") || low.starts_with("unlicense") || low.starts_with("notice"))
+}
+
+priv fn is_readme(path: str) -> bool {
+    let low: str = std.text.ascii_lower_str(path)
+    !low.contains("/") && low.starts_with("readme")
+}
+
+/// Whether the workshop reads this file at all. Whether a `scripts` folder is worth it shows once all paths are known.
+pub fn wanted(path: str, size: u64) -> bool {
+    if size > MAX_FILE {
+        return false
+    }
+    if workshop.is_manifest(path, true) || is_license(path) || is_readme(path) {
+        return true
+    }
+    workshop.lang_of(path).is_some() && workshop.role_of(path, true) != .Skip
+}
+
+/// Counts source files in languages the workshop can't read.
+priv fn Opened.pass(mut o: Opened, path: str) {
+    if workshop.one_of(workshop.extension(path), OTHER_CODE) { o.missed(path) }
+}
+
+/// Counts code that isn't read.
+priv fn Opened.missed(mut o: Opened, path: str) {
+    let ext: str = workshop.extension(path)
+    if workshop.role_of(path) != .Code { return }
+    for u in mut o.unread {
+        if u.0 == ext {
+            u.1 += 1
+            return
+        }
+    }
+    o.unread.push((ext, 1))
+}
+
+priv fn Opened.keep(mut o: Opened, path: str, bytes: [u8]) {
+    let text: str = std.text.from_utf8_lossy(bytes)
+    if is_license(path) {
+        let found: str = workshop.license_in(text)
+        // LICENSE-MIT next to LICENSE-APACHE means either will do.
+        if !found.is_empty() && !o.license.contains(found) {
+            o.license = if o.license.is_empty() { found } else { "${o.license} OR $found" }
+        }
+        o.licenses.push(workshop.Source { path: path.clone(), text })
+    } else if is_readme(path) {
+        o.readme = text
+    } else if workshop.is_manifest(path, true) {
+        o.papers.push(workshop.Source { path: path.clone(), text })
+    } else if workshop.is_tongue_file(path) {
+        if o.far + text.len() > if workshop.role_of(path, true) == .Test { MAX_FAR_TEXT / 3 } else { MAX_FAR_TEXT } { return }
+        o.far += text.len()
+        o.sources.push(workshop.Source { path: path.clone(), text })
+    } else if o.text + text.len() <= if workshop.role_of(path, true) == .Test { MAX_TEXT / 3 } else { MAX_TEXT } {
+        // In a huge repo the tests make room for the code.
+        o.text += text.len()
+        o.sources.push(workshop.Source { path: path.clone(), text })
+    }
+}
+
+/// What the package file or the README says the project is.
+priv fn Opened.settle(mut o: Opened) {
+    let all: Set<str> = Set.new()
+    for p in o.all {
+        if p == "SKILL.md" || p.ends_with("/SKILL.md") { let _ = all.insert(p.clone()) }
+    }
+    o.sources.retain { f => !workshop.is_chore(f.path, all) }
+    o.papers.retain { f => !workshop.is_chore(f.path, all) }
+    // Root files first, so the main package wins over the ones inside.
+    o.papers.sort_by { a, b => a.path.len().cmp(b.path.len()) }
+    o.sources.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    for p in o.papers {
+        if workshop.file_name(p.path) == "package.json" {
+            let clean: str = rl.json_parse(p.text) ?? continue
+            let v = rl.V.of(clean)
+            if o.about.is_empty() && v.get("description").is_str() {
+                o.about = v.get("description").text()
+            }
+            if o.license.is_empty() && v.get("license").is_str() {
+                o.license = v.get("license").text()
+            }
+            continue
+        }
+        for l in p.text.lines() {
+            let eq: u64 = l.find("=") ?? continue
+            let key: str = l[0..eq].trim().clone()
+            let raw: str = l[eq + 1..l.len()].trim().clone()
+            let bare: str = raw.replace("\"", "")
+            let val: str = bare.replace("'", "")
+            if key == "description" && o.about.is_empty() {
+                o.about = val.clone()
+            }
+            if key == "license" && o.license.is_empty() && !val.contains("{") {
+                o.license = val
+            }
+        }
+    }
+    if o.about.is_empty() {
+        o.about = first_words(o.readme)
+    }
+}
+
+/// The first plain sentence of a README.
+pub fn first_words(readme: str) -> str {
+    for l in readme.lines() {
+        let s: str = l.trim()
+        if s.len() < 25 {
+            continue
+        }
+        let plain: bool = true
+        for bad in ["#", "<", "!", "[", "|", "=", "-", "*", "`", ">", ":", "."] {
+            plain = plain && !s.starts_with(bad)
+        }
+        if plain {
+            return rl.one_line(workshop.unlinked(s), 240)
+        }
+    }
+    ""
+}
+
+// ---- From GitHub ----
+
+/// Part of the message when an archive is over the limit.
+pub const TOO_BIG: str = "is bigger than"
+
+/// Opens `owner/name` at `commit`, or as it is now when `commit` is "". `also` names files to bring along as they are.
+/// A big repo is asked for its list of files first, so models and videos stay where they are.
+pub fn open_github(slug: str, commit: str, token: str, also: Vec<str>, most: u64 = MAX_ARCHIVE) -> Opened needs { http.Client } fails { rl.Thrown } {
+    if most < MAX_ARCHIVE {
+        return open_archive(slug, commit, token, also, most)?
+    }
+    match try open_archive(slug, commit, token, also, FIRST_LOOK) {
+        .Ok(o) => return o,
+        .Err(rl.Thrown { msg }) => if !msg.contains(TOO_BIG) { fail thrown(msg) },
+    }
+    let unlisted: str = ""
+    let list = Listing { commit: "", whole: false, files: [] }
+    match try list_files(slug, commit, token) {
+        .Ok(got) => list = got,
+        .Err(rl.Thrown { msg }) => unlisted = msg.clone(),
+    }
+    let picks: Vec<str> = list.picks(also)
+    if list.whole && !picks.is_empty() && picks.len() <= MOST_FETCHED {
+        return fetch_picks(slug, list, picks, token, also)?
+    }
+    // When its pictures and videos alone are too much, the archive needn't be downloaded to find out.
+    if list.whole && list.packed() > most {
+        let few: Vec<str> = fewer(picks)
+        if !few.is_empty() { return fetch_picks(slug, list, few, token, also)? }
+    }
+    match try open_archive(slug, commit, token, also, most) {
+        .Ok(o) => return o,
+        .Err(rl.Thrown { msg }) => {
+            if !msg.contains(TOO_BIG) || !list.whole { fail thrown(if unlisted.is_empty() { msg.clone() } else { "$msg. Its code alone may fit, but the list of its files didn't come: $unlisted" }) }
+            let few: Vec<str> = fewer(picks)
+            if few.is_empty() { fail thrown("$msg, and it has ${picks.len()} code files, too many to fetch one by one") }
+            return fetch_picks(slug, list, few, token, also)?
+        },
+    }
+}
+
+/// What to fetch when there's too much of it: without the tests, then without the C and C++, of which the least runs in builds.
+/// Nothing when that's still too much.
+pub fn fewer(picks: Vec<str>) -> Vec<str> {
+    if picks.len() <= MOST_PATIENT { return picks.clone() }
+    let code: Vec<str> = []
+    // Without the languages that are only for reading, then without Java, and then without C++ and C too.
+    let runs: Vec<str> = []
+    let main: Vec<str> = []
+    let rest: Vec<str> = []
+    for p in picks {
+        if workshop.role_of(p, true) == .Test { continue }
+        code.push(p.clone())
+        if p.ends_with(".java") || !workshop.is_tongue_file(p) { runs.push(p.clone()) }
+        if workshop.is_tongue_file(p) { continue }
+        main.push(p.clone())
+        if !workshop.is_c_file(p) { rest.push(p.clone()) }
+    }
+    if code.len() <= MOST_PATIENT { code } else if !runs.is_empty() && runs.len() <= MOST_PATIENT { runs } else if !main.is_empty() && main.len() <= MOST_PATIENT { main } else if rest.len() <= MOST_PATIENT { rest } else { [] }
+}
+
+/// Every file of a repo at one commit, with its size.
+pub struct Listing {
+    pub commit: str,
+    /// False when GitHub cut the list short.
+    pub whole: bool,
+    pub files: Vec<(str, u64)>,
+}
+
+/// What an archive of these files can't be smaller than: pictures, videos and zips don't shrink. How far text does is
+/// anybody's guess, so it doesn't count.
+pub fn Listing.packed(l: Listing) -> u64 {
+    let n: u64 = 0
+    for f in l.files {
+        if workshop.one_of(std.text.ascii_lower_str(workshop.extension(f.0)), ["png", "jpg", "jpeg", "gif", "webp", "avif", "pdf", "zip", "gz", "xz", "bz2", "zst", "7z", "mp4", "mov", "webm", "mp3", "ogg", "woff2", "safetensors", "gguf", "pt", "pth", "onnx", "jar"]) { n += f.1 }
+    }
+    n
+}
+
+/// GitHub's answer about a repo's files. Links and other repos inside it are left out, like in the archive.
+pub fn listing_in(json: str) -> Listing {
+    let v = rl.V.of(rl.json_parse(json) ?? "{}")
+    let l = Listing { commit: v.get("sha").text(), whole: !v.get("truncated").truthy(), files: [] }
+    let t = v.get("tree")
+    for i in 0..t.len() {
+        let f = t.at(i)
+        let path: str = f.get("path").text()
+        if f.get("type").text() == "blob" && f.get("mode").text() != "120000" && workshop.safe_path(path) {
+            l.files.push((path, whole_of(f.get("size"))))
+        }
+    }
+    l
+}
+
+/// The files the workshop reads, and those asked for by path.
+pub fn Listing.picks(l: Listing, also: Vec<str>) -> Vec<str> {
+    let skills: Set<str> = Set.new()
+    for f in l.files {
+        if f.0 == "SKILL.md" || f.0.ends_with("/SKILL.md") { let _ = skills.insert(f.0.clone()) }
+    }
+    let out: Vec<str> = []
+    for f in l.files {
+        let asked: bool = also.contains(f.0) && f.1 <= MAX_ASSET
+        if asked || (wanted(f.0, f.1) && !workshop.is_chore(f.0, skills)) {
+            out.push(f.0.clone())
+        }
+    }
+    out
+}
+
+/// Files that say what a repo's code may be used for, by the names they usually have.
+const LICENSE_NAMES: [str; 18] = ["LICENSE", "LICENSE.md", "LICENSE.txt", "license", "license.md", "License.txt", "License.md", "LICENCE", "LICENCE.md", "LICENCE.txt", "LICENSE-MIT", "LICENSE-APACHE", "COPYING", "COPYING.md", "COPYING.txt", "UNLICENSE", "NOTICE", "NOTICE.txt"]
+
+/// Only the files some parts are made of, with what stands around them: the package files of the folders they're in and
+/// the license. Seconds instead of minutes when the repo is big. None when one of them doesn't come, or when it should
+/// have a license and that can't be found; then the whole repo has to be opened.
+pub fn open_few(slug: str, commit: str, license: str, token: str, files: Vec<str>, also: Vec<str>) -> Option<Opened> needs { http.Client } {
+    if !is_commit(commit) || files.is_empty() || files.len() > MOST_FETCHED { return .None }
+    let must: Vec<str> = []
+    for f in files { if !workshop.safe_path(f) { return .None }; if !must.contains(f) { must.push(f.clone()) } }
+    for f in also { if !workshop.safe_path(f) { return .None }; if !must.contains(f) { must.push(f.clone()) } }
+    let paths: Vec<str> = must.clone()
+    let dirs: Vec<str> = [""]
+    for f in files {
+        let at: str = workshop.folder_of(f)
+        while !at.is_empty() && !dirs.contains(at) {
+            dirs.push(at.clone())
+            at = workshop.folder_of(at)
+        }
+    }
+    for d in dirs { for n in workshop.MANIFEST_NAMES { workshop.add_once(mut paths, if d.is_empty() { n.clone() } else { "$d/$n" }) } }
+    // GitHub's list of the top folder knows the license by its real name. Without it, the usual names are tried.
+    let top: Vec<str> = []
+    if (try github_says("https://api.github.com/repos/$slug/git/trees/$commit", token)) is .Ok(said) { for f in listing_in(said).files { if is_license(f.0) { top.push(f.0.clone()) } } }
+    if top.is_empty() { for n in LICENSE_NAMES { top.push(n.clone()) } }
+    for n in top { workshop.add_once(mut paths, n) }
+    let o: Opened = Opened.empty(slug)
+    o.commit = commit.clone()
+    let reqs: Vec<http.ClientRequest> = []
+    for x in paths { reqs.push((github_get("https://raw.githubusercontent.com/$slug/$commit/${path_uri(x)}", token, "*/*") catch { _ => return .None }).with_max_response_bytes(MAX_ASSET)) }
+    let i: u64 = 0
+    for r in http.Client.execute_all(reqs, SIDE_BY_SIDE) {
+        let path: str = paths[i].clone()
+        let needed: bool = i < must.len()
+        i += 1
+        let got: bool = false
+        if r is .Ok(resp) {
+            if resp.status == 200 {
+                got = true
+                o.all.push(path.clone())
+                if also.contains(path) { o.extra.push((path.clone(), resp.bytes().to_vec())) }
+                if wanted(path, resp.bytes().len()) { o.keep(path, resp.bytes()) }
+            } else if resp.status == 404 && !needed { continue }
+        }
+        // Something that may be there and didn't come would be missed later.
+        if !got { return .None }
+    }
+    if !license.is_empty() && o.licenses.is_empty() { return .None }
+    o.settle()
+    if !license.is_empty() { o.license = license.clone() }
+    .Some(o)
+}
+
+/// Those of these files that a repo has, as text. What doesn't come is left out.
+pub fn some_files(slug: str, commit: str, paths: Vec<str>, token: str) -> Vec<workshop.Source> needs { http.Client } {
+    if !is_commit(commit) || paths.is_empty() { return [] }
+    let asked: Vec<str> = []
+    let reqs: Vec<http.ClientRequest> = []
+    for x in paths {
+        if asked.len() >= MOST_FETCHED || !workshop.safe_path(x) { continue }
+        reqs.push((github_get("https://raw.githubusercontent.com/$slug/$commit/${path_uri(x)}", token, "*/*") catch { _ => continue }).with_max_response_bytes(MAX_FILE))
+        asked.push(x.clone())
+    }
+    let out: Vec<workshop.Source> = []
+    let i: u64 = 0
+    for r in http.Client.execute_all(reqs, SIDE_BY_SIDE) {
+        if r is .Ok(resp) && resp.status == 200 { out.push(workshop.Source { path: asked[i].clone(), text: std.text.from_utf8_lossy(resp.bytes()) }) }
+        i += 1
+    }
+    out
+}
+
+/// One request to GitHub's API.
+priv fn list_files(slug: str, commit: str, token: str) -> Listing needs { http.Client } fails { rl.Thrown } {
+    let at: str = if commit.is_empty() { "HEAD" } else { commit.clone() }
+    let l: Listing = listing_in(github_says("https://api.github.com/repos/$slug/git/trees/$at?recursive=1", token)?)
+    if !is_commit(l.commit) {
+        fail thrown("GitHub didn't list the files of $slug")
+    }
+    l
+}
+
+/// Brings the picked files one by one, all from the same commit. A repo is never half read: one missing file ends it.
+priv fn fetch_picks(slug: str, list: Listing, picks: Vec<str>, token: str, also: Vec<str>) -> Opened needs { http.Client } fails { rl.Thrown } {
+    let o: Opened = Opened.empty(slug)
+    o.commit = list.commit.clone()
+    for f in list.files {
+        o.all.push(f.0.clone())
+        if !wanted(f.0, f.1) && !also.contains(f.0) { o.pass(f.0) }
+    }
+    let kept: Set<str> = Set.new()
+    for p in picks { let _ = kept.insert(p.clone()) }
+    for p in list.picks(also) { if !kept.contains(p) { o.missed(p) } }
+    let todo: Vec<str> = picks.clone()
+    for round in 0..3 {
+        let missed: Vec<str> = []
+        let from: u64 = 0
+        while from < todo.len() {
+            let to: u64 = std.num.min(from + 480, todo.len())
+            let reqs: Vec<http.ClientRequest> = []
+            for i in from..to {
+                let url: str = "https://raw.githubusercontent.com/$slug/${list.commit}/${path_uri(todo[i])}"
+                let req: http.ClientRequest = github_get(url, token, "*/*") catch { _ => fail thrown("could not ask $url") }
+                reqs.push(req.with_max_response_bytes(MAX_ASSET))
+            }
+            let i: u64 = from
+            for r in http.Client.execute_all(reqs, SIDE_BY_SIDE) {
+                let path: str = todo[i].clone()
+                i += 1
+                let got: bool = false
+                if r is .Ok(resp) {
+                    if resp.status == 200 {
+                        got = true
+                        if also.contains(path) { o.extra.push((path.clone(), resp.bytes().to_vec())) }
+                        if wanted(path, resp.bytes().len()) { o.keep(path, resp.bytes()) }
+                    }
+                }
+                if !got { missed.push(path) }
+            }
+            from = to
+        }
+        todo = missed
+        if todo.is_empty() { break }
+    }
+    if !todo.is_empty() {
+        fail thrown("${todo.len()} of ${picks.len()} files of $slug didn't come (${todo[0]}); try again")
+    }
+    o.settle()
+    o
+}
+
+/// Downloads a repo as one archive.
+pub fn open_archive(slug: str, commit: str, token: str, also: Vec<str>, most: u64) -> Opened needs { http.Client } fails { rl.Thrown } {
+    let at: str = if commit.is_empty() { "HEAD" } else { commit.clone() }
+    // Private repos need the API; public ones don't, and then no rate limit applies.
+    let url: str = if token.is_empty() { "https://codeload.github.com/$slug/tar.gz/$at" } else { "https://api.github.com/repos/$slug/tarball/$at" }
+    let req: http.ClientRequest = try {
+        if token.is_empty() { http.ClientRequest.get(url).with_header("User-Agent", USER_AGENT)? } else { github_get(url, token, "application/vnd.github+json")? }
+    } catch {
+        _ => fail thrown("could not ask $url"),
+    }
+    let limits = http.ClientTimeout { connect_ms: 10000, headers_ms: 60000, total_ms: DOWNLOAD_MS, idle_ms: 30000 }
+    let ready: http.ClientRequest = req.with_timeout(limits).with_max_response_bytes(most)
+    let resp: http.ClientResponse = http.execute_with_redirects(ready, http.RedirectConfig { strip_sensitive_cross_origin: true, allow_https_downgrade: false }) catch {
+        e => {
+            let said: str = e.describe()
+            fail thrown(if timed_out(e) {
+                "downloading $slug took longer than ${DOWNLOAD_MS / 60000} minutes"
+            } else if said.contains(" bytes over ") {
+                "$slug $TOO_BIG ${most / 1048576} MB, the most ReapoLens downloads for this"
+            } else {
+                "could not download $slug: $said"
+            })
+        },
+    }
+    if resp.status == 404 {
+        fail thrown("$slug not found (private, renamed or a typo?)")
+    }
+    if resp.status == 403 || resp.status == 429 {
+        fail thrown("GitHub's limit is reached; try again later")
+    }
+    if resp.status != 200 {
+        fail thrown("GitHub answered HTTP ${resp.status} for $slug")
+    }
+    unpack(slug, resp.bytes(), also)?
+}
+
+/// Reads a .tar.gz piece by piece.
+pub fn unpack(repo: str, gz: [u8], also: Vec<str>) -> Opened fails { rl.Thrown } {
+    let o: Opened = Opened.empty(repo)
+    // Without a limit of its own the decoder stops at 64 MB. The check below comes first, with a sentence.
+    let zip = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: MAX_UNPACKED + 4194304 })
+    let tarball = tar.Reader.with_options(tar.Options.raw())
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    let total: u64 = 0
+    // The entry being read, and its text so far.
+    let path: str = ""
+    let taking: bool = false
+    let body = std.bytes.Bytes.new()
+    let ended: bool = false
+    // The archive's end came by. The rest is still read, so the checksum gets its say.
+    let complete: bool = false
+    let damaged: str = "$repo arrived damaged; try again"
+    while !ended {
+        out.clear()
+        if at < gz.len() {
+            let end: u64 = std.num.min(at + 65536, gz.len())
+            let did: (u64, u64) = zip.push_bounded(gz[at..end], 1048576, mut out) catch { _ => fail thrown(damaged) }
+            at += did.0
+            if did.0 == 0 && did.1 == 0 {
+                fail thrown(damaged)
+            }
+        } else {
+            let more: u64 = zip.finish_bounded(1048576, mut out) catch { _ => fail thrown(damaged) }
+            if more == 0 {
+                ended = true
+                tarball.finish()
+            }
+        }
+        if total == 0 && out.len() >= 1024 {
+            o.commit = commit_in(out[0..1024])
+        }
+        total += out.len()
+        if total > MAX_UNPACKED {
+            fail thrown("$repo is too big to take apart (over ${MAX_UNPACKED / 1073741824} GB unpacked)")
+        }
+        if complete {
+            continue
+        }
+        tarball.push(out)
+        loop {
+            let step: tar.Step = tarball.next() catch { _ => fail thrown(damaged) }
+            match step {
+                .Entry { header } => {
+                    // The archive puts everything in one folder named after the repo.
+                    let cut: u64 = header.path.find("/") ?? header.path.len()
+                    path = if cut + 1 < header.path.len() { header.path[cut + 1..header.path.len()].clone() } else { "" }
+                    taking = false
+                    body.clear()
+                    if header.kind == .Regular && workshop.safe_path(path) {
+                        o.all.push(path.clone())
+                        let asked: bool = also.contains(path) && header.size <= MAX_ASSET
+                        taking = wanted(path, header.size) || asked
+                        if !taking {
+                            o.pass(path)
+                        }
+                    }
+                },
+                .Data { at: from, len } => {
+                    if taking {
+                        body.push_bytes(tarball.buffer()[from..from + len])
+                    }
+                },
+                .EntryEnd => {
+                    if taking {
+                        if also.contains(path) {
+                            o.extra.push((path.clone(), body.clone().into_vec()))
+                        }
+                        if wanted(path, body.len()) {
+                            o.keep(path, body)
+                        }
+                    }
+                    taking = false
+                },
+                .End => {
+                    complete = true
+                    break
+                },
+                .NeedMore => break,
+            }
+        }
+    }
+    if o.all.is_empty() {
+        fail thrown("$repo is empty")
+    }
+    o.settle()
+    o
+}
+
+/// The archive's first header names the commit: `52 comment=<40 hex digits>`.
+priv fn commit_in(head: [u8]) -> str {
+    let text: str = std.text.from_utf8_lossy(head)
+    let at: u64 = text.find("comment=") ?? return ""
+    let sha: str = text[at + 8..text.floor_char_boundary(std.num.min(at + 48, text.len()))].clone()
+    if is_commit(sha) { sha } else { "" }
+}
+
+pub fn is_commit(s: str) -> bool {
+    if s.len() != 40 {
+        return false
+    }
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {
+            return false
+        }
+    }
+    true
+}
+
+// ---- From a folder ----
+
+/// Reads a folder on this computer. Links are left alone, so nothing outside it is read.
+pub fn open_folder(dir: str, name: str, also: Vec<str>) -> Opened needs { std.sys.Fs } fails { rl.Thrown } {
+    let o: Opened = Opened.empty(name)
+    let todo: Vec<str> = [""]
+    while !todo.is_empty() {
+        let at: str = todo.pop() ?? break
+        let here: str = if at.is_empty() { dir.clone() } else { "$dir/$at" }
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(here) catch {
+            e => {
+                if at.is_empty() {
+                    fail thrown("could not open $dir: ${e.kind.message()}")
+                }
+                continue
+            },
+        }
+        for e in entries {
+            let path: str = if at.is_empty() { e.name.clone() } else { "$at/${e.name}" }
+            if e.kind == .Dir {
+                if !e.name.starts_with(".") && workshop.role_of("$path/x.js", true) != .Skip {
+                    todo.push(path)
+                }
+                continue
+            }
+            if e.kind != .File || o.all.len() > 100000 {
+                continue
+            }
+            o.all.push(path.clone())
+            let full: str = "$dir/$path"
+            let .Ok(s) = try std.sys.Fs.stat(full) else { continue }
+            if also.contains(path) && s.len <= MAX_ASSET && (try std.sys.Fs.read(full)) is .Ok(raw) {
+                o.extra.push((path.clone(), raw))
+            }
+            if !wanted(path, s.len) {
+                o.pass(path)
+                continue
+            }
+            let .Ok(bytes) = try std.sys.Fs.read(full) else { continue }
+            o.keep(path, bytes)
+        }
+    }
+    if o.all.is_empty() {
+        fail thrown("$dir is empty")
+    }
+    o.commit = folder_commit(dir)
+    o.settle()
+    o
+}
+
+/// The commit a git folder is at; "" when it isn't one.
+priv fn folder_commit(dir: str) -> str needs { std.sys.Fs } {
+    let head: str = std.sys.Fs.read_text("$dir/.git/HEAD") ?? return ""
+    let s: str = head.trim().clone()
+    if s.starts_with("ref: ") {
+        let ref: str = s[5..s.len()].clone()
+        if ref.contains("..") {
+            return ""
+        }
+        let id: str = std.sys.Fs.read_text("$dir/.git/$ref") ?? return ""
+        s = id.trim().clone()
+    }
+    if is_commit(s) { s } else { "" }
+}

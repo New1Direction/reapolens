@@ -1,0 +1,99 @@
+namespace decision
+
+test "finds the repository behind the ways npm writes it" {
+    let want: Option<Target> = .Some(Target { owner: "o", name: "r" })
+    for l in ["git+https://github.com/o/r.git", "git://github.com/o/r.git", "git@github.com:o/r.git", "git+ssh://git@github.com/o/r.git", "github:o/r", "o/r", "https://www.github.com/o/r/tree/main/packages/x", "https://github.com/o/r#readme"] {
+        assert github_link(l) == want
+    }
+    for l in ["", "https://gitlab.com/o/r", "gitlab:o/r", "https://github.com.evil.test/o/r", "https://notgithub.com/o/r", "https://github.com/sponsors/o", "https://github.com/o", "https://example.com"] {
+        assert github_link(l) == .None
+    }
+}
+
+test "reads npm and PyPI repository fields" {
+    assert package_repo("npm", "{\"repository\":{\"type\":\"git\",\"url\":\"git+https://github.com/facebook/react.git\"}}") == .Some(Target { owner: "facebook", name: "react" })
+    assert package_repo("npm", "{\"repository\":\"a/b\"}") == .Some(Target { owner: "a", name: "b" })
+    assert package_repo("npm", "{}") == .None
+    assert package_repo("PyPI", "{\"info\":{\"project_urls\":{\"Funding\":\"https://github.com/sponsors/x\",\"Source Code\":\"https://github.com/psf/requests\"},\"home_page\":\"https://requests.readthedocs.io\"}}") == .Some(Target { owner: "psf", name: "requests" })
+}
+
+priv fn npm(name: str, folder: str) -> Package {
+    Package { ecosystem: "npm", name: name.clone(), version: "1.0.0", deprecated: "", license: "MIT", folder: folder.clone() }
+}
+
+test "a package folder can't point at another repository" {
+    assert manifest_paths(npm("x", "")) == ["package.json", "packages/x/package.json", "npm/x/package.json"]
+    assert manifest_paths(npm("@a/x", ""))[1] == "packages/x/package.json"
+    assert manifest_paths(npm("x", "/packages/react/")) == ["packages/react/package.json"]
+    for bad in ["../../../evil/repo/HEAD", "a/../..", "%2e%2e/x", "a\\b", "a?b", "a#b"] {
+        assert manifest_paths(npm("x", bad)).is_empty()
+    }
+}
+
+test "the repository has to name the package back" {
+    assert repo_confirms(npm("react", "packages/react"), "packages/react/package.json", "{\"name\":\"react\"}")
+    assert !repo_confirms(npm("reaact", ""), "package.json", "{\"name\":\"react\"}")
+    assert !repo_confirms(npm("react", ""), "package.json", "{\"private\":true,\"name\":\"root\"}")
+    let py = Package { ecosystem: "PyPI", name: "Flask_Login", version: "", deprecated: "", license: "", folder: "" }
+    assert repo_confirms(py, "pyproject.toml", "[project]\nname = \"flask-login\"\n")
+    assert repo_confirms(py, "setup.cfg", "[metadata]\nname = Flask-Login\nversion = 1\n")
+    assert repo_confirms(py, "setup.py", "setup(\n    name='Flask-Login',\n    version='1',\n)")
+    assert repo_confirms(py, "setup.py", "setup(name=\"flask.login\", version=\"1\")")
+    assert repo_confirms(py, "setup.py", "NAME = 'Flask-Login'\nsetup(name=NAME)")
+    // npm's `socket-io` and `socket.io` are two packages.
+    assert !repo_confirms(npm("socket-io", ""), "package.json", "{\"name\":\"socket.io\"}")
+    // The same name as the repository isn't enough, and neither is a mention.
+    for text in ["", "import flask_login", "setup(name=NAME)", "setup(name='flask')\n# name='Flask-Login'"] {
+        assert !repo_confirms(py, "setup.py", text)
+    }
+}
+
+test "a README's install command names its package" {
+    for line in ["npm install zustand", "$ npm i --save zustand", "Run `yarn add zustand@5` or `x`.", "pnpm add -D \"zustand\"", "bun add zustand."] {
+        assert readme_installs(npm("zustand", ""), "# Title\n$line\n")
+    }
+    for line in ["npm install react zustand", "npm install zustand-x", "npm install @x/zustand", "install zustand", "npm install", "like zustand", "npm run add zustand", "npm install é", "pip install zustand"] {
+        assert !readme_installs(npm("zustand", ""), line)
+    }
+    assert readme_installs(npm("@scope/pkg", ""), "npm i @scope/pkg@latest")
+    let py = Package { ecosystem: "PyPI", name: "celery", version: "", deprecated: "", license: "", folder: "" }
+    for line in ["$ pip install -U Celery", "pip install \"celery[redis]>=5\"", "uv add celery", "python -m pip install celery==5.1", "uv tool install celery"] {
+        assert readme_installs(py, line)
+    }
+}
+
+priv fn signed_entry(links: str) -> str {
+    "{\"version\":\"1.0.0\",$links,\"dist\":{\"attestations\":{\"provenance\":{\"predicateType\":\"https://slsa.dev/provenance/v1\"}}}}"
+}
+
+test "npm's signed build record counts for the repository field only" {
+    assert (try parse_package("npm", "x", signed_entry("\"repository\":\"github:a/b\""))) is .Ok(p) && p.signed
+    let elsewhere: str = signed_entry("\"repository\":\"https://gitlab.com/evil/x\",\"homepage\":\"https://github.com/facebook/react\"")
+    assert package_repo("npm", elsewhere) == .Some(Target { owner: "facebook", name: "react" })
+    assert (try parse_package("npm", "x", elsewhere)) is .Ok(q) && !q.signed
+}
+
+test "malware in the latest version is avoided however busy its repository looks" {
+    let e: Evidence = Evidence.unknown("", 20000)
+    e.ecosystem = "npm"
+    e.package = "evil"
+    e.version = "1.0.0"
+    e.recent_authors = 40
+    e.malicious_ever = 1
+    e.vulns_current = 1
+    e.malware_now = true
+    assert verdict_json(decide_package("MIT", e, Profile.prototype()), e, "npm:evil", "prototype").contains("\"call\":\"avoid\"")
+}
+
+test "malware on a package without a repository is never unknown" {
+    let e: Evidence = Evidence.unknown("", 20000)
+    e.ecosystem = "npm"
+    e.package = "evil"
+    e.malicious_ever = 1
+    let v: str = verdict_json(decide_package("MIT", e, Profile.prototype()), e, "npm:evil", "prototype", "No repository.")
+    assert v.contains("\"call\":\"avoid\"")
+    e.malicious_ever = 0
+    e.vulns_current = 0
+    let clean: str = verdict_json(decide_package("MIT", e, Profile.production()), e, "npm:evil", "production", "No repository.")
+    assert !clean.contains("\"call\":\"use\"")
+}

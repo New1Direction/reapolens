@@ -1,0 +1,36 @@
+namespace repolen
+
+test "a repo comes out of the box as it went in, or not at all" {
+    let at: str = "0123456789abcdef0123456789abcdef01234567"
+    let o = Opened {
+        repo: "a/b", commit: at.clone(), sources: [workshop.Source { path: "src/x.ts", text: "const a = \"\\n\";\n\n// ü \u{2028} \t\n" }], papers: [workshop.Source { path: "package.json", text: "{}" }], all: ["src/x.ts", "pic.png"],
+        license: "MIT", about: "Does it", licenses: [workshop.Source { path: "LICENSE", text: "MIT\r\nyes" }], extra: [], unread: [("cpp", 4)], readme: "", text: 0,
+    }
+    let kept: str = boxed(o)
+    let back: Opened = from_box(kept, "a/b", at) ?? fail rl.Thrown { msg: "gone" }
+    assert back.sources[0].path == "src/x.ts" && back.sources[0].text == o.sources[0].text && back.papers.len() == 1 && back.licenses[0].text == "MIT\r\nyes"
+    assert back.all == o.all && back.license == "MIT" && back.about == "Does it" && back.unread[0].0 == "cpp" && back.unread[0].1 == 4
+    assert from_box(kept, "a/c", at).is_none() && from_box(kept, "a/b", "f$at").is_none() && from_box("", "a/b", at).is_none()
+    // One that was cut off while it was written isn't used.
+    assert from_box(kept[0..kept.len() - 30].clone(), "a/b", at).is_none()
+}
+
+test "a few parts come from their own files, with the license, or the whole repo is opened" {
+    let at: str = "0123456789abcdef0123456789abcdef01234567"
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status: 404 })) } {
+        http.ClientStubCtrl.on_get("/repos/a/b/git/trees/$at", 200, "{\"tree\":[{\"path\":\"COPYING.md\",\"type\":\"blob\",\"size\":9},{\"path\":\"src\",\"type\":\"tree\"}]}")
+        http.ClientStubCtrl.on_get("/a/b/$at/src/x.ts", 200, "export const x = 1;\n")
+        http.ClientStubCtrl.on_get("/a/b/$at/package.json", 200, "{\"name\":\"b\"}")
+        http.ClientStubCtrl.on_get("/a/b/$at/COPYING.md", 200, "Yes, use it")
+        let o: Opened = open_few("a/b", at, "MIT", "", ["src/x.ts"], []) ?? fail rl.Thrown { msg: "nothing came" }
+        assert o.sources.len() == 1 && o.sources[0].path == "src/x.ts" && o.licenses.len() == 1 && o.license == "MIT" && o.papers.len() == 1
+        // One of its files is gone, or the path leads out of the repo: no guessing.
+        assert open_few("a/b", at, "MIT", "", ["src/x.ts", "src/y.ts"], []).is_none()
+        assert open_few("a/b", at, "MIT", "", ["../x.ts"], []).is_none() && open_few("a/b", "main", "MIT", "", ["src/x.ts"], []).is_none()
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status: 404 })) } {
+        http.ClientStubCtrl.on_get("/a/b/$at/src/x.ts", 200, "export const x = 1;\n")
+        // It should have a license, and none came.
+        assert open_few("a/b", at, "MIT", "", ["src/x.ts"], []).is_none()
+    }
+}

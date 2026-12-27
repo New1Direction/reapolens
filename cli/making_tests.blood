@@ -1,0 +1,208 @@
+namespace repolen
+
+const MADE_REPO: [(str, str); 3] = [
+    ("package.json", "{\"name\":\"tools\",\"license\":\"MIT\",\"type\":\"module\"}"),
+    ("src/shout.ts", "/** Makes a text loud. */\nexport function shout(text: string): string {\n  const said = text.trim();\n  return said.toUpperCase() + '!';\n}\n"),
+    ("src/words.ts", "/** The words of a text that are long enough. */\nexport function longWords(text: string): string[] {\n  const all = text.split(/\\s+/);\n  return all.filter((w) => w.length > 3);\n}\n"),
+]
+
+priv fn idea(name: str, bricks: str, examples: str) -> str {
+    "{\"name\":${rl.jstr(name)},\"who\":\"You lose the long words\",\"does\":\"Finds them\",\"today\":\"By eye\",\"bricks\":[$bricks],\"examples\":$examples}"
+}
+
+priv fn ask_inventor(set: Settings, tool: str, args: str, round: str) -> str needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match try inventor_tool(tool, rl.V.of(args), set, ChatRules { said: "", home: "", projects: "", ways: ways() }, round) { .Ok(s) => s, .Err(e) => "NO: ${e.msg}" }
+}
+
+/// Shows an idea after the user pressed "Build it anyway" for it.
+priv fn with_leave(set: Settings, name: str, args: str, round: str) -> str needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let all: Vec<workshop.Pitch> = read_pitches(set.shelf, round)
+    let _ = try give_leave(set.shelf, idea_id(all, pitch_behind(all, name), round), now_secs())
+    ask_inventor(set, "show_idea", args, round)
+}
+
+test "an idea is only shown when every one of its bricks really did something" {
+    provide { std.sys.Host, http.DnsLookup, http.Client.Live, std.tasks.PoolTasks } {
+        if find_program("node", ways()).is_none() || std.os.target() != .MacOs { return }
+        let home: str = "${std.sys.Fs.resolve("/tmp") ?? ""}/repolen-made-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        for f in MADE_REPO {
+            std.sys.Fs.make_dir_all(workshop.folder_of("$home/tools/${f.0}"))?
+            std.sys.write_text("$home/tools/${f.0}", f.1)?
+        }
+        let shelf: str = "$home/shelf"
+        let _ = shelve("$home/tools", shelf, "", false)?
+        let _ = try_command("", shelf, "", false)?
+        let bad: Vec<str> = []
+        let parts: Vec<workshop.Part> = all_parts(read_shelf(shelf, mut bad))
+        assert workshop.ready_parts(parts) == 2
+        let (loud, long): (str, str) = ("", "")
+        for p in parts { for g in p.gives { if g.slot == "shout" { loud = p.id.clone() } else if g.slot == "longWords" { long = p.id.clone() } } }
+
+        let set = Settings { github_token: "", provider: "", keys: [], models: [], model_timeout_ms: 1000, report_dir: "", chosen_dir: false, open_reports: false, shelf: shelf.clone(), me: [] }
+
+        // They're from the user's own folder: only a round about those may show them.
+        assert !ask_inventor(set, "find_bricks", "{\"words\":\"long words\"}", "99").contains("longWords")
+        // Not even their names, when something is asked for that is close to one, and not in a build either.
+        for q in ["{\"part\":\"$long\"}", "{\"part\":\"longWords\"}", "{\"part\":\"long words of a text\"}"] {
+            let no: str = ask_inventor(set, "read_part", q, "99")
+            assert no.starts_with("NO:") && !no.replace(long, "").contains("local/")
+        }
+        let sly: str = ask_inventor(set, "show_idea", idea("Long words", "{\"id\":1,\"plain\":\"text\",\"in\":{}},{\"id\":2,\"brick\":\"longWords\",\"use\":\"longWords\",\"in\":{\"text\":{\"from\":1}}}", "{\"1\":\"longer words\"}"), "99")
+        assert sly.starts_with("NO:") && !sly.contains("local/")
+        let plan: workshop.Pitch = workshop.Pitch { name: "Long words", does: "Finds them", who: "Somebody" }
+        let plans: Vec<workshop.Pitch> = [plan]
+        for n in ["Trips", "Peeks", "Reads", "Third", "Fourth"] { plans.push(workshop.Pitch { name: n.clone(), does: "Finds them", who: "Somebody" }) }
+        keep_round(shelf, "100", Court { mode: .Personal, funnel: workshop.Funnel {}, picked: 0, pitches: plans, chosen: [0u64] })?
+        // Nobody looked whether it exists, so nothing is built and no try is used up. Nor for one that nobody picked.
+        let early: str = ask_inventor(set, "show_idea", idea("Long words", "{\"id\":1,\"plain\":\"text\",\"in\":{}}", "{\"1\":\"a b\"}"), "100")
+        assert early.starts_with("NO:") && early.contains("Nobody has looked yet") && (std.sys.Fs.read_text("$home/made/tries") ?? "") == ""
+        assert ask_inventor(set, "show_idea", idea("Something else", "{\"id\":1,\"plain\":\"text\",\"in\":{}}", "{\"1\":\"a b\"}"), "100").contains("isn't one of the ideas that were picked")
+        assert ask_inventor(set, "read_part", "{\"part\":\"$long\"}", "100").contains("filter")
+        // What the user said about the plan is still there when it's built.
+        let _ = note_event(shelf, workshop.Event { id: "", at: 0, kind: "more", name: "Long words", made: read_unbuilt(shelf, [])[0].id.clone() })?
+        let found: str = ask_inventor(set, "find_bricks", "{\"words\":\"long words\"}", "100")
+        assert found.contains("longWords")
+        let page: str = "{\"id\":1,\"plain\":\"web-page\",\"in\":{\"address\":\"https://example.com\"}}"
+        let two: str = "{\"id\":2,\"brick\":\"$long\",\"use\":\"longWords\",\"in\":{\"text\":{\"from\":1}}},{\"id\":3,\"brick\":\"$loud\",\"use\":\"shout\",\"in\":{\"text\":{\"from\":2,\"how\":\"each\"}}}"
+
+        assert with_leave(set, "Long words", idea("Long words", "$page,$two", "{}"), "100").contains("Give an example")
+        let quiet: str = with_leave(set, "Long words", idea("Long words", "$page,$two", "{\"1\":\"a b c\"}"), "100")
+        assert quiet.contains("\"shown\":false") && quiet.contains("nothing came out") && read_mades(shelf, parts).is_empty()
+
+        let good: str = with_leave(set, "Long words", idea("Long words", "$page,$two", "{\"1\":\"a tiny list of longer words\"}"), "100")
+        // The user said "anyway", so it carries that mark, on the disk as well.
+        assert read_mades(shelf, parts)[0].trial
+        assert good.contains("\"shown\":true") && good.contains("TINY!") && good.contains("\"triesLeft\":10")
+        let kept: Vec<workshop.Made> = read_mades(shelf, parts)
+        // What's kept is the real thing, with the page it goes to and not the example.
+        assert kept.len() == 1 && kept[0].stood == [1] && kept[0].flow.online() && kept[0].came == "4 items" && kept[0].text.contains("LONGER!") && kept[0].goes_in == [(1u64, "a tiny list of longer words")]
+        // Whoever tests it hard gets to see what goes in, and still nothing of the inside.
+        assert kept[0].own && workshop.verdict_on(read_events(shelf).0, kept[0].id) == "more"
+        let told: str = workshop.examiner_words(kept[0])
+        assert told.contains("a tiny list of longer words") && !told.contains("longWords")
+
+        // The same name again takes its place.
+        assert with_leave(set, "long WORDS", idea("long WORDS", "$page,$two", "{\"1\":\"just this\"}"), "100").contains("\"onThePage\":1")
+        let now: Vec<workshop.Made> = read_mades(shelf, parts)
+        assert now.len() == 1 && now[0].id == kept[0].id && now[0].text.contains("JUST!")
+
+        // One that breaks stays unseen, and so does one that would open a file by itself.
+        let own: str = "{\"id\":4,\"own\":\"trip\",\"takes\":\"list:list\",\"gives\":\"text\",\"code\":\"export default (list) => list.nothing.here;\",\"in\":{\"list\":{\"from\":3}}}"
+        assert with_leave(set, "Trips", idea("Trips", "$page,$two,$own", "{\"1\":\"some longer words\"}"), "100").contains("\"shown\":false")
+        assert with_leave(set, "Peeks", idea("Peeks", "{\"id\":1,\"plain\":\"file\",\"in\":{\"file\":\"/etc/hosts\"}},$two", "{\"1\":\"some longer words\"}"), "100").contains("leave the file's place empty")
+        let picked: str = with_leave(set, "Reads", idea("Reads", "{\"id\":1,\"plain\":\"file\"},$two", "{\"1\":\"some longer words\"}"), "100")
+        assert picked.contains("\"shown\":true") && read_mades(shelf, parts).len() == 2
+
+        assert with_leave(set, "Third", idea("Third", "$page,$two", "{\"1\":\"some longer words\"}"), "100").contains("\"onThePage\":3")
+        assert with_leave(set, "Fourth", idea("Fourth", "$page,$two", "{\"1\":\"some longer words\"}"), "100").contains("all there is room for")
+        // Another press starts afresh, and the tries of a round run out.
+        keep_round(shelf, "200", Court { mode: .Personal, funnel: workshop.Funnel {}, picked: 0, pitches: [workshop.Pitch { name: "Fourth", does: "Finds them", who: "Somebody" }, workshop.Pitch { name: "Fifth", does: "Finds them", who: "Somebody" }], chosen: [0u64, 1u64] })?
+        assert with_leave(set, "Fourth", idea("Fourth", "$page,$two", "{\"1\":\"some longer words\"}"), "200").contains("\"triesLeft\":11")
+        std.sys.write_text("$home/made/tries", "200 12\n")?
+        assert with_leave(set, "Fifth", idea("Fifth", "$page,$two", "{\"1\":\"some longer words\"}"), "200").contains("all 12 tries")
+        assert read_mades(shelf, parts)[0].round == "200"
+
+        assert ask_inventor(set, "make_build", "{}", "200").contains("Unknown tool") && ask_inventor(set, "find_bricks", "{\"words\":\"x\"}", "../x").starts_with("NO:")
+        // Ideas made of the user's own code are only told to a round about it.
+        assert seen_ideas(shelf, 2, .Fast).is_empty()
+        let names: Vec<str> = seen_ideas(shelf, 2, .Personal)
+        // Asking for the last two doesn't cost the others.
+        assert names.len() == 2 && names[0].starts_with("Fourth: ") && read_mades(shelf, parts).len() == 4
+    }
+}
+
+test "the inventor has four tools, and is told how bricks are written" {
+    let names: Vec<str> = []
+    for t in rl.V.of(inventor_tools()).list() {
+        names.push(t.get("name").text())
+        if t.get("name").text() == "show_idea" {
+            let d: str = t.get("description").text()
+            assert d.contains("Bricks run from top to bottom") && d.contains("web-data (address; gives JSON)") && !d.contains("The answer says what still doesn't fit")
+        }
+    }
+    assert names == ["read_part", "find_bricks", "show_idea", "leave_idea"]
+}
+
+test "what was picked but not built stays as an idea, with what's in the way" {
+    provide { std.sys.Host, http.DnsLookup, http.Client.Live, std.tasks.PoolTasks } {
+        let home: str = "${std.sys.Fs.resolve("/tmp") ?? ""}/repolen-left-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let shelf: str = "$home/shelf"
+        std.sys.Fs.make_dir_all(shelf)?
+        let set = Settings { github_token: "", provider: "", keys: [], models: [], model_timeout_ms: 1000, report_dir: "", chosen_dir: false, open_reports: false, shelf: shelf.clone(), me: [] }
+        let ps: Vec<workshop.Pitch> = []
+        for n in ["Roll home", "Turned down", "Barn camera"] { ps.push(workshop.Pitch { name: n.clone(), does: "Finds them", who: "Somebody", parts: ["a/b#cut"] }) }
+        keep_round(shelf, "300", Court { mode: .Fast, funnel: workshop.Funnel {}, picked: 0, pitches: ps.clone(), chosen: [2u64, 0u64] })?
+        assert ask_inventor(set, "leave_idea", "{\"name\":\"barn camera\",\"why\":\"a camera\"}", "300").contains("left")
+        assert ask_inventor(set, "leave_idea", "{\"name\":\"Never heard of\",\"why\":\"x\"}", "300").starts_with("NO:") && ask_inventor(set, "leave_idea", "{\"name\":\"Roll home\",\"why\":\"\"}", "300").starts_with("NO:")
+        let all: Vec<workshop.Made> = read_unbuilt(shelf, [])
+        assert all.len() == 2 && all[0].flow.name == "Barn camera" && all[0].missing == "a camera" && all[0].only_idea() && all[0].id == "30002" && build_id(all[0].id)
+        assert all[1].flow.name == "Roll home" && all[1].missing.is_empty()
+        // One that got built is no longer only an idea.
+        let m: workshop.Made = workshop.Made { id: "9", round: "300", who: "x", does: "y", flow: workshop.Flow { name: "Anything" }, pitch: .Some(ps[0].clone()) }
+        assert read_unbuilt(shelf, [m]).len() == 1
+        assert read_unbuilt("$home/elsewhere/shelf", []).is_empty()
+    }
+}
+
+test "an idea about the user's own projects stays on this Mac, built or not" {
+    provide { std.sys.Host, http.DnsLookup, http.Client.Live, std.tasks.PoolTasks } {
+        let home: str = "${std.sys.Fs.resolve("/tmp") ?? ""}/repolen-own-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let shelf: str = "$home/shelf"
+        std.sys.Fs.make_dir_all(shelf)?
+        let set = Settings { github_token: "", provider: "", keys: [], models: [], model_timeout_ms: 1000, report_dir: "", chosen_dir: false, open_reports: false, shelf: shelf.clone(), me: [] }
+        // Nothing is built yet: only the plan says whose parts it would use.
+        note_sights(shelf, [("a/b", .Public)], 1)
+        let mine: workshop.Pitch = workshop.Pitch { name: "Shared retry", does: "Finds them", who: "Somebody", parts: ["local/shop#retry"], search: ["shared retry"] }
+        keep_round(shelf, "300", Court { mode: .Fast, funnel: workshop.Funnel {}, picked: 0, pitches: [mine.clone()], chosen: [0u64] })?
+        let idea: workshop.Made = read_unbuilt(shelf, [])[0].clone()
+        assert idea.flow.parts().is_empty() && idea.parts() == ["local/shop#retry"]
+        let said: str = match try who_has_it(idea, set) { .Ok(_) => "sent", .Err(e) => e.msg }
+        assert said.contains("your own projects")
+        // So does one with a part of a repo that nobody knows to be public.
+        assert about_own(shelf, "300", ["a/unknown#x"]) && !surely_own(shelf, "300", ["a/unknown#x"])
+        // From a round about their projects, even when no part is named.
+        let bare: workshop.Pitch = workshop.Pitch { name: "House style", does: "Finds them", who: "Somebody", search: ["house style"] }
+        keep_round(shelf, "400", Court { mode: .Personal, funnel: workshop.Funnel {}, picked: 0, pitches: [bare.clone()], chosen: [0u64] })?
+        assert about_own(shelf, "400", []) && !about_own(shelf, "300", ["a/b#cut"])
+        let said2: str = match try who_has_it(read_unbuilt(shelf, [])[0].clone(), set) { .Ok(_) => "sent", .Err(e) => e.msg }
+        assert said2.contains("your own projects")
+        // One that nobody can tell about counts as theirs.
+        std.sys.write_text("${rounds_dir(shelf)}/500.json", "{\"mode\":")?
+        assert own_round(shelf, "500") && own_round(shelf, "600") && own_round(shelf, "") && !own_round(shelf, "300")
+        // Kept safe because nobody can tell isn't the same as known to be the user's own, and isn't said to be.
+        assert surely_own(shelf, "400", []) && !surely_own(shelf, "500", []) && !surely_own(shelf, "600", ["a/b#c"]) && !surely_own(shelf, "", []) && surely_own(shelf, "300", ["local/mine#x"])
+    }
+}
+
+priv fn a_build(name: str, does: str) -> str { "{\"name\":${rl.jstr(name)},\"who\":\"Anybody\",\"does\":${rl.jstr(does)},\"today\":\"By eye\",\"bricks\":[{\"id\":1,\"plain\":\"text\",\"in\":{}}],\"examples\":{\"1\":\"a b\"}}" }
+
+test "a permit is for the idea that was looked up, whatever a build is called" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status: 404 })) } {
+        let home: str = "${std.sys.Fs.resolve("/tmp") ?? ""}/repolen-aim-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let shelf: str = "$home/shelf"
+        std.sys.Fs.make_dir_all(shelf)?
+        let set = Settings { github_token: "", provider: "", keys: [], models: [], model_timeout_ms: 1000, report_dir: "", chosen_dir: false, open_reports: false, shelf: shelf.clone(), me: [] }
+        let paste: workshop.Pitch = workshop.Pitch { name: "Paste checker", does: "Finds keys in a text before you paste it", who: "Somebody who asks for help in public", parts: ["a/b#one", "a/b#two"] }
+        let clock: workshop.Pitch = workshop.Pitch { name: "Barn clock", does: "Says when to feed the goats", who: "A farmer", parts: ["a/b#three"] }
+        // Two ideas that somebody gave the same name.
+        let twin: workshop.Pitch = workshop.Pitch { name: "Paste checker", does: "Counts the words of a pasted letter", who: "Somebody who writes letters" }
+        keep_round(shelf, "100", Court { mode: .Fast, funnel: workshop.Funnel {}, picked: 0, pitches: [paste, clock, twin], chosen: [0u64, 1u64, 2u64] })?
+        let all: Vec<workshop.Pitch> = read_pitches(shelf, "100")
+        assert all[2].name == "Paste checker 2" && idea_id(all, .Some(all[0].clone()), "100") != idea_id(all, .Some(all[2].clone()), "100")
+        give_leave(shelf, idea_id(all, .Some(all[0].clone()), "100"), now_secs())?
+        // The permitted name on something else, a new name, the twin's name, and the idea that has no permit.
+        assert ask_inventor(set, "show_idea", a_build("Paste checker", "Says when to feed the goats"), "100").contains("isn't the idea that was looked up")
+        assert ask_inventor(set, "show_idea", a_build("Better paste checker", "Finds keys in a text"), "100").contains("isn't one of the ideas")
+        for (name, does) in [("Paste checker 2", "Counts the words of a pasted letter"), ("Barn clock", "Says when to feed the goats")] { assert ask_inventor(set, "show_idea", a_build(name, does), "100").contains("this isn't built") }
+        assert read_mades(shelf, []).is_empty() && (std.sys.Fs.read_text("$home/made/tries") ?? "") == ""
+        // The real one goes through the gate, whatever comes after it.
+        let real: str = ask_inventor(set, "show_idea", a_build("paste CHECKER", "Finds keys in a text before it's pasted"), "100")
+        assert !real.contains("this isn't built") && !real.contains("looked up")
+        // What was saved under the twin's old name still finds its own number.
+        assert idea_of(shelf, workshop.unbuilt(all[2], "100", 2, "")) == idea_id(all, .Some(all[2].clone()), "100")
+    }
+}

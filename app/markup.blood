@@ -1,0 +1,351 @@
+namespace app
+
+// An answer's Markdown as plain blocks. Only what a chat needs: paragraphs, headings, lists and code.
+
+pub enum Block {
+    Para(str),
+    Head(str),
+    /// What stands before it, the words, and how far in it is.
+    Item(str, str, u64),
+    Code(str),
+}
+
+pub fn blocks(text: str) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let para: str = ""
+    let code: Option<str> = .None
+    for raw in text.split("\n") {
+        let line: str = raw.trim().clone()
+        if code is .Some(c) {
+            if line.starts_with("```") {
+                out.push(.Code(c.clone()))
+                code = .None
+            } else {
+                code = .Some(if c.is_empty() { raw.trim_end().clone() } else { "$c\n${raw.trim_end()}" })
+            }
+            continue
+        }
+        let fence: bool = line.starts_with("```")
+        if fence || line.is_empty() || line == "---" || line == "***" {
+            flush(mut out, mut para)
+            if fence { code = .Some("") }
+            continue
+        }
+        if hashes(line) is .Some(n) {
+            flush(mut out, mut para)
+            out.push(.Head(inline(line[n..line.len()].trim())))
+            continue
+        }
+        if para.is_empty() && bold_line(line) {
+            out.push(.Head(inline(line)))
+            continue
+        }
+        if para.is_empty() && labelled(line) is .Some(x) {
+            out.push(.Head(inline(x.0)))
+            para = x.1.clone()
+            continue
+        }
+        if item_of(line) is .Some(x) {
+            flush(mut out, mut para)
+            let deep: u64 = 0
+            while deep < raw.len() && (raw.byte(deep) == 32 || raw.byte(deep) == 9) { deep += 1 }
+            out.push(.Item(x.0.clone(), inline(line[x.1..line.len()].trim()), std.num.min(deep / 2, 3)))
+            continue
+        }
+        // A line that goes on under a list item belongs to it.
+        if para.is_empty() && raw.starts_with("  ") && out.len() > 0 && out[out.len() - 1] is .Item(m, w, d) {
+            let longer: Block = .Item(m.clone(), "$w ${inline(line)}", d)
+            out[out.len() - 1] = longer
+            continue
+        }
+        if !para.is_empty() { para.push("\n") }
+        para.push(line)
+    }
+    if code is .Some(c) && !c.is_empty() {
+        out.push(.Code(c.clone()))
+    }
+    flush(mut out, mut para)
+    out
+}
+
+priv fn flush(mut out: Vec<Block>, mut para: str) {
+    if !para.is_empty() {
+        out.push(.Para(inline(para)))
+        para = ""
+    }
+}
+
+priv fn hashes(line: str) -> Option<u64> {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == 35 { n += 1 }
+    if n > 0 && n < 7 && n < line.len() && line.byte(n) == 32 { .Some(n) } else { .None }
+}
+
+/// A short line that's bold from end to end is a heading in all but name.
+priv fn bold_line(line: str) -> bool {
+    line.len() > 4 && line.len() < 90 && line.starts_with("**") && line.ends_with("**") && !line[2..line.len() - 2].contains("**")
+}
+
+/// "**Do now:** build one" at the start of a paragraph: the label, and what comes after it.
+priv fn labelled(line: str) -> Option<(str, str)> {
+    if !line.starts_with("**") {
+        return .None
+    }
+    let end: u64 = 2
+    while end + 1 < line.len() && !(line.byte(end) == 42 && line.byte(end + 1) == 42) { end += 1 }
+    if end + 2 >= line.len() || end > 50 {
+        return .None
+    }
+    let inside: bool = line.byte(end - 1) == 58
+    if !inside && line.byte(end + 2) != 58 {
+        return .None
+    }
+    let label: str = "${line[2..if inside { end - 1 } else { end }].trim()}"
+    let words: str = "${line[if inside { end + 2 } else { end + 3 }..line.len()].trim()}"
+    if label.is_empty() || words.is_empty() { .None } else { .Some((label, words)) }
+}
+
+/// "- x" and "2. x": what to write before it, and where the words start.
+priv fn item_of(line: str) -> Option<(str, u64)> {
+    if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ") {
+        return .Some(("•", 2))
+    }
+    let n: u64 = 0
+    while n < line.len() && n < 3 && line.byte(n) >= 48 && line.byte(n) <= 57 { n += 1 }
+    if n > 0 && n + 1 < line.len() && (line.byte(n) == 46 || line.byte(n) == 41) && line.byte(n + 1) == 32 {
+        return .Some(("${line[0..n]}.", n + 2))
+    }
+    .None
+}
+
+priv fn wordish(b: u8) -> bool { b >= 128 || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+
+/// Words without the marks around them. What stands in backticks stays as it is.
+pub fn inline(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let from: u64 = 0
+    let quoted: bool = false
+    let leaning: bool = false
+    let low: bool = false
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        let next: u8 = if i + 1 < s.len() { s.byte(i + 1) } else { 32 }
+        let was: u8 = if i > 0 { s.byte(i - 1) } else { 32 }
+        let skip: u64 = 0
+        if b == 96 {
+            quoted = !quoted
+            skip = 1
+        } else if !quoted && b == 42 && next == 42 {
+            skip = 2
+        } else if !quoted && b == 42 && !leaning && !wordish(was) && wordish(next) && s[i + 1..s.len()].contains("*") {
+            leaning = true
+            skip = 1
+        } else if !quoted && b == 42 && leaning && was != 32 {
+            leaning = false
+            skip = 1
+        } else if !quoted && b == 95 && low && !wordish(next) {
+            low = false
+            skip = 1
+        } else if !quoted && b == 95 && !low && !wordish(was) && was != 95 && was != 47 && wordish(next) && closes_low(s, i + 1) {
+            low = true
+            skip = 1
+        } else if !quoted && b == 92 && next > 32 && next < 127 && next != 92 && !wordish(next) {
+            // "\<" is a "<" that means nothing else.
+            out.push(s[from..i])
+            from = i + 1
+            i += 2
+            continue
+        } else if !quoted && b == 91 && link_at(s, i) is .Some(l) {
+            out.push(s[from..i])
+            out.push(if l.0 == l.1 { l.0 } else { "${l.0} (${l.1})" })
+            i = l.2
+            from = i
+            continue
+        }
+        if skip > 0 {
+            out.push(s[from..i])
+            i += skip
+            from = i
+        } else {
+            i += 1
+        }
+    }
+    out.push(s[from..s.len()])
+    out
+}
+
+/// Whether an underscore from here on ends _slanted words_, and isn't just part of a name.
+priv fn closes_low(s: str, at: u64) -> bool {
+    let i: u64 = at
+    while i < s.len() && s.byte(i) != 10 {
+        if s.byte(i) == 95 && s.byte(i - 1) != 32 && (i + 1 == s.len() || (!wordish(s.byte(i + 1)) && s.byte(i + 1) != 95)) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// `[words](address)` at this place: the words, the address and where it ends.
+priv fn link_at(s: str, at: u64) -> Option<(str, str, u64)> {
+    let i: u64 = at + 1
+    while i < s.len() && s.byte(i) != 93 && s.byte(i) != 10 { i += 1 }
+    if i + 1 >= s.len() || s.byte(i) != 93 || s.byte(i + 1) != 40 {
+        return .None
+    }
+    let j: u64 = i + 2
+    while j < s.len() && s.byte(j) != 41 && s.byte(j) != 32 && s.byte(j) != 10 { j += 1 }
+    if j >= s.len() || s.byte(j) != 41 {
+        return .None
+    }
+    .Some((s[at + 1..i].clone(), s[i + 2..j].clone(), j + 1))
+}
+
+/// Everything that stands in backticks on one line, each once.
+pub fn quoted_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let k: u64 = 0
+        for x in line.split("`") {
+            if k % 2 == 1 && !x.is_empty() && !out.contains(x) {
+                out.push(x.clone())
+            }
+            k += 1
+        }
+    }
+    out
+}
+
+// ---- An answer as a sheet ----
+
+/// An answer the way it's drawn: a headline, a few words, rows with a label each, and what could come next.
+pub struct Sheet {
+    pub head: str = "",
+    /// The label, "" for what stands before the first one, and the words as they were written.
+    pub rows: Vec<(str, str)> = [],
+    pub next: Vec<str> = [],
+}
+
+/// "Next: this | that" at the end of an answer, or "" when it has none.
+priv fn next_in(line: str) -> str {
+    let bare: str = line.replace("*", "")
+    let low: str = std.text.ascii_lower_str(bare.trim())
+    if low.starts_with("next:") { bare.trim()[5..bare.trim().len()].trim().clone() } else { "" }
+}
+
+/// Takes an answer apart. While it's still being written, a line that may become "Next:" stays hidden.
+pub fn sheet_of(text: str, going: bool = false) -> Sheet {
+    let lines: Vec<str> = []
+    for l in text.split("\n") { lines.push(l.trim_end().clone()) }
+    while !lines.is_empty() && lines[lines.len() - 1].trim().is_empty() { let _ = lines.pop() ?? "" }
+    let o = Sheet {}
+    if !lines.is_empty() {
+        let last: str = lines[lines.len() - 1].trim().clone()
+        let moves: str = next_in(last)
+        if !moves.is_empty() {
+            for m in moves.split("|") {
+                let one: str = inline(m.trim())
+                if !one.is_empty() && one.len() <= 90 && o.next.len() < 4 { o.next.push(one) }
+            }
+            let _ = lines.pop() ?? ""
+        } else if going && last.len() < 6 && "Next:".starts_with(last) || std.text.ascii_lower_str(last) == "next:" {
+            let _ = lines.pop() ?? ""
+        }
+    }
+    let label: str = ""
+    let words: str = ""
+    let code: bool = false
+    // Whether the line before was empty, so that a bold start can be a label.
+    let fresh: bool = true
+    for raw in lines {
+        let line: str = raw.trim().clone()
+        if line.starts_with("```") { code = !code }
+        if !code {
+            if o.head.is_empty() && o.rows.is_empty() && label.is_empty() && words.trim().is_empty() && line.starts_with("# ") {
+                o.head = inline(line[2..line.len()].trim())
+                fresh = true
+                continue
+            }
+            let named: str = ""
+            let rest: str = ""
+            if hashes(line) is .Some(n) {
+                named = inline(line[n..line.len()].trim())
+            } else if fresh && bold_line(line) {
+                named = inline(line)
+            } else if fresh && labelled(line) is .Some(x) {
+                named = inline(x.0)
+                rest = capital(x.1)
+            }
+            if !named.is_empty() {
+                if !label.is_empty() || !words.trim().is_empty() { o.rows.push((label.clone(), words.clone())) }
+                label = named
+                words = rest
+                fresh = false
+                continue
+            }
+        }
+        fresh = line.is_empty()
+        if !words.is_empty() { words.push("\n") }
+        words.push(raw)
+    }
+    if !label.is_empty() || !words.trim().is_empty() { o.rows.push((label, words)) }
+    o
+}
+
+/// As many blocks as fit into about `most` letters, and whether something was left out. Code is never cut.
+pub fn first_blocks(bs: Vec<Block>, most: u64) -> (Vec<Block>, bool) {
+    let all: u64 = 0
+    for b in bs {
+        match b {
+            .Para(p) | .Head(p) => all += p.len(),
+            .Item(_, p, _) => all += p.len(),
+            .Code(_) => return (bs.clone(), false),
+        }
+    }
+    // A few words more aren't worth a click.
+    if all <= most + most / 3 {
+        return (bs.clone(), false)
+    }
+    let out: Vec<Block> = []
+    let left: u64 = most
+    for b in bs {
+        let n: u64 = match b { .Para(p) | .Head(p) => p.len(), .Item(_, p, _) => p.len(), .Code(p) => p.len() }
+        if n <= left {
+            out.push(b.clone())
+            left -= n
+            continue
+        }
+        if left > 60 || out.is_empty() {
+            match b {
+                .Para(p) => out.push(.Para(cut_at(p, left))),
+                .Item(m, p, d) => out.push(.Item(m.clone(), cut_at(p, left), d)),
+                _ => {},
+            }
+        }
+        break
+    }
+    (out, true)
+}
+
+/// The first `most` letters or fewer, up to the end of a word.
+priv fn cut_at(s: str, most: u64) -> str {
+    if s.len() <= most {
+        return s.clone()
+    }
+    let end: u64 = s.floor_char_boundary(most)
+    let k: u64 = end
+    while k > 0 && s.byte(k) != 32 && s.byte(k) != 10 { k -= 1 }
+    "${s[0..if k == 0 { end } else { k }].trim_end()}…"
+}
+
+/// With a capital first letter, unless it starts with code or a name in small letters.
+priv fn capital(s: str) -> str {
+    if s.is_empty() || s.byte(0) < 97 || s.byte(0) > 122 {
+        return s.clone()
+    }
+    let first: str = s[0..1].clone()
+    let o: str = std.text.ascii_upper_str(first).clone()
+    o.push(s[1..s.len()])
+    o
+}

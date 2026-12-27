@@ -1,0 +1,574 @@
+namespace workshop
+
+// C and C++ parts in a build. Nobody can call C++ by its name from outside, so for everything a part offers ReapoLens writes
+// a line of C++ that does it. One line for each, because the compiler decides what's really possible: a line it doesn't
+// take is tried in a looser way, and then left out. The types stand there as the author wrote them.
+
+/// What one of a function's arguments is for.
+@derive(Copy, std.Eq, std.Show)
+pub enum ArgRole {
+    /// Goes in.
+    Given,
+    /// How long the list next to it is. Nobody has to say that: the list knows.
+    Size,
+    /// Only a place for an answer, so it comes out.
+    Filled,
+    /// Goes in and comes out changed.
+    Both,
+    /// A whole list that's changed where it is.
+    Room,
+    /// A list's worth of room for the answer: `char *out, int outlen`.
+    Fill,
+    /// Text that's changed where it is.
+    Text,
+    /// Text that only goes in, though the code doesn't promise to leave it alone.
+    Copied,
+    /// A struct of the project that's changed where it is, or that the code holds on to.
+    Place,
+}
+
+/// `float *` without its last sign.
+priv fn aimed(ty: str) -> str {
+    let s: str = ty.trim().clone()
+    if s.ends_with("*") || s.ends_with("&") { s[0..s.len() - 1].trim().clone() } else { s }
+}
+
+/// `cJSON *const item` promises something about the pointer, and that's nobody's business outside.
+priv fn free_of_const(ty: str) -> str {
+    let s: str = ty.trim().clone()
+    for end in ["* const", "*const", "* restrict", "*restrict", "* __restrict"] { if s.ends_with(end) { return "${s[0..s.len() - end.len()].trim()} *" } }
+    s
+}
+
+priv fn counts(p: Port) -> bool {
+    let n: str = std.text.ascii_lower_str(p.name)
+    if p.ty.contains("*") || p.ty.contains("&") || p.ty.contains("float") || p.ty.contains("double") { return false }
+    one_of(n, ["count", "len", "length", "size", "n", "num", "nbytes", "cap", "capacity", "blocksize", "maxlen", "bufsz"]) || n.ends_with("_len") || n.ends_with("_length") || n.ends_with("_size") || n.ends_with("_count") || n.ends_with("len") || (n.starts_with("buf") && n.ends_with("size"))
+}
+
+/// `char *`, `float *`: many of the same, one behind the other.
+priv fn lists(p: Port) -> bool {
+    let s: str = free_of_const(p.ty)
+    s.ends_with("*") && !s.ends_with("**") && !s.contains("(") && (s.contains("const") || one_of(head_of(aimed(s)), ["char", "void", "unsigned char", "signed char"]) || fills_in(s)) && (!s.contains("void") || s.contains("const"))
+}
+
+/// `Parser *`, `Point &`: something of the project's own that can be changed.
+priv fn places(ty: str) -> bool {
+    let s: str = free_of_const(ty)
+    if s.starts_with("const ") || s.contains(" const") || s.contains("(") || s.ends_with("&&") || s.ends_with("**") || s.ends_with("*&") || !(s.ends_with("*") || s.ends_with("&")) { return false }
+    let base: str = aimed(s)
+    !fills_in(s) && !one_of(base, ["void", "char", "auto", "volatile void"]) && !base.ends_with("]") && !base.contains("...")
+}
+
+priv fn goes_out(name: str) -> bool {
+    let n: str = std.text.ascii_lower_str(name)
+    n.starts_with("out") || n.ends_with("out") || n.contains("result") || one_of(n, ["dst", "dest", "ret", "pdst"])
+}
+
+/// For every length, whose it is. One list and one length belong together, and so do a list and the length right behind it.
+/// With a width and a height, only the author knows how.
+priv fn native_sizes(takes: Vec<Port>) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = []
+    let all: Vec<u64> = []
+    let sizes: u64 = 0
+    let odd: bool = false
+    let own: bool = false
+    for i in 0..takes.len() {
+        out.push(.None)
+        if lists(takes[i]) { all.push(i) }
+        if counts(takes[i]) { sizes += 1 }
+        own = own || (places(takes[i].ty) && free_of_const(takes[i].ty).ends_with("*"))
+        odd = odd || one_of(std.text.ascii_lower_str(takes[i].name), ["stride", "width", "height", "rows", "cols", "dim", "pitch"])
+    }
+    if odd || all.is_empty() { return out }
+    for i in 0..takes.len() {
+        if !counts(takes[i]) { continue }
+        if all.len() == 1 && sizes == 1 && !own {
+            out[i] = .Some(all[0])
+            continue
+        }
+        // `const char *name, unsigned size` is a name, and the size of something else.
+        let near: bool = i > 0 && lists(takes[i - 1]) && !one_of(std.text.ascii_lower_str(takes[i - 1].name), ["name", "path", "file", "filename", "key", "title", "mode"])
+        if near && !(sizes == 1 && all.len() == 2 && goes_out(takes[i - 1].name)) {
+            out[i] = .Some(i - 1)
+        } else if sizes == 1 && all.len() == 2 && takes[all[0]].ty.contains("const") && !takes[all[1]].ty.contains("const") {
+            // `const float *in, float *out, int n`: as many go out as come in.
+            out[i] = .Some(all[0])
+        }
+    }
+    out
+}
+
+pub fn native_roles(takes: Vec<Port>) -> Vec<ArgRole> {
+    let whose: Vec<Option<u64>> = native_sizes(takes)
+    let sized: Vec<bool> = []
+    let both: bool = false
+    for i in 0..takes.len() { sized.push(false) }
+    for i in 0..takes.len() { if whose[i] is .Some(l) {
+        sized[l] = true
+        both = both || takes[l].ty.contains("const")
+    } }
+    let many: u64 = 0
+    for p in takes { if lists(p) { many += 1 } }
+    let out: Vec<ArgRole> = []
+    for i in 0..takes.len() {
+        let p: view Port = takes[i]
+        let s: str = free_of_const(p.ty)
+        let n: str = std.text.ascii_lower_str(p.name)
+        let bytes: bool = one_of(aimed(s), ["char", "unsigned char", "uint8_t", "std::uint8_t"])
+        // Is the length how much is there, or how much there's room for?
+        let roomy: bool = i + 1 < takes.len() && whose[i + 1] == .Some(i) && (std.text.ascii_lower_str(takes[i + 1].name).ends_with("size") || one_of(std.text.ascii_lower_str(takes[i + 1].name), ["cap", "capacity", "maxlen", "bufsz", "buflen"]))
+        out.push(if whose[i].is_some() {
+            ArgRole.Size
+        } else if s == "char *" || s == "char*" {
+            if goes_out(p.name) || (n.starts_with("buf") && roomy) { .Fill } else if one_of(n, ["in", "input", "src", "source", "data", "text", "key", "pattern", "name", "path", "file", "filename", "format", "fmt"]) { .Copied } else { .Text }
+        } else if places(s) {
+            .Place
+        } else if !fills_in(s) {
+            .Given
+        } else if s.ends_with("*") && goes_out(p.name) && ((sized[i] && (bytes || many > 1)) || (!sized[i] && both && many == 2)) {
+            .Fill
+        } else if goes_out(p.name) && !(sized[i] && s.ends_with("*")) {
+            .Filled
+        } else if s.ends_with("*") {
+            .Room
+        } else { .Both })
+    }
+    out
+}
+
+/// What somebody has to give a C or C++ function.
+pub fn native_takes(takes: Vec<Port>) -> Vec<Port> {
+    let roles: Vec<ArgRole> = native_roles(takes)
+    let out: Vec<Port> = []
+    for i in 0..takes.len() { if roles[i] != .Size && roles[i] != .Filled && roles[i] != .Fill && !takes[i].rest { out.push(takes[i].clone()) } }
+    out
+}
+
+/// One thing a part can do, as a line of C++.
+pub struct GlueLine {
+    pub key: str,
+    /// With the types as the code says them.
+    pub typed: str,
+    /// Without: then the compiler works out what's wanted.
+    pub loose: str,
+}
+
+/// The lines for one file of a part. The rest of the build knows them by `module`.
+pub struct GlueFile {
+    pub module: str,
+    /// The file that's included, below the build's folder.
+    pub file: str,
+    /// It's plain C and doesn't say so to C++.
+    pub plain: bool = false,
+    pub lines: Vec<GlueLine> = [],
+}
+
+/// How far a line got: as it was written, in the looser way, or left out.
+@derive(Copy, std.Eq, std.Show)
+pub enum LineTaken { Typed, Loose, Out }
+
+/// The file for the compiler. Every line of the unit is one line in it, the first of them on line `GLUE_HEAD + 1`.
+pub const GLUE_HEAD: u64 = 4
+
+pub fn GlueFile.text(u: GlueFile, taken: Vec<LineTaken>) -> str {
+    let o: str = "#include \"side.hpp\"\n${if u.plain { "extern \"C\" {" } else { "" }}\n#include \"../${u.file}\"\n${if u.plain { "}" } else { "" }}\n"
+    for i in 0..u.lines.len() { o.push("${match taken[i] { .Typed => u.lines[i].typed.clone(), .Loose => u.lines[i].loose.clone(), .Out => "" }}\n") }
+    o
+}
+
+/// What stands between the `<>` of a template, one at a time.
+priv fn form_parts(form: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let deep: u64 = 0
+    let from: u64 = 0
+    for i in 0..form.len() {
+        let b = form.byte(i)
+        if b == 60 { deep += 1 }
+        if b == 62 && deep > 0 { deep -= 1 }
+        if b == 44 && deep == 0 {
+            out.push(form[from..i].trim().clone())
+            from = i + 1
+        }
+    }
+    let last: str = form[from..form.len()].trim().clone()
+    if !last.is_empty() { out.push(last) }
+    out
+}
+
+/// A template is used with numbers: `<double, 3>`, and what its names mean inside. None when it takes something else.
+priv fn filled_form(form: str) -> Option<(str, str)> {
+    let args: Vec<str> = []
+    let means: str = ""
+    for p in form_parts(form) {
+        if p.contains("...") || p.starts_with("template") { return .None }
+        let e: u64 = std.text.find(p, "=") ?? p.len()
+        let said: str = p[0..e].trim().clone()
+        let k: u64 = std.text.rfind(said, " ") ?? return .None
+        let (kind, name): (str, str) = (said[0..k].trim().clone(), said[k + 1..said.len()].clone())
+        if kind == "typename" || kind == "class" {
+            args.push("double")
+            means.push("using $name = double; ")
+        } else if one_of(kind, ["int", "unsigned", "unsigned int", "size_t", "std::size_t", "long", "uint32_t", "int32_t", "uint8_t", "uint16_t"]) {
+            args.push("3")
+            means.push("constexpr $kind $name = 3; ")
+        } else { return .None }
+    }
+    .Some((if args.is_empty() { "" } else { "<${std.text.join(args, ", ")}>" }, means))
+}
+
+/// The body of a line: for every number of things given, the call with that many. Returns the least and the most, too.
+priv fn call_body(call: str, takes: Vec<Port>, means: str, loose: bool, makes: str) -> (u64, u64, str) {
+    let whose: Vec<Option<u64>> = native_sizes(takes)
+    let roles: Vec<ArgRole> = native_roles(takes)
+    let must: u64 = 0
+    let end: u64 = 0
+    for i in 0..takes.len() {
+        if takes[i].rest { break }
+        end = i + 1
+        if !takes[i].free { must = i + 1 }
+    }
+    let ways: Vec<(u64, str)> = []
+    for upto in must..end + 1 {
+        let before: str = ""
+        let args: Vec<str> = []
+        let outs: Vec<str> = []
+        let n: u64 = 0
+        // Which of the things given it is. A list may stand behind its length.
+        let nth: Vec<u64> = []
+        let seen: u64 = 0
+        for i in 0..takes.len() {
+            nth.push(seen)
+            if roles[i] != .Size && roles[i] != .Filled && roles[i] != .Fill { seen += 1 }
+        }
+        for i in 0..upto {
+            let ty: str = free_of_const(takes[i].ty)
+            let base: str = aimed(ty)
+            let by: str = if ty.ends_with("*") { "&v$i" } else { "v$i" }
+            match roles[i] {
+                .Size => {
+                    let l: u64 = whose[i] ?? 0
+                    args.push(if roles[l] == .Fill || (roles[l] == .Text && std.text.ascii_lower_str(takes[i].name).ends_with("size")) { "v$l.room()" } else { "a[${nth[l]}].count()" })
+                },
+                .Given => {
+                    // `const void *` is bytes that nobody gave a type.
+                    let bytes: bool = ty.contains("const") && ty.ends_with("*") && aimed(ty).replace("const", "").trim() == "void"
+                    args.push(if bytes { "a[$n].as<const unsigned char*>()" } else if loose { "a[$n]" } else { "a[$n].as<$ty>()" })
+                    n += 1
+                },
+                .Filled => {
+                    before.push("$base v$i{}; ")
+                    args.push(by)
+                    outs.push("v$i")
+                },
+                .Both => {
+                    before.push("$base v$i = a[$n].as<$base>(); ")
+                    args.push(by)
+                    outs.push("v$i")
+                    n += 1
+                },
+                .Fill => {
+                    // As long as the list that goes in, when nobody says how long.
+                    let like: str = ""
+                    for x in 0..takes.len() { if whose[x] is .Some(l) { if l != i { like = "a[${nth[l]}].count()" } } }
+                    for x in whose { if x == .Some(i) { like = "" } }
+                    before.push("rl_::Space<$base> v$i{$like}; ")
+                    args.push("v$i.data()")
+                    outs.push("v$i")
+                },
+                .Text => {
+                    before.push("rl_::Space<char> v$i{a[$n]}; ")
+                    args.push("v$i.data()")
+                    outs.push("v$i")
+                    n += 1
+                },
+                .Copied => {
+                    before.push("rl_::Space<char> v$i{a[$n]}; ")
+                    args.push("v$i.data()")
+                    n += 1
+                },
+                .Place => {
+                    let aim: bool = ty.ends_with("*")
+                    before.push("auto v$i = a[$n].place<$base, ${!aim}>(); ")
+                    args.push(if aim { "v$i.data()" } else { "v$i.one()" })
+                    outs.push("v$i")
+                    n += 1
+                },
+                .Room => {
+                    before.push("auto& v$i = a[$n].held<$base>(); ")
+                    args.push("v$i.data()")
+                    outs.push("v$i")
+                    n += 1
+                },
+            }
+        }
+        let all: str = std.text.join(args, ", ")
+        let does: str = if !makes.is_empty() { "return rl_::fresh<$makes>(new $makes($all));" } else if outs.is_empty() { "return rl_::gave([&]() -> decltype(auto) { return $call($all); });" } else { "return rl_::with([&]() -> decltype(auto) { return $call($all); }, ${std.text.join(outs, ", ")});" }
+        // Two that differ only in what comes out are the same from outside; the fuller one counts.
+        if !ways.is_empty() && ways[ways.len() - 1].0 == n { ways[ways.len() - 1] = (n, "$before$does") } else { ways.push((n, "$before$does")) }
+    }
+    let o: str = means.clone()
+    for i in 0..ways.len() { o.push(if i + 1 < ways.len() { "if (n <= ${ways[i].0}) { ${ways[i].1} } " } else { ways[i].1.clone() }) }
+    (ways[0].0, ways[ways.len() - 1].0, o)
+}
+
+/// A line stands in the namespace of what it calls, so every name in it means what it means there.
+priv fn in_space(g: Give) -> (str, str) { if g.home.is_empty() { ("", "") } else { ("namespace ${g.home} { ", " }") } }
+
+/// `of` is the class that has to be there already, `makes` the one that comes out new.
+priv fn one_line(g: Give, means: str, module: str, at: u64, key: str, of: str, call: str, takes: Vec<Port>, makes: str) -> GlueLine {
+    let (open, shut): (str, str) = in_space(g)
+    let two: Vec<str> = []
+    for loose in [false, true] {
+        let (least, most, body): (u64, u64, str) = call_body(call, takes, means, loose, makes)
+        let kind: str = if of.is_empty() { "Call" } else { "Of<$of>" }
+        let self_: str = if of.is_empty() { "void*" } else { "$of& it" }
+        let name: str = if of.is_empty() { "$module $key" } else { key.clone() }
+        two.push("${open}static rl_::$kind c$at(\"$name\", $least, $most, [](${self_}, rl_::In* a, int n) -> std::string { $body });$shut")
+    }
+    GlueLine { key: key.clone(), typed: two[0].clone(), loose: two[1].clone() }
+}
+
+/// Everything one offer of a part can do.
+priv fn glue_of(g: Give, module: str, from: u64) -> Vec<GlueLine> {
+    let out: Vec<GlueLine> = []
+    let .Some((angles, means)) = filled_form(g.form) else { return out }
+    let me: str = "${g.name}$angles"
+    let (open, shut): (str, str) = in_space(g)
+    if g.kind == "function" {
+        out.push(one_line(g, means, module, from + out.len(), g.slot, "", me, g.takes, ""))
+        return out
+    }
+    if g.kind != "class" { return out }
+    if !only_itself(g) {
+        out.push(one_line(g, means, module, from + out.len(), g.slot, "", "", g.takes, me))
+    }
+    for w in g.ways {
+        if w.field {
+            // Read, not called.
+            let line: str = "${open}static rl_::${if w.direct { "Call" } else { "Of<$me>" }} c${from + out.len()}(\"${if w.direct { "$module ${g.slot}.${w.name}" } else { w.name.clone() }}\", 0, 0, [](${if w.direct { "void*" } else { "$me& it" }}, rl_::In*, int) -> std::string { return rl_::gave([&]() -> decltype(auto) { return (${if w.direct { "$me::" } else { "it." }}${w.name}); }); });$shut"
+            out.push(GlueLine { key: "${g.slot}.${w.name}", typed: line.clone(), loose: line })
+            continue
+        }
+        out.push(if w.direct { one_line(g, means, module, from + out.len(), "${g.slot}.${w.name}", "", "$me::${w.name}", w.takes, "") } else { one_line(g, means, module, from + out.len(), w.name, me, "it.${w.name}", w.takes, "") })
+    }
+    out
+}
+
+/// A struct that only holds values goes over as a table with their names.
+priv fn fields_line(g: Give) -> Option<GlueLine> {
+    // The reader stops at 24, and half a struct is worse than none.
+    if g.kind != "type" || !g.form.is_empty() || g.ways.is_empty() || g.ways.len() >= 24 { return .None }
+    let o: str = ""
+    for w in g.ways {
+        if !w.field { return .None }
+        if !w.direct { o.push("if constexpr (requires { v.${w.name}; }) f(\"${w.name}\", v.${w.name}); ") }
+    }
+    let line: str = "template <> struct rl_::Fields<${if g.home.is_empty() { "" } else { "${g.home}::" }}${g.name}> { static constexpr bool known = true; template <class V, class F> static void each(V& v, F f) { $o} };"
+    .Some(GlueLine { key: "", typed: line.clone(), loose: line })
+}
+
+/// The lines for one file. `gives` is what a part offers from it, `types` what the files around it pass around.
+pub fn native_unit(module: str, file: str, plain: bool, gives: Vec<Give>, types: Vec<Give>) -> GlueFile {
+    let u = GlueFile { module: module.clone(), file: file.clone(), plain }
+    for t in types { if fields_line(t) is .Some(l) { u.lines.push(l) } }
+    for g in gives {
+        let more: Vec<GlueLine> = glue_of(g, module, u.lines.len())
+        for l in more { u.lines.push(l.clone()) }
+    }
+    u
+}
+
+/// A plain C header that C++ doesn't take, said so that it does. Only the lines that call the part read this copy: the
+/// part itself is compiled as C, as it is.
+pub fn c_for_cpp(text: str) -> str {
+    let names: [str; 12] = ["new", "class", "delete", "template", "this", "private", "public", "operator", "namespace", "typename", "virtual", "friend"]
+    let top: str = ""
+    let end: str = "\n"
+    for n in names {
+        top.push("#define $n c_$n\n")
+        end.push("#undef $n\n")
+    }
+    for n in ["malloc", "calloc", "realloc"] {
+        top.push("#define $n(...) rl_::Any($n(__VA_ARGS__))\n")
+        end.push("#undef $n\n")
+    }
+    "$top${text.replace("(void*)", "(rl_::Any)").replace("(void *)", "(rl_::Any)")}$end"
+}
+
+/// Whether a header is plain C and doesn't say so itself, so C++ would look for its functions under other names.
+pub fn is_plain_c(text: str, sources: Vec<str>) -> bool {
+    if text.contains("__cplusplus") || text.contains("extern \"C\"") || text.contains("__BEGIN_DECLS") { return false }
+    for s in sources { if s.ends_with(".c") { return true } }
+    false
+}
+
+// ---- What the compiler gets ----
+
+/// Everything needed to compile the C and C++ parts of a build. It lies next to them as `native/plan.json`.
+pub struct NativePlan {
+    pub files: Vec<GlueFile> = [],
+    /// The parts' own sources, below the build's folder.
+    pub sources: Vec<str> = [],
+    /// Folders their `#include`s count from.
+    pub dirs: Vec<str> = [],
+}
+
+pub fn NativePlan.json(n: NativePlan) -> str {
+    let files: Vec<str> = []
+    for u in n.files {
+        let o = rl.Obj.new()
+        o.text("module", u.module)
+        o.text("file", u.file)
+        o.bool("plain", u.plain)
+        let lines: Vec<str> = []
+        for l in u.lines { lines.push(rl.json_list([l.key.clone(), l.typed.clone(), l.loose.clone()])) }
+        o.raw("lines", rl.json_arr(lines))
+        files.push(o.done())
+    }
+    let o = rl.Obj.new()
+    o.raw("files", rl.json_arr(files))
+    o.raw("sources", rl.json_list(n.sources))
+    o.raw("dirs", rl.json_list(n.dirs))
+    o.done()
+}
+
+pub fn native_plan_from(v: rl.V) -> NativePlan {
+    let n = NativePlan { sources: v.get("sources").strs(), dirs: v.get("dirs").strs() }
+    for f in v.get("files").list() {
+        let u = GlueFile { module: f.get("module").text(), file: f.get("file").text(), plain: f.get("plain").truthy() }
+        for l in f.get("lines").list() {
+            let x: Vec<str> = l.strs()
+            if x.len() == 3 { u.lines.push(GlueLine { key: x[0].clone(), typed: x[1].clone(), loose: x[2].clone() }) }
+        }
+        n.files.push(u)
+    }
+    n
+}
+
+/// The folder an `#include` counts from: `src/lib` when `<crc/crc.h>` is `src/lib/crc/crc.h`. None when it's found from
+/// the file that asks for it.
+priv fn counts_from(from: str, spec: str, to: str) -> Option<str> {
+    let angle: bool = spec.starts_with("<")
+    let path: str = plain_path(if angle && spec.len() > 2 { spec[1..spec.len() - 1].clone() } else { spec.clone() })
+    if !angle && (join_path(folder_of(from), spec) ?? "") == to { return .None }
+    if to == path { return .Some("") }
+    if to.ends_with("/$path") { .Some(to[0..to.len() - path.len() - 1].clone()) } else { .None }
+}
+
+/// A part with more source files than this doesn't get all of them compiled.
+pub const MOST_SOURCES: u64 = 24
+
+/// Of a part that leans on half its project: its own sources, then those of the headers they include. What's left out only
+/// matters when it's called, and then the call says so.
+priv fn nearest_sources(all: Vec<str>, picked: Vec<Part>, stocks: Vec<Stock>) -> Vec<str> {
+    let own: Vec<str> = []
+    let next: Vec<str> = []
+    for p in picked {
+        let s: u64 = stock_of(stocks, p.repo) ?? continue
+        let y: view Yard = stocks[s].yard
+        let base: str = part_folder(p.repo)
+        for f in p.files {
+            add_once(mut own, "$base/${f.path}")
+            let x: u64 = y.by_path.lookup(f.path) ?? continue
+            for hits in y.hits[x] { for h in hits { add_once(mut next, "$base/${folder_of(y.files[h.1].path)}/${own_stem(y.files[h.1].path)}.") } }
+        }
+    }
+    let out: Vec<str> = []
+    for x in all { if own.contains(x) { out.push(x.clone()) } }
+    for x in all { if out.len() < MOST_SOURCES && !out.contains(x) && next.any(|n| x.starts_with(n)) { out.push(x.clone()) } }
+    out
+}
+
+/// Copies C and C++ parts into a build, with a plan for the compiler.
+pub fn native_kit(picked: Vec<Part>, stocks: Vec<Stock>) -> (Project, Kit) fails { rl.Thrown } {
+    let got: Brought = bring(picked, stocks, "native")?
+    let k = Kit { side: "native", license: lay_bench(picked, [], true).license }
+    let plan = NativePlan {}
+    for s in stocks {
+        let y: view Yard = s.yard
+        let base: str = part_folder(s.repo)
+        let h: Slice = haul(s, picked)?
+        for x in h.files {
+            let f: view FileFacts = y.files[x]
+            if f.lang.is_c() && !is_header(f.path) { plan.sources.push("$base/${f.path}") }
+            for m in 0..f.imports.len() { for hit in y.hits[x][m] {
+                if counts_from(f.path, f.imports[m].spec, y.files[hit.1].path) is .Some(d) { add_once(mut plan.dirs, if d.is_empty() { base.clone() } else { "$base/$d" }) }
+            } }
+        }
+    }
+    if plan.sources.len() > MOST_SOURCES { plan.sources = nearest_sources(plan.sources, picked, stocks) }
+    for p in picked {
+        let s: u64 = stock_of(stocks, p.repo) ?? fail rl.Thrown { msg: "${p.repo} could not be opened" }
+        let y: view Yard = stocks[s].yard
+        let base: str = part_folder(p.repo)
+        // What it offers, file by file. The repo was read again, so the offers know where in the code they live.
+        let homes: Vec<(u64, Vec<Give>)> = []
+        for g in p.gives {
+            if g.kind == "type" || g.slot.is_empty() { continue }
+            let at: u64 = home_file(stocks[s], p, g) ?? continue
+            for x in y.files[at].gives {
+                if x.slot != g.slot || x.line != g.line { continue }
+                let had: bool = false
+                for o in mut homes { if o.0 == at {
+                    o.1.push(x.clone())
+                    had = true
+                } }
+                if !had { homes.push((at, [x.clone()])) }
+                break
+            }
+        }
+        for o in homes {
+            let path: str = y.files[o.0].path.clone()
+            let module: str = "k${plan.files.len()}"
+            let near: Vec<u64> = all_included(y, o.0)
+            let types: Vec<Give> = []
+            for n in near { for g in y.files[n].gives { if g.kind == "type" { types.push(g.clone()) } } }
+            let own: Vec<str> = []
+            for f in p.files { own.push(f.path.clone()) }
+            let text: str = ""
+            for x in stocks[s].sources { if x.path == path { text = x.text.clone() } }
+            let file: str = "$base/$path"
+            plan.files.push(native_unit(module, file, is_header(path) && is_plain_c(text, own), o.1, types))
+            for g in o.1 { k.homes.push(("${p.id}|${g.slot}", file.clone(), module.clone())) }
+            // A source that's included is compiled there.
+            let rest: Vec<str> = []
+            for x in plan.sources { if x != file { rest.push(x.clone()) } }
+            plan.sources = rest
+        }
+    }
+    got.files.push(Source { path: "native/plan.json", text: plan.json() })
+    (Project { files: got.files.clone(), assets: got.assets.clone(), kind: "native", copied: got.copied }, k)
+}
+
+/// A file and all it includes.
+priv fn all_included(y: Yard, at: u64) -> Vec<u64> {
+    let out: Vec<u64> = [at]
+    let i: u64 = 0
+    while i < out.len() && out.len() < 200 {
+        let x: u64 = out[i]
+        for hits in y.hits[x] { for h in hits { if !out.contains(h.1) { out.push(h.1) } } }
+        i += 1
+    }
+    out
+}
+
+/// Which lines the compiler didn't take, from what it said about them: `native/glue_k0.cpp:12:9: error: …`. A complaint
+/// inside the calling layer itself is about the line that's named right after it.
+pub fn refused_lines(said: str, file: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let waits: bool = false
+    for l in said.split("\n") {
+        let error: bool = l.contains(": error: ") || l.contains(": fatal error: ")
+        if error { waits = true }
+        if !waits { continue }
+        let at: u64 = std.text.find(l, "$file:") ?? continue
+        let rest: str = l[at + file.len() + 1..l.len()].clone()
+        let n: u64 = std.num.parse_u64(rest[0..std.text.find(rest, ":") ?? 0]) ?? continue
+        // `In file included from native/glue_k0.cpp:1:` only says how it got there.
+        if n <= GLUE_HEAD { continue }
+        if !out.contains(n - GLUE_HEAD - 1) { out.push(n - GLUE_HEAD - 1) }
+        waits = false
+    }
+    out
+}

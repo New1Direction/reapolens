@@ -1,0 +1,333 @@
+namespace decision
+
+// Pure parsers that turn API responses into compact evidence. No `needs`.
+
+/// Everything ReapoLens learned about a repo except its README, frozen for evals.
+/// Counts are -1 when unknown.
+@derive(std.Json, std.Eq, std.Show)
+pub struct Evidence {
+    pub day: i64,
+    pub repo_json: str,
+    /// Share of commits by the top human contributor (all time, first page), in percent.
+    pub top_share_pct: i64,
+    pub human_contributors: i64,
+    /// Commits by people in the 90 days before `day`, among the latest `commits_read`.
+    pub recent_commits: i64,
+    /// People who committed in the 365 days before `day`, among the latest `commits_read`. A busy
+    /// repo's latest commits go back weeks, not a year: see `commits_back_to`.
+    pub recent_authors: i64,
+    pub last_release_days: i64,
+    /// "npm", "PyPI", "crates.io" or "" when no published package was found.
+    pub ecosystem: str,
+    pub package: str,
+    pub version: str,
+    /// The registry's deprecation message, or "".
+    pub registry_deprecated: str,
+    /// Advisories affecting the latest published version.
+    pub vulns_current: i64,
+    /// Malware or sabotage advisories ever published for the package.
+    pub malicious_ever: i64,
+    /// OSV's malware list (`MAL-` ids) names the latest published version.
+    pub malware_now: bool = false,
+    /// The package says it comes from this repo, but nothing in the repo names the package.
+    pub repo_unconfirmed: bool = false,
+    /// How many of the latest commits were read.
+    pub commits_read: i64 = -1,
+    /// The date of the oldest of them, like "2026-11-02". "" when unknown.
+    pub commits_back_to: str = "",
+    /// They are all the commits there are.
+    pub commits_all: bool = false,
+    /// Days since the registry got the latest version.
+    pub last_publish_days: i64 = -1,
+    /// The registry's latest version is withdrawn ("yanked").
+    pub yanked: bool = false,
+    /// Packages the latest version needs, and whether installing it runs a script of its own.
+    pub direct_deps: i64 = -1,
+    pub install_script: bool = false,
+    /// Where the package lives in a repository that isn't one package itself.
+    pub package_folder: str = "",
+    /// The repository holds several packages and none could be picked.
+    pub many_packages: bool = false,
+}
+
+/// Whether the commits read go back a whole year, so that they say who worked on it in that year.
+pub fn Evidence.year_covered(e: Evidence) -> bool { e.commits_all || days_since(e.commits_back_to, e.day) >= 365 }
+
+/// The share of a year the commits read cover, from 0 to 1. Unknown counts as a quarter.
+pub fn Evidence.year_share(e: Evidence) -> f64 {
+    let days: i64 = days_since(e.commits_back_to, e.day)
+    if e.year_covered() { 1.0 } else if days < 0 { 0.25 } else { days.to_f64() / 365.0 }
+}
+
+pub fn Evidence.unknown(repo_json: str, day: i64) -> Evidence {
+    Evidence {
+        day,
+        repo_json: repo_json.clone(),
+        top_share_pct: -1,
+        human_contributors: -1,
+        recent_commits: -1,
+        recent_authors: -1,
+        last_release_days: -1,
+        ecosystem: "",
+        package: "",
+        version: "",
+        registry_deprecated: "",
+        vulns_current: -1,
+        malicious_ever: -1,
+    }
+}
+
+pub fn is_bot(login: str, kind: str) -> bool {
+    kind == "Bot" || login.ends_with("[bot]") || login.ends_with("-bot")
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct ContribStats {
+    pub top_share_pct: i64,
+    pub humans: i64,
+}
+
+/// `GET /repos/{o}/{r}/contributors`: how concentrated the work is among humans.
+pub fn parse_contributors(json: [u8]) -> ContribStats fails { std.json.Bad } {
+    let items = std.json.Cursor.new(json)
+    let total: u64 = 0
+    let top: u64 = 0
+    let humans: i64 = 0
+    while true {
+        let .Some(c) = items.next_elem()? else { break }
+        if is_bot(c.str_or("login", "")?, c.str_or("type", "")?) {
+            continue
+        }
+        let n: u64 = c.u64_or("contributions", 0)?
+        total += n
+        if n > top {
+            top = n
+        }
+        humans += 1
+    }
+    let share: i64 = if total == 0 { -1 } else { (top * 100 / total).to_i64() }
+    ContribStats { top_share_pct: share, humans }
+}
+
+@derive(std.Eq, std.Show)
+pub struct CommitStats {
+    pub recent_commits: i64,
+    pub recent_authors: i64,
+    pub read: i64,
+    pub back_to: str,
+}
+
+/// `GET /repos/{o}/{r}/commits`: recent activity, how many humans drive it, and how far back the
+/// list goes.
+pub fn parse_commits(json: [u8], today: i64) -> CommitStats fails { std.json.Bad } {
+    let items = std.json.Cursor.new(json)
+    let recent: i64 = 0
+    let read: i64 = 0
+    let back_to: str = ""
+    let authors: Set<str> = Set.new()
+    while true {
+        let .Some(c) = items.next_elem()? else { break }
+        read += 1
+        let meta = c.field("commit")?.field("author")?
+        // An author's date can be years older than the commit: a patch that waited. When it was
+        // committed says how far back the list goes.
+        let put_in: str = if c.field("commit")?.opt_field("committer")? is .Some(p) && p.kind()? == .Object { p.str_or("date", "")? } else { meta.str_or("date", "")? }
+        if put_in.len() >= 10 && days_since(put_in, today) >= 0 {
+            back_to = put_in[0..10].clone()
+        }
+        let days: i64 = days_since(meta.str_or("date", "")?, today)
+        let name: str = meta.str_or("name", "")?
+        let login: str = if c.opt_field("author")? is .Some(a) && a.kind()? == .Object { a.str_or("login", "")? } else { "" }
+        let who: str = if login.is_empty() { name } else { login }
+        if days < 0 || is_bot(who, "") {
+            continue
+        }
+        if days <= 90 {
+            recent += 1
+        }
+        if days <= 365 {
+            authors.insert(who)
+        }
+    }
+    CommitStats { recent_commits: recent, recent_authors: authors.len().to_i64(), read, back_to }
+}
+
+/// `GET /repos/{o}/{r}/releases?per_page=1`: days since the latest release, -1 if none.
+pub fn parse_latest_release(json: [u8], today: i64) -> i64 fails { std.json.Bad } {
+    let items = std.json.Cursor.new(json)
+    let .Some(r) = items.next_elem()? else { return -1 }
+    days_since(r.str_or("published_at", "")?, today)
+}
+
+/// The package name declared in a manifest, or "" when it isn't for publishing. Handles
+/// package.json, pyproject.toml and Cargo.toml (first `name = "..."` line under [package],
+/// [project] or [tool.poetry]).
+pub fn manifest_name(file: str, text: str) -> str {
+    if file == "package.json" {
+        let c = std.json.Cursor.new(std.bytes.of_str(text))
+        if (c.opt_bool("private") ?? .None) == .Some(true) {
+            return ""
+        }
+        return (c.opt_str("name") ?? .None).unwrap_or("")
+    }
+    let in_section: bool = false
+    let name: str = ""
+    for raw in text.lines() {
+        let line: str = raw.trim()
+        if line.starts_with("[") {
+            in_section = line == "[package]" || line == "[project]" || line == "[tool.poetry]"
+            continue
+        }
+        if in_section && name.is_empty() && toml_key(line) == "name" {
+            let parts: Vec<str> = line.replace("'", "\"").split("\"")
+            if parts.len() >= 3 {
+                name = parts[1].clone()
+            }
+        }
+        if in_section && toml_key(line) == "publish" && line.replace(" ", "").starts_with("publish=false") {
+            return ""
+        }
+    }
+    name
+}
+
+priv fn toml_key(line: str) -> str { line[0..line.find("=") ?? 0].trim() }
+
+@derive(std.Eq, std.Show)
+pub struct Registry {
+    pub version: str,
+    pub deprecated: str,
+    /// True when the registry entry points back at this GitHub repo.
+    pub links_repo: bool,
+    /// When this version was published, as a date, or "".
+    pub published: str = "",
+    pub yanked: bool = false,
+    pub direct_deps: i64 = -1,
+    pub install_script: bool = false,
+}
+
+/// Whether a registry's entry names this GitHub repo, and not one whose name merely starts the same.
+pub fn links_to(json: str, slug: str) -> bool {
+    let low: str = std.text.ascii_lower_str(json)
+    let want: str = "github.com/${std.text.ascii_lower_str(slug)}"
+    let at: u64 = 0
+    while (try low.find_from(want, at)) is .Ok(i) {
+        let end: u64 = i + want.len()
+        let next: u8 = if end < low.len() { low.byte(end) } else { 32 }
+        let more: bool = (next >= 97 && next <= 122) || (next >= 48 && next <= 57) || next == 45 || next == 95 || (next == 46 && !std.text.matches_at(low, end, ".git"))
+        if !more {
+            return true
+        }
+        at = end
+    }
+    false
+}
+
+/// When npm got a version. Its entry has no date, but names the upload: `tmp/x_1.0.0_1791550614422_0.04`.
+priv fn npm_published(v: rl.V) -> str {
+    for part in v.get("_npmOperationalInternal").get("tmp").text().split("_") {
+        let ms: i64 = if part.len() == 13 { std.num.parse_i64(part) ?? 0 } else { 0 }
+        if ms > 1262304000000 {
+            return std.time.format_date(std.time.civil_from_days(ms / 86400000))
+        }
+    }
+    ""
+}
+
+/// npm `/<pkg>/latest`, PyPI `/pypi/<pkg>/json` or crates.io `/api/v1/crates/<pkg>`.
+pub fn parse_registry(ecosystem: str, json: str, slug: str) -> Registry fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(json))
+    let links: bool = links_to(json, slug)
+    let v: rl.V = rl.V.of(json)
+    if ecosystem == "npm" {
+        let dep: str = if c.opt_field("deprecated")? is .Some(d) && d.kind()? == .Str { d.as_str()? } else { "" }
+        let scripts: rl.V = v.get("scripts")
+        return Registry {
+            version: c.str_or("version", "")?,
+            deprecated: dep,
+            links_repo: links,
+            published: npm_published(v),
+            direct_deps: v.get("dependencies").keys().len().to_i64(),
+            install_script: scripts.get("preinstall").truthy() || scripts.get("install").truthy() || scripts.get("postinstall").truthy(),
+        }
+    }
+    if ecosystem == "PyPI" {
+        let info = c.field("info")?
+        let dep: str = if json.contains("Development Status :: 7 - Inactive") { "Development Status :: 7 - Inactive" } else { "" }
+        let needs_: i64 = 0
+        for r in v.get("info").get("requires_dist").strs() {
+            // `; extra == "x"` is only for those who ask for it.
+            if !r.contains("extra ==") {
+                needs_ += 1
+            }
+        }
+        return Registry {
+            version: info.str_or("version", "")?,
+            deprecated: dep,
+            links_repo: links,
+            published: v.get("urls").at(0).get("upload_time").text(),
+            yanked: v.get("info").get("yanked").truthy(),
+            direct_deps: needs_,
+        }
+    }
+    let krate = c.field("crate")?
+    let stable: str = krate.str_or("max_stable_version", "")?
+    let version: str = if stable.is_empty() { krate.str_or("max_version", "")? } else { stable }
+    let published: str = ""
+    // crates.io gives "0.0.0" as the latest when every version is withdrawn.
+    let yanked: bool = v.get("versions").len() > 0
+    for x in v.get("versions").list() {
+        if x.get("num").text() == version {
+            published = x.get("created_at").text()
+        }
+        yanked = yanked && x.get("yanked").truthy()
+    }
+    Registry { version, deprecated: "", links_repo: links, published, yanked }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct VulnStats {
+    pub count: i64,
+    pub malicious: i64,
+    /// Entries of OSV's malware list, whose ids start with `MAL-`.
+    pub listed: i64,
+}
+
+/// OSV `/v1/query` reply: advisories, and how many report actual malware or sabotage.
+/// Plain "malicious" is too loose ("leak via malicious URLs" is an ordinary bug).
+pub fn parse_osv(json: [u8]) -> VulnStats fails { std.json.Bad } {
+    let c = std.json.Cursor.new(json)
+    let .Some(items) = c.opt_field("vulns")? else { return VulnStats { count: 0, malicious: 0, listed: 0 } }
+    let count: i64 = 0
+    let malicious: i64 = 0
+    let listed: i64 = 0
+    while true {
+        let .Some(v) = items.next_elem()? else { break }
+        if v.opt_field("withdrawn")? is .Some(_) {
+            continue
+        }
+        count += 1
+        let id: str = v.str_or("id", "")?
+        let about: str = std.text.ascii_lower_str("${text_of(v, "summary")?} ${text_of(v, "details")?}")
+        // CWE-506 is "embedded malicious code".
+        let embedded: bool = if v.opt_field("database_specific")? is .Some(d) && d.kind()? == .Object { rl.V { c: .Some(d) }.get("cwe_ids").has("CWE-506") } else { false }
+        if id.starts_with("MAL-") {
+            listed += 1
+        }
+        if id.starts_with("MAL-") || embedded || is_malware_report(about) {
+            malicious += 1
+        }
+    }
+    VulnStats { count, malicious, listed }
+}
+
+/// Whether an advisory says the package itself carried malware. "A malicious actor could", "run
+/// malicious code" and "leads to account takeover" are how ordinary bugs are described.
+pub fn is_malware_report(lower: str) -> bool {
+    for p in ["malicious version", "considered malicious", "malicious package", "malicious dependency", "with malicious code", "including malicious code", "contains malicious code", "contain malicious code", "contained malicious code", "containing malicious code", "sabotage", "protestware", "backdoored", "contained a backdoor", "contains a backdoor", "compromised maintainer", "maintainer's account", "maintainer account"] {
+        if lower.contains(p) {
+            return true
+        }
+    }
+    false
+}

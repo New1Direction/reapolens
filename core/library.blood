@@ -1,0 +1,806 @@
+namespace rl
+
+// Ports of library-data.js, library-filters.js, evaluations.js, collections.js,
+// decision-log.js and diff-analysis.js. Functions that sort or filter rows return indexes,
+// so the JS side hands back its own row objects.
+
+pub fn library_data_call(f: str, a: V) -> Option<str> {
+    if f == "libraryRow" {
+        return .Some(library_row(a.at(0)))
+    }
+    if f == "libraryRows" {
+        let rows: Vec<str> = []
+        for p in a.at(0).list() {
+            rows.push(library_row(p))
+        }
+        return .Some(json_arr(rows))
+    }
+    if f == "relativeTime" {
+        return .Some(as_text(relative_time(a.at(0).or(""), a.at(1).num0())))
+    }
+    if f == "sortRows" {
+        let rows = read_rows(a.at(0))
+        return .Some(json_idx(sort_rows(rows, all_idx(rows), a.at(1).text())))
+    }
+    if f == "filterRows" {
+        let rows = read_rows(a.at(0))
+        return .Some(json_idx(filter_rows(rows, a.at(1).get("query").text(), a.at(1).get("capability").text())))
+    }
+    if f == "libraryStats" {
+        return .Some(library_stats(a.at(0)))
+    }
+    if f == "allCapabilities" {
+        return .Some(json_list(capabilities_of(a.at(0))))
+    }
+    if f == "repoMarkdownLink" {
+        return .Some(as_text(repo_md_link(a.at(0))))
+    }
+    if f == "sourceUrl" {
+        return .Some(as_text(source_url(a.at(0).text(), a.at(1).or(""))))
+    }
+    if f == "mergeRows" {
+        // Indexes of the secondary ids that fill gaps.
+        let seen: Map<str, bool> = Map.new()
+        for id in a.at(0).list() {
+            let _ = seen.put(id.text(), true)
+        }
+        let out: Vec<u64> = []
+        let ids = a.at(1).list()
+        for i in 0..ids.len() {
+            if ids[i].truthy() && !seen.contains(ids[i].text()) {
+                out.push(i)
+            }
+        }
+        return .Some(json_idx(out))
+    }
+    .None
+}
+
+/// Sorted unique capabilities across the rows.
+pub fn capabilities_of(rows: V) -> Vec<str> {
+    let seen: Map<str, bool> = Map.new()
+    for r in rows.list() {
+        for c in r.get("capabilities").strs() {
+            let _ = seen.put(c.clone(), true)
+        }
+    }
+    let caps: Vec<str> = seen.keys()
+    caps.sort()
+    caps
+}
+
+/// A saved analysis as a compact library row. Payloads without the triage fields are
+/// "Unrated" rather than given a misleading verdict.
+priv fn library_row(p: V) -> str {
+    let id: str = p.get("repoId").or("")
+    let score: V = p.get("health").get("score")
+    let triage: bool = score.truthy() || p.get("red_flags").len() > 0 || p.get("pros").len() > 0 || p.get("cons").len() > 0
+    let fit: Fit = if triage { derive_fit(p.c) } else { Fit { level: "unrated", label: "Unrated", why: "Re-scan for a fit verdict" } }
+    let prev: V = p.get("prevFitLevel")
+    let moved: bool = prev.truthy() && !prev.is(fit.level) && fit.level != "unrated" && !prev.is("unrated")
+    let parts: Vec<str> = id.split("/")
+    let last: str = parts[parts.len() - 1].clone()
+    let langs: Vec<str> = []
+    for l in p.get("languages").list() {
+        if langs.len() < 3 {
+            langs.push(l.json())
+        }
+    }
+    let cached: V = p.get("cachedAt")
+    let blurb: str = first_sentence(p.get("eli5").c)
+    let o = Obj.new()
+    o.text("repoId", id)
+    o.text("name", if last.is_empty() { id } else { last })
+    o.bool("__demo__", p.get("__demo__").json() == "true")
+    o.raw("platform", p.get("platform").json_or("\"\""))
+    o.raw("fit", "{\"level\":${jstr(fit.level)},\"label\":${jstr(fit.label)},\"why\":${jstr(fit.why)}}")
+    o.raw("fitDelta", if moved { "{\"from\":${prev.json()},\"to\":${jstr(fit.level)}}" } else { "null" })
+    o.raw("health", score.json_nn("0"))
+    o.raw("stars", p.get("stars").json_nn("0"))
+    o.raw("category", p.get("category").json_or("\"\""))
+    o.raw("capabilities", p.get("capabilities").json_list())
+    o.raw("languages", json_arr(langs))
+    o.raw("blurb", p.get("description").json_or(jstr(blurb)))
+    o.raw("savedAt", p.get("saved_at").json_or(if cached.truthy() { jstr(date_iso(cached)) } else { "\"\"" }))
+    o.done()
+}
+
+/// `new Date(v).toISOString()` for a timestamp or ISO text.
+priv fn date_iso(v: V) -> str {
+    if v.is_str() {
+        return if parse_iso(v.text()) is .Some(ms) { iso_from_ms(ms) } else { "" }
+    }
+    iso_from_ms(v.num0())
+}
+
+const MINUTE: f64 = 60000.0
+
+/// Compact "scanned N ago"; future stamps (clock skew) read as "just now".
+pub fn relative_time(iso: str, now: f64) -> str {
+    let .Some(t) = parse_iso(iso) else { return "" }
+    let mins: f64 = (now - t) / MINUTE
+    if mins < 1.0 {
+        return "just now"
+    }
+    if mins < 60.0 {
+        return "${num_str(std.f64.floor(mins))}m ago"
+    }
+    let hours: f64 = mins / 60.0
+    if hours < 24.0 {
+        return "${num_str(std.f64.floor(hours))}h ago"
+    }
+    let days: f64 = hours / 24.0
+    if days < 30.0 {
+        return "${num_str(std.f64.floor(days))}d ago"
+    }
+    if days < 365.0 {
+        return "${num_str(std.f64.floor(days / 30.0))}mo ago"
+    }
+    "${num_str(std.f64.floor(days / 365.0))}y ago"
+}
+
+/// The row fields sorting and filtering read.
+pub struct Row {
+    pub id: str,
+    pub name: str,
+    pub health: f64,
+    pub stars: f64,
+    pub saved: f64,
+    pub fit: u64,
+    pub from_rank: u64,
+    pub to_rank: u64,
+    pub moved: bool,
+    pub language: str,
+    pub blurb: str,
+    pub category: str,
+    pub search: str,
+    pub caps: Vec<str>,
+    pub mastery: str,
+    pub scanned: Option<f64>,
+}
+
+pub fn read_rows(v: V) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for r in v.list() {
+        let delta: V = r.get("fitDelta")
+        out.push(Row {
+            id: r.get("repoId").text(),
+            name: r.get("name").text(),
+            health: r.get("health").num0(),
+            stars: r.get("stars").num0(),
+            saved: parse_iso(r.get("savedAt").text()) ?? 0.0,
+            fit: fit_rank(r.get("fit").get("level").text()),
+            from_rank: fit_rank(delta.get("from").text()),
+            to_rank: fit_rank(delta.get("to").text()),
+            moved: delta.truthy(),
+            language: r.get("languages").at(0).get("name").or(""),
+            blurb: r.get("blurb").or(""),
+            category: r.get("category").or(""),
+            search: r.get("searchText").or(""),
+            caps: r.get("capabilities").strs(),
+            mastery: r.get("masteryLevel").or("new"),
+            scanned: parse_iso(r.get("savedAt").text()),
+        })
+    }
+    out
+}
+
+/// Strong first; unknown levels last.
+pub fn fit_rank(level: str) -> u64 {
+    match level {
+        "strong" => 0,
+        "solid" => 1,
+        "care" => 2,
+        "risky" => 3,
+        "unrated" => 4,
+        _ => 9,
+    }
+}
+
+pub fn all_idx(rows: Vec<Row>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..rows.len() {
+        out.push(i)
+    }
+    out
+}
+
+/// Descending by number.
+pub fn desc(a: f64, b: f64) -> Ordering {
+    if a > b {
+        return .Less
+    }
+    if a < b { .Greater } else { .Equal }
+}
+
+priv fn then(first: Ordering, next: Ordering) -> Ordering { if first == .Equal { next } else { first } }
+
+/// by: 'fit' (default), 'health', 'name', 'recent' or 'stars'.
+pub fn sort_rows(rows: Vec<Row>, idx: Vec<u64>, by: str) -> Vec<u64> {
+    let out: Vec<u64> = idx.clone()
+    if by == "name" {
+        out.sort_by { x, y => locale_cmp(rows[x].id, rows[y].id) }
+    } else if by == "health" {
+        out.sort_by { x, y => then(desc(rows[x].health, rows[y].health), locale_cmp(rows[x].name, rows[y].name)) }
+    } else if by == "recent" {
+        out.sort_by { x, y => then(desc(rows[x].saved, rows[y].saved), locale_cmp(rows[x].name, rows[y].name)) }
+    } else if by == "stars" {
+        out.sort_by { x, y => then(desc(rows[x].stars, rows[y].stars), locale_cmp(rows[x].name, rows[y].name)) }
+    } else {
+        out.sort_by { x, y => then(rows[x].fit.cmp(rows[y].fit), then(desc(rows[x].health, rows[y].health), locale_cmp(rows[x].name, rows[y].name))) }
+    }
+    out
+}
+
+/// Relevance of a row for a lowercased query; 0 is no match.
+priv fn score_row(r: Row, q: str, terms: Vec<str>) -> u64 {
+    let id: str = std.text.lower(r.id)
+    let name: str = std.text.lower(r.name)
+    if id == q || name == q {
+        return 100
+    }
+    let blurb: str = std.text.lower(r.blurb)
+    let caps: str = std.text.lower(std.text.join(r.caps, " "))
+    let lang: str = std.text.lower(r.language)
+    let cat: str = std.text.lower(r.category)
+    let ext: str = std.text.lower(r.search)
+    let score: u64 = 0
+    if id.starts_with(q) || name.starts_with(q) {
+        score += 60
+    }
+    if id.contains(q) {
+        score += 40
+    }
+    if name.contains(q) {
+        score += 35
+    }
+    if blurb.contains(q) {
+        score += 20
+    }
+    if caps.contains(q) {
+        score += 15
+    }
+    if lang.contains(q) {
+        score += 10
+    }
+    if cat.contains(q) {
+        score += 8
+    }
+    if ext.contains(q) {
+        score += 5
+    }
+    if terms.len() > 1 {
+        let all: str = "$id $blurb $caps $lang $cat $ext"
+        for t in terms {
+            if !all.contains(t) {
+                return 0
+            }
+        }
+        score += terms.len() * 5
+    }
+    score
+}
+
+/// `s.split(/\s+/).filter(Boolean)`
+pub fn js_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if is_js_space(d.c) {
+            if i > from {
+                out.push(s[from..i].clone())
+            }
+            from = i + d.len
+        }
+        i += d.len
+    }
+    if from < s.len() {
+        out.push(s[from..s.len()].clone())
+    }
+    out
+}
+
+/// Rows matching the query and capability; with a query, best match first.
+pub fn filter_rows(rows: Vec<Row>, query: str, capability: str) -> Vec<u64> {
+    let q: str = std.text.lower(js_trim(query))
+    let terms: Vec<str> = js_words(q)
+    let out: Vec<u64> = []
+    let scores: Map<str, u64> = Map.new()
+    for i in 0..rows.len() {
+        if !capability.is_empty() && !rows[i].caps.contains(capability) {
+            continue
+        }
+        if q.is_empty() {
+            out.push(i)
+            continue
+        }
+        let s: u64 = score_row(rows[i], q, terms)
+        if s > 0 {
+            out.push(i)
+            let _ = scores.put(rows[i].id.clone(), s)
+        }
+    }
+    if !q.is_empty() {
+        out.sort_by { x, y => (scores.lookup(rows[y].id) ?? 0).cmp(scores.lookup(rows[x].id) ?? 0) }
+    }
+    out
+}
+
+/// Counts per fit level and the mean health of the rows that carry one.
+pub fn library_stats(rows: V) -> str {
+    let levels: Vec<str> = ["strong", "solid", "care", "risky", "unrated"]
+    let counts: Vec<u64> = [0, 0, 0, 0, 0]
+    let sum: f64 = 0.0
+    let n: f64 = 0.0
+    for r in rows.list() {
+        let k: u64 = fit_rank(r.get("fit").get("level").text())
+        counts[if k > 4 { 4 } else { k }] += 1
+        let h: f64 = r.get("health").num0()
+        if h > 0.0 {
+            sum += h
+            n += 1.0
+        }
+    }
+    let by = Obj.new()
+    for i in 0..5 {
+        by.int(levels[i], counts[i])
+    }
+    let o = Obj.new()
+    o.int("total", rows.len())
+    o.raw("byFit", by.done())
+    o.raw("avgHealth", if n > 0.0 { jnum(js_round(sum / n)) } else { "null" })
+    o.done()
+}
+
+/// Where a repo lives, by platform; bare names fall back to a GitHub search.
+pub fn source_url(platform: str, id: str) -> str {
+    match platform {
+        "gitlab" => "https://gitlab.com/$id",
+        "npm" => "https://www.npmjs.com/package/$id",
+        "pypi" => "https://pypi.org/project/$id/",
+        _ => if id.contains("/") { "https://github.com/$id" } else { "https://github.com/search?q=${encode_uri(id)}&type=repositories" },
+    }
+}
+
+pub fn library_filters_call(f: str, a: V) -> Option<str> {
+    if f == "applyFilters" {
+        return .Some(json_idx(apply_filters(read_rows(a.at(0)), a.at(1), a.at(2))))
+    }
+    .None
+}
+
+/// Which library rows are visible, and in what order. `ctx` carries the lookup tables as
+/// plain objects: decisions, evals, rubric, collections, nlFilter.
+pub fn apply_filters(rows: Vec<Row>, state: V, ctx: V) -> Vec<u64> {
+    let sort: str = state.get("sort").text()
+    let decisions: V = ctx.get("decisions")
+    let evals: V = ctx.get("evals")
+    let out: Vec<u64> = sort_rows(rows, filter_rows(rows, state.get("query").text(), state.get("capability").text()), sort)
+
+    if sort == "decided" && !decisions.nullish() {
+        let at: Vec<f64> = []
+        for r in rows {
+            at.push(parse_iso(decisions.get(r.id).get("savedAt").text()) ?? 0.0)
+        }
+        out.sort_by { x, y => then(desc(at[x], at[y]), locale_cmp(rows[x].name, rows[y].name)) }
+    }
+    if sort == "delta" {
+        // Changed repos float up; improved before regressed.
+        out.sort_by { x, y => then(delta_rank(rows[x]).cmp(delta_rank(rows[y])), locale_cmp(rows[x].name, rows[y].name)) }
+    }
+    if sort == "eval" && !evals.nullish() {
+        let score: Vec<f64> = []
+        for r in rows {
+            score.push(compute_score(evals.get(r.id), ctx.get("rubric")) ?? -1.0)
+        }
+        out.sort_by { x, y => then(desc(score[x], score[y]), locale_cmp(rows[x].name, rows[y].name)) }
+    }
+
+    let board: V = state.get("collection")
+    let boards: V = ctx.get("collections")
+    let ids: V = V { c: .None }
+    if board.truthy() && !boards.nullish() {
+        for c in boards.list() {
+            if c.get("id").json() == board.json() {
+                ids = c.get("repoIds")
+                break
+            }
+        }
+    }
+    let decision: V = state.get("decision")
+    let lang: str = std.text.lower(state.get("lang").or(""))
+    let kept: Vec<u64> = []
+    for i in out {
+        let d: V = decisions.get(rows[i].id)
+        let on_board: bool = !board.truthy() || boards.nullish() || ids.has(rows[i].id)
+        let decided: bool = if decisions.nullish() || !decision.truthy() {
+            true
+        } else if decision.is("undecided") {
+            d.undef()
+        } else {
+            d.get("decision").is(decision.text())
+        }
+        let learned: bool = !state.get("mastery").truthy() || state.get("mastery").is(rows[i].mastery)
+        if on_board && decided && learned && (!state.get("review").truthy() || wants_review(rows[i], d, ctx.get("now").num0())) && (lang.is_empty() || std.text.lower(rows[i].language) == lang) {
+            kept.push(i)
+        }
+    }
+
+    // The AI-ranked id list restricts the rows and sets their order.
+    let nl: V = ctx.get("nlFilter")
+    if nl.get("ids").len() > 0 {
+        let order: Map<str, u64> = Map.new()
+        for id in nl.get("ids").list() {
+            let n: u64 = order.len()
+            let _ = order.put(id.text(), n)
+        }
+        let ranked: Vec<u64> = []
+        for i in kept {
+            if order.contains(rows[i].id) {
+                ranked.push(i)
+            }
+        }
+        ranked.sort_by { x, y => (order.lookup(rows[x].id) ?? 0).cmp(order.lookup(rows[y].id) ?? 0) }
+        return ranked
+    }
+    if nl.truthy() && !nl.get("error").truthy() {
+        return []
+    }
+    kept
+}
+
+/// On trial or on hold, or last scanned over two weeks ago. A scan without a readable date
+/// counts too: hiding it would lose work silently.
+priv fn wants_review(r: Row, d: V, now: f64) -> bool {
+    if d.get("decision").is("trial") || d.get("decision").is("hold") {
+        return true
+    }
+    let .Some(at) = r.scanned else { return true }
+    at < now - 1209600000.0
+}
+
+priv fn delta_rank(r: Row) -> u64 {
+    if !r.moved {
+        return 2
+    }
+    if r.to_rank < r.from_rank { 0 } else { 1 }
+}
+
+const DEFAULT_RUBRIC: str = """
+[{"id":"docs","name":"Documentation","weight":1},
+{"id":"types","name":"Type safety","weight":1},
+{"id":"maint","name":"Maintenance","weight":1}]
+"""
+
+pub fn evaluations_call(f: str, a: V) -> Option<str> {
+    if f == "DEFAULT_RUBRIC" {
+        return .Some(DEFAULT_RUBRIC)
+    }
+    if f == "computeScore" {
+        return .Some(if compute_score(a.at(0), a.at(1)) is .Some(s) { jnum(s) } else { "null" })
+    }
+    .None
+}
+
+/// Weighted average (1 to 5) over the scored criteria; `.None` when none are.
+pub fn compute_score(evaluation: V, rubric: V) -> Option<f64> {
+    let sum: f64 = 0.0
+    let total: f64 = 0.0
+    for crit in rubric.list() {
+        let s: f64 = evaluation.get("scores").get(crit.get("id").show()).num() ?? 0.0
+        if s >= 1.0 && s <= 5.0 {
+            let w: f64 = if crit.get("weight").truthy() { crit.get("weight").num0() } else { 1.0 }
+            sum += s * w
+            total += w
+        }
+    }
+    if total == 0.0 { .None } else { .Some(sum / total) }
+}
+
+const COLORS: [str; 8] = ["#818cf8", "#22c55e", "#38bdf8", "#f59e0b", "#ef4444", "#c084fc", "#f472b6", "#2dd4bf"]
+const MAX_NAME: u64 = 60
+
+/// Collections group repos the user is evaluating together. Ids and timestamps come from the
+/// caller. The add/remove/rename functions return undefined when nothing changes.
+pub fn collections_call(f: str, a: V) -> Option<str> {
+    let col: V = a.at(0)
+    if f == "COLLECTION_COLORS" {
+        let out: Vec<str> = []
+        for c in COLORS {
+            out.push(c.clone())
+        }
+        return .Some(json_list(out))
+    }
+    if f == "nextColor" {
+        let n: i64 = if kind_of(col.c) == .Some(.Number) { col.num0().to_i64() } else { 0 }
+        return .Some(as_text(COLORS[((n % 8 + 8) % 8).to_u64()]))
+    }
+    if f == "makeCollection" {
+        let opts: V = a.at(1)
+        let now: str = opts.get("now").json_nn("\"\"")
+        let o = Obj.new()
+        o.raw("id", opts.get("id").json_nn("\"\""))
+        o.text("name", js_trim(col.or("")))
+        o.raw("color", opts.get("color").json_or(jstr(COLORS[0])))
+        o.raw("repoIds", "[]")
+        o.raw("createdAt", now)
+        o.raw("updatedAt", now)
+        return .Some(o.done())
+    }
+    if f == "validateCollectionName" {
+        let err: str = name_error(js_trim(col.or("")), a.at(1))
+        return .Some("{\"ok\":${jbool(err.is_empty())},\"error\":${jstr(err)}}")
+    }
+    if f == "renameCollection" {
+        return .Some(with_fields(col, [("name", jstr(js_trim(a.at(1).or("")))), ("updatedAt", stamp(col, a.at(2)))]))
+    }
+    if f == "collectionContains" {
+        return .Some(jbool(col_has(col, a.at(1))))
+    }
+    if f == "addRepoToCollection" {
+        return .Some(if col_has(col, a.at(1)) { "" } else { add_repo(col, a.at(1), a.at(2)) })
+    }
+    if f == "removeRepoFromCollection" {
+        return .Some(if col_has(col, a.at(1)) { remove_repo(col, a.at(1), a.at(2)) } else { "" })
+    }
+    if f == "toggleRepoInCollection" {
+        return .Some(if col_has(col, a.at(1)) { remove_repo(col, a.at(1), a.at(2)) } else { add_repo(col, a.at(1), a.at(2)) })
+    }
+    if f == "repoCollections" {
+        let out: Vec<u64> = []
+        let cols = col.list()
+        for i in 0..cols.len() {
+            if col_has(cols[i], a.at(1)) {
+                out.push(i)
+            }
+        }
+        return .Some(json_idx(out))
+    }
+    .None
+}
+
+priv fn name_error(clean: str, existing: V) -> str {
+    if clean.is_empty() {
+        return "Name can’t be empty."
+    }
+    if utf16_len(clean) > MAX_NAME {
+        return "Name is too long ($MAX_NAME max)."
+    }
+    let low: str = std.text.lower(clean)
+    for c in existing.list() {
+        if c.get("name").is_str() && std.text.lower(js_trim(c.get("name").text())) == low {
+            return "A collection with that name already exists."
+        }
+    }
+    ""
+}
+
+/// `now || col.updatedAt` as JSON; "" when both are undefined.
+priv fn stamp(col: V, opts: V) -> str {
+    let old: V = col.get("updatedAt")
+    if opts.get("now").truthy() { opts.get("now").json() } else if old.undef() { "" } else { old.json() }
+}
+
+pub fn col_has(col: V, id: V) -> bool { id.is_str() && col.get("repoIds").has(id.text()) }
+
+priv fn add_repo(col: V, id: V, opts: V) -> str {
+    let ids: Vec<str> = []
+    for x in col.get("repoIds").list() {
+        ids.push(x.json())
+    }
+    ids.push(id.json())
+    with_fields(col, [("repoIds", json_arr(ids)), ("updatedAt", stamp(col, opts))])
+}
+
+priv fn remove_repo(col: V, id: V, opts: V) -> str {
+    let ids: Vec<str> = []
+    for x in col.get("repoIds").list() {
+        if !x.is(id.text()) {
+            ids.push(x.json())
+        }
+    }
+    with_fields(col, [("repoIds", json_arr(ids)), ("updatedAt", stamp(col, opts))])
+}
+
+/// `{ ...v, key: json, … }`: existing keys keep their place. Empty JSON leaves a key out.
+pub fn with_fields(v: V, fields: Vec<(str, str)>) -> str {
+    let o = Obj.new()
+    let keys: Vec<str> = v.keys()
+    for k in keys {
+        let json: str = v.get(k).json()
+        for f in fields {
+            if f.0 == k {
+                json = f.1.clone()
+            }
+        }
+        if !json.is_empty() {
+            o.raw(k, json)
+        }
+    }
+    for f in fields {
+        if !keys.contains(f.0) && !f.1.is_empty() {
+            o.raw(f.0, f.1)
+        }
+    }
+    o.done()
+}
+
+const DECISIONS: str = "adopt trial hold reject"
+pub const DECISION_META: str = """
+{"adopt":{"label":"Adopt","color":"var(--ok-ink)","bg":"var(--ok-bg)","border":"var(--ok-edge)"},
+"trial":{"label":"Trial","color":"#60a5fa","bg":"rgba(59,130,246,.1)","border":"rgba(59,130,246,.35)"},
+"hold":{"label":"Hold","color":"var(--warn-ink)","bg":"var(--warn-bg)","border":"var(--warn-edge)"},
+"reject":{"label":"Reject","color":"var(--bad-ink)","bg":"var(--bad-bg)","border":"var(--bad-edge)"}}
+"""
+
+/// Adoption decisions. The caller passes the current time last.
+pub fn decision_log_call(f: str, a: V) -> Option<str> fails { Thrown } {
+    let raw: V = a.at(0)
+    let known: bool = raw.get("decision").is_str() && DECISIONS.split(" ").contains(raw.get("decision").text())
+    if f == "DECISIONS" {
+        return .Some(json_list(DECISIONS.split(" ")))
+    }
+    if f == "DECISION_META" {
+        return .Some(DECISION_META)
+    }
+    if f == "buildDecision" {
+        if !raw.get("repoId").truthy() {
+            fail Thrown { msg: "Decision needs a repoId" }
+        }
+        if !known {
+            fail Thrown { msg: "Invalid decision: \"${raw.get("decision").show()}\". Must be one of: ${DECISIONS.replace(" ", ", ")}" }
+        }
+        return .Some(decision(raw, raw.get("repoId").show(), raw.get("timestamp").json_or(a.at(1).json())))
+    }
+    if f == "normalizeDecision" {
+        let id: str = js_trim(raw.get("repoId").or(""))
+        if id.is_empty() || !known {
+            return .Some("null")
+        }
+        let at: V = raw.get("timestamp")
+        return .Some(decision(raw, id, if at.is_str() { at.json() } else { a.at(1).json() }))
+    }
+    .None
+}
+
+priv fn decision(raw: V, id: str, at: str) -> str {
+    let o = Obj.new()
+    o.text("repoId", id)
+    o.val("decision", raw.get("decision"))
+    o.text("note", js_trim(raw.get("note").or("")))
+    o.raw("timestamp", at)
+    o.done()
+}
+
+/// "Diff since I last looked": two cached analyses compared. The caller passes the time last.
+pub fn diff_analysis_call(f: str, a: V) -> Option<str> {
+    if f == "daysSince" {
+        return .Some(days_since(a.at(0), a.at(1).num0()))
+    }
+    if f == "diffAnalyses" {
+        if !a.at(0).truthy() || !a.at(1).truthy() {
+            return .Some("null")
+        }
+        return .Some(diff_analyses(a.at(0), a.at(1), a.at(2).num0()))
+    }
+    .None
+}
+
+priv fn days_since(stamp: V, now: f64) -> str {
+    if !stamp.truthy() {
+        return "null"
+    }
+    let t: Option<f64> = if stamp.is_str() { parse_iso(stamp.text()) } else { stamp.num() }
+    let .Some(ms) = t else { return "0" }
+    if now >= ms { jnum(std.f64.floor((now - ms) / 86400000.0)) } else { "0" }
+}
+
+/// `Number(d.health?.score ?? d.health ?? 0)`
+priv fn health_of(d: V) -> Option<f64> {
+    let s: V = d.get("health").get("score")
+    let h: V = if s.nullish() { d.get("health") } else { s }
+    if h.nullish() { .Some(0.0) } else { h.num() }
+}
+
+priv fn snapshot_fit(d: V) -> str {
+    let score: f64 = health_of(d) ?? 0.0
+    let warns: u64 = 0
+    for f in d.get("red_flags").list() {
+        if !f.get("severity").is("ok") {
+            warns += 1
+        }
+    }
+    if score >= 85.0 && warns == 0 {
+        return "strong"
+    }
+    if score >= 70.0 && warns <= 1 {
+        return "solid"
+    }
+    if score >= 50.0 && warns <= 3 {
+        return "care"
+    }
+    if score > 0.0 {
+        return "risky"
+    }
+    if warns == 0 { "solid" } else if warns <= 2 { "care" } else { "risky" }
+}
+
+priv fn num_delta(before: Option<f64>, after: Option<f64>) -> str {
+    let o = Obj.new()
+    o.raw("before", opt_num(before))
+    o.raw("after", opt_num(after))
+    let dir: str = "same"
+    if before is .Some(b) && after is .Some(x) {
+        o.num("delta", x - b)
+        dir = if x > b { "up" } else if x < b { "down" } else { "same" }
+    } else {
+        o.raw("delta", "null")
+    }
+    o.text("direction", dir)
+    o.done()
+}
+
+pub fn opt_num(n: Option<f64>) -> str { if n is .Some(x) { jnum(x) } else { "null" } }
+
+/// Unique, truthy flag titles as JSON, in order.
+priv fn flag_titles(d: V) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in d.get("red_flags").list() {
+        let t: str = f.get("title").json()
+        if f.get("title").truthy() && !out.contains(t) {
+            out.push(t)
+        }
+    }
+    out
+}
+
+priv fn without(xs: Vec<str>, other: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for x in xs {
+        if !other.contains(x) {
+            out.push(x.clone())
+        }
+    }
+    json_arr(out)
+}
+
+priv fn diff_analyses(prev: V, next: V, now: f64) -> str {
+    let was: str = snapshot_fit(prev)
+    let is_now: str = snapshot_fit(next)
+    let r0: u64 = fit_rank(was)
+    let r1: u64 = fit_rank(is_now)
+    let fit = Obj.new()
+    fit.text("before", was)
+    fit.text("after", is_now)
+    fit.bool("changed", was != is_now)
+    fit.text("direction", if r1 < r0 { "up" } else if r1 > r0 { "down" } else { "same" })
+
+    let v0: V = prev.get("version")
+    let v1: V = next.get("version")
+    let version: str = "null"
+    if v0.truthy() || v1.truthy() {
+        version = "{\"before\":${v0.json_or("null")},\"after\":${v1.json_or("null")},\"changed\":${jbool(v0.json() != v1.json())}}"
+    }
+    let old = flag_titles(prev)
+    let new = flag_titles(next)
+    let stars0: V = prev.get("stars")
+    let stars1: V = next.get("stars")
+    let o = Obj.new()
+    o.raw("days_since_prev", days_since(prev.get("cachedAt"), now))
+    o.raw("star_delta", num_delta(if stars0.nullish() { .Some(0.0) } else { stars0.num() }, if stars1.nullish() { .Some(0.0) } else { stars1.num() }))
+    o.raw("health_delta", num_delta(health_of(prev), health_of(next)))
+    o.raw("fit_delta", fit.done())
+    o.raw("new_flags", without(new, old))
+    o.raw("removed_flags", without(old, new))
+    o.raw("version_delta", version)
+    o.done()
+}
+
+/// `[owner/name](its page)`, with brackets in the name escaped.
+pub fn repo_md_link(r: V) -> str {
+    let id: str = r.get("repoId").or("")
+    let label: str = id.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+    "[$label](${source_url(r.get("platform").or(""), id)})"
+}

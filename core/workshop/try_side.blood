@@ -1,0 +1,203 @@
+namespace workshop
+
+// Trying parts that are compiled: every function, class and method is called with example input, one request on a line, and
+// the first one that gives something back counts. What's asked is written here, because only the types say what fits.
+
+/// One request to the program with the parts in it, and what it's for.
+pub struct SideAsk {
+    pub slot: str,
+    pub way: str = "",
+    pub line: str,
+    pub given: str = "",
+    /// Only makes the thing that the next request is about.
+    pub sets_up: bool = false,
+}
+
+const C_WHOLE: [str; 30] = [
+    "int", "unsigned", "long", "short", "char", "size_t", "ssize_t", "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t",
+    "uint", "uchar", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "ptrdiff_t", "intptr_t", "uintptr_t", "byte", "uint_fast8_t",
+]
+
+/// `const std::vector<float> &` without what only says how it arrives.
+priv fn bare_type(ty: str) -> str {
+    let s: str = " ${ty.replace("&", " ").replace("*", " * ").replace("std::", " ")} "
+    for w in [" const ", " volatile ", " struct ", " enum ", " class ", " constexpr ", " unsigned long ", " unsigned int ", " unsigned char ", " unsigned short "] { while s.contains(w) { s = s.replace(w, if w.starts_with(" unsigned") { " size_t " } else { " " }) } }
+    s.trim().clone()
+}
+
+/// Something that could go in, as JSON; the `t`th try.
+priv fn native_example(name: str, ty: str, t: u64) -> str {
+    let s: str = bare_type(ty)
+    let n: str = std.text.ascii_lower_str(name)
+    let head: str = head_of(s)
+    if s.contains("char") && s.ends_with("*") || one_of(head, ["string", "string_view", "path", "filesystem::path", "StringPiece", "QString"]) {
+        if n.contains("path") || n.contains("file") { return ["\"example.txt\"", "\"example\"", "\"a/b.txt\"", "\"\""][t % 4].clone() }
+        return ["\"Hello world\"", "\"1\"", "\"{\\\"a\\\": 1}\"", "\"\""][t % 4].clone()
+    }
+    if s.ends_with("*") {
+        let of: str = s[0..s.len() - 1].trim().clone()
+        if of == "void" { return ["\"Hello world\"", "[1,2,3,4]", "[0,0,0,0]", "[1]"][t % 4].clone() }
+        if one_of(of, C_WHOLE) || one_of(of, ["float", "double"]) { return ["[1,2,3,4]", "[3,1,2]", "[0,1,0,1,0,1,0,1,0,1,0,1]", "[1]"][t % 4].clone() }
+        return ["{}", "null", "[{},{},{},{}]", "[1,2,3]", ANY_MADE][t % 5].clone()
+    }
+    if one_of(head, ["vector", "span", "array", "list", "deque", "set", "unordered_set", "initializer_list", "ArrayRef", "Span"]) {
+        let a: u64 = std.text.find(s, "<") ?? s.len()
+        let of: str = if a + 1 < s.len() { form_parts(s[a + 1..(std.text.rfind(s, ">") ?? s.len())].clone())[0].clone() } else { "int" }
+        let one: str = native_example("", of, t)
+        let two: str = native_example("", of, t + 1)
+        return if head == "array" { "[$one,$two,$one]" } else if t == 3 { "[]" } else { "[$one,$two]" }
+    }
+    if one_of(head, ["map", "unordered_map"]) { return ["{\"a\":1}", "{\"1\":2}", "{\"a\":\"b\"}", "{}"][t % 4].clone() }
+    if one_of(head, ["optional"]) { return ["1", "null", "\"a\"", "null"][t % 4].clone() }
+    if head == "bool" { return if t % 2 == 0 { "true" } else { "false" } }
+    if one_of(head, ["float", "double", "T"]) { return ["0.5", "3", "1", "0"][t % 4].clone() }
+    if one_of(head, C_WHOLE) { return ["3", "1", "8", "0"][t % 4].clone() }
+    // A name of the project's own is mostly a number under another name, or something that can be made from nothing.
+    ["3", "{}", "\"Hello\"", "[1,2,3]", ANY_MADE][t % 5].clone()
+}
+
+/// The last thing of the right kind that another function made. That's how most C is used.
+const ANY_MADE: str = "{\"$$\":\"any\"}"
+
+/// How many different tries there are for these arguments.
+priv fn native_tries(takes: Vec<Port>) -> u64 { if native_args(takes, 4).contains(ANY_MADE) { 5 } else { 4 } }
+
+/// The arguments for one try. What can be left out is.
+priv fn native_args(takes: Vec<Port>, t: u64) -> str {
+    let out: Vec<str> = []
+    for p in native_takes(takes) { if !p.free { out.push(native_example(p.name, p.ty, t)) } }
+    rl.json_arr(out)
+}
+
+/// The same for people: something another function made goes by the name it has here.
+priv fn native_shown(takes: Vec<Port>, t: u64) -> str {
+    let out: Vec<str> = []
+    for p in native_takes(takes) { if !p.free {
+        let one: str = native_example(p.name, p.ty, t)
+        out.push(if one == ANY_MADE { if p.name.is_empty() { "it" } else { p.name.clone() } } else { one })
+    } }
+    rl.json_arr(out)
+}
+
+/// `cJSON_Delete`, `hashmap_free`: after it, what the others made is gone.
+priv fn ends_it(name: str) -> bool {
+    let n: str = std.text.ascii_lower_str(name)
+    for w in ["free", "delete", "destroy", "close", "release", "dispose", "deinit", "cleanup"] { if n.contains(w) { return true } }
+    false
+}
+
+/// Everything to ask a part's program, best try first.
+pub fn side_asks(p: Part, k: Kit) -> Vec<SideAsk> {
+    let out: Vec<SideAsk> = []
+    // What needs nothing of the project's own comes first: it may make what the others want.
+    let all: Vec<(Give, str, str)> = []
+    for turn in 0..3 { for x in tried_gives(p, k) { 
+        let when: u64 = if ends_it(x.0.name) { 2 } else if (p.lang.is_c() && native_tries(x.0.takes) == 5) || args_of(p.lang, x.0.takes, 0).contains(ANY_MADE) { 1 } else { 0 }
+        if when == turn { all.push(x.clone()) }
+    } }
+    for x in all {
+        let g: view Give = x.0
+        if g.kind != "function" && g.kind != "class" { continue }
+        for t in 0..tries_of(p.lang, g.takes) {
+            let a: str = args_of(p.lang, g.takes, t)
+            if g.kind == "function" || !only_itself(g) { out.push(SideAsk { slot: g.slot.clone(), line: call_line(x.2, g.slot, a), given: shown_of(p.lang, g.takes, t) }) }
+        }
+        if g.kind != "class" { continue }
+        for w in g.ways {
+            // What a thing is made of can change what it does, also when nothing else goes in.
+            for t in 0..if w.field { 4 } else if w.direct { tries_of(p.lang, w.takes) } else { std.num.max(tries_of(p.lang, w.takes), tries_of(p.lang, g.takes)) } {
+                let b: str = if w.field { "[]" } else { args_of(p.lang, w.takes, t) }
+                if w.direct {
+                    out.push(SideAsk { slot: g.slot.clone(), way: w.name.clone(), line: call_line(x.2, "${g.slot}.${w.name}", b), given: if w.field { b.clone() } else { shown_of(p.lang, w.takes, t) } })
+                    continue
+                }
+                if only_itself(g) { continue }
+                // A fresh one every time. The number 0 is whatever was made last.
+                let a: str = args_of(p.lang, g.takes, t)
+                out.push(SideAsk { slot: g.slot.clone(), line: call_line(x.2, g.slot, a), given: a, sets_up: true })
+                out.push(SideAsk { slot: g.slot.clone(), way: w.name.clone(), line: "{\"on\":{\"$$\":\"thing\",\"v\":0},\"way\":${rl.jstr(w.name)},\"args\":$b}", given: if w.field { b.clone() } else { shown_of(p.lang, w.takes, t) } })
+            }
+        }
+    }
+    out
+}
+
+priv fn call_line(module: str, key: str, args: str) -> str { "{\"call\":[${rl.jstr(module)},${rl.jstr(key)}],\"args\":$args}" }
+
+/// One answer, in the words of the other testers.
+priv fn heard_one(a: SideAsk, answer: str) -> TriedGive {
+    let g = TriedGive { slot: a.slot.clone(), way: a.way.clone(), how: "~", given: rl.one_line(a.given, 160) }
+    let v = rl.V.of(rl.json_parse(answer) ?? "{}")
+    if !answer.starts_with("{\"ok\":") {
+        g.why = rl.one_line(v.get("why").text(), 300)
+        if g.why.starts_with("there is no ") {
+            g.how = "x"
+            g.why = "can't be called from outside its project"
+        }
+        return g
+    }
+    let got: str = answer[6..std.num.max(answer.trim_end().len(), 7) - 1].clone()
+    g.gave = if got.starts_with("\"") { .Text } else if got.starts_with("[") { .List } else if got.starts_with("{\"$$\":\"thing\"") { .Own } else if got.starts_with("{\"$$\":\"bytes\"") { .Bytes } else if got.starts_with("{\"$$\":\"number\"") { .Number } else if got.starts_with("{") { .Table } else if got == "true" || got == "false" { .Flag } else if got == "null" { .Nothing } else { .Number }
+    // What's quicker to read than how it travels: the time itself, a number too big for JSON, and how many bytes.
+    let is: rl.V = v.get("ok")
+    let kind: str = if is.is_obj() { is.get("$$").text() } else { "" }
+    if g.gave == .Own && is.get("show").is_obj() && is.get("show").get("$$").text() == "time" {
+        g.gave = .Time
+        g.got = is.get("show").get("v").text()
+        g.how = "+"
+        return g
+    }
+    if kind == "call" {
+        g.gave = .Function
+        g.got = "a function"
+        g.how = "+"
+        return g
+    }
+    if kind == "bytes" || kind == "number" {
+        let raw: str = is.get("v").text()
+        g.got = if kind == "number" { rl.one_line(raw, 160) } else { count(raw.replace("=", "").len() * 3 / 4, "byte") }
+        g.how = "+"
+        return g
+    }
+    if g.gave == .Own { g.made = rl.one_line(v.get("ok").get("made").text(), 80) }
+    g.got = if g.gave == .Text { rl.one_line(v.get("ok").text(), 160) } else if g.gave == .Own { "a ${g.made}" } else { rl.one_line(got, 160) }
+    g.how = if g.gave == .Nothing { "." } else { "+" }
+    g
+}
+
+/// What came of it all: for everything the best of its tries.
+pub fn side_heard(asks: Vec<SideAsk>, answers: Vec<str>) -> Vec<TriedGive> {
+    let out: Vec<TriedGive> = []
+    for i in 0..std.num.min(asks.len(), answers.len()) {
+        if asks[i].sets_up { continue }
+        let g: TriedGive = heard_one(asks[i], answers[i])
+        // Nothing to call it on: what matters is why the thing couldn't be made.
+        if i > 0 && asks[i - 1].sets_up && !answers[i - 1].starts_with("{\"ok\":") { g.why = heard_one(asks[i - 1], answers[i - 1]).why }
+        let had: bool = false
+        for o in mut out {
+            if o.slot != g.slot || o.way != g.way { continue }
+            had = true
+            if (g.how == "+" && o.how != "+") || (g.how == "." && o.how != "+" && o.how != ".") { o = g.clone() }
+        }
+        if !had { out.push(g) }
+    }
+    out
+}
+
+/// What was put on the shelf before ReapoLens knew that `unsigned int *` is a row of numbers says "number" there.
+priv fn native_view_of(takes: Vec<Port>) -> Vec<Port> {
+    let out: Vec<Port> = native_takes(takes)
+    for p in mut out { if p.shape == .Number && pointed(p.ty) is .Some(s) { p.shape = s } }
+    out
+}
+
+/// A C or C++ part as a build sees it: without the lengths and places that ReapoLens fills in.
+priv fn native_view(p: Part) -> Part {
+    let q: Part = p.clone()
+    q.packs = []
+    for g in mut q.gives {
+        g.takes = native_view_of(g.takes)
+        for w in mut g.ways { w.takes = native_view_of(w.takes) }
+    }
+    q
+}

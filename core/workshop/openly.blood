@@ -1,0 +1,178 @@
+namespace workshop
+
+// What may leave this Mac. A repo counts as public only when GitHub said so. One that nobody asked about, one where the
+// answer didn't come, and a folder on this Mac are all treated as private: their code isn't shown to an AI unless the
+// user asks for a round about their own projects, and their names are never searched for.
+
+/// Whether anybody can read a repo.
+@derive(Copy, std.Eq)
+pub enum Sight { Public, Private, Unknown }
+
+pub fn Sight.label(s: Sight) -> str { match s { .Public => "public", .Private => "private", .Unknown => "unknown" } }
+
+/// The repos that are known to be public. Whatever isn't in here is private; `shut` are those that are known to be.
+pub struct Openly { pub repos: Set<str>, pub shut: Set<str> }
+
+/// These repos are public. For tests, and for whoever just saw it for themselves.
+pub fn open_repos(repos: Vec<str>) -> Openly {
+    let o: Openly = no_one()
+    for r in repos { o.repos.insert(repo_key(r)) }
+    o
+}
+
+pub fn no_one() -> Openly { Openly { repos: Set.new(), shut: Set.new() } }
+
+/// Whether something is known to be private, not only kept safe because nobody can tell.
+pub fn Openly.is_shut(o: Openly, id: str) -> bool { is_mine(id) || o.shut.contains(repo_key(id)) }
+
+/// `a/b` and `a/b#part` in one form.
+/// The repos that these parts come from, each once.
+pub fn repos_of(parts: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in parts { let k: str = repo_key(id); if !k.is_empty() && !out.contains(k) { out.push(k) } }
+    out
+}
+
+priv fn repo_key(id: str) -> str { std.text.ascii_lower_str(id[0..std.text.find(id, "#") ?? id.len()].trim()) }
+
+pub fn Openly.has(o: Openly, id: str) -> bool {
+    let k: str = repo_key(id)
+    !is_mine(k) && o.repos.contains(k)
+}
+
+/// GitHub's own words about a repo. Only a clear "not private" counts as public.
+pub fn sight_in(meta: str) -> Sight {
+    let v = rl.V.of(rl.json_parse(meta) ?? "{}")
+    let closed: str = v.get("private").json().trim().clone()
+    if v.get("full_name").text().is_empty() || !one_of(closed, ["true", "false"]) { return .Unknown }
+    let said: str = v.get("visibility").text()
+    if closed == "false" && (said.is_empty() || said == "public") { .Public } else { .Private }
+}
+
+/// The list on disk: every repo that was asked about, what came back, and when.
+pub struct Sighting { pub repo: str, pub sight: Sight, pub at: u64 }
+
+pub fn sightings_json(all: Vec<Sighting>) -> str {
+    let rows: Vec<str> = []
+    for x in all {
+        let o = rl.Obj.new()
+        o.text("repo", x.repo)
+        o.text("is", x.sight.label())
+        o.int("at", x.at)
+        rows.push(o.done())
+    }
+    "{\"v\":1,\"repos\":${rl.json_arr(rows)}}"
+}
+
+/// A file that can't be read, or a word in it that nobody knows, makes nothing public.
+pub fn sightings_from(text: str) -> Vec<Sighting> {
+    let out: Vec<Sighting> = []
+    for x in rl.V.of(rl.json_parse(text) ?? "{}").get("repos").list() {
+        let repo: str = repo_key(x.get("repo").text())
+        if repo.is_empty() { continue }
+        out.push(Sighting { repo, sight: match x.get("is").text() { "public" => .Public, "private" => .Private, _ => .Unknown }, at: whole(x.get("at")) })
+    }
+    out
+}
+
+/// Notes what was found out about a repo; the last word counts.
+pub fn sighted(mut all: Vec<Sighting>, repo: str, sight: Sight, at: u64) {
+    let k: str = repo_key(repo)
+    all.retain { x => x.repo != k }
+    all.push(Sighting { repo: k, sight, at })
+}
+
+pub fn openly_of(all: Vec<Sighting>) -> Openly {
+    let o: Openly = no_one()
+    for x in all {
+        let _ = o.repos.remove(x.repo)
+        let _ = o.shut.remove(x.repo)
+        if x.sight == .Public { o.repos.insert(x.repo.clone()) } else if x.sight == .Private { o.shut.insert(x.repo.clone()) }
+    }
+    o
+}
+
+// ---- What a search may say ----
+
+/// The names that no search may have in it, each as its words.
+pub struct Guard { pub names: Vec<Vec<str>> }
+
+/// Names with fewer letters than this are too common to look for: `x`, `ui`.
+const SHORTEST_NAME: u64 = 3
+
+/// `repos`: all that's on the shelf. `also`: other names to keep here, such as the user's own.
+pub fn guard_for(repos: Vec<str>, open: Openly, also: Vec<str>) -> Guard {
+    let g = Guard { names: [] }
+    for r in repos {
+        if open.has(r) { continue }
+        let key: str = repo_key(r)
+        // `me/ml`: half a name can be too short to look for, the whole of it isn't.
+        g.keep(key)
+        for half in key.split("/") { if half != "local" { g.keep(half.clone()) } }
+    }
+    for a in also { g.keep(a) }
+    g
+}
+
+priv fn Guard.keep(mut g: Guard, name: str) {
+    let ws: Vec<str> = bare_words(name)
+    let n: u64 = 0
+    for w in ws { n += w.len() }
+    if n >= SHORTEST_NAME && !g.names.contains(ws) { g.names.push(ws) }
+}
+
+/// The words of a text with their digits, in small letters: "My-App 2" is my, app, 2.
+fn bare_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: str = ""
+    for c in std.text.lower(s).chars() {
+        if c > 127 || (c >= 48 && c <= 57) || (c >= 97 && c <= 122) { cur.push_char(c) } else if !cur.is_empty() { out.push(cur.clone()); cur = "" }
+    }
+    if !cur.is_empty() { out.push(cur) }
+    out
+}
+
+/// Whether a text has one of the names in it, together or in pieces: "my app", "my-app" and "myapp" are all `my-app`.
+pub fn Guard.names_one(g: Guard, said: str) -> bool {
+    let ws: Vec<str> = bare_words(said)
+    for name in g.names {
+        let whole_name: str = std.text.join(name, "")
+        for i in 0..ws.len() {
+            let run: str = ""
+            for k in i..ws.len() {
+                run.push(ws[k])
+                if run == whole_name { return true }
+                if run.len() >= whole_name.len() { break }
+            }
+        }
+    }
+    false
+}
+
+/// Whether a text must not go out as it is: a name that's kept here, a key, or a place on this Mac.
+pub fn Guard.stops(g: Guard, said: str) -> bool { g.names_one(said) || looks_secret(said) || of_this_mac(said) }
+
+/// The words of a search as they may go out, or none at all. An address, a path, a key or a name that's kept here stops
+/// the whole search: what's left of it could still tell too much.
+pub fn Guard.lets(g: Guard, said: str, most: u64 = 6) -> Option<str> {
+    let s: str = rl.one_line(said, 200)
+    for bad in ["@", "/", "\\", "~", "=", "://"] { if s.contains(bad) { return .None } }
+    if g.stops(said) || g.stops(s) { return .None }
+    let out: Vec<str> = []
+    for w in s.split(" ") {
+        let t: str = plain_word(w)
+        // A word of a search language, or a long run of letters and digits, is nothing that a person would look for.
+        if t.is_empty() || t.len() > 30 || out.len() >= most || out.contains(t) { continue }
+        out.push(t)
+    }
+    if out.is_empty() { .None } else { .Some(std.text.join(out, " ")) }
+}
+
+/// One word as a search takes it, "" when it would mean something else there than a word.
+fn plain_word(w: str) -> str {
+    if w.contains(":") && !w.ends_with(":") { return "" }
+    let t: str = ""
+    for c in w.chars() { if c > 127 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95 { t.push_char(c) } }
+    while t.ends_with(".") || t.ends_with("-") { t = t[0..t.len() - 1].clone() }
+    if one_of(t, ["AND", "OR", "NOT"]) || t.starts_with("-") || t.starts_with(".") { "" } else { t }
+}

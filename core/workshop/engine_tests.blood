@@ -1,0 +1,196 @@
+namespace workshop
+
+/// A shelf of `repos` projects with `each` parts, made up, the same every time. Every number in a test that uses it is
+/// about made-up parts and says nothing about real ones.
+pub fn made_up_shelf(repos: u64, each: u64) -> Vec<Part> {
+    let d: Dice = Dice.new(77)
+    let jobs: Vec<str> = all_jobs()
+    let fields: Vec<str> = all_fields()
+    let shapes: [str; 7] = ["string", "number", "string[]", "number[]", "boolean", "Uint8Array", "Thing"]
+    let extra: [str; 10] = ["debounce", "fuzzy", "quota", "redact", "history", "rank", "expire", "usage", "signature", "estimate"]
+    let out: Vec<Part> = []
+    for r in 0..repos {
+        let field: str = fields[d.roll(fields.len())].clone()
+        for k in 0..each {
+            let job: str = jobs[d.roll(jobs.len())].clone()
+            let word: str = extra[d.roll(extra.len())].clone()
+            let p: Part = toy("made/up$r#$word$k", "function", shapes[d.roll(7)], shapes[d.roll(7)], "MIT", if d.roll(3) == 0 { .Python } else { .Js }, field, job)
+            p.about = "Made up: $job with $word, number $k of project $r, so that there's something to read here."
+            p.used_by = d.roll(6)
+            if d.roll(2) == 0 { p.tests = ["test/$k.js"] }
+            if d.roll(5) == 0 { p.touches = ["network"] }
+            out.push(p)
+        }
+    }
+    out
+}
+
+test "every rule of the table can be read, and each of its words means something" {
+    let rules: Vec<Rule> = rules_of()
+    let lines: u64 = 0
+    for l in RULES.lines() { if !l.trim().is_empty() { lines += 1 } }
+    assert rules.len() == lines
+    for r in rules {
+        assert "${r.angle} ${angle_named(r.angle).is_some()}" == "${r.angle} true"
+        assert r.slots.len() == (if r.tie == .Alone { 1 } else { std.num.max(r.slots.len(), 2) })
+        assert "${r.name} ${r.asks.contains("{A}") && !r.kill.is_empty()}" == "${r.name} true"
+        // A letter without a slot would stay in the question.
+        assert "${r.name} ${r.asks.contains("{C}") && r.slots.len() < 3}" == "${r.name} false"
+        for s in r.slots { assert "${r.name} ${(s.jobs | s.words | s.has | s.not | s.takes | s.gives) == 0}" == "${r.name} false" }
+    }
+    // Words that nobody knows would silently ask for nothing.
+    for l in RULES.lines() {
+        let c: Vec<str> = []
+        for x in l.split(" | ") { c.push(x.trim().clone()) }
+        if c.len() != 6 { continue }
+        for s in c[2].split(" / ") { for w in s.trim().split(" ") {
+            let a: Ask = ask_in(w, all_jobs(), knack_names())
+            assert "$w ${(a.jobs | a.words | a.has | a.not | a.takes | a.gives) != 0}" == "$w true"
+        } }
+    }
+}
+
+test "all thirty-one strategies have at least one rule" {
+    let rules: Vec<Rule> = rules_of()
+    assert angles().len() == 31
+    for a in angles() {
+        let n: u64 = 0
+        for r in rules { if r.angle == a.id { n += 1 } }
+        assert "${a.id} ${n > 0}" == "${a.id} true"
+    }
+}
+
+test "the same seed gives the same tournament, another seed another one" {
+    let shelf: Vec<Part> = made_up_shelf(30, 20)
+    let f: Facts = facts_of(shelf)
+    let a: Tournament = tournament(shelf, f, .Fast, 5)
+    let b: Tournament = tournament(shelf, f, .Fast, 5)
+    assert a.kept == b.kept
+    assert a.kept != tournament(shelf, f, .Fast, 6).kept
+}
+
+test "the counts of a tournament add up, and nothing double is kept" {
+    let shelf: Vec<Part> = made_up_shelf(40, 30)
+    let t: Tournament = tournament(shelf, facts_of(shelf), .Deep, 3)
+    let x: view Funnel = t.funnel
+    assert x.made >= 10000
+    assert x.made == x.doubles + x.known + x.unfit + x.left
+    assert t.kept.len() == 200
+    let seen: Set<u64> = Set.new()
+    for c in t.kept {
+        assert !seen.contains(key_of(c))
+        seen.insert(key_of(c))
+        for i in c.parts() { assert i < shelf.len() }
+    }
+    // Many strategies had a say.
+    let had: u64 = 0
+    for a in t.by_angle { if a.2 > 0 { had += 1 } }
+    assert had >= 20
+}
+
+test "a project at the end of a long shelf has the same chance as the first" {
+    let shelf: Vec<Part> = made_up_shelf(60, 25)
+    let f: Facts = facts_of(shelf)
+    let t: Tournament = tournament(shelf, f, .Deep, 11)
+    let (first, last): (u64, u64) = (0, 0)
+    for c in t.kept { for i in c.parts() { if f.rows[i].repo < 20 { first += 1 } else if f.rows[i].repo >= 40 { last += 1 } } }
+    assert last * 2 > first
+}
+
+test "each mode keeps its promise" {
+    let shelf: Vec<Part> = made_up_shelf(30, 20)
+    for i in 0..20 { shelf[i].repo = "local/mine"; shelf[i].id = "local/mine#p$i" }
+    let f: Facts = facts_of(shelf)
+    for c in tournament(shelf, f, .Local, 2).kept { for i in c.parts() { assert f.rows[i].traits & ONLINE == 0 } }
+    for c in tournament(shelf, f, .Practical, 2).kept { for i in c.parts() { assert f.rows[i].traits & CAN_RUN != 0 } }
+    let mine: Tournament = tournament(shelf, f, .Personal, 2)
+    assert !mine.kept.is_empty()
+    for c in mine.kept {
+        let has: bool = false
+        for i in c.parts() { has = has || f.rows[i].traits & MINE != 0 }
+        assert has
+    }
+}
+
+test "what was tried isn't proposed again, and what's liked comes up more but doesn't take over" {
+    let shelf: Vec<Part> = made_up_shelf(20, 15)
+    let f: Facts = facts_of(shelf)
+    let before: Tournament = tournament(shelf, f, .Fast, 9)
+    let ids: Vec<str> = []
+    for i in before.kept[0].parts() { ids.push(shelf[i].id.clone()) }
+    let after: Tournament = tournament(shelf, f, .Fast, 9, Known { tried: [ids] })
+    assert after.funnel.known > 0
+    for c in after.kept { assert key_of(c) != key_of(before.kept[0]) }
+    let liked: Tournament = tournament(shelf, f, .Fast, 9, Known { parts: [(shelf[4].id.clone(), 20)] })
+    let n: u64 = 0
+    for c in liked.kept { if c.parts().contains(4) { n += 1 } }
+    assert n * 3 < liked.kept.len()
+}
+
+test "with one part or none there's nothing to combine, and nothing breaks" {
+    let none: Vec<Part> = []
+    assert tournament(none, facts_of(none), .Deep, 1).kept.is_empty()
+    let one: Vec<Part> = made_up_shelf(1, 1)
+    let t: Tournament = tournament(one, facts_of(one), .Wild, 1)
+    for c in t.kept { assert c.parts().len() == 1 }
+}
+
+test "a rule that wants the same job gets it, and one that wants a fit gets that" {
+    let shelf: Vec<Part> = made_up_shelf(30, 30)
+    let f: Facts = facts_of(shelf)
+    let t: Tournament = tournament(shelf, f, .Deep, 4)
+    let shapes: Vec<Shape> = shapes_by_place()
+    let reach: Vec<u64> = []
+    for i in 0..shapes.len() { reach.push(reach_of(i, shapes)) }
+    for c in t.kept {
+        let r: view Rule = t.rules[c.rule]
+        if c.b == NOBODY { continue }
+        let (a, b): (Fact, Fact) = (f.rows[c.a], f.rows[c.b])
+        if r.also.contains("same_job") { assert a.job == b.job }
+        if r.also.contains("tenth") { assert a.lines * 8 <= b.lines }
+        if r.tie == .Row { assert feeds(a, b, reach) }
+        if r.apart == .Field { assert a.field != b.field }
+        if r.apart == .Repo { assert a.repo != b.repo }
+    }
+}
+
+test "the list for the thinker names real parts, says how far they are and what would kill it" {
+    let shelf: Vec<Part> = made_up_shelf(12, 12)
+    let f: Facts = facts_of(shelf)
+    let t: Tournament = tournament(shelf, f, .Fast, 1)
+    let s: str = picked_text(t, shelf, f, 6000)
+    assert s.len() <= 6000 && s.contains("It's nothing if: ")
+    assert !s.contains("{A}") && !s.contains("{B}") && !s.contains("{C}")
+    let v: rl.V = rl.V.of(rl.json_parse(tournament_json(t, shelf, f, 5))?)
+    assert v.get("candidates").list().len() == 5
+    assert (v.get("counts").get("picked").num() ?? 0.0) == t.kept.len().to_f64()
+}
+
+test "what somebody asked for is in the combinations, with some surprises between them" {
+    let parts: Vec<Part> = made_up_shelf(6, 40)
+    let f: Facts = facts_of(parts)
+    let want: Vec<u64> = []
+    for i in 0..24 { want.push(i * 10 + 3) }
+    let open: Tournament = tournament(parts, f, .Fast, 7)
+    let aimed: Tournament = tournament(parts, f, .Fast, 7, Known {}, want)
+    assert aimed.kept.len() > 0
+    for c in aimed.kept {
+        let has: bool = false
+        for i in c.parts() { has = has || want.contains(i) }
+        assert has
+    }
+    // Drawn on purpose: hardly any are thrown away for having none of them.
+    assert aimed.funnel.unfit <= aimed.funnel.made / 2
+    let both: Tournament = with_surprises(aimed, open)
+    let mine: u64 = 0
+    let keys: Set<u64> = Set.new()
+    for c in both.kept {
+        assert !keys.contains(key_of(c))
+        keys.insert(key_of(c))
+        for i in c.parts() { if want.contains(i) { mine += 1; break } }
+    }
+    assert mine * 2 >= both.kept.len() && mine < both.kept.len()
+    assert parts_for_wish(parts, "  ").is_empty()
+    // What somebody says about themselves isn't what the part has to do.
+    assert wish_words("I want a plain answer on why my GPS lost its fix!") == "GPS lost fix"
+}

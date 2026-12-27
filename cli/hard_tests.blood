@@ -1,0 +1,205 @@
+namespace repolen
+
+// Somebody who plays Claude: gives a prepared answer, and writes down what it was told.
+const PRETENDER: str = "#!/bin/sh\ncat > \"HOME_DIR/asked.txt\"\nprintf '%s\\n' \"$@\" > \"HOME_DIR/how.txt\"\ncat \"HOME_DIR/answer.json\"\n"
+
+priv fn answer_with(home: str, text: str) needs { std.sys.Fs } fails { rl.Thrown } {
+    try { std.sys.write_text("$home/answer.json", "{\"result\":${rl.jstr(text)},\"is_error\":false,\"modelUsage\":{\"pretend-1\":{}},\"usage\":{\"input_tokens\":100,\"output_tokens\":50}}")? } catch { e => fail thrown("not written") }
+}
+
+priv fn may_run(path: str, home: str) needs { std.sys.Process } fails { rl.Thrown } {
+    try {
+        let c = on_leash("/bin/chmod", ["755", path.clone()], home)?
+        let _ = try c.wait_within(5000000000)
+        c.abort()
+    } catch { _ => fail thrown("could not make it a program") }
+}
+
+test "a build is tested by somebody who only knows the promise, and every test is run and compared here" {
+    provide { std.sys.Host, http.DnsLookup, http.Client.Live, std.tasks.PoolTasks } {
+        if find_program("node", ways()).is_none() || std.os.target() != .MacOs { return }
+        let home: str = "${std.sys.Fs.resolve("/tmp") ?? ""}/repolen-hard-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        for f in MADE_REPO {
+            std.sys.Fs.make_dir_all(workshop.folder_of("$home/tools/${f.0}"))?
+            std.sys.write_text("$home/tools/${f.0}", f.1)?
+        }
+        let shelf: str = "$home/shelf"
+        let _ = shelve("$home/tools", shelf, "", false)?
+        let _ = try_command("", shelf, "", false)?
+        let bad: Vec<str> = []
+        let parts: Vec<workshop.Part> = all_parts(read_shelf(shelf, mut bad))
+        let long: str = ""
+        for p in parts { for g in p.gives { if g.slot == "longWords" { long = p.id.clone() } } }
+        let set = Settings { github_token: "", provider: "", keys: [], models: [], model_timeout_ms: 1000, report_dir: "", chosen_dir: false, open_reports: false, shelf: shelf.clone(), me: [] }
+        let f: workshop.Flow = workshop.flow_from(rl.V.of("{\"name\":\"Long words\",\"bricks\":[{\"id\":1,\"plain\":\"text\",\"in\":{}},{\"id\":2,\"brick\":\"$long\",\"use\":\"longWords\",\"in\":{\"text\":{\"from\":1}}},{\"id\":3,\"own\":\"asIs\",\"takes\":\"it:list\",\"gives\":\"list\",\"code\":\"export default (it) => it;\",\"in\":{\"it\":{\"from\":2}}}]}"), parts)?
+        let m = workshop.Made { id: "777", who: "You lose the long words", does: "Finds words of more than three letters", flow: f }
+
+        std.sys.write_text("$home/pretender", PRETENDER.replace("HOME_DIR", home))?
+        may_run("$home/pretender", home)?
+        let tests: str = ""
+        for i in 0..10 { tests.push("{\"name\":\"word $i\",\"sort\":\"usual\",\"put\":{\"1\":\"a word$i is it\"},\"expect\":[{\"has\":\"word$i\"},{\"items\":1}]},") }
+        tests.push("{\"name\":\"wrong on purpose\",\"sort\":\"edge\",\"put\":{\"1\":\"tiny words\"},\"expect\":[{\"lacks\":\"tiny\"}]},{\"name\":\"spaces\",\"sort\":\"rule\",\"put\":{\"1\":\"  a   word1  is it\"},\"expect\":[{\"same\":\"word 1\"}]}")
+        answer_with(home, "{\"tests\":[$tests]}")?
+
+        let steps: u64 = 0
+        let .Some(t) = test_hard(Ai { brain: .Claude, path: "$home/pretender" }, m, [], "", set, ways(), { s => steps += 1; true })? else { fail thrown("it was stopped") }
+        assert t.score() == "Held 11 of 12" && t.by == "pretend-1" && steps > 12
+        for c in t.cases { if !c.held { assert c.name == "wrong on purpose" && c.why.contains("still in it") && c.got.contains("tiny") } }
+        // One brick does the work, the other one only passes on.
+        assert t.weight == [("longWords", true), ("asIs", false)] && t.again == .Some(true)
+        // Nothing about the inside was said, and it could use no tool.
+        let asked: str = std.sys.Fs.read_text("$home/asked.txt")?
+        let how: str = std.sys.Fs.read_text("$home/how.txt")?
+        assert asked.contains("more than three letters") && !asked.contains("asIs") && !asked.contains(long) && how.contains("--tools\n\n") && how.contains("{\"mcpServers\":{}}")
+
+        // Kept, read, and run once more without anybody being asked.
+        keep_hard(shelf, "777", t)?
+        let .Some(old) = read_hard(shelf, "777") else { fail thrown("not kept") }
+        let .Some(more) = test_hard(Ai { brain: .Claude }, m, old.cases, old.by, set, ways(), { s => true })? else { fail thrown("it was stopped") }
+        assert more.held() == 11 && more.of == flow_mark(m.flow) && workshop.proven_by(.Some(more.clone()), flow_mark(m.flow)) == .Ran
+        // Stopping works before anything is asked and in the middle.
+        assert test_hard(Ai { brain: .Claude }, m, old.cases, "", set, ways(), { s => false })?.is_none()
+        assert test_hard(Ai { brain: .Claude }, m, old.cases, "", set, ways(), { s => !(s is .Weighing { .. }) })?.is_none()
+        // An answer that's no use is said, not made up.
+        answer_with(home, "Sorry, I can't.")?
+        assert (try test_hard(Ai { brain: .Claude, path: "$home/pretender" }, m, [], "", set, ways(), { s => true })).is_err()
+    }
+}
+
+/// As if GitHub had said that all of these are public.
+priv fn all_public(shelf: str, parts: Vec<workshop.Part>, but: str = "") needs { std.sys.Fs } {
+    let said: Vec<(str, workshop.Sight)> = []
+    let ids: Vec<str> = []
+    for p in parts { ids.push(p.id.clone()) }
+    for r in workshop.repos_of(ids) { if r != but { said.push((r.clone(), .Public)) } }
+    note_sights(shelf, said, 1)
+}
+
+test "a round keeps what was turned away, and the critics don't learn where an idea comes from" {
+    provide { std.sys.Host } {
+        if std.os.target() != .MacOs { return }
+        let home: str = "${std.sys.Fs.resolve("/tmp") ?? ""}/repolen-court-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        std.sys.Fs.make_dir_all(home)?
+        // The first answer has the pitches, the second what the critics say, the third the finished one.
+        std.sys.write_text("$home/pretender", "#!/bin/sh\nn=1; while [ -f \"$home/asked-$$n.txt\" ]; do n=$$((n+1)); done\ncat > \"$home/asked-$$n.txt\"\ncat \"$home/answer-$$n.json\"\n")?
+        may_run("$home/pretender", home)?
+        let parts: Vec<workshop.Part> = workshop.made_up_shelf(12, 12)
+        let (a, b): (str, str) = (parts[0].id.clone(), parts[1].id.clone())
+        std.sys.write_text("$home/answer-1.json", "{\"result\":${rl.jstr("{\"pitches\":[{\"from\":[1],\"name\":\"Letter prices\",\"does\":\"Finds prices\",\"who\":\"A shop\",\"parts\":[\"$a\",\"$b\"]},{\"from\":[2],\"name\":\"Dull one\",\"does\":\"Nothing much\",\"who\":\"No one\",\"parts\":[\"$b\"]}]}")}}")?
+        std.sys.write_text("$home/answer-2.json", "{\"result\":${rl.jstr("{\"ideas\":[{\"n\":1,\"against\":{\"rival\":\"none\"},\"marks\":{\"pain\":[8,0,\"\"],\"useful\":[8,0,\"\"],\"possible\":[7,0,\"\"]},\"dead\":\"\"},{\"n\":2,\"against\":{},\"marks\":{\"pain\":[1,0,\"\"]},\"dead\":\"\"}]}")}}")?
+        std.sys.write_text("$home/answer-3.json", "{\"result\":${rl.jstr("{\"pitches\":[{\"n\":1,\"name\":\"Letter prices\",\"does\":\"Finds prices and adds them up\",\"who\":\"A shop\",\"parts\":[\"$a\"]}]}")}}")?
+        let shelf: str = "$home/shelf"
+        all_public(shelf, parts)
+        let .Some(r) = run_court(Ai { brain: .Claude, path: "$home/pretender" }, parts, shelf, "", .Fast, 1, 3, { s => true })? else { fail thrown("it was stopped") }
+        assert r.pitches.len() == 2 && r.chosen == [0] && r.calls == 3 && r.pitches[0].does == "Finds prices and adds them up" && r.pitches[0].parts == [a] && r.pitches[1].out.starts_with("Not enough of a problem")
+        keep_round(shelf, "888", r)?
+        assert read_pitches(shelf, "888").len() == 2
+        // The next round hears what was turned away, and not what was picked.
+        assert turned_away(shelf, 40, .Fast).contains("- Dull one: Not enough of a problem") && !turned_away(shelf, 40, .Fast).contains("Letter prices")
+        let second: str = std.sys.Fs.read_text("$home/asked-2.txt")?
+        assert second.contains("Letter prices") && !second.contains("combination") && !second.contains("It's nothing if")
+    }
+}
+
+test "a round shows nothing of the user's own folders to an AI, unless it's about them" {
+    provide { std.sys.Host } {
+        if std.os.target() != .MacOs { return }
+        let home: str = "${std.sys.Fs.resolve("/tmp") ?? ""}/repolen-own-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.write_text("$home/pretender", PRETENDER.replace("HOME_DIR", home))?
+        may_run("$home/pretender", home)?
+        answer_with(home, "{\"pitches\":[]}")?
+        let parts: Vec<workshop.Part> = workshop.made_up_shelf(12, 12)
+        // One of the projects is a folder of the user's.
+        let theirs: str = parts[0].repo.clone()
+        let mine: u64 = 0
+        for i in 0..parts.len() {
+            if parts[i].repo != theirs { continue }
+            mine += 1
+            parts[i].id = parts[i].id.replace(theirs, "local/secret-plan")
+            parts[i].repo = "local/secret-plan"
+        }
+        assert mine > 0
+        let shelf: str = "$home/shelf"
+        // Another is on GitHub, but GitHub hasn't said that anybody can read it.
+        let unsure: str = parts[parts.len() - 1].repo.clone()
+        assert unsure != "local/secret-plan"
+        all_public(shelf, parts, unsure)
+        let _ = note_event(shelf, workshop.Event { id: "", at: 0, kind: "shown", name: "Quiet project", parts: [parts[0].id.clone()], why: "nobody's business" })?
+        // Written for them from nothing, so no part gives it away; and turned away in a round about them.
+        let _ = note_event(shelf, workshop.Event { id: "", at: 0, kind: "obvious", name: "Silent project", own: true, why: "nobody's business" })?
+        keep_round(shelf, "700", Court { mode: .Personal, funnel: workshop.Funnel {}, picked: 0, pitches: [workshop.Pitch { name: "Hushed project", does: "x", who: "me", out: "Not enough of a problem" }] })?
+        for mode in [workshop.Mode.Fast, .Deep, .Wild, .Practical] {
+            let _ = try run_court(Ai { brain: .Claude, path: "$home/pretender" }, parts, shelf, "", mode, 1, 3, { s => true })
+            let asked: str = std.sys.Fs.read_text("$home/asked.txt")?
+            assert asked.len() > 1000 && !asked.contains(unsure) && !asked.contains("secret-plan") && !asked.contains("Quiet project") && !asked.contains("Silent project") && !asked.contains("Hushed project")
+        }
+        let _ = try run_court(Ai { brain: .Claude, path: "$home/pretender" }, parts, shelf, "", .Personal, 1, 3, { s => true })
+        let all: str = std.sys.Fs.read_text("$home/asked.txt")?
+        assert all.contains("secret-plan") && all.contains("Silent project") && all.contains("Hushed project")
+    }
+}
+
+priv fn made_of(code: str) -> workshop.Made fails { rl.Thrown } {
+    let f: workshop.Flow = workshop.flow_from(rl.V.of("{\"name\":\"Louder\",\"bricks\":[{\"id\":1,\"plain\":\"text\",\"in\":{}},{\"id\":2,\"own\":\"bang\",\"takes\":\"text:text\",\"gives\":\"any\",\"code\":${rl.jstr(code)},\"in\":{\"text\":{\"from\":1}}}]}"), [])?
+    workshop.Made { id: "778", who: "Somebody quiet", does: "Puts a mark behind it", flow: f, stood: [1], goes_in: [(1u64, "hello")], came: "text", text: "hello" }
+}
+
+test "a repair is checked with new tests, shows what the new version gives, and stops when it's told to" {
+    provide { std.sys.Host, http.DnsLookup, http.Client.Live, std.tasks.PoolTasks } {
+        if find_program("node", ways()).is_none() || std.os.target() != .MacOs { return }
+        let home: str = "${std.sys.Fs.resolve("/tmp") ?? ""}/repolen-mend-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let shelf: str = "$home/shelf"
+        std.sys.Fs.make_dir_all(shelf)?
+        let set = Settings { github_token: "", provider: "", keys: [], models: [], model_timeout_ms: 1000, report_dir: "", chosen_dir: false, open_reports: false, shelf: shelf.clone(), me: [] }
+        let m: workshop.Made = made_of("export default (text) => text;")?
+        let (tests, wrong): (str, str) = ("", "")
+        for i in 0..10 { tests.push("${if i == 0 { "" } else { "," }}{\"name\":\"word $i\",\"sort\":\"usual\",\"put\":{\"1\":\"word$i\"},\"expect\":[{\"has\":\"word$i!\"}]}"); wrong.push("${if i == 0 { "" } else { "," }}{\"name\":\"word $i\",\"sort\":\"usual\",\"put\":{\"1\":\"word$i\"},\"expect\":[{\"has\":\"word$i\"}]}") }
+        let (cases, _) = workshop.cases_from("{\"tests\":[$tests]}", m.flow)?
+        let .Some(t) = test_hard(Ai { brain: .Claude }, m, cases, "me", set, ways(), { s => true })? else { fail thrown("it was stopped") }
+        assert t.held() == 0 && t.again.is_none()
+
+        std.sys.write_text("$home/pretender", "#!/bin/sh\nn=1; while [ -f \"$home/asked-$$n.txt\" ]; do n=$$((n+1)); done\ncat > \"$home/asked-$$n.txt\"\ncat \"$home/answer-$$n.json\"\n")?
+        may_run("$home/pretender", home)?
+        let better: str = "{\"why\":\"No mark.\",\"code\":[{\"id\":2,\"code\":\"export default (text) => text + '!';\"}]}"
+        // Three repairs: one that helps, one that's stopped at the end, one that new tests can't tell from the old version.
+        for (i, a) in [(1u64, better.clone()), (2u64, "{\"tests\":[$tests]}"), (3u64, better.clone()), (4u64, "{\"tests\":[$tests]}"), (5u64, better.clone()), (6u64, "{\"tests\":[$wrong]}")] {
+            std.sys.write_text("$home/answer-$i.json", "{\"result\":${rl.jstr(a)},\"is_error\":false}")?
+        }
+        // Repairing is building: without research or the user's word for it, Claude isn't even asked.
+        let no: str = try { let _ = mend(Ai { brain: .Claude, path: "$home/pretender" }, m, t, set, ways(), { s => true })?; "" } catch { rl.Thrown { msg } => msg }
+        assert no.contains("Nobody has looked yet") && !(std.sys.Fs.exists("$home/asked-1.txt") ?? true)
+        give_leave(shelf, m.id, now_secs())?
+        let .Some(r) = mend(Ai { brain: .Claude, path: "$home/pretender" }, m, t, set, ways(), { s => true })? else { fail thrown("it was stopped") }
+        assert r.0.trial
+        let (new, exam, how, _) = r
+        assert how.kept() && exam.held() == 10 && exam.again == .Some(true) && new.text == "hello!" && m.text == "hello"
+        assert mend(Ai { brain: .Claude, path: "$home/pretender" }, m, t, set, ways(), { s => !(s is .Weighing { .. }) })?.is_none()
+        let .Some(same) = mend(Ai { brain: .Claude, path: "$home/pretender" }, m, t, set, ways(), { s => true })? else { fail thrown("it was stopped") }
+        // They ran in a folder of their own, and it's gone again.
+        for e in std.sys.Fs.list(home) ?? [] { assert !e.name.starts_with("runs") }
+        assert !same.2.kept() && same.0.text == "hello" && same.2.words().contains("no better")
+    }
+}
+
+test "a result that was too long is never taken for proof" {
+    provide { std.sys.Host, http.DnsLookup, http.Client.Live, std.tasks.PoolTasks } {
+        if find_program("node", ways()).is_none() || std.os.target() != .MacOs { return }
+        let home: str = "${std.sys.Fs.resolve("/tmp") ?? ""}/repolen-long-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let shelf: str = "$home/shelf"
+        std.sys.Fs.make_dir_all(shelf)?
+        let set = Settings { github_token: "", provider: "", keys: [], models: [], model_timeout_ms: 1000, report_dir: "", chosen_dir: false, open_reports: false, shelf: shelf.clone(), me: [] }
+        let small: str = "export default (text) => Object.fromEntries(Array.from({ length: 80 }, (_, i) => ['k' + i, text]));"
+        for (code, sure) in [(small.clone(), true), (small.replace("80", "90"), false)] {
+            let m: workshop.Made = made_of(code)?
+            let (cases, _) = workshop.cases_from("{\"tests\":[{\"name\":\"one\",\"put\":{\"1\":\"x\"},\"expect\":[{\"lacks\":\"k85\"}]}]}", m.flow)?
+            let .Some(done) = run_cases(m, cases, set, read_shelf(shelf, mut []), ways(), { s => true })? else { fail thrown("it was stopped") }
+            assert done[0].held == sure && (sure || done[0].why.contains("too long to be sure"))
+        }
+    }
+}

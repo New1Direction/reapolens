@@ -1,0 +1,228 @@
+namespace research
+
+// Phase V2.2: Autonomous Problem Radar (`repolen radar`)
+// Clusters multi-source complaints across independent authors over time, filters out promos,
+// speculation, shallow engagement, reposts, and already-investigated unchanged topics from
+// `repolen memory` (`should_reconsider`), surfacing only rising/persistent high-conviction gaps.
+// Sealed core: ZERO I/O, ZERO network.
+
+pub struct RadarCluster {
+    pub id: str,
+    pub title: str,
+    pub topic_query: str,
+    pub independent_authors: u64 = 0,
+    pub sources: Vec<str> = [],
+    pub evidence_urls: Vec<str> = [],
+    pub sample_quotes: Vec<str> = [],
+    pub pain_tags: Vec<str> = [],
+    pub urgency_markers: Vec<str> = [],
+    pub trend: str = "one-off",
+    pub memory_status: str = "fresh",
+    pub memory_note: str = "",
+    pub fingerprint: str = "",
+    pub score: u64 = 0,
+}
+
+priv fn fnv_hex(s: str) -> str {
+    let h1: u64 = 2166136261
+    let h2: u64 = 5381
+    for i in 0..s.len() {
+        let b: u64 = s.byte(i).to_u64()
+        h1 = (h1 * 131 + b) % 4294967291
+        h2 = (h2 * 33 + b + 7) % 4294967279
+    }
+    "${h1}-${h2}"
+}
+
+/// Whether two posts are about the same trouble. Everything that was found has the topic's own words, so those say
+/// nothing, and one or two common words are chance.
+pub fn same_trouble(a: str, b: str, topic: str) -> bool {
+    let known: Vec<str> = workshop.telling_roots(topic)
+    let (x, y): (Vec<str>, Vec<str>) = ([], [])
+    for w in workshop.telling_roots(a) { if !known.contains(w) { x.push(w.clone()) } }
+    for w in workshop.telling_roots(b) { if !known.contains(w) { y.push(w.clone()) } }
+    let both: u64 = 0
+    for w in x { if y.contains(w) { both += 1 } }
+    both >= 3 && both * 100 >= std.num.min(x.len(), y.len()) * 30
+}
+
+/// What to call a post that has no title: the first line that its author wrote, not one they quote.
+pub fn title_from(text: str) -> str {
+    for l in text.split("\n") {
+        let t: view str = l.trim()
+        if !t.is_empty() && !t.starts_with(">") && !t.starts_with("http") { return rl.one_line(t, 140) }
+    }
+    rl.one_line(text.trim(), 140)
+}
+
+/// Group raw multi-source discovery items into deduplicated, memory-filtered recurring pain clusters.
+pub fn cluster_complaints(
+    items: Vec<DiscoveryItem>,
+    events: Vec<workshop.Event>,
+    shelf_count: u64,
+    today_day: u64,
+    now_secs: u64,
+    topic: str = "",
+) -> Vec<RadarCluster> {
+    // 1. Classify and retain ONLY genuine pain / request / workaround signals (drop promo/speculation/shallow).
+    let real: Vec<ClassifiedSignal> = []
+    for it in items {
+        let cs: ClassifiedSignal = classify_signal(it, "", [], today_day)
+        if !cs.kind.is_real_signal() || cs.item.is_repost { continue }
+        real.push(cs)
+    }
+
+    // 2. Greedy root-overlap clustering (`same_trouble`).
+    let groups: Vec<Vec<ClassifiedSignal>> = []
+    let seeds: Vec<str> = []
+    for cs in real {
+        let label: str = "${cs.item.title} ${rl.clip(cs.item.text, 140)}"
+        let placed: bool = false
+        for i in 0..seeds.len() {
+            if same_trouble(label, seeds[i], topic) {
+                groups[i].push(cs.clone())
+                placed = true
+                break
+            }
+        }
+        if !placed {
+            seeds.push(label)
+            groups.push([cs.clone()])
+        }
+    }
+
+    // 3. Deduplicate each cluster, compute independent authors, sources, trend, fingerprint, and memory check.
+    let out: Vec<RadarCluster> = []
+    let cid: u64 = 1
+    for grp in groups {
+        let proofs: Vec<Proof> = []
+        for cs in grp {
+            proofs.push(Proof {
+                id: cs.item.id.clone(),
+                source: cs.item.source.clone(),
+                url: cs.item.url.clone(),
+                date: cs.item.date.clone(),
+                said: rl.one_line(if !cs.item.text.is_empty() { cs.item.text.clone() } else { cs.item.title.clone() }, 200),
+                who: cs.item.who.clone(),
+                sort: cs.item.sort,
+                quote_only: true,
+            })
+        }
+        let drep: DedupeReport = dedupe_proofs(proofs)
+        let srcs: Vec<str> = []
+        let urls: Vec<str> = []
+        let quotes: Vec<str> = []
+        let pains: Vec<str> = []
+        let urgs: Vec<str> = []
+        let (recent, older): (u64, u64) = (0, 0)
+        let (min_d, max_d): (u64, u64) = (999999, 0)
+        let fp_acc: str = ""
+
+        for p in drep.unique {
+            if !p.source.is_empty() && !srcs.contains(p.source) { srcs.push(p.source.clone()) }
+            if !p.url.is_empty() && !urls.contains(p.url) { urls.push(p.url.clone()); fp_acc.push("${p.url}|") }
+            if quotes.len() < 3 && !p.said.is_empty() { quotes.push(p.said.clone()) }
+        }
+        for cs in grp {
+            for pt in cs.pains { let lbl: str = pt.label(); if !pains.contains(lbl) { pains.push(lbl) } }
+            for u in cs.urgency_markers { if !urgs.contains(u) { urgs.push(u.clone()) } }
+            if cs.item.day > 0 {
+                if cs.item.day < min_d { min_d = cs.item.day }
+                if cs.item.day > max_d { max_d = cs.item.day }
+                if today_day >= cs.item.day && today_day - cs.item.day <= 30 { recent += 1 } else { older += 1 }
+            }
+        }
+        let authors: u64 = drep.independent_authors
+        let span: u64 = if max_d > min_d && min_d < 999999 { max_d - min_d } else { 0 }
+        let trend: str = if authors < 2 {
+            "one-off"
+        } else if recent > older && recent >= 2 {
+            if span >= 30 { "rising" } else { "recent-spike" }
+        } else if span >= 60 {
+            "persistent"
+        } else {
+            "recurring-cluster"
+        }
+
+        let title: str = rl.one_line(grp[0].item.title, 110)
+        let fp: str = fnv_hex(fp_acc)
+        let rec: workshop.Reconsider = workshop.should_reconsider(events, title, [], now_secs, shelf_count, fp)
+        let (mstat, mnote): (str, str) = match rec {
+            .Skip { why, .. } => ("skip", why),
+            .Reconsider { why } => ("reconsider", why),
+            .Fresh => ("fresh", ""),
+        }
+        let base_score: u64 = authors * 30 + srcs.len() * 25 + pains.len() * 10 + urgs.len() * 15
+            + (if trend == "rising" { 20 } else if trend == "persistent" { 15 } else if trend == "recent-spike" { 10 } else { 0 })
+            + (if mstat == "reconsider" { 10 } else { 0 })
+        let final_score: u64 = if mstat == "skip" { 0 } else { base_score }
+
+        out.push(RadarCluster {
+            id: "RADAR-$cid",
+            title: title.clone(),
+            topic_query: title,
+            independent_authors: authors,
+            sources: srcs,
+            evidence_urls: urls,
+            sample_quotes: quotes,
+            pain_tags: pains,
+            urgency_markers: urgs,
+            trend,
+            memory_status: mstat,
+            memory_note: mnote,
+            fingerprint: fp,
+            score: final_score,
+        })
+        cid += 1
+    }
+
+    out.sort_by { a, b => if a.score == b.score { b.independent_authors.cmp(a.independent_authors) } else { b.score.cmp(a.score) } }
+    out
+}
+
+pub fn radar_text(clusters: Vec<RadarCluster>, top: u64, show_all: bool) -> str {
+    let o: str = "\n  REPOLEN PROBLEM RADAR — Rising Recurring Human Pain\n  (Filtered against promos, speculation, reposts, single-author noise, and unchanged memory rejections)\n\n"
+    let shown: u64 = 0
+    let skipped: u64 = 0
+    for c in clusters {
+        if c.memory_status == "skip" && !show_all { skipped += 1; continue }
+        if !show_all && c.independent_authors < 2 { continue }
+        if shown >= top { break }
+        shown += 1
+        o.push("  $shown. [${c.id} | ${c.trend} | ${c.independent_authors} independent author(s) across ${c.sources.len()} source(s): ${std.text.join(c.sources, ", ")}]\n")
+        o.push("     Topic:   ${c.title}\n")
+        if !c.pain_tags.is_empty() { o.push("     Pain:    ${std.text.join(c.pain_tags, ", ")}${if c.urgency_markers.is_empty() { "" } else { " | urgency: ${std.text.join(c.urgency_markers, ", ")}" }}\n") }
+        if !c.sample_quotes.is_empty() { o.push("     Excerpt: “${rl.clip(c.sample_quotes[0], 160)}”\n") }
+        if !c.evidence_urls.is_empty() { o.push("     Source:  ${c.evidence_urls[0]}\n") }
+        if !c.memory_note.is_empty() { o.push("     Memory:  [${c.memory_status}] ${c.memory_note}\n") }
+        o.push("     Next:    repolen workshop \"${c.topic_query}\"\n\n")
+    }
+    if shown == 0 {
+        o.push("  No multi-author recurring pain clusters crossed the >=2 independent-author threshold yet.\n  Run `repolen radar --all` to inspect single-author leads or broaden the domain.\n\n")
+    }
+    if skipped > 0 { o.push("  Skipped $skipped already-investigated unchanged cluster(s) from repolen memory.\n\n") }
+    o
+}
+
+pub fn radar_json(clusters: Vec<RadarCluster>) -> str {
+    let rows: Vec<str> = []
+    for c in clusters {
+        let o = rl.Obj.new()
+        o.text("id", c.id)
+        o.text("title", c.title)
+        o.text("topicQuery", c.topic_query)
+        o.int("independentAuthors", c.independent_authors)
+        o.raw("sources", rl.json_list(c.sources))
+        o.raw("evidenceUrls", rl.json_list(c.evidence_urls))
+        o.raw("sampleQuotes", rl.json_list(c.sample_quotes))
+        o.raw("painTags", rl.json_list(c.pain_tags))
+        o.raw("urgencyMarkers", rl.json_list(c.urgency_markers))
+        o.text("trend", c.trend)
+        o.text("memoryStatus", c.memory_status)
+        o.text("memoryNote", c.memory_note)
+        o.text("fingerprint", c.fingerprint)
+        o.int("score", c.score)
+        rows.push(o.done())
+    }
+    rl.json_arr(rows)
+}

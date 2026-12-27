@@ -1,0 +1,731 @@
+namespace workshop
+
+// Looking around on GitHub: its trending page, its search, and one repo up close. This file reads what GitHub
+// sends and makes the questions; fetching lives in cli/discover_run.blood.
+
+/// A repo the way GitHub's lists show it. What isn't known is "" or 0.
+@derive(std.Eq, std.Show)
+pub struct Repo {
+    /// owner/name
+    pub name: str,
+    pub about: str = "",
+    pub language: str = "",
+    pub stars: u64 = 0,
+    pub forks: u64 = 0,
+    /// Stars in the period of the trending list it came from.
+    pub gained: u64 = 0,
+    pub topics: Vec<str> = [],
+    pub license: str = "",
+    /// When it was made and when code last came in, in seconds since 1970.
+    pub born: u64 = 0,
+    pub pushed: u64 = 0,
+    pub home: str = "",
+    pub archived: bool = false,
+}
+
+/// The start of a longer text, cut between two words and with a sign that there's more.
+pub fn brief(s: str, most: u64) -> str {
+    if s.len() <= most { return s.clone() }
+    let start: str = s[0..s.floor_char_boundary(most)].clone()
+    let at: u64 = std.text.rfind(start, " ") ?? start.len()
+    "${start[0..at].trim_end()}…"
+}
+
+/// Someone's words on one line, without the spaces around and between them that a page has.
+priv fn line_of(s: str, most: u64) -> str {
+    let out: str = ""
+    for w in rl.one_line(s, most * 4).split(" ") {
+        if !w.is_empty() {
+            if !out.is_empty() { out.push(" ") }
+            out.push(w)
+        }
+    }
+    rl.one_line(out, most)
+}
+
+// ---- The trending page ----
+
+/// The text after `mark`, or "".
+priv fn after(s: str, mark: str) -> str {
+    let at: u64 = s.find(mark) ?? return ""
+    s[at + mark.len()..s.len()].clone()
+}
+
+priv fn before(s: str, mark: str) -> str {
+    let at: u64 = s.find(mark) ?? return s.clone()
+    s[0..at].clone()
+}
+
+/// The first number in a text: "  169,254</a>" is 169254.
+priv fn number_in(s: str) -> u64 {
+    let n: u64 = 0
+    let on: bool = false
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 48 && b <= 57 {
+            on = true
+            if n < 100000000000 { n = n * 10 + (b - 48).to_u64() }
+        } else if on && b != 44 {
+            break
+        }
+    }
+    n
+}
+
+/// Words without HTML around them.
+pub fn tagless(s: str) -> str {
+    let out: str = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 60 && i + 1 < s.len() && tag_start(s.byte(i + 1)) {
+            let end: u64 = tag_end(s, i)
+            if end > i {
+                out.push(s[from..i])
+                i = end
+                from = i
+                continue
+            }
+        }
+        i += 1
+    }
+    out.push(s[from..s.len()])
+    rl.decode_entities(out)
+}
+
+priv fn tag_start(b: u8) -> bool { (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || b == 47 || b == 33 }
+
+/// Where the tag at `at` ends, or `at` when it never does. A ">" inside quotes belongs to the tag.
+priv fn tag_end(s: str, at: u64) -> u64 {
+    let quote: u8 = 0
+    for i in at + 1..s.len() {
+        let b: u8 = s.byte(i)
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == 34 || b == 39 {
+            // An apostrophe in running text isn't a quote; in a tag it follows "=".
+            if s.byte(i - 1) == 61 { quote = b }
+        } else if b == 62 {
+            return i + 1
+        } else if b == 60 {
+            return at
+        }
+    }
+    at
+}
+
+/// The repos on GitHub's trending page with what the page says about them, in its order.
+pub fn trending_repos(html: str) -> Vec<Repo> {
+    let out: Vec<Repo> = []
+    let seen: Map<str, u64> = Map.new()
+    let rows: Vec<str> = html.split("<article class=\"Box-row\">")
+    for i in 1..rows.len() {
+        let row: str = before(rows[i], "</article>")
+        let slug: str = row_slug(row) ?? continue
+        if seen.lookup(slug).is_some() {
+            continue
+        }
+        seen.insert(slug.clone(), 1)
+        // Only what comes after the heading: the buttons above it have links of their own.
+        let rest: str = after(row, "</h2>")
+        let r = Repo { name: slug }
+        if rest.contains("<p") {
+            r.about = brief(line_of(tagless(before(after(after(rest, "<p"), ">"), "</p>")), 2000), 240)
+        }
+        r.language = line_of(tagless(before(after(rest, "itemprop=\"programmingLanguage\">"), "<")), 40)
+        r.stars = number_in(tagless(before(after(after(rest, "/stargazers\""), ">"), "</a>")))
+        r.forks = number_in(tagless(before(after(after(rest, "/forks\""), ">"), "</a>")))
+        for mark in [" stars today", " stars this week", " stars this month"] {
+            let at: u64 = rest.find(mark) ?? 0
+            if at > 0 {
+                let from: u64 = at
+                while from > 0 && (rest.byte(from - 1) == 44 || (rest.byte(from - 1) >= 48 && rest.byte(from - 1) <= 57)) { from -= 1 }
+                r.gained = number_in(rest[from..at])
+            }
+        }
+        out.push(r)
+    }
+    out
+}
+
+/// The repo a row of the trending page is about: the first link inside its heading.
+priv fn row_slug(row: str) -> Option<str> {
+    let h: u64 = row.find("<h2") ?? return .None
+    let link: str = after(row[h..row.len()].clone(), " href=\"/")
+    let end: u64 = link.find("\"") ?? return .None
+    let slug: str = link[0..end].clone()
+    if slug_ok(slug) { .Some(slug) } else { .None }
+}
+
+/// The three periods GitHub has a trending list for, by its own names.
+pub fn period_ok(since: str) -> bool { since == "daily" || since == "weekly" || since == "monthly" }
+
+pub fn trending_url(language: str, since: str) -> str {
+    "https://github.com/trending${if language.is_empty() { "" } else { "/${rl.encode_uri(std.text.ascii_lower_str(language).replace(" ", "-"))}" }}?since=${if period_ok(since) { since.clone() } else { "daily" }}"
+}
+
+// ---- GitHub's search ----
+
+/// What to put first.
+@derive(Copy, std.Eq)
+pub enum Sift { Best, Stars, New, Gems }
+
+pub fn sift_named(s: str) -> Sift {
+    match s {
+        "stars" => .Stars,
+        "new" => .New,
+        "gems" => .Gems,
+        _ => .Best,
+    }
+}
+
+/// Words that say nothing about a repo. GitHub wants every word to be there, so one of these loses the rest.
+const FILLERS: str = " a an the some any something anything thing things that which who what is are be can could would to for of in on with and or my me i we you your it its this these want need find show give looking look search please good best cool nice repo repos repository repositories github project projects like "
+
+/// The repo someone means by "owner/name" or a GitHub address, or "".
+pub fn repo_meant(typed: str) -> str {
+    let t: str = typed.trim().clone()
+    for head in ["https://", "http://", "www.", "github.com/", "git@github.com:"] {
+        if std.text.ascii_lower_str(t).starts_with(head) { t = t[head.len()..t.len()].clone() }
+    }
+    if t.contains(" ") {
+        return ""
+    }
+    let bits: Vec<str> = before(before(t, "?"), "#").split("/")
+    if bits.len() < 2 {
+        return ""
+    }
+    let name: str = if bits[1].ends_with(".git") { bits[1][0..bits[1].len() - 4].clone() } else { bits[1].clone() }
+    let slug: str = "${bits[0]}/$name"
+    // An owner's name has no dots; an address elsewhere does.
+    if slug_ok(slug) && !bits[0].contains(".") { slug } else { "" }
+}
+
+/// The words worth searching for. Quoted phrases and GitHub's own filters, like `topic:cli`, stay as they are.
+pub fn search_words(typed: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let all: Vec<str> = []
+    let word: str = ""
+    let quoted: bool = false
+    for c in line_of(typed, 200).chars() {
+        let n: u32 = c + 0
+        if n == 34 {
+            quoted = !quoted
+            word.push_char(c)
+        } else if (n == 32 || n == 44 || n == 59) && !quoted {
+            if !word.is_empty() { all.push(word) }
+            word = ""
+        } else {
+            word.push_char(c)
+        }
+    }
+    if quoted { word.push("\"") }
+    if !word.is_empty() { all.push(word) }
+    for w in all {
+        let bare: str = w.clone()
+        while bare.len() > 1 && (bare.ends_with("?") || bare.ends_with("!") || bare.ends_with(".")) { bare = bare[0..bare.len() - 1].clone() }
+        if out.len() < 10 && !FILLERS.contains(" ${std.text.ascii_lower_str(bare)} ") { out.push(bare) }
+    }
+    // "the who" is a search too.
+    if out.is_empty() { all.clone() } else { out }
+}
+
+/// 2026-12-24
+priv fn date_of(s: u64) -> str { rl.iso_from_ms(s.to_f64() * 1000.0)[0..10].clone() }
+
+/// The question for GitHub's search. `loose`: any of the words will do, for when all of them together find next to nothing.
+pub fn search_question(typed: str, sift: Sift, language: str, now: u64, loose: bool) -> str {
+    let slug: str = repo_meant(typed)
+    if !slug.is_empty() {
+        return "repo:$slug"
+    }
+    let words: Vec<str> = []
+    let filters: Vec<str> = []
+    for w in search_words(typed) {
+        if w.contains(":") && !w.starts_with("\"") { filters.push(w.clone()) } else { words.push(w.clone()) }
+    }
+    // GitHub takes at most five of these.
+    let q: str = std.text.join(if loose { words.slice(0, std.num.min(words.len(), 6)) } else { words.clone() }, if loose { " OR " } else { " " })
+    for f in filters { q.push(" $f") }
+    let own: str = " ${std.text.join(filters, " ")}"
+    if !language.is_empty() && !own.contains(" language:") { q.push(" language:${if language.contains(" ") { "\"$language\"" } else { language.clone() }}") }
+    if !own.contains(" stars:") {
+        // Nearly everything on GitHub has no stars at all.
+        q.push(match sift {
+            .Gems => " stars:15..800",
+            .New => " stars:>4",
+            _ => " stars:>2",
+        })
+    }
+    match sift {
+        .New => if !own.contains(" created:") { q.push(" created:>${date_of(now - std.num.min(now, 90 * 86400))}") },
+        .Gems => if !own.contains(" pushed:") { q.push(" pushed:>${date_of(now - std.num.min(now, 60 * 86400))}") },
+        _ => {},
+    }
+    if !own.contains(" archived:") { q.push(" archived:false") }
+    q.trim().clone()
+}
+
+/// The order GitHub should put them in: its own idea of the best match, or by stars.
+pub fn search_order(sift: Sift) -> str { if sift == .Stars || sift == .New { "stars" } else { "" } }
+
+/// One repo as GitHub's API describes it.
+pub fn repo_github(r: rl.V) -> Repo {
+    let about: str = if r.get("description").is_str() { brief(line_of(r.get("description").text(), 2000), 240) } else { "" }
+    let x = Repo {
+        name: r.get("full_name").text(), about, language: if r.get("language").is_str() { line_of(r.get("language").text(), 40) } else { "" },
+        stars: whole(r.get("stargazers_count")), forks: whole(r.get("forks_count")), born: seconds(r.get("created_at")), pushed: seconds(r.get("pushed_at")),
+        archived: r.get("archived").truthy(),
+    }
+    let l: str = r.get("license").get("spdx_id").text()
+    if r.get("license").get("spdx_id").is_str() && l != "NOASSERTION" { x.license = line_of(l, 40) }
+    let home: str = if r.get("homepage").is_str() { line_of(r.get("homepage").text(), 200) } else { "" }
+    if home.starts_with("https://") || home.starts_with("http://") { x.home = home }
+    for t in r.get("topics").strs() {
+        if x.topics.len() < 12 { x.topics.push(line_of(t, 50)) }
+    }
+    x
+}
+
+/// The repos in an answer from GitHub's search, without the ones that smell of malware and bought stars.
+pub fn repos_in(v: rl.V, named: bool) -> Vec<Repo> {
+    let out: Vec<Repo> = []
+    for r in v.get("items").list() {
+        let slug: str = r.get("full_name").text()
+        let about: str = if r.get("description").is_str() { brief(line_of(r.get("description").text(), 2000), 240) } else { "" }
+        if !slug_ok(slug) || (!named && smells(slug.replace("/", " "), about)) {
+            continue
+        }
+        out.push(repo_github(r))
+    }
+    out
+}
+
+priv fn seconds(v: rl.V) -> u64 {
+    if !v.is_str() {
+        return 0
+    }
+    let ms: f64 = rl.parse_iso(v.text()) ?? 0.0
+    if ms > 0.0 { (ms / 1000.0).to_u64() } else { 0 }
+}
+
+// ---- Keeping them ----
+
+pub fn repo_json(r: Repo) -> str {
+    let o = rl.Obj.new()
+    o.text("repo", r.name)
+    o.text("about", r.about)
+    if !r.language.is_empty() { o.text("language", r.language) }
+    o.int("stars", r.stars)
+    if r.forks > 0 { o.int("forks", r.forks) }
+    if r.gained > 0 { o.int("gained", r.gained) }
+    if !r.topics.is_empty() { o.raw("topics", rl.json_list(r.topics)) }
+    if !r.license.is_empty() { o.text("license", r.license) }
+    if r.born > 0 { o.int("born", r.born) }
+    if r.pushed > 0 { o.int("pushed", r.pushed) }
+    if !r.home.is_empty() { o.text("home", r.home) }
+    if r.archived { o.bool("archived", true) }
+    o.done()
+}
+
+/// Reads one back, wherever it was kept. `None` when it has no name a repo could have.
+pub fn repo_from(v: rl.V) -> Option<Repo> {
+    let name: str = v.get("repo").text()
+    if !slug_ok(name) {
+        return .None
+    }
+    let home: str = v.get("home").text()
+    .Some(Repo {
+        name, about: brief(line_of(v.get("about").text(), 2000), 240), language: line_of(v.get("language").text(), 40), stars: whole(v.get("stars")), forks: whole(v.get("forks")),
+        gained: whole(v.get("gained")), topics: v.get("topics").strs(), license: line_of(v.get("license").text(), 40), born: whole(v.get("born")), pushed: whole(v.get("pushed")),
+        home: if home.starts_with("https://") || home.starts_with("http://") { home } else { "" }, archived: v.get("archived").truthy(),
+    })
+}
+
+pub fn repos_json(rs: Vec<Repo>) -> str {
+    let rows: Vec<str> = []
+    for r in rs { rows.push(repo_json(r)) }
+    rl.json_arr(rows)
+}
+
+pub fn repos_from(v: rl.V) -> Vec<Repo> {
+    let out: Vec<Repo> = []
+    for x in v.list() {
+        if repo_from(x) is .Some(r) { out.push(r) }
+    }
+    out
+}
+
+/// Whether only its name is known.
+pub fn Repo.is_bare(r: Repo) -> bool { r.stars == 0 && r.about.is_empty() && r.language.is_empty() }
+
+/// A climber from the rising list, as a plain repo.
+pub fn repo_of(c: Climber) -> Repo { Repo { name: c.repo.clone(), about: c.about.clone(), language: c.language.clone(), stars: c.stars, born: c.born } }
+
+/// 12345 as "12.3k", for narrow places.
+pub fn short_count(n: u64) -> str {
+    if n < 1000 {
+        return "$n"
+    }
+    let unit: u64 = if n < 1000000 { 1000 } else { 1000000 }
+    let mark: str = if n < 1000000 { "k" } else { "m" }
+    let whole: u64 = n / unit
+    let tenth: u64 = n % unit * 10 / unit
+    if whole >= 100 || tenth == 0 { "$whole$mark" } else { "$whole.$tenth$mark" }
+}
+
+/// How long ago, in the unit a person would use: "3 hours ago", "5 weeks ago", "11 years ago".
+pub fn long_ago(at: u64, now: u64) -> str {
+    let s: u64 = if now > at { now - at } else { 0 }
+    let d: u64 = s / 86400
+    if s < 3600 {
+        "just now"
+    } else if s < 172800 {
+        "${count(s / 3600, "hour")} ago"
+    } else if d < 14 {
+        "${count(d, "day")} ago"
+    } else if d < 60 {
+        "${count(d / 7, "week")} ago"
+    } else if d < 700 {
+        "${count(d * 10 / 304, "month")} ago"
+    } else {
+        "${count((d * 100 + 18262) / 36525, "year")} ago"
+    }
+}
+
+// ---- A README as something to read ----
+
+/// A README without its badges, pictures, HTML and addresses: headings, words, lists and code. At most `most` bytes.
+pub fn readme_words(raw: str, most: u64) -> str {
+    let text: str = without_comments(rl.sanitize_readme(raw))
+    let out: Vec<str> = []
+    let size: u64 = 0
+    let fence: str = ""
+    // A tag may run over several lines, so words are held back until it's closed.
+    let held: str = ""
+    // The line before was words that may go on in this one.
+    let going: bool = false
+    for l in text.split("\n") {
+        if size > most {
+            out.push("…")
+            break
+        }
+        let t: str = l.trim().clone()
+        if !fence.is_empty() {
+            out.push(l.trim_end().clone())
+            size += l.len() + 1
+            if t.starts_with(fence) { fence = "" }
+            continue
+        }
+        if held.is_empty() && (t.starts_with("```") || t.starts_with("~~~")) {
+            fence = t[0..3].clone()
+            out.push(if fence == "~~~" { "```" } else { t.clone() })
+            going = false
+            continue
+        }
+        let line: str = if held.is_empty() { l.trim_end().clone() } else { "$held $t" }
+        held = ""
+        if open_tag(line) && line.len() < 4000 {
+            held = line
+            continue
+        }
+        // An underline makes the line above it a heading.
+        if t.len() > 2 && (all_of(t, 61) || all_of(t, 45)) && !out.is_empty() && plain_line(out[out.len() - 1]) {
+            let up: str = out[out.len() - 1].clone()
+            out[out.len() - 1] = "## $up"
+            going = false
+            continue
+        }
+        let first: bool = true
+        let more: bool = false
+        for piece in words_of_line(line) {
+            if first && going && flows(piece) {
+                first = false
+                more = true
+                out[out.len() - 1] = "${out[out.len() - 1]} ${piece.trim()}"
+                size += piece.len() + 1
+                continue
+            }
+            first = false
+            more = !piece.is_empty() && !piece.starts_with("#") && !t.starts_with("|")
+            if piece.is_empty() && (out.is_empty() || out[out.len() - 1].is_empty()) {
+                continue
+            }
+            size += piece.len() + 1
+            out.push(piece.clone())
+        }
+        // Two spaces at the end of a line mean that it does end there.
+        going = more && !l.ends_with("  ") && !l.ends_with("\\")
+    }
+    if !fence.is_empty() { out.push("```") }
+    std.text.join(out, "\n").trim_end().clone()
+}
+
+priv fn all_of(s: str, b: u8) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) != b {
+            return false
+        }
+    }
+    !s.is_empty()
+}
+
+/// Whether these words can be the rest of the sentence above them, and don't start something of their own.
+priv fn flows(s: str) -> bool {
+    let t: str = s.trim().clone()
+    if t.is_empty() || t.starts_with("#") || t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") {
+        return false
+    }
+    let n: u64 = 0
+    while n < t.len() && t.byte(n) >= 48 && t.byte(n) <= 57 { n += 1 }
+    !(n > 0 && n + 1 < t.len() && (t.byte(n) == 46 || t.byte(n) == 41) && t.byte(n + 1) == 32)
+}
+
+/// Whether an underline could make a heading of this line.
+priv fn plain_line(s: str) -> bool { !s.is_empty() && s.len() < 120 && !s.starts_with("#") && !s.starts_with("- ") && !s.starts_with("```") && !s.starts_with(" ") }
+
+priv fn without_comments(s: str) -> str {
+    let out: str = ""
+    let rest: str = s.clone()
+    loop {
+        let at: u64 = rest.find("<!--") ?? break
+        out.push(rest[0..at])
+        let tail: str = rest[at..rest.len()].clone()
+        let end: u64 = tail.find("-->") ?? return out
+        rest = tail[end + 3..tail.len()].clone()
+    }
+    out.push(rest)
+    out
+}
+
+/// A tag starts here and doesn't end on this line.
+priv fn open_tag(s: str) -> bool {
+    let i: u64 = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == 62 {
+            return false
+        }
+        if s.byte(i) == 60 && i + 1 < s.len() && tag_start(s.byte(i + 1)) && !s[0..i].contains("`") {
+            return true
+        }
+    }
+    false
+}
+
+/// What one line of a README says, as zero or more lines.
+priv fn words_of_line(l: str) -> Vec<str> {
+    let deep: u64 = 0
+    while deep < l.len() && l.byte(deep) == 32 { deep += 1 }
+    let s: str = l.clone()
+    let low: str = std.text.ascii_lower_str(s)
+    // The few tags that mean something for the shape of the text.
+    if low.contains("<") {
+        for n in ["1", "2", "3", "4", "5", "6"] {
+            if low.contains("<h$n") { s = "## ${tagless(unpictured(s)).trim()}" }
+        }
+        if low.contains("<li") { s = "- ${tagless(unpictured(s)).trim()}" }
+        if low.contains("<br") {
+            let parts: Vec<str> = []
+            for b in s.replace("<br/>", "<br>").replace("<br />", "<br>").split("<br>") {
+                for x in words_of_line(b) { parts.push(x.clone()) }
+            }
+            return parts
+        }
+    }
+    let w: str = linkless(tagless(unpictured(s))).trim().clone()
+    while w.starts_with(">") { w = w[1..w.len()].trim().clone() }
+    if w.starts_with("[!") && w.ends_with("]") {
+        return []
+    }
+    // "[name]: address" is a footnote for links.
+    if w.starts_with("[") && w.contains("]: ") {
+        return []
+    }
+    if w.starts_with("|") {
+        let cells: Vec<str> = []
+        let line: bool = true
+        for c in w.split("|") {
+            let t: str = c.trim().clone()
+            if !t.is_empty() { cells.push(t.clone()) }
+            if !t.is_empty() && !all_of(t.replace(":", "-"), 45) { line = false }
+        }
+        return if line || cells.is_empty() { [] } else { ["- ${std.text.join(cells, " · ")}"] }
+    }
+    if w.starts_with("#") {
+        let n: u64 = 0
+        while n < w.len() && w.byte(n) == 35 { n += 1 }
+        let title: str = w[n..w.len()].trim().clone()
+        while title.ends_with("#") { title = title[0..title.len() - 1].trim().clone() }
+        // A heading that was only a logo.
+        return if has_words(title) { ["", "## $title", ""] } else { [] }
+    }
+    if !w.is_empty() && !has_words(w) {
+        return []
+    }
+    if deep > 0 && (w.starts_with("- ") || w.starts_with("* ") || w.starts_with("+ ")) {
+        let pad: str = ""
+        for _ in 0..std.num.min(deep, 6) { pad.push(" ") }
+        return ["$pad$w"]
+    }
+    if deep > 1 && !w.is_empty() { ["  $w"] } else { [w] }
+}
+
+/// Whether there's a letter or a number in it, in any script.
+priv fn has_words(s: str) -> bool {
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 128 || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) {
+            return true
+        }
+    }
+    false
+}
+
+/// Where the bracket at `at` closes, or `at`.
+priv fn closing(s: str, at: u64, open: u8, close: u8) -> u64 {
+    let deep: u64 = 0
+    for i in at..s.len() {
+        let b: u8 = s.byte(i)
+        if b == open { deep += 1 }
+        if b == close {
+            deep -= 1
+            if deep == 0 {
+                return i
+            }
+        }
+    }
+    at
+}
+
+/// Without `![pictures](…)`, and without links that only had a picture in them.
+priv fn unpictured(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let from: u64 = 0
+    while i + 1 < s.len() {
+        if s.byte(i) == 33 && s.byte(i + 1) == 91 {
+            let a: u64 = closing(s, i + 1, 91, 93)
+            if a > i + 1 && a + 1 < s.len() && (s.byte(a + 1) == 40 || s.byte(a + 1) == 91) {
+                let round: bool = s.byte(a + 1) == 40
+                let b: u64 = closing(s, a + 1, if round { 40 } else { 91 }, if round { 41 } else { 93 })
+                if b > a + 1 {
+                    out.push(s[from..i])
+                    i = b + 1
+                    from = i
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    out.push(s[from..s.len()])
+    out
+}
+
+/// `[words](address)` and `[words][name]` as just the words. Code in backticks stays as it is.
+priv fn linkless(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let from: u64 = 0
+    let quoted: bool = false
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 96 { quoted = !quoted }
+        if b == 91 && !quoted {
+            let a: u64 = closing(s, i, 91, 93)
+            if a > i && a + 1 < s.len() && (s.byte(a + 1) == 40 || s.byte(a + 1) == 91) {
+                let round: bool = s.byte(a + 1) == 40
+                let e: u64 = closing(s, a + 1, if round { 40 } else { 91 }, if round { 41 } else { 93 })
+                if e > a + 1 {
+                    out.push(s[from..i])
+                    out.push(linkless(s[i + 1..a].clone()).trim())
+                    i = e + 1
+                    from = i
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    out.push(s[from..s.len()])
+    out
+}
+
+// ---- What's in a repo ----
+
+pub struct RepoFile {
+    pub path: str,
+    pub size: u64,
+}
+
+/// The files in GitHub's answer about a whole tree.
+pub fn tree_files(v: rl.V) -> Vec<RepoFile> {
+    let out: Vec<RepoFile> = []
+    for e in v.get("tree").list() {
+        if e.get("type").is("blob") {
+            let path: str = e.get("path").text()
+            if safe_path(path) { out.push(RepoFile { path, size: whole(e.get("size")) }) }
+        }
+    }
+    out
+}
+
+/// Folders that say little about how a project works.
+const ASIDE: str = " test tests __tests__ spec specs e2e fixtures __snapshots__ snapshots vendor third_party node_modules dist build out examples example docs doc website site .github .vscode .husky .changeset assets images img public static locales i18n translations benchmarks bench "
+
+const CODE_ENDS: str = " js mjs cjs jsx ts tsx mts py rs go blood c h cc cpp hpp m mm swift kt java rb php cs scala ex exs erl hs ml lua zig nim dart sh sql vue svelte astro glsl wgsl metal cu r jl clj proto "
+
+/// How far down a file goes in the list: code near the top of the repo first.
+priv fn far(f: RepoFile) -> u64 {
+    let bits: Vec<str> = f.path.split("/")
+    let n: u64 = bits.len() * 10
+    for i in 0..bits.len() - 1 {
+        if ASIDE.contains(" ${std.text.ascii_lower_str(bits[i])} ") { n += 200 }
+    }
+    let name: str = std.text.ascii_lower_str(bits[bits.len() - 1])
+    let ends: Vec<str> = name.split(".")
+    let code: bool = ends.len() > 1 && CODE_ENDS.contains(" ${ends[ends.len() - 1]} ")
+    if !code { n += if ends.len() > 1 && (ends[ends.len() - 1] == "json" || ends[ends.len() - 1] == "toml" || ends[ends.len() - 1] == "md") && bits.len() == 1 { 15 } else { 120 } }
+    if name.contains(".test.") || name.contains(".spec.") || name.contains("_test.") || name.ends_with(".d.ts") || name.ends_with(".min.js") || name.contains("lock") { n += 200 }
+    n
+}
+
+/// A map of a repo, or of one folder in it: how much is in each folder, and the files worth opening first.
+pub fn map_json(files: Vec<RepoFile>, folder: str, most: u64) -> str {
+    let under: str = if folder.is_empty() { "" } else { "$folder/" }
+    let mine: Vec<(u64, u64)> = []
+    let names: Vec<str> = []
+    let counts: Map<str, u64> = Map.new()
+    for i in 0..files.len() {
+        let p: str = files[i].path.clone()
+        if !p.starts_with(under) {
+            continue
+        }
+        mine.push((far(files[i]), i))
+        let rest: str = p[under.len()..p.len()].clone()
+        let at: u64 = rest.find("/") ?? continue
+        let top: str = rest[0..at].clone()
+        let n: u64 = counts.lookup(top) ?? 0
+        if n == 0 { names.push(top.clone()) }
+        counts.insert(top, n + 1)
+    }
+    mine.sort_by { x, y => if x.0 == y.0 { x.1.cmp(y.1) } else { x.0.cmp(y.0) } }
+    let folders: Vec<str> = []
+    for n in names {
+        if folders.len() < 60 { folders.push("$n/ (${count(counts.lookup(n) ?? 0, "file")})") }
+    }
+    let rows: Vec<str> = []
+    for m in mine {
+        if rows.len() < most { rows.push("${files[m.1].path} (${size_text(files[m.1].size)})") }
+    }
+    let o = rl.Obj.new()
+    o.int("all", mine.len())
+    if !folder.is_empty() { o.text("folder", folder) }
+    o.raw("folders", rl.json_list(folders))
+    o.raw("worthOpening", rl.json_list(rows))
+    if mine.is_empty() { o.text("note", "There is no such folder, or it's empty.") } else if mine.len() > rows.len() { o.text("note", "Not all files are here. Give a folder to see more of it.") }
+    o.done()
+}
+
+priv fn size_text(n: u64) -> str { if n < 1024 { "$n B" } else { "${n / 1024} KB" } }

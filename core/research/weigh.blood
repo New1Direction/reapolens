@@ -1,0 +1,715 @@
+namespace research
+
+// What somebody needs, in their own words, and how far something that exists meets it, by the words of its papers and its
+// code. This counts words, it doesn't understand them. So it's careful in one direction: it says "no" only after reading
+// everything it set out to read, and a "no" from here alone never lets anything be built.
+
+// ---- Needs ----
+
+/// How a sentence that asks for something says so.
+const ASKING: [str; 29] = [
+    " should ", " must ", " need ", " needs ", " want ", " wants ", " would ", " goal ", " aim ", " able to ", " allow ", " allows ", " automatically ", " please ", " wish ", " looking for ", " so that ", " instead of ",
+    " will ", " has to ", " have to ", " required ", " requires ", " ideally ", " support for ", " let me ", " lets me ", " can't ", " cannot ",
+]
+
+/// What stands before the thing that's asked for: the longest of these goes, with all that's before it.
+const LEADS: [str; 27] = [
+    " know of ", " is there a way to ", " is there a way i can ", " can be used to ", " that can ", " that i can ",
+    " goal is to ", " aim is to ", " should be able to ", " should ", " must ", " needs to ", " need to ", " wants to ", " want to ", " would like to ", " have to ", " has to ", " able to ", " looking for ", " will ", " would ", " need ", " want ",
+    " allows you to ", " allow me to ", " that ",
+]
+
+/// Where a list of examples begins.
+const LISTS: [str; 6] = [" such as ", " including ", " like: ", " for example ", " e.g. ", " namely "]
+
+/// Words of doing that people use for the same thing. One line, one deed.
+const DEEDS: str = """
+check validate verify detect identify flag lint enforce reject scan warn catch report recognize spot inspect audit
+correct fix repair suggest guide hint propose remediate advise
+comment annotate reply post notify tell message
+convert transform export turn translate
+compare diff match reconcile
+remind alert notify warn
+schedule plan queue
+organize sort group arrange tidy
+track log record monitor watch
+combine merge join consolidate
+split separate divide
+redact mask hide anonymize remove strip
+search find look query
+download fetch grab save
+summarize shorten digest
+run execute invoke launch spawn call
+colorize highlight color mark tint
+visualize graph render plot draw display show
+"""
+
+/// Words that people put in without meaning anything one could look for.
+const VAGUE: str = " potentially potential problematic common proper properly usage various certain different general typical typically specific simple easy easily better good bad nice clear clearly current currently existing possible possibly probably important necessary correctly basic actual actually additional multiple several automatic automatically tool bot app application program script software project thing things way people person someone somebody user users contributor contributors issue issues problem problems case cases kind type entry entries item items repository repositories repo repos example examples maybe quite really very etc using based related able goal develop create build make made provide provided contain contains include includes well able else instead rather "
+
+/// Words that say the same of a thing, whatever the trade. One line, one sense.
+const KIN: str = """
+incorrect invalid malformed wrong broken faulty bad
+missing absent empty lacking
+username handle login account
+casing case capitalization uppercase lowercase capital
+picture image photo
+folder directory
+delete remove erase
+duplicate double repeated same
+quick fast
+phone mobile
+offline local
+spreadsheet table csv excel
+song track music audio
+film movie video
+bill invoice receipt
+bug error defect fault
+memory ram vram oom allocation footprint
+gpu metal mps cuda accelerator silicon
+train training rollout policy episode rl
+profile profiler trace telemetry monitor watchdog
+quote citation excerpt reference provenance
+spec specification requirement criteria traceability
+process command task job shell cli
+graph tree chart diagram timeline history
+color highlight ansi style
+remote ssh winrm rpc host server
+output stdout print emit display
+"""
+
+/// Parts of a form that say how much work something is, not what's asked for.
+const FORMS: str = "|complexity|difficulty|required time|time|eta|time estimate|categories|category|labels|checklist|code of conduct|environment|version|versions|how to use this template|"
+
+/// Texts without their code, pictures, headings, ticks and comments: what somebody wrote as sentences.
+fn prose(md: str) -> str {
+    let out: str = ""
+    let (code, note, form): (bool, bool, bool) = (false, false, false)
+    for raw in md.lines() {
+        let l: str = raw.trim().clone()
+        if l.starts_with("```") || l.starts_with("~~~") { code = !code; continue }
+        if code { continue }
+        if l.starts_with("<!--") { note = true }
+        if note { if l.contains("-->") { note = false }; continue }
+        if l.starts_with("#") || (l.starts_with("**") && l.ends_with("**") && l.len() < 60) {
+            // A heading asks for nothing.
+            form = false
+            let head: str = std.text.join(workshop.bare_words(l), " ")
+            for f in FORMS.split("|") { if !f.is_empty() && (head == f || head.starts_with("$f ")) { form = true } }
+            continue
+        }
+        if form || l.contains("[ ]") || l.contains("[x]") || l.contains("[X]") || l.starts_with(">") || l.starts_with("|") { continue }
+        out.push("${bare_links(l)}\n")
+    }
+    out.replace("**", "").replace("`", "").replace("__", "")
+}
+
+/// `[words](address)` as its words, and no pictures at all.
+fn bare_links(l: str) -> str {
+    let o: str = ""
+    let i: u64 = 0
+    while i < l.len() {
+        if l.byte(i) == 91 || (l.byte(i) == 33 && i + 1 < l.len() && l.byte(i + 1) == 91) {
+            let picture: bool = l.byte(i) == 33
+            let open: u64 = if picture { i + 1 } else { i }
+            let mid: u64 = l.find_from("](", open) ?? l.len()
+            let end: u64 = if mid < l.len() { l.find_from(")", mid) ?? l.len() } else { l.len() }
+            if end < l.len() { if !picture { o.push(l[open + 1..mid]) }; i = end + 1; continue }
+        }
+        let n: u64 = l.floor_char_boundary(std.num.min(i + 4, l.len()))
+        let next: u64 = i + 1
+        while next < n && l.floor_char_boundary(next) != next { next += 1 }
+        o.push(l[i..next])
+        i = next
+    }
+    o
+}
+
+/// The sentences of a text. An address or a number with a dot in it doesn't end one.
+fn sentences(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in text.lines() {
+        let line: str = l.trim().clone()
+        while line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ") { line = line[2..line.len()].trim().clone() }
+        while line.starts_with("#") { line = line[1..line.len()].trim().clone() }
+        let from: u64 = 0
+        for i in 0..line.len() {
+            let c: u8 = line.byte(i)
+            if (c == 46 || c == 33 || c == 63 || c == 59) && i + 1 < line.len() && line.byte(i + 1) == 32 && !(i > 2 && one_of_ends(line[from..i])) {
+                let s: str = line[from..i + 1].trim().clone()
+                if !s.is_empty() { out.push(s) }
+                from = i + 1
+            }
+        }
+        let s: str = line[from..line.len()].trim().clone()
+        if !s.is_empty() { out.push(s) }
+    }
+    out
+}
+
+priv fn one_of_ends(s: str) -> bool { s.ends_with("e.g") || s.ends_with("i.e") || s.ends_with(" vs") || s.ends_with("etc") }
+
+/// The words of a text that say something, without their endings, each once.
+pub fn telling(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    // Two words that are one thing.
+    for w in workshop.words_of(text.replace("Co-", "co").replace("co-", "co").replace("pull_request", "pullrequest").replace("pull request", "pullrequest").replace("Pull request", "pullrequest").replace("Pull Request", "pullrequest")) {
+        if w.len() < 2 || workshop.is_empty_word(w) || VAGUE.contains(" $w ") { continue }
+        let r: str = workshop.word_root(w)
+        if !out.contains(r) { out.push(r) }
+    }
+    out
+}
+
+/// How somebody asks whether there is such a thing.
+const WONDERS: str = "is there |are there |anyone know|anybody know|you know |recommend|what application|what software|what program|what tool|which application|which software|which program|which tool|how can i |how do i |looking for "
+
+/// Words that say on what terms, not what it does: what it costs, where it runs.
+const TERMS: str = " free gratis foss open source paid pay payment price cost cheap expensive license licensed linux ubuntu debian fedora windows win mac macos osx unix android ios iphone x64 x86 bit run runs running work works working platform platforms cross-platform x-platform operating system os english language version gui user friendly user-friendly easy simple lightweight fine prefer preferred preferably beer freedom anybody anyone somebody know knows does following feature features criterion criteria requirement requirements help helpful there such "
+
+priv fn only_terms(n: str) -> bool {
+    for w in workshop.words_of(n) { if w.len() >= 2 && !workshop.is_empty_word(w) && !VAGUE.contains(" $w ") && !TERMS.contains(" $w ") && !std.text.is_ascii_digit(w.byte(0)) { return false } }
+    true
+}
+
+/// What somebody did or was told isn't what they need.
+priv fn tells_story(low: str) -> bool {
+    if any_in(low, "looking for|i need |i want |i'd like|i would like") { return false }
+    for b in [" i was ", " i've ", " i have ", " i tried ", " i could ", " i am ", " i'm ", " currently ", " so far", " with all ", " my "] { if low.starts_with(b) { return true } }
+    false
+}
+
+priv fn asks(low: str) -> bool { for a in ASKING { if low.contains(a) { return true } }; false }
+
+/// Whether a line says that a list of what's needed comes next.
+priv fn begins_list(line: str) -> bool {
+    let low: str = " ${std.text.ascii_lower_str(line)} "
+    let opens: bool = line.ends_with(":") || low.contains("following") || low.trim().ends_with(" that") || low.trim().ends_with(" should") || low.trim().ends_with(" can")
+    opens && (asks(low) || any_in(low, "software|program|tool|app|feature|requirement|criteri|must|nice to have"))
+}
+
+/// What a line of a list says, without the mark before it. None when it's no such line.
+priv fn item_of(line: str) -> Option<str> {
+    for m in ["- ", "* ", "+ "] { if line.starts_with(m) { return .Some(line[2..line.len()].trim().clone()) } }
+    let i: u64 = 0
+    while i < line.len() && std.text.is_ascii_digit(line.byte(i)) { i += 1 }
+    if i > 0 && i < 3 && i + 1 < line.len() && (line.byte(i) == 46 || line.byte(i) == 41) && line.byte(i + 1) == 32 { .Some(line[i + 2..line.len()].trim().clone()) } else { .None }
+}
+
+/// What somebody asks for, each as a short phrase out of their own words, at most `most`.
+pub fn needs_in(text: str, most: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let listing: bool = false
+    for raw in prose(text).lines() {
+        let line: str = raw.trim().clone()
+        if line.is_empty() { continue }
+        if item_of(line) is .Some(item) {
+            // In a list of what's needed, a line needs no "should" of its own.
+            if listing {
+                let ss: Vec<str> = sentences(item)
+                if ss.is_empty() || ss[0].ends_with("?") { continue }
+                for n in needs_of(ss[0]) { add_need(mut out, n, ss[0], most) }
+                continue
+            }
+        } else {
+            listing = begins_list(line)
+            if listing { continue }
+        }
+        for s in sentences(line) {
+            let low: str = " ${std.text.ascii_lower_str(s)} "
+            // "Is there a tool that can …?" says it as well as "I need …".
+            let fits: bool = if s.ends_with("?") { any_in(low, WONDERS) } else { asks(low) && !tells_story(low) }
+            if !fits || s.starts_with("(") { continue }
+            for n in needs_of(s) { add_need(mut out, n, s, most) }
+        }
+    }
+    out
+}
+
+priv fn add_need(mut out: Vec<(str, str)>, need: str, said: str, most: u64) {
+    let n: str = need.trim().clone()
+    while n.ends_with("?") || n.ends_with(".") || n.ends_with(",") { n = n[0..n.len() - 1].trim().clone() }
+    if out.len() >= most || telling(n).len() < 2 || only_terms(n) { return }
+    for old in out { if workshop.echoes(old.0, n) >= 80 { return } }
+    out.push((n, said.clone()))
+}
+
+/// The needs of one sentence: what's asked, each thing of a list by itself, and what comes behind a comma as "…ing".
+priv fn needs_of(s: str) -> Vec<str> {
+    let body: str = " ${s.trim()} "
+    let low: str = std.text.ascii_lower_str(body)
+    let cut: u64 = 0
+    for l in LEADS {
+        let at: u64 = std.text.find(low, l) ?? continue
+        // Not further than the first half: what's behind is the need.
+        if at + l.len() > cut && at < low.len() * 6 / 10 { cut = at + l.len() }
+    }
+    let want: str = body[cut..body.len()].trim().clone()
+    while want.ends_with(".") || want.ends_with(":") { want = want[0..want.len() - 1].trim().clone() }
+    let out: Vec<str> = []
+    let low2: str = " ${std.text.ascii_lower_str(want)}"
+    for l in LISTS {
+        let at: u64 = std.text.find(low2, l) ?? continue
+        let head: str = want[0..at].trim().clone()
+        let rest: str = want[std.num.min(at + l.len() - 1, want.len())..want.len()].clone()
+        let deed: str = deed_in(head)
+        for item in rest.replace(", and ", ", ").replace(", or ", ", ").replace(" and ", ", ").split(", ") {
+            let t: str = item.trim().clone()
+            if telling(t).is_empty() { continue }
+            out.push(if deed.is_empty() { t } else { "$deed $t" })
+        }
+        if out.len() > 1 { return out }
+        out = []
+    }
+    let rest: str = want.clone()
+    let bits: Vec<str> = rest.split(", ")
+    let now: str = bits[0].clone()
+    for i in 1..bits.len() {
+        let first: str = bits[i].split(" ")[0].clone()
+        if first.ends_with("ing") && first.len() > 5 && telling(bits[i]).len() >= 2 && telling(now).len() >= 2 { out.push(now); now = bits[i].clone() } else { now = "$now, ${bits[i]}" }
+    }
+    out.push(now)
+    out
+}
+
+/// The first word of a text that names something to be done.
+fn deed_in(s: str) -> str {
+    for w in s.split(" ") {
+        for x in workshop.words_of(w) { if !deed_row(workshop.word_root(x)).is_empty() { return std.text.ascii_lower_str(w.replace(",", "")) } }
+    }
+    ""
+}
+
+/// All words for the same deed, without their endings.
+priv fn deed_row(root: str) -> Vec<str> { row_of(DEEDS, root) }
+
+priv fn row_of(rows: str, root: str) -> Vec<str> {
+    for r in rows.lines() {
+        let row: Vec<str> = []
+        let there: bool = false
+        for w in r.split(" ") { let x: str = workshop.word_root(w); there = there || x == root; row.push(x) }
+        if there { return row }
+    }
+    []
+}
+
+// ---- Words to search with ----
+
+/// What other trades call what's to be done. Somebody there may have solved it long ago.
+const TRADES: [(str, str); 24] = [
+    ("check", "validator"), ("compare", "reconciliation"), ("match", "record linkage"), ("schedule", "dispatch"), ("track", "asset tracking"), ("remind", "recall"), ("organize", "archiving"), ("sort", "triage"), ("combine", "consolidation"),
+    ("split", "allocation"), ("redact", "de-identification"), ("search", "retrieval"), ("convert", "interchange"), ("summarize", "abstracting"), ("log", "audit trail"), ("correct", "remediation"),
+    ("monitor", "telemetry watchdog"), ("profile", "flamegraph sampling"), ("train", "control loop simulation"), ("cache", "memoization"), ("verify", "compliance audit"), ("dedupe", "canonicalization"),
+    ("throttle", "backpressure control"), ("benchmark", "regression harness"),
+]
+
+/// Underlying mechanisms to search alongside problem phrasing and outcomes.
+const MECHANISMS: [(str, str); 10] = [
+    ("memory", "ring buffer zero-copy"), ("oom", "memory pressure watchdog"), ("fallback", "backend dispatch hook"),
+    ("quote", "exact span verifier"), ("citation", "provenance ledger"), ("spec", "traceability graph"),
+    ("duplicate", "minhash shingle dedupe"), ("flaky", "deterministic replay harness"), ("slow", "incremental index cache"),
+    ("manual", "cli pipeline automation"),
+]
+
+/// Words around a request that say nothing about the thing: every program is one.
+const CARRIERS: str = " software program programs app apps application applications tool tools utility utilities library libraries api package plugin extension addon solution solutions service services product website site system framework stack implementation implementations free open source foss gratis paid cross-platform x-platform platform best nice recommend recommendation recommendations alternative alternatives looking look choosing between always others other useful high-level using used use based similar way ways "
+
+/// Where it has to run. A project says that somewhere, but seldom where a search looks.
+const PLACES: str = " linux ubuntu debian windows mac macos osx unix android ios iphone "
+
+/// What a phrase is about, in the order of its words, without what every request has.
+pub fn subject_words(s: str) -> Vec<str> {
+    let (out, rest): (Vec<str>, Vec<str>) = ([], [])
+    // "library/API" is two words, and no project of somebody's.
+    for w in object_words(s.replace("/", " ")) {
+        let low: str = std.text.ascii_lower_str(w)
+        while low.ends_with("?") || low.ends_with(".") || low.ends_with("!") || low.ends_with(";") { low = low[0..low.len() - 1].clone() }
+        if low.len() < 2 || CARRIERS.contains(" $low ") { continue }
+        if PLACES.contains(" $low ") { rest.push(low) } else { out.push(w[0..low.len()].clone()) }
+    }
+    // Two words are too few to do without the place.
+    for w in rest { if out.len() < 2 { out.push(w.clone()) } }
+    out
+}
+
+priv fn first_place_word(s: str) -> str {
+    for w in object_words(s.replace("/", " ")) {
+        let low: str = std.text.ascii_lower_str(w)
+        while low.ends_with("?") || low.ends_with(".") || low.ends_with("!") || low.ends_with(";") { low = low[0..low.len() - 1].clone() }
+        if PLACES.contains(" $low ") { return low }
+    }
+    ""
+}
+
+/// Several ways to say it: as it was titled, as it's needed, and as somebody who does it for a living would. `own`: words
+/// that came with the idea. Few words each: a search wants all of them.
+pub fn phrasings(title: str, asks: Vec<str>, own: Vec<str>, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let add = own.clone()
+    let main: str = if asks.is_empty() { title.clone() } else { asks[0].clone() }
+    let src: str = if title.is_empty() { main.clone() } else { title.clone() }
+    let things: Vec<str> = subject_words(src)
+    add.push(std.text.join(first_few(things, 4), " "))
+    // Long titles often put the core noun phrase at the end (e.g. "... in its history graph").
+    // Keep the opening anchor alongside the trailing two subject words so tail nouns are never truncated away.
+    if things.len() > 4 {
+        add.push("${things[0]} ${things[things.len() - 2]} ${things[things.len() - 1]}")
+    }
+    // When an OS/platform word was stripped from a longer title (e.g. Windows/macOS/Linux-specific tooling),
+    // preserve one platform-anchored query so OS-specific rivals surface cleanly.
+    let place: str = first_place_word(src)
+    if !place.is_empty() && things.len() >= 2 && !things.contains(place) {
+        add.push("${std.text.join(first_few(things, 2), " ")} $place")
+    }
+    // A need said in other words, when it's still about the same thing. By itself "asks for a password" is about anything.
+    let topic: Vec<str> = telling(std.text.join(things, " "))
+    for n in asks {
+        let ws: Vec<str> = first_few(subject_words(n), 3)
+        let shared: bool = false
+        for w in telling(std.text.join(ws, " ")) { shared = shared || topic.contains(w) }
+        if shared && ws.len() >= 2 { add.push(std.text.join(ws, " ")) }
+    }
+    let deed: str = deed_in(main)
+    if !deed.is_empty() && !things.is_empty() {
+        let row: Vec<str> = deed_row(workshop.word_root(deed))
+        for t in TRADES { if row.contains(workshop.word_root(t.0)) { add.push("${std.text.join(first_few(things, 2), " ")} ${t.1}"); break } }
+    }
+    // Underlying mechanism query (search by mechanism, not only surface symptoms).
+    let low_all: str = std.text.ascii_lower_str("$title $main")
+    for m in MECHANISMS {
+        if low_all.contains(m.0) && !things.is_empty() {
+            add.push("${std.text.join(first_few(things, 2), " ")} ${m.1}")
+            break
+        }
+    }
+    for q in add {
+        let t: str = rl.one_line(q, 80).trim().clone()
+        if t.len() < 4 || out.len() >= most { continue }
+        let again: bool = false
+        for old in out { again = again || std.text.ascii_lower_str(old) == std.text.ascii_lower_str(t) }
+        if !again { out.push(t) }
+    }
+    out
+}
+
+/// The same search with a word less, for when hardly anything had them all: without the last, and without the first. What
+/// matters most can stand at either end.
+pub fn looser(q: str) -> Vec<str> {
+    let ws: Vec<str> = q.split(" ")
+    let n: u64 = ws.len()
+    if n < 3 { return [] }
+    let (a, b): (Vec<str>, Vec<str>) = ([], [])
+    for i in 0..n { if i + 1 < n { a.push(ws[i].clone()) }; if i > 0 { b.push(ws[i].clone()) } }
+    [std.text.join(a, " "), std.text.join(b, " ")]
+}
+
+/// How much of what's asked a project says of itself, in percent: its name, its one line, how its README begins. A line
+/// somewhere in it can have all the words by chance; what it's for can't.
+pub fn about_it(title: str, itself: str) -> u64 {
+    let want: Vec<str> = telling(std.text.join(subject_words(title), " "))
+    if want.is_empty() { return 0 }
+    let have: Vec<str> = telling(itself)
+    let n: u64 = 0
+    for w in want {
+        let row: Vec<str> = deed_row(w)
+        let kin: Vec<str> = row_of(KIN, w)
+        for h in have { if workshop.same_word(h, w) || row.contains(h) || kin.contains(h) { n += 1; break } }
+    }
+    n * 100 / want.len()
+}
+
+/// The words of a phrase that name things, as they're written.
+priv fn object_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in s.replace("`", " ").replace(":", " ").replace(",", " ").replace("(", " ").replace(")", " ").replace("\"", " ").split(" ") {
+        let w: str = raw.trim().clone()
+        let low: str = std.text.ascii_lower_str(w)
+        if w.len() < 2 || workshop.is_empty_word(low) || VAGUE.contains(" $low ") || telling(w).is_empty() { continue }
+        if !deed_row(workshop.word_root(low)).is_empty() && !out.is_empty() { continue }
+        if !out.contains(w) { out.push(w) }
+    }
+    out
+}
+
+priv fn first_few(ws: Vec<str>, n: u64) -> Vec<str> { let out: Vec<str> = ws.clone(); out.truncate(n); out }
+
+// ---- What a solution says, bit by bit ----
+
+/// One sentence, line or list item of something that was read.
+pub struct Bit {
+    pub text: str,
+    pub leaf: u64,
+    /// Which words it has, and which its headings have, as numbers of the vocabulary.
+    pub words: Vec<u64>,
+    pub head: Vec<u64>,
+    /// All words of its headings, also those that it says itself.
+    pub over: Vec<u64> = [],
+    pub promised: bool,
+    pub denied: bool,
+    pub setup: bool,
+    pub sample: bool,
+    pub paid: bool,
+}
+
+const PROMISES: str = "planned|roadmap|coming soon|in the future|not yet|will be added|would be nice|unreleased|todo|to do:|work in progress|in development|future work|we plan|upcoming"
+const DENIALS: str = "not supported|unsupported|does not support|doesn't support|no support for|out of scope|is not possible|isn't possible|won't support|not implemented|cannot be used|does not work with"
+const SETUPS: str = "configur|opt-in|enable |policy|policies|setting|option|--|environment variable"
+const SAMPLES: str = "example|workflow|together with|combine it with|integration|plugin for|via the"
+const PRICES: str = "paid plan|pricing|subscription|per month|/month|enterprise plan|pro plan|free trial"
+
+priv fn any_in(low: str, list: str) -> bool { for x in list.split("|") { if low.contains(x) { return true } }; false }
+
+/// The words of everything that was read of one solution, and how many bits have each.
+pub struct Lexicon { ids: Map<str, u64>, words: Vec<str>, in_bits: Vec<u64> }
+
+fn Lexicon.id(mut x: Lexicon, w: str) -> u64 {
+    if x.ids.lookup(w) is .Some(i) { return i }
+    let i: u64 = x.words.len()
+    x.ids.insert(w.clone(), i)
+    x.words.push(w.clone())
+    x.in_bits.push(0)
+    i
+}
+
+const MOST_BITS: u64 = 6000
+
+/// A text without its addresses.
+fn unlinked(s: str) -> str {
+    let o: str = ""
+    let from: u64 = 0
+    loop {
+        let at: u64 = s.find_from("http", from) ?? break
+        o.push(s[from..at])
+        from = at + 4
+        if s[at..s.len()].starts_with("http://") || s[at..s.len()].starts_with("https://") { while from < s.len() && !ends_link(s.byte(from)) { from += 1 } } else { o.push("http") }
+    }
+    o.push(s[from..s.len()])
+    o
+}
+
+/// Takes pages apart into bits. A bit keeps the headings it stands under: "Planned" makes all below it a promise.
+pub fn bits_of(leaves: Vec<Leaf>) -> (Vec<Bit>, Lexicon) {
+    let x = Lexicon { ids: Map.new(), words: [], in_bits: [] }
+    let out: Vec<Bit> = []
+    for n in 0..leaves.len() {
+        let l: view Leaf = leaves[n]
+        let made: bool = l.sort == .Source || l.sort == .Test
+        let heads: Vec<str> = []
+        let under: str = std.text.ascii_lower_str(l.title)
+        let lines: Vec<str> = l.text.lines()
+        for i in 0..lines.len() {
+            let line: str = lines[i].trim().clone()
+            if line.is_empty() || line.starts_with("```") || line.starts_with("<!--") || line.starts_with("[![") || line.starts_with("<img") || (made && line.len() > 400) || out.len() >= MOST_BITS { continue }
+            if line.starts_with("#") && !made && l.sort != .Shipped && l.sort != .Example {
+                let deep: u64 = 0
+                while deep < line.len() && line.byte(deep) == 35 { deep += 1 }
+                while heads.len() >= deep && !heads.is_empty() { heads.truncate(heads.len() - 1) }
+                while heads.len() + 1 < deep { heads.push("") }
+                heads.push(line[deep..line.len()].trim().clone())
+                under = "${std.text.ascii_lower_str(l.title)} ${std.text.ascii_lower_str(std.text.join(heads, " "))}"
+                add_bit(mut out, mut x, line[deep..line.len()].trim().clone(), n, "", under)
+                continue
+            }
+            // Code says what it does over a few lines: a name, a message, a comment.
+            // Strip Markdown table pipes (skipping separator rows like |---|---|) so feature tables read cleanly.
+            if made { add_bit(mut out, mut x, "$line${if i + 1 < lines.len() { " ${lines[i + 1].trim()}" } else { "" }}", n, "", under) } else {
+                let clean: str = if line.starts_with("|") {
+                    if line.contains("---") { continue }
+                    line.replace("|", " ").trim().clone()
+                } else { line.clone() }
+                for s in sentences(clean) { add_bit(mut out, mut x, s, n, std.text.join(heads, " "), under) }
+            }
+        }
+    }
+    (out, x)
+}
+
+priv fn add_bit(mut out: Vec<Bit>, mut x: Lexicon, text: str, leaf: u64, head: str, under: str) {
+    let ws: Vec<u64> = []
+    // The words inside an address say nothing.
+    for w in telling(unlinked(text)) { ws.push(x.id(w)) }
+    // What has that many words has some of everything.
+    if ws.is_empty() || ws.len() > 45 { return }
+    for w in ws { x.in_bits[w] += 1 }
+    let hs: Vec<u64> = []
+    let over: Vec<u64> = []
+    for w in telling(head) { let i: u64 = x.id(w); if !ws.contains(i) { hs.push(i) }; over.push(i) }
+    let low: str = std.text.ascii_lower_str(text)
+    out.push(Bit { text: rl.one_line(text, 300), leaf, words: ws, head: hs, over, promised: any_in(low, PROMISES) || any_in(under, PROMISES), denied: any_in(low, DENIALS), setup: any_in(low, SETUPS) || any_in(under, "configuration|options|settings|policies"), sample: any_in(low, SAMPLES) || any_in(under, SAMPLES), paid: any_in(low, PRICES) || any_in(under, PRICES) })
+}
+
+// ---- One need against one solution ----
+
+const ENOUGH: f64 = 0.66
+const A_PART: f64 = 0.42
+/// Code alone has to say it this plainly.
+const PLAIN: f64 = 0.86
+
+/// A word that nothing of a solution has weighs as much as a rare one.
+const NOWHERE: f64 = 2.5
+/// What a word tells that stands in the heading, or in what the whole project says it is.
+const IN_HEAD: f64 = 0.85
+const IN_ALL: f64 = 0.7
+const NO_DEED: f64 = 0.8
+const SAME_DEED: f64 = 0.9
+const SAME_SENSE: f64 = 0.6
+
+/// How much each word of the vocabulary says of each word of a need.
+priv fn senses(need: Vec<str>, x: Lexicon, m: workshop.Meanings) -> Vec<Vec<f64>> {
+    let out: Vec<Vec<f64>> = []
+    for w in need {
+        let deeds: Vec<str> = deed_row(w)
+        let alike: Vec<str> = m.for_word(w)
+        let kin: Vec<str> = row_of(KIN, w)
+        let row: Vec<f64> = []
+        for v in x.words {
+            row.push(if workshop.same_word(w, v) { 1.0 } else if deeds.contains(v) || kin.contains(v) { SAME_DEED } else if alike.contains(v) { SAME_SENSE } else { 0.0 })
+        }
+        out.push(row)
+    }
+    out
+}
+
+/// A bit, and how much of a need it has.
+@derive(Copy)
+priv struct Near { bit: u64, has: f64, under: u64 }
+
+/// Weighs one need against everything that was read of a solution.
+pub fn weigh(need: str, need_id: str, r: Rival, leaves: Vec<Leaf>, bits: Vec<Bit>, x: Lexicon, m: workshop.Meanings) -> Cell {
+    let c = Cell { need: need_id.clone(), rival: r.id.clone() }
+    let ws: Vec<str> = telling(need)
+    if ws.is_empty() || bits.is_empty() { return c }
+    let s: Vec<Vec<f64>> = senses(ws, x, m)
+    let about: Vec<str> = telling("${r.name} ${r.what}")
+    // Names of things can't be swapped for others: who asks for Slack isn't helped by e-mail.
+    let names: Vec<str> = named_things(need)
+    let weight: Vec<f64> = []
+    let whole_weight: f64 = 0.0
+    let given: Vec<f64> = []
+    for i in 0..ws.len() {
+        let seen: u64 = 0
+        for v in 0..x.words.len() { if s[i][v] >= SAME_DEED { seen += x.in_bits[v] } }
+        let rare: f64 = std.f64.ln((bits.len() + 1).to_f64() / (seen + 1).to_f64())
+        let w: f64 = if seen == 0 { NOWHERE } else { std.num.clamp(rare, 0.6, 3.0) }
+        weight.push(w)
+        whole_weight += w
+        let g: f64 = 0.0
+        for a in about { if workshop.same_word(a, ws[i]) { g = 1.0 } else if deed_row(ws[i]).contains(a) { g = std.num.max(g, SAME_DEED) } }
+        given.push(g * IN_ALL)
+    }
+    // What's to be done with it. A line that has all the things and not the deed is about something else.
+    let act: Vec<str> = deed_row(workshop.word_root(std.text.ascii_lower_str(deed_in(need))))
+    let acts: Vec<bool> = []
+    for v in x.words { acts.push(act.contains(v)) }
+    let near: Vec<Near> = []
+    for b in 0..bits.len() {
+        let sum: f64 = 0.0
+        let direct: u64 = 0
+        let nameless: bool = false
+        // How many of the words its heading says as well.
+        let under: u64 = 0
+        // A word there answers one word here: first those that are the same, then those that mean it.
+        let taken: Vec<u64> = []
+        let mine: Vec<f64> = []
+        for i in 0..ws.len() {
+            let same: f64 = 0.0
+            for w in bits[b].words { if s[i][w] >= 1.0 && !taken.contains(w) { taken.push(w); same = 1.0; break } }
+            mine.push(same)
+        }
+        for i in 0..ws.len() {
+            if mine[i] > 0.0 { continue }
+            let (top, which): (f64, u64) = (0.0, 0)
+            for w in bits[b].words { if s[i][w] > top && !taken.contains(w) { top = s[i][w]; which = w } }
+            if top > 0.0 { taken.push(which); mine[i] = top }
+        }
+        for i in 0..ws.len() {
+            let best: f64 = mine[i]
+            if best >= SAME_SENSE { direct += 1 }
+            let headed: bool = false
+            for w in bits[b].head { best = std.num.max(best, s[i][w] * IN_HEAD) }
+            for w in bits[b].over { headed = headed || s[i][w] >= SAME_DEED }
+            if headed { under += 1 }
+            best = std.num.max(best, given[i])
+            if best < SAME_SENSE && names.contains(ws[i]) { nameless = true }
+            sum += best * weight[i]
+        }
+        // What only the whole project's description says isn't said by this bit.
+        if direct == 0 || (ws.len() > 2 && direct < 2) { continue }
+        let has: f64 = sum / whole_weight
+        if nameless { has = std.num.min(has, ENOUGH - 0.01) }
+        if !act.is_empty() {
+            let does: bool = false
+            for w in bits[b].words { does = does || acts[w] }
+            if !does { has = has * NO_DEED }
+        }
+        if has >= A_PART { near.push(Near { bit: b, has, under }) }
+    }
+    // Two that say as much: the one whose heading is about it, then the one that says less besides.
+    near.sort_by { a, b => if a.has != b.has { if a.has > b.has { .Less } else { .Greater } } else if a.under != b.under { b.under.cmp(a.under) } else if bits[a.bit].words.len() != bits[b.bit].words.len() { bits[a.bit].words.len().cmp(bits[b.bit].words.len()) } else { a.bit.cmp(b.bit) } }
+    settle(mut c, near, r, leaves, bits)
+    c
+}
+
+/// Words with a capital that don't begin the phrase: GitHub, Slack, CSV.
+priv fn named_things(need: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let ws: Vec<str> = need.split(" ")
+    for i in 1..ws.len() {
+        let w: str = ws[i].replace("(", "").replace("`", "")
+        if w.is_empty() || !std.text.is_ascii_upper(w.byte(0)) { continue }
+        for t in telling(w) { if !out.contains(t) { out.push(t.clone()) } }
+    }
+    out
+}
+
+/// Says what the closest bits come to. Lines of code have many words by chance, so what a thing does has to be said in
+/// words first, and is then looked for in the code of what was released: only both together count as seen. A promise is no
+/// feature, and an example that needs something else around it is no feature of its own.
+priv fn settle(mut c: Cell, near: Vec<Near>, r: Rival, leaves: Vec<Leaf>, bits: Vec<Bit>) {
+    if near.is_empty() {
+        c.fit = if r.whole { .Unsupported } else { .Unknown }
+        c.gap = if r.whole { .Missing } else { .Unverified }
+        c.standing = if r.whole { .Inferred } else { .Unknown }
+        return
+    }
+    let (said, made, no, soon, hint): (Option<Near>, Option<Near>, Option<Near>, Option<Near>, Option<Near>) = (.None, .None, .None, .None, .None)
+    let (sample_only, setup_only, paid): (bool, bool, bool) = (true, true, false)
+    for n in near {
+        let b: view Bit = bits[n.bit]
+        let sort: Sort = leaves[b.leaf].sort
+        if b.denied { if no.is_none() && n.has >= ENOUGH { no = .Some(n) }; continue }
+        if b.promised { if soon.is_none() { soon = .Some(n) }; continue }
+        if sort == .Source || sort == .Test || (sort == .Shipped && n.has < ENOUGH) { if made.is_none() { made = .Some(n) }; continue }
+        if !one_of_said(sort) && sort != .Shipped { if hint.is_none() { hint = .Some(n) }; continue }
+        if said.is_none() { said = .Some(n) }
+        if n.has < ENOUGH { continue }
+        paid = paid || b.paid
+        if sort != .Example && !b.sample { sample_only = false }
+        if !b.setup { setup_only = false }
+    }
+    let top: f64 = if said is .Some(n) { n.has } else { 0.0 }
+    let code: f64 = if made is .Some(n) { n.has } else { 0.0 }
+    let full: bool = top >= ENOUGH || code >= PLAIN
+    for x in [said, made, hint, soon, no] {
+        let .Some(n) = x else { continue }
+        // The best words first, and no more than what's needed to see it.
+        if c.proofs.len() < 3 || bits[n.bit].denied { c.proofs.push(proof_of(leaves[bits[n.bit].leaf], bits[n.bit])) }
+    }
+    if top == 0.0 && code < ENOUGH {
+        // Nothing says that it does. Somebody may say that it will, or it's only a word here and there.
+        let wont: bool = no.is_some() || (r.whole && (soon.is_some() || (hint.is_none() && code < ENOUGH)))
+        c.fit = if wont { .Unsupported } else if hint.is_some() { .Partial } else { .Unknown }
+        c.gap = if wont { .Missing } else { .Unverified }
+        c.standing = if soon.is_some() { .Speculative } else if no.is_some() { .Supported } else if wont || hint.is_some() { .Inferred } else { .Unknown }
+        return
+    }
+    c.standing = if no.is_some() { .Contradicted } else if full && code >= A_PART + 0.06 { .Verified } else if top >= A_PART { .Supported } else { .Inferred }
+    c.fit = if !full || no.is_some() { .Partial } else if top < ENOUGH { .Full } else if sample_only { .Integration } else if setup_only { .Configuration } else { .Full }
+    c.gap = if paid { .Cost } else if c.fit == .Partial { .Unverified } else if c.fit != .Full { .Setup } else if !r.listed { .HardToFind } else { .Nothing }
+}
+
+priv fn one_of_said(s: Sort) -> bool { s == .Readme || s == .Docs || s == .Release || s == .Example }
+
+fn proof_of(l: Leaf, b: Bit) -> Proof {
+    Proof { url: l.url.clone(), date: l.date.clone(), said: b.text.clone(), got: l.got, who: l.who.clone(), sort: l.sort, against: b.denied, promised: b.promised, own: l.own }
+}

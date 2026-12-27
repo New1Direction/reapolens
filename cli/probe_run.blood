@@ -1,0 +1,99 @@
+namespace repolen
+
+// CLI for Empirical Rival Probing (`repolen probe`).
+// Runs a rival executable in a bounded local subprocess, checks expected observables,
+// records actual latency & macOS peak RSS, updates the saved Study's capability matrix
+// (`Supported` -> `Verified` or `ContradictedDocs`), and logs `rival_checked` into memory.
+
+/// `repolen probe <rival-id> --cmd "<cmd>" [--expect "<text>"] [--lacks "<text>"] [--expect-exit 0] [--input <file>] [--study <id>] [--need <need-id>] [--json]`
+pub fn probe_command(args: Vec<str>, words: Vec<str>, set: Settings) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { rl.Thrown } {
+    let rival_id: str = std.text.join(words, " ").trim().clone()
+    let cmd_str: str = option(args, "--cmd")
+    if rival_id.is_empty() || cmd_str.is_empty() {
+        fail thrown("usage: repolen probe <rival-id> --cmd \"<cmd>\" [--expect \"<substr>\"] [--lacks \"<substr>\"] [--expect-exit 0] [--input <file>] [--study <id>] [--need <need-id>] [--json]")
+    }
+    let input_path: str = option(args, "--input")
+    if !input_path.is_empty() && !(std.sys.Fs.exists(input_path) ?? false) {
+        fail thrown("could not find input file $input_path")
+    }
+    let expect_has: Vec<str> = []
+    let exp_s: str = option(args, "--expect")
+    if !exp_s.is_empty() { expect_has.push(exp_s) }
+    let expect_lacks: Vec<str> = []
+    let lack_s: str = option(args, "--lacks")
+    if !lack_s.is_empty() { expect_lacks.push(lack_s) }
+    let exp_exit_str: str = option(args, "--expect-exit")
+    let exp_exit: i64 = if exp_exit_str.is_empty() { 0 } else { (std.num.parse_u64(exp_exit_str) ?? 0).to_i64() }
+
+    let study_id: str = option(args, "--study")
+    let need_id: str = option(args, "--need")
+    let study_opt: Option<research.Study> = if !study_id.is_empty() { read_study(set.shelf, study_id) } else { .None }
+    let docs_claimed_yes: bool = false
+    if study_opt is .Some(st) {
+        for c in st.cells {
+            if c.rival == rival_id && c.fit.meets() && (need_id.is_empty() || c.need == need_id) {
+                docs_claimed_yes = true
+            }
+        }
+    }
+
+    // Run rival via shared `run_timed_shell` so non-zero exit codes (e.g. 1 -> ContradictedDocs) are preserved cleanly!
+    let sample: RunSample = run_timed_shell(cmd_str, input_path) catch { _ => RunSample { exit_code: -1, latency_ms: 0, peak_rss_kb: 0, stdout: "" } }
+    let hw: str = host_hardware_label()
+    let outcome: research.ProbeOutcome = research.evaluate_probe(
+        rival_id, need_id, cmd_str, sample.exit_code, sample.stdout,
+        expect_has, expect_lacks, exp_exit, docs_claimed_yes, sample.latency_ms, sample.peak_rss_kb, hw,
+    )
+    let ms: u64 = sample.latency_ms
+    let rss_kb: u64 = sample.peak_rss_kb
+
+    let ruling_note: str = ""
+    if study_opt is .Some(st) {
+        let updated: research.Study = st.clone()
+        let ruling: research.Ruling = research.apply_probe_to_study(mut updated, outcome, now_secs())
+        if !set.shelf.is_empty() { let _ = try keep_study(set.shelf, updated) }
+        ruling_note = "Updated study '$study_id' ruling -> ${ruling.verdict.words()} (${ruling.verdict.label()}): ${ruling.why}"
+    }
+
+    if !set.shelf.is_empty() && !args.contains("--no-memory") {
+        let _ = try note_event(set.shelf, workshop.Event {
+            id: "", at: 0, kind: "rival_checked", name: rival_id.clone(),
+            why: "${outcome.verdict.label()}: ${outcome.note}",
+            metric: "${ms}ms, ${rss_kb}KB RSS",
+        })
+    }
+
+    if args.contains("--json") {
+        let o = rl.Obj.new()
+        o.raw("probe", research.probe_json(outcome))
+        if !ruling_note.is_empty() { o.text("studyUpdate", ruling_note) }
+        return "${o.done()}\n"
+    }
+
+    "\n  Empirical Rival Probe: $rival_id\n  Command:  $cmd_str\n  Verdict:  ${outcome.verdict.label()} (exit=${outcome.exit_code}, ${ms} ms, peak RSS ${rss_kb} KB on $hw)\n  Details:  ${outcome.note}\n${if ruling_note.is_empty() { "" } else { "  Study:    $ruling_note\n" }}\n"
+}
+
+test "probe_command empirically tests a rival CLI and updates a saved Study ruling cleanly" {
+    provide { std.sys.Host } {
+        let home: str = "${std.sys.Fs.resolve("/tmp") ?? ""}/repolen-probe-test-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let shelf: str = "$home/shelf"
+        std.sys.Fs.make_dir_all(shelf)?
+        let set = Settings {
+            github_token: "", provider: "", keys: [], models: [], model_timeout_ms: 0,
+            report_dir: "", chosen_dir: false, open_reports: false, shelf: shelf.clone(), me: [],
+        }
+        let st = research.Study {
+            id: "probe-st", title: "Local echo checker", at: now_secs(),
+            claims: [research.Claim { id: "need-1", kind: .Need, says: "Print OK" }],
+            rivals: [research.Rival { id: "sys/echo", name: "echo", url: "https://example.com/echo", about: 90, license: "MIT" }],
+            cells: [research.Cell { need: "need-1", rival: "sys/echo", fit: .Partial, standing: .Inferred }],
+        }
+        keep_study(shelf, st)?
+        let out: str = probe_command(["--cmd", "echo EMPIRICAL_OK", "--expect", "EMPIRICAL_OK", "--study", "probe-st", "--need", "need-1", "--json"], ["sys/echo"], set)?
+        assert out.contains("empirically-verified") && out.contains("use-existing")
+        // Now test a failing rival (exit 1) contradicting a documented Full claim -> ContradictedDocs!
+        let bad_out: str = probe_command(["--cmd", "echo BROKEN && exit 1", "--expect", "EMPIRICAL_OK", "--study", "probe-st", "--need", "need-1", "--json"], ["sys/echo"], set)?
+        assert bad_out.contains("contradicted-docs")
+    }
+}

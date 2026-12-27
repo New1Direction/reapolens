@@ -1,0 +1,713 @@
+namespace app
+
+// The Build page: bricks that snap onto each other, top to bottom. What one gives goes into the next through
+// the connector between them, and after a run every brick shows what really came out of it.
+
+/// The panel beside the bricks. In a wide window it takes the room they don't need.
+priv fn panel_w(w: f32) -> f32 { std.num.min(std.num.max(w - BRICK_W - 56.0, 344.0), 560.0) }
+
+/// Everything on the left is this wide at most.
+const BRICK_W: f32 = 680.0
+
+/// How far in the connectors are: under the numbers.
+const PEG_X: f32 = 28.0
+
+const SEAM_H: f32 = 22.0
+
+pub fn build_view(s: State, mut v: ui.View<Msg>, w: f32, h: f32) needs { Skin } {
+    let page: ui.Box = page_box(mut v)
+    let room: f32 = w - panel_w(w)
+    v.row("page", page) { mut v =>
+        v.col("left", ui.Box { w: .Fixed(room), h: .Fill }) { mut v =>
+            if !s.table.flow.bricks.is_empty() { build_head(s, mut v, room) }
+            if s.table.flow.bricks.is_empty() { fresh(s, mut v, room) } else { tower(s, mut v, room) }
+            if !s.table.flow.bricks.is_empty() && s.ai.is_some() { wish_bar(s, mut v, room) }
+        }
+        panel(s, mut v, panel_w(w))
+    }
+}
+
+// ---- The top ----
+
+priv fn build_head(s: State, mut v: ui.View<Msg>, w: f32) needs { Skin } {
+    let t: view Table = s.table
+    let wide: f32 = std.num.min(w - 56.0, BRICK_W)
+    v.col("head", ui.Box { w: .Fixed(wide + 56.0), gap: 8.0, pad: ui.Insets { left: 20.0, right: 28.0, top: 26.0, bottom: 12.0 } }) { mut v =>
+        v.row("top", ui.Box { w: .Fill, h: .Fixed(40.0), align: .Center, gap: 8.0 }) { mut v =>
+            let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(if t.flow.name.is_empty() { faint_ink() } else { text_ink() }), radius: 7.0, border_w: 1.0, border: .Some(ui.Color.clear()), hover_border: .Some(line_ink()) })
+            // In a small window the name needs the room more than the words do, and a long name gets smaller letters.
+            let slim: bool = wide < 560.0
+            let left: f32 = wide - if slim { 262.0 } else { 372.0 }
+            let long: f32 = v.measure_text(t.flow.name, ui.Font.sized(28.0, ui.FACE_USER))
+            let pt: f32 = if long <= left { 28.0 } else { std.num.max((28.0 * left / long).floor(), 16.0) }
+            v.field("name", "Name this build", t.flow.name, ui.FieldSpec { w: .Fill, h: .Fixed(40.0), font: .Some(ui.Font.sized(pt, ui.FACE_USER)), style: st }, |move x| .Craft(.Name { text: x }))
+            if slim { small_button(mut v, "new", "plus", "New build", .Craft(.New)) } else { push(mut v, "new", "New", .Bare, .Craft(.New)) }
+            small_button(mut v, "share", "square.and.arrow.up", "Share this build", .Craft(.Share))
+            if t.keeping { turning(mut v, "kt", 16.0) } else if slim { small_button(mut v, "keep", "hammer", "Make it a project", .Craft(.Keep)) } else { push(mut v, "keep", "Make it a project", .Quiet, .Craft(.Keep)) }
+            if t.running || s.on_at(t.id).is_some() {
+                push(mut v, "stop", "Stop", .Quiet, .Craft(.Stop))
+            } else if t.takes_paste() && t.flow.lacks(s.parts).is_empty() {
+                push(mut v, "run", "Paste and run${if t.flow.online() { " online" } else { "" }}", if t.getting || t.fetching { .Off } else { .Hot }, .Craft(.Paste))
+            } else {
+                push(mut v, "run", "${if t.flow.stays() { "Start" } else { "Run" }}${if t.flow.online() { " online" } else { "" }}", if t.flow.gaps().is_empty() && !t.getting && !t.fetching && t.flow.lacks(s.parts).is_empty() { .Hot } else { .Off }, .Craft(.Run))
+            }
+        }
+        v.row("say", ui.Box { w: .Fill, min_h: 30.0, align: .Center, gap: 8.0, pad: ui.Insets { left: 8.0, right: 0.0, top: 0.0, bottom: 0.0 } }) { mut v => status(s, mut v, wide) }
+        if wide < 560.0 && s.on_at(t.id) is .Some(i) && !far_door(s.ons[i]).is_empty() { v.row("far", ui.Box { w: .Fill, h: .Fixed(22.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 8.0, right: 0.0, top: 0.0, bottom: 0.0 } }) { mut v => far_line(mut v, s.ons[i]) } }
+    }
+}
+
+/// One line: what's in the way, what's going on, or what a run will do.
+priv fn status(s: State, mut v: ui.View<Msg>, w: f32) needs { Skin } {
+    let t: view Table = s.table
+    if t.getting {
+        turning(mut v, "turn", 14.0)
+        v.text("w", "Getting ${std.text.join(t.missing, ", ")}…", say(mut v, 12.5, ui.FACE_REGULAR, soft_ink()))
+        return
+    }
+    if t.running {
+        turning(mut v, "turn", 14.0)
+        one_line(mut v, "w", if t.gave.is_empty() && t.at_work == 0 { if s.line.is_empty() { "Fetching the parts…" } else { "${s.line}…" } } else { "Running…" }, 12.5, ui.FACE_REGULAR, soft_ink())
+        return
+    }
+    if s.on_at(t.id) is .Some(i) { on_line(s, mut v, s.ons[i], w); return }
+    if t.fetching {
+        turning(mut v, "turn", 14.0)
+        one_line(mut v, "w", "Taking apart what its parts come from…", 12.5, ui.FACE_REGULAR, soft_ink())
+        return
+    }
+    if !t.trouble.is_empty() { note(mut v, "trouble", trimmed(t.trouble, w - 20.0, 12.5, 3), false, true); return }
+    if !t.keep_failed.is_empty() { note(mut v, "kf", trimmed(t.keep_failed, w - 20.0, 12.5, 3), false, true); return }
+    if !t.missing.is_empty() {
+        one_line(mut v, "w", "Its parts need ${std.text.join(t.missing, ", ")}.", 12.5, ui.FACE_REGULAR, soft_ink())
+        push(mut v, "get", if t.missing.len() == 1 { "Get it and run" } else { "Get them and run" }, .Warm, .Craft(.GetPacks))
+        return
+    }
+    if !t.shared.is_empty() {
+        sign(mut v, "ok", "checkmark", 11.0, good_ink())
+        one_line(mut v, "w", if t.left_out.is_empty() { "${last_of(t.shared)} is ready to send to anyone with ReapoLens." } else { "${last_of(t.shared)} is ready to send. Left out: ${std.text.join(t.left_out, ", ")}." }, 12.5, ui.FACE_REGULAR, soft_ink())
+        push(mut v, "open", "Show it", .Bare, .Open(workshop.folder_of(t.shared)))
+        return
+    }
+    let lacks: Vec<(str, str, Vec<str>)> = t.flow.lacks(s.parts)
+    if !lacks.is_empty() {
+        let names: Vec<str> = []
+        for l in lacks { names.push(l.0.clone()) }
+        one_line(mut v, "w", "Its parts come from ${std.text.join(names, ", ")}.", 12.5, ui.FACE_REGULAR, soft_ink())
+        push(mut v, "parts", "Get the parts", .Warm, .Craft(.GetParts))
+        return
+    }
+    if !t.kept.is_empty() {
+        sign(mut v, "ok", "checkmark", 11.0, good_ink())
+        one_line(mut v, "w", "It's in ${last_of(t.kept)}, a project of its own.", 12.5, ui.FACE_REGULAR, soft_ink())
+        push(mut v, "open", "Open the folder", .Bare, .Open(t.kept.clone()))
+        return
+    }
+    let gaps: Vec<(u64, u64, str)> = t.flow.gaps()
+    if !gaps.is_empty() && t.takes_paste() {
+        one_line(mut v, "w", if t.flow.online() { "Your text could leave this Mac: this build goes online." } else { "Copy a text, then press Paste and run." }, 12.5, ui.FACE_REGULAR, soft_ink())
+        return
+    }
+    if !gaps.is_empty() {
+        sign(mut v, "gap", "circle.dashed", 12.0, warn_ink())
+        one_line(mut v, "w", "${plain(gaps[0].2)}.", 12.5, ui.FACE_REGULAR, soft_ink())
+        return
+    }
+    if t.gave.len() > 0 {
+        let good: bool = true
+        for g in t.gave { good = good && g.told.how == "+" }
+        if good && t.flow.stays() {
+            v.text("w", "Off. It worked while it was on.", say(mut v, 12.5, ui.FACE_REGULAR, soft_ink()))
+        } else if good {
+            sign(mut v, "ok", "checkmark", 11.0, good_ink())
+            v.text("w", if t.copied { "Copied." } else if t.flow.loose() { "Done. Read it on the right first." } else { "It works." }, say(mut v, 12.5, ui.FACE_REGULAR, soft_ink()))
+            if t.outcome().is_some() { push(mut v, "out", if t.copied { "Copy it again" } else { "Copy it" }, if t.copied { .Bare } else { .Warm }, .Craft(.CopyOut)) }
+        } else {
+            v.text("w", "It got this far.", say(mut v, 12.5, ui.FACE_REGULAR, soft_ink()))
+        }
+        return
+    }
+    let reads: Vec<str> = repolen.flow_reads(t.flow)
+    // What could leave this Mac matters more than who made it.
+    let leaks: bool = t.flow.online() && (!reads.is_empty() || repolen.sees_agents(t.flow))
+    if t.foreign && !leaks { one_line(mut v, "w", workshop.stranger_words(t.flow), 12.5, ui.FACE_REGULAR, warn_ink()); return }
+    let words: str = if t.flow.online() && !reads.is_empty() { "Reads ${last_of(reads[0])} and goes online, so what's in it could leave this Mac." } else if t.flow.online() { "Goes online when you run it. It can't touch your files." } else { "Runs in a sandbox: no internet, and none of your files${if reads.is_empty() { "" } else { " but ${last_of(reads[0])}" }}." }
+    one_line(mut v, "w", if t.flow.stays() && (reads.is_empty() || !t.flow.online()) { stays_words(t.flow) } else { words }, 12.5, ui.FACE_REGULAR, if t.foreign { warn_ink() } else { faint_ink() })
+}
+
+/// A build that's on: where its page is, and how others reach it.
+priv fn on_line(s: State, mut v: ui.View<Msg>, o: On, w: f32) needs { Skin } {
+    if !o.up {
+        turning(mut v, "turn", 14.0)
+        one_line(mut v, "w", if s.line.is_empty() { "Starting…" } else { "${s.line}…" }, 12.5, ui.FACE_REGULAR, soft_ink())
+        return
+    }
+    v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: v.style(ui.Style { bg: .Some(good_ink()), corners: .Circle }) })
+    v.text("w", "On", say(mut v, 12.5, ui.FACE_SEMIBOLD, text_ink()))
+    if !o.doors.page.is_empty() { push(mut v, "page", "Open the page", .Warm, .Open(o.doors.page.clone())) }
+    if far_door(o).is_empty() {
+        if o.doors.page.is_empty() { one_line(mut v, "more", "It runs again whenever something sets it off.", 12.5, ui.FACE_REGULAR, faint_ink()) }
+    } else if w >= 560.0 {
+        far_line(mut v, o)
+    }
+}
+
+/// The address that has to be typed or pasted somewhere else.
+priv fn far_door(o: On) -> str { if o.doors.near.is_empty() { o.doors.call.clone() } else { o.doors.near.clone() } }
+
+priv fn far_line(mut v: ui.View<Msg>, o: On) needs { Skin } {
+    v.text("on", if o.doors.near.is_empty() { "Its address:" } else { "On your Wi-Fi:" }, say(mut v, 12.5, ui.FACE_REGULAR, faint_ink()))
+    v.text("far", far_door(o).replace("http://", ""), say(mut v, 12.0, ui.FACE_MONO, soft_ink()))
+    small_button(mut v, "copy", "doc.on.doc", "Copy the address", .Craft(.Copy { text: far_door(o) }))
+}
+
+/// What a build that stays on will do, before it's started.
+priv fn stays_words(f: workshop.Flow) -> str {
+    let agents: bool = repolen.sees_agents(f)
+    if agents && f.online() { return "Sees the names of your coding agents and goes online, so those could leave this Mac." }
+    if f.shared() { return "Stays on until you stop it. Anyone on your Wi-Fi who has the address can see its page." }
+    if agents { return "Stays on until you stop it. It sees which Claude Code sessions wait, not what's in them." }
+    if f.online() { return "Stays on and goes online until you stop it. It can't touch your files." }
+    "Stays on until you stop it."
+}
+
+// ---- Before there's a brick ----
+
+/// Somebody's first minute: there's nothing on the shelf, or the first parts are on their way.
+pub fn State.beginning(s: State) -> bool { s.loaded && (s.parts.is_empty() || s.starting) }
+
+/// One button that gets somebody from nothing to parts that run.
+pub fn starter_row(s: State, mut v: ui.View<Msg>, w: f32) needs { Skin } {
+    let st = v.style(ui.Style { bg: .Some(card_ink()), radius: 10.0, border_w: 1.0, border: .Some(line_ink()), pad: ui.Insets { left: 18.0, right: 18.0, top: 16.0, bottom: 16.0 } })
+    v.col("starter", ui.Box { w: .Fixed(w), gap: 12.0, style: st }) { mut v =>
+        v.text("t", "First, some parts", say(mut v, 17.0, ui.FACE_SEMIBOLD, text_ink()))
+        v.text("w", "Everything here is made of parts from real projects. Start with two small ones, or paste any repo in the chat.", say(mut v, 13.0, ui.FACE_REGULAR, soft_ink()))
+        if s.starting {
+            let name: str = ""
+            for r in STARTERS { if s.taking(r) is .Some(i) { if !s.takes[i].ended { name = halves(r).1.clone() } } }
+            note(mut v, "going", if name.is_empty() { "Getting started" } else { "Taking $name apart" }, true, false)
+        } else {
+            v.row("b", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, gap: 12.0 }) { mut v =>
+                push(mut v, "go", "Get two small repos", .Hot, .Starter)
+                one_line(mut v, "s", "From GitHub, about ten seconds", 12.0, ui.FACE_REGULAR, faint_ink())
+            }
+            for r in STARTERS { if s.taking(r) is .Some(i) { if !s.takes[i].failed.is_empty() { note(mut v, "bad", trimmed(s.takes[i].failed, w - 70.0, 12.5, 2), false, true) } } }
+        }
+    }
+}
+
+priv fn fresh(s: State, mut v: ui.View<Msg>, w: f32) needs { Skin } {
+    v.scroll("fresh", ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets { left: 28.0, right: 28.0, top: 26.0, bottom: 28.0 } }) { mut v =>
+        let wide: f32 = std.num.min(w - 56.0, 560.0)
+        v.text("t", "What do you want to build?", say(mut v, 34.0, ui.FACE_USER, text_ink()))
+        if s.ai.is_some() {
+            v.row("ask", ui.Box { w: .Fixed(wide), h: .Fixed(46.0), align: .Center, gap: 8.0 }) { mut v =>
+                box_field(mut v, "q", "Every morning's top stories in one text", s.wish, .Fill, 44.0, |move x| .Craft(.Wish { text: x }))
+                v.on_key(.Enter, ui.Mods {}, .Craft(.Send))
+                round_button(mut v, "go", "arrow.up", "Build it", 40.0, if s.wish.trim().is_empty() || !s.talker.is_empty() { .Off } else { .Hot }, .Craft(.Send))
+            }
+        }
+        if s.beginning() {
+            starter_row(s, mut v, wide)
+        } else if s.ai.is_some() {
+            make_row(s, mut v, wide)
+        } else {
+            v.row("nor", ui.Box { w: .Fixed(wide), h: .Fixed(34.0), align: .Center, gap: 12.0 }) { mut v =>
+                v.text("or", "Pick the first brick on the right.", say(mut v, 13.0, ui.FACE_REGULAR, soft_ink()))
+                v.space()
+                push(mut v, "radar", if s.radar_busy { "Scanning…" } else { "Problem Radar" }, if s.radar_busy { .Off } else { .Quiet }, .Make(.ScanRadar))
+            }
+        }
+        radar_section(s, mut v, wide)
+        dossier_section(s, mut v, wide)
+        for i in 0..s.ideas.len() { idea_card(s, mut v, s.ideas[i], i, wide) }
+        if !s.beginning() && !s.has_light() && s.ideas.is_empty() && s.making.is_none() {
+            v.col("made", ui.Box { w: .Fixed(wide), gap: 6.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 30.0, bottom: 0.0 } }) { mut v =>
+                v.text("l", "Ready to start", say(mut v, 11.5, ui.FACE_SEMIBOLD, faint_ink()))
+                let st = v.style(ui.Style { bg: .Some(card_ink()), hover_bg: .Some(lift_ink()), radius: 8.0, pad: ui.Insets.xy(14.0, 0.0), transition: .Curve(ui.motion.SWIFT.enter) })
+                v.row("light", ui.Box { w: .Fill, h: .Fixed(48.0), align: .Center, gap: 12.0, style: st }) { mut v =>
+                    v.on_click(.Craft(.Light))
+                    sign(mut v, "i", "lightbulb.fill", 15.0, hot_ink())
+                    v.text("n", "Desk light", say(mut v, 13.0, ui.FACE_MEDIUM, text_ink()))
+                    one_line(mut v, "w", "Turns amber when a coding agent waits for you", 12.5, ui.FACE_REGULAR, soft_ink())
+                }
+            }
+        }
+        v.row("given", ui.Box { w: .Fixed(wide), align: .Center, gap: 10.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 14.0, bottom: 0.0 } }) { mut v =>
+            push(mut v, "pick", "Open a shared build", .Quiet, .Craft(.PickShared))
+            if !s.open_failed.is_empty() { note(mut v, "of", trimmed(s.open_failed, wide - 200.0, 12.5, 2), false, true) }
+        }
+        if !s.builds.is_empty() {
+            v.col("mine", ui.Box { w: .Fixed(wide), gap: 6.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 30.0, bottom: 0.0 } }) { mut v =>
+                v.text("l", "Your builds", say(mut v, 11.5, ui.FACE_SEMIBOLD, faint_ink()))
+                for i in 0..std.num.min(s.builds.len(), 12) {
+                    let b: view repolen.BuildName = s.builds[i]
+                    v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(40.0), align: .Center, gap: 6.0 }) { mut v =>
+                        let st = v.style(ui.Style { bg: .Some(card_ink()), hover_bg: .Some(lift_ink()), radius: 8.0, pad: ui.Insets.xy(14.0, 0.0), transition: .Curve(ui.motion.SWIFT.enter) })
+                        v.row("open", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 10.0, style: st }) { mut v =>
+                            v.on_click(.Craft(.Open { id: b.id.clone() }))
+                            one_line(mut v, "n", b.name, 13.0, ui.FACE_MEDIUM, text_ink())
+                            v.text("c", workshop.count(b.bricks, "brick"), say(mut v, 11.5, ui.FACE_REGULAR, faint_ink()))
+                        }
+                        small_button(mut v, "x", "xmark", "Delete this build", .Craft(.Drop { id: b.id.clone() }))
+                    }
+                }
+            }
+        }
+        if !s.bundles.is_empty() {
+            v.col("bundles", ui.Box { w: .Fixed(wide), gap: 8.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 24.0, bottom: 0.0 } }) { mut v =>
+                v.text("l", "Proof bundles", say(mut v, 11.5, ui.FACE_SEMIBOLD, faint_ink()))
+                if !s.ship_note.is_empty() {
+                    v.row("shnote", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                        note(mut v, "sn", trimmed(s.ship_note, wide - 140.0, 12.0, 2), false, s.ship_bad)
+                        if !s.ship_dir.is_empty() { push(mut v, "sho", "Open folder", .Quiet, .Open(s.ship_dir.clone())) }
+                    }
+                }
+                for i in 0..std.num.min(s.bundles.len(), 8) {
+                    let b: view spec.ProofBundleInfo = s.bundles[i]
+                    let ok_seal: bool = b.status == "PASS" && b.lock_intact
+                    let said: str = s.verdict("bundle:${b.label}")
+                    let st = v.style(ui.Style { bg: .Some(card_ink()), radius: 9.0, border_w: 1.0, border: .Some(line_ink()), pad: ui.Insets { left: 14.0, right: 14.0, top: 10.0, bottom: 10.0 } })
+                    v.col_ix(950 + i, ui.Box { w: .Fill, gap: 6.0, style: st }) { mut v =>
+                        v.row("top", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                            sign(mut v, "ic", if ok_seal { "checkmark.seal.fill" } else { "exclamationmark.triangle.fill" }, 13.0, if ok_seal { good_ink() } else { warn_ink() })
+                            one_line(mut v, "n", trimmed(b.title, wide - 210.0, 13.5, 1), 13.5, ui.FACE_MEDIUM, text_ink())
+                            v.space()
+                            v.text("bg", b.badge(), say(mut v, 11.0, ui.FACE_MONO, if ok_seal { good_ink() } else { soft_ink() }))
+                        }
+                        v.row("acts", ui.Box { w: .Fill, h: .Fixed(26.0), align: .Center, gap: 6.0 }) { mut v =>
+                            push(mut v, "open", "Open Proof Bundle", .Quiet, .Open(b.path.clone()))
+                            push(mut v, "ship", if s.shipping == b.label { "Shipping…" } else { "Ship" }, if !s.shipping.is_empty() || !ok_seal { .Off } else { .Warm }, .Make(.ShipBundle { dir: b.dir.clone(), label: b.label.clone() }))
+                            v.space()
+                            chip(mut v, "keep", "Keep", said == "save", .Make(.JudgeBundle { id: b.label.clone(), title: b.title.clone(), kind: "save" }))
+                            chip(mut v, "rej", "Reject", said == "useless", .Make(.JudgeBundle { id: b.label.clone(), title: b.title.clone(), kind: "useless" }))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Changing what's there in words.
+priv fn wish_bar(s: State, mut v: ui.View<Msg>, w: f32) needs { Skin } {
+    v.row("wish", ui.Box { w: .Fill, h: .Fixed(66.0), align: .Center, pad: ui.Insets.xy(28.0, 0.0) }) { mut v =>
+        v.row("in", ui.Box { w: .Fixed(std.num.min(w - 56.0, BRICK_W)), h: .Fixed(42.0), align: .Center, gap: 8.0 }) { mut v =>
+            box_field(mut v, "q", "Tell ${s.ai_name()} what to change", s.wish, .Fill, 40.0, |move x| .Craft(.Wish { text: x }))
+            v.on_key(.Enter, ui.Mods {}, .Craft(.Send))
+            round_button(mut v, "go", "arrow.up", "Change it", 36.0, if s.wish.trim().is_empty() || !s.talker.is_empty() { .Off } else { .Hot }, .Craft(.Send))
+        }
+    }
+}
+
+// ---- The bricks ----
+
+priv fn tower(s: State, mut v: ui.View<Msg>, w: f32) needs { Skin } {
+    let f: view workshop.Flow = s.table.flow
+    let wide: f32 = std.num.min(w - 56.0, BRICK_W)
+    v.scroll("bricks", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 28.0, right: 28.0, top: 6.0, bottom: 40.0 } }) { mut v =>
+        for i in 0..f.bricks.len() {
+            let up: Option<Kind> = if i > 0 { snapped(f.bricks[i - 1], f.bricks[i]) } else { .None }
+            if i > 0 { seam(mut v, i, up, wide) }
+            brick_card(s, mut v, f.bricks[i], i, wide)
+        }
+        v.col("add", ui.Box { w: .Fixed(wide), pad: ui.Insets { left: 0.0, right: 0.0, top: 14.0, bottom: 0.0 } }) { mut v =>
+            let last: u64 = f.bricks[f.bricks.len() - 1].id
+            let on: bool = s.table.focus is .After { id } && (id == last || id == 0)
+            let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(card_ink()), border_w: 1.2, border: .Some(if on { hot_ink() } else { line_ink() }), radius: 10.0, transition: .Curve(ui.motion.SWIFT.enter) })
+            v.row("slot", ui.Box { w: .Fill, h: .Fixed(46.0), align: .Center, justify: .Center, gap: 8.0, style: st }) { mut v =>
+                v.on_click(.Craft(.Look { at: .After { id: last } }))
+                sign(mut v, "p", "plus", 12.0, if on { hot_ink() } else { soft_ink() })
+                v.text("w", "Next brick", say(mut v, 13.0, ui.FACE_MEDIUM, if on { hot_ink() } else { soft_ink() }))
+            }
+        }
+    }
+}
+
+/// Whether a brick sits right on the one above it, and what goes through where they touch.
+priv fn snapped(up: workshop.Brick, down: workshop.Brick) -> Option<Kind> {
+    for h in down.holes { if h.from == up.id { return .Some(if h.how == .Itself { .Action } else { kind_of(workshop.out_shape(up)) }) } }
+    .None
+}
+
+/// What's between two bricks: the connector they share, on a short stem. Without one there's only a gap.
+priv fn seam(mut v: ui.View<Msg>, i: u64, k: Option<Kind>, w: f32) needs { Skin } {
+    v.row_ix(5000 + i, ui.Box { w: .Fixed(w), h: .Fixed(if k.is_some() { SEAM_H } else { 16.0 }) }) { mut v =>
+        if k is .Some(x) {
+            v.canvas_static("c", ui.Size { w: PEG_X + 20.0, h: SEAM_H }) { mut c =>
+                c.line(ui.canvas.Pt.new(PEG_X, 0.0), ui.canvas.Pt.new(PEG_X, SEAM_H), ui.canvas.StrokeStyle { width: 3.0, ink: kind_ink(x) })
+                connector(mut c, x, PEG_X, SEAM_H / 2.0, 6.0, false, wall_ink())
+            }
+            v.decorative()
+        }
+        v.space()
+    }
+}
+
+priv fn badge(s: State, mut v: ui.View<Msg>, key: str, id: u64, n: u64, size: f32) needs { Skin } {
+    if s.table.running && s.table.at_work == id {
+        turning(mut v, key, size)
+        return
+    }
+    let done: Option<workshop.Told> = s.table.gave_by(id)
+    let ink: ui.Color = if done is .Some(t) { if t.how == "+" { good_ink() } else { bad_ink() } } else { lift_ink() }
+    v.row(key, ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(ink), corners: .Circle }) }) { mut v =>
+        v.text("n", "$n", say(mut v, size * 0.5, ui.FACE_SEMIBOLD, if done.is_some() { floor_ink() } else { text_ink() }))
+    }
+}
+
+priv fn brick_card(s: State, mut v: ui.View<Msg>, b: workshop.Brick, i: u64, w: f32) needs { Skin } {
+    let on: bool = s.table.about() == b.id && !(s.table.focus is .After { .. })
+    let handed: bool = s.table.flow.handed(b.id)
+    let st = v.style(ui.Style {
+        bg: .Some(card_ink()), border_w: if on { 1.6 } else { 1.0 }, border: .Some(if on { hot_ink() } else { line_ink() }), hover_border: .Some(if on { hot_ink() } else { faint_ink() }),
+        radius: 9.0, clip_children: true, transition: .Curve(ui.motion.SWIFT.enter),
+    })
+    v.col_ix(i, ui.Box { w: .Fixed(w), style: st }) { mut v =>
+        v.row("top", ui.Box { w: .Fill, h: .Fixed(46.0), align: .Center, gap: 11.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+            v.on_click(.Craft(.Look { at: .Brick { id: b.id } }))
+            badge(s, mut v, "n", b.id, i + 1, 24.0)
+            v.text("name", trimmed(b.name, w * 0.5, 14.0, 1), say(mut v, 14.0, if b.kind == .Part { ui.FACE_MONO } else { ui.FACE_SEMIBOLD }, text_ink()))
+            v.space()
+            v.text("from", trimmed(if !b.origin().is_empty() { halves(b.repo).1.clone() } else if b.kind == .Own { "written for this" } else { "" }, w * 0.32, 11.5, 1), say(mut v, 11.5, ui.FACE_REGULAR, faint_ink()))
+        }
+        let shown: u64 = 0
+        for h in 0..b.holes.len() {
+            if (b.holes[h].open() && !b.holes[h].needed()) || (handed && b.holes[h].open()) { continue }
+            plug_row(s, mut v, b, h, w)
+            shown += 1
+        }
+        if shown > 0 { v.spacer("g", .Fill, .Fixed(10.0)) }
+        let told: Option<workshop.Told> = s.table.gave_by(b.id)
+        if told is .Some(t) { gave_strip(mut v, b, t, w) }
+    }
+}
+
+/// A plug and what's in it.
+priv fn plug_row(s: State, mut v: ui.View<Msg>, b: workshop.Brick, at: u64, w: f32) needs { Skin } {
+    let h: view workshop.Hole = b.holes[at]
+    let k: Kind = kind_of(h.port.shape)
+    let on: bool = s.table.focus is .Plug { id, hole } && id == b.id && hole == at
+    let st = v.style(ui.Style { bg: .Some(if on { lift_ink() } else { ui.Color.clear() }), hover_bg: .Some(lift_ink()), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0), transition: .Curve(ui.motion.SWIFT.enter) })
+    v.row_ix(at, ui.Box { w: .Fill, h: .Fixed(32.0), pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.row("in", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 9.0, style: st }) { mut v =>
+            v.on_click(.Craft(.Look { at: .Plug { id: b.id, hole: at } }))
+            v.canvas_static("c", ui.Size { w: 16.0, h: 16.0 }) { mut c => connector(mut c, k, 8.0, 8.0, 4.8, h.open(), card_ink()) }
+            v.decorative()
+            v.text("n", trimmed(h.port.name, w * 0.32, 12.5, 1), say(mut v, 12.5, ui.FACE_REGULAR, soft_ink()))
+            v.space()
+            plug_value(s, mut v, h, w * 0.52)
+        }
+    }
+}
+
+priv fn plug_value(s: State, mut v: ui.View<Msg>, h: workshop.Hole, w: f32) needs { Skin } {
+    if h.from != 0 {
+        let f: view workshop.Flow = s.table.flow
+        let .Some(at) = f.at(h.from) else { return }
+        let words: str = if h.how == .Each { "each of " } else if h.how == .Itself { "the function " } else { "" }
+        if !words.is_empty() { v.text("how", words.trim(), say(mut v, 12.0, ui.FACE_REGULAR, faint_ink())) }
+        let ink: ui.Color = kind_ink(if h.how == .Itself { .Action } else { kind_of(workshop.out_shape(f.bricks[at])) })
+        v.row("num", ui.Box { w: .Hug, min_w: 18.0, h: .Fixed(18.0), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(ink), radius: 5.0, pad: ui.Insets.xy(5.0, 0.0) }) }) { mut v => v.text("n", "${at + 1}", say(mut v, 10.5, ui.FACE_SEMIBOLD, floor_ink())) }
+        v.text("n", trimmed(f.bricks[at].name, w - 90.0, 12.5, 1), say(mut v, 12.5, ui.FACE_MEDIUM, text_ink()))
+    } else if h.loose {
+        v.text("val", "what you pasted", say(mut v, 12.0, ui.FACE_REGULAR, soft_ink()))
+    } else if h.open() {
+        v.text("need", if h.needed() { "needs ${workshop.port_words(h.port)}" } else { left_out_words(h.port) }, say(mut v, 12.0, ui.FACE_MEDIUM, if h.needed() { warn_ink() } else { faint_ink() }))
+    } else {
+        v.text("val", trimmed(h.value, w, 12.0, 1), say(mut v, 12.0, ui.FACE_MONO, text_ink()))
+    }
+}
+
+/// What a plug does when nothing is in it.
+priv fn left_out_words(p: workshop.Port) -> str { if p.base.is_empty() { "left out" } else { trimmed(p.base, 140.0, 12.0, 1) } }
+
+/// A list of things by their names, with how they're doing; "" when they have none.
+pub fn gist(text: str) -> str {
+    if !text.starts_with("[") { return "" }
+    let out: Vec<str> = []
+    for x in rl.V.of(text).list() {
+        let name: str = ""
+        for k in ["name", "title", "text"] { if name.is_empty() && x.get(k).is_str() { name = rl.one_line(x.get(k).text(), 60) } }
+        if name.is_empty() { return "" }
+        let state: str = if x.get("state").is_str() { rl.one_line(x.get("state").text(), 20) } else { "" }
+        out.push(if state.is_empty() { name } else { "$name $state" })
+        if out.len() == 8 { break }
+    }
+    std.text.join(out, ", ")
+}
+
+/// What came out, on the brick itself.
+priv fn gave_strip(mut v: ui.View<Msg>, b: workshop.Brick, t: workshop.Told, w: f32) needs { Skin } {
+    let good: bool = t.how == "+"
+    v.row("gave", ui.Box { w: .Fill, min_h: 36.0, align: .Center, gap: 9.0, pad: ui.Insets { left: 18.0, right: 16.0, top: 8.0, bottom: 8.0 }, style: v.style(ui.Style { bg: .Some(floor_ink()), fade_enter: true }) }) { mut v =>
+        v.on_click(.Craft(.Look { at: .Brick { id: b.id } }))
+        if good {
+            v.canvas_static("c", ui.Size { w: 16.0, h: 16.0 }) { mut c => connector(mut c, kind_of(t.kind), 8.0, 8.0, 4.8, false, floor_ink()) }
+            v.decorative()
+            v.text("what", trimmed(workshop.told_text(t), 190.0, 12.5, 1), say(mut v, 12.5, ui.FACE_SEMIBOLD, text_ink()))
+            if t.size > 0 {
+                let names: str = gist(t.text)
+                if names.is_empty() { one_line(mut v, "short", t.short, 11.5, ui.FACE_MONO, faint_ink()) } else { one_line(mut v, "short", names, 12.5, ui.FACE_REGULAR, soft_ink()) }
+            }
+        } else {
+            sign(mut v, "bad", if t.how == "?" { "questionmark" } else { "xmark" }, 11.0, bad_ink())
+            v.text_box("why", trimmed(plain(t.why), w - 70.0, 12.5, 4), .Fill, .Hug, say(mut v, 12.5, ui.FACE_REGULAR, bad_ink()))
+        }
+    }
+}
+
+// ---- The panel ----
+
+priv fn panel(s: State, mut v: ui.View<Msg>, w: f32) needs { Skin } {
+    let room: f32 = w - 40.0
+    v.row("panel", ui.Box { w: .Fixed(w), h: .Fill, style: v.style(ui.Style { bg: .Some(card_ink()), clip_children: true }) }) { mut v =>
+        v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(line_ink()) }) })
+        match s.table.focus {
+            .After { id } => next_panel(s, mut v, id, room),
+            .Plug { id, hole } => if s.table.flow.at(id) is .Some(at) && hole < s.table.flow.bricks[at].holes.len() { plug_panel(s, mut v, at, hole, room) } else { next_panel(s, mut v, 0, room) },
+            .Brick { id } => if s.table.flow.at(id) is .Some(at) { brick_panel(s, mut v, at, room) } else { next_panel(s, mut v, 0, room) },
+        }
+    }
+}
+
+priv fn panel_in() -> ui.Box { ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets { left: 20.0, right: 18.0, top: 32.0, bottom: 28.0 } } }
+
+priv fn small_title(mut v: ui.View<Msg>, key: str, words: str) needs { Skin } { v.text(key, words, say(mut v, 11.5, ui.FACE_SEMIBOLD, faint_ink())) }
+
+priv fn next_panel(s: State, mut v: ui.View<Msg>, after: u64, room: f32) needs { Skin } {
+    v.scroll("in", panel_in()) { mut v =>
+        let f: view workshop.Flow = s.table.flow
+        v.text("t", if f.bricks.is_empty() { "Start with" } else { "What's next?" }, say(mut v, 24.0, ui.FACE_USER, text_ink()))
+        if after != 0 && f.at(after) is .Some(at) {
+            v.text_box("s", "${at + 1}. ${trimmed(f.bricks[at].name, 180.0, 12.5, 1)} gives ${given(f.bricks[at])}.", .Fill, .Hug, say(mut v, 12.5, ui.FACE_REGULAR, soft_ink()))
+        }
+        picker(s, mut v, if f.bricks.is_empty() { "From your shelf" } else { "Fits from your shelf" }, room)
+    }
+}
+
+/// "a list", or what it is by name.
+priv fn given(b: workshop.Brick) -> str {
+    let shape: workshop.Shape = workshop.out_shape(b)
+    if shape == .Nothing { "nothing back" } else if shape == .Unknown { "something. Run it to see what" } else if shape == b.gives.shape { workshop.port_words(b.gives) } else { workshop.a_shape(shape) }
+}
+
+/// Everyday steps as chips, a search, and parts that fit.
+priv fn picker(s: State, mut v: ui.View<Msg>, title: str, room: f32) needs { Skin } {
+    if !s.table.steps.is_empty() && s.table.asked.trim().is_empty() {
+        let needs: Vec<f32> = []
+        for c in s.table.steps { needs.push(v.measure_text(c.brick.name, ui.Font.sized(12.0, ui.FACE_MEDIUM)) + 30.0) }
+        let lines: Vec<Vec<u64>> = wrapped(needs, room)
+        v.col("steps", ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
+            for l in 0..lines.len() {
+                v.row_ix(l, ui.Box { w: .Fill, gap: 7.0 }) { mut v => for i in lines[l] { chip(mut v, s.table.steps[i].brick.ref, s.table.steps[i].brick.name, false, .Craft(.Add { brick: s.table.steps[i].brick.clone() })) } }
+            }
+        }
+    }
+    box_field(mut v, "ask", "What should it do?", s.table.asked, .Fill, 36.0, |move x| .Craft(.Ask { text: x }))
+    let asked: bool = !s.table.asked.trim().is_empty()
+    if s.table.fits.is_empty() {
+        if !s.table.asking {
+            v.text_box("none", if s.parts.is_empty() { "Your shelf is empty. Take a repo apart, and its parts show up here." } else if asked { "Nothing on your shelf does that. ${s.ai_name()} can write it: say so at the bottom." } else { "Nothing from your shelf goes here." }, .Fill, .Hug, say(mut v, 12.5, ui.FACE_REGULAR, faint_ink()))
+        }
+        return
+    }
+    v.col("fits", ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
+        small_title(mut v, "l", if asked { "On your shelf" } else { title.clone() })
+        for i in 0..s.table.fits.len() { fit_row(mut v, i, s.table.fits[i].brick, room) }
+    }
+}
+
+priv fn fit_row(mut v: ui.View<Msg>, i: u64, b: workshop.Brick, room: f32) needs { Skin } {
+    let st = v.style(ui.Style { bg: .Some(floor_ink()), hover_bg: .Some(wall_ink()), radius: 8.0, pad: ui.Insets.xy(12.0, 9.0), transition: .Curve(ui.motion.SWIFT.enter) })
+    v.col_ix(i, ui.Box { w: .Fill, gap: 3.0, style: st }) { mut v =>
+        v.on_click(.Craft(.Add { brick: b.clone() }))
+        v.row("t", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("n", trimmed(b.name, room - 135.0, 13.0, 1), say(mut v, 12.5, ui.FACE_MONO, text_ink()))
+            v.space()
+            let k: Kind = kind_of(b.gives.shape)
+            if b.gives.shape != .Unknown && b.gives.shape != .Nothing {
+                v.text("g", in_words(b.gives.shape), say(mut v, 11.0, ui.FACE_MEDIUM, kind_ink(k)))
+                v.canvas_static("c", ui.Size { w: 13.0, h: 13.0 }) { mut c => connector(mut c, k, 6.5, 6.5, 4.0, false, floor_ink()) }
+                v.decorative()
+            }
+        }
+        let about: str = if b.about.is_empty() || for_editors(b.about) { "" } else { "  ${plain(b.about)}" }
+        v.row("w", ui.Box { w: .Fill, align: .Center }) { mut v =>
+            if b.tried == "runs" { v.text("ok", "runs  ", say(mut v, 11.5, ui.FACE_MEDIUM, good_ink())) }
+            v.text("r", trimmed(halves(b.repo).1, 110.0, 11.5, 1), say(mut v, 11.5, ui.FACE_MEDIUM, faint_ink()))
+            one_line(mut v, "a", "${if b.only.is_empty() { "" } else { "  only in ${b.only}" }}$about", 11.5, ui.FACE_REGULAR, soft_ink())
+        }
+    }
+}
+
+priv fn plug_panel(s: State, mut v: ui.View<Msg>, at: u64, hole: u64, room: f32) needs { Skin } {
+    let f: view workshop.Flow = s.table.flow
+    let b: view workshop.Brick = f.bricks[at]
+    let h: view workshop.Hole = b.holes[hole]
+    let p: view workshop.Port = h.port
+    if s.table.takes_paste() && f.wants_text() == .Some(b.id) { text_panel(mut v, b, h, room); return }
+    v.scroll("in", panel_in()) { mut v =>
+        v.col("top", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            v.text("t", trimmed(p.name, room - 10.0, 21.0, 1), say(mut v, 20.0, ui.FACE_SEMIBOLD, text_ink()))
+            v.text_box("s", "Goes into ${trimmed(b.name, 200.0, 12.5, 1)}: ${if p.shape == .Unknown { "anything" } else { workshop.port_words(p) }}.${if p.free { " You can leave it out." } else { "" }}", .Fill, .Hug, say(mut v, 12.5, ui.FACE_REGULAR, soft_ink()))
+        }
+        if h.from != 0 && f.at(h.from) is .Some(src) {
+            v.col("now", ui.Box { w: .Fill, gap: 9.0 }) { mut v =>
+                v.text_box("w", "It gets ${if h.how == .Each { "each item of " } else if h.how == .Itself { "the function of " } else { "" }}${src + 1}. ${trimmed(f.bricks[src].name, 200.0, 13.0, 1)}${if h.how == .Convert { ", turned into what fits" } else { "" }}.", .Fill, .Hug, say(mut v, 13.0, ui.FACE_REGULAR, text_ink()))
+                v.row("do", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                    push(mut v, "off", "Unplug", .Quiet, .Craft(.Unplug { id: b.id, hole }))
+                    if workshop.bridges(f.bricks[src], h).len() > 1 { push(mut v, "turn", if h.how == .Each { "All at once" } else { "Another way" }, .Quiet, .Craft(.Turn { id: b.id, hole })) }
+                }
+            }
+        } else if p.shape != .Function && !(p.shape == .Own) {
+            typed_in(mut v, b.id, hole, h, room)
+        }
+        // What's there already.
+        let rows: Vec<u64> = []
+        for i in 0..at { if !b.starts() && f.bricks[i].id != h.from && (workshop.brick_points(f.bricks[i], b, hole) > 0 || (p.shape == .Function && !workshop.bridges(f.bricks[i], h).is_empty())) { rows.push(i) } }
+        if !rows.is_empty() {
+            v.col("have", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                small_title(mut v, "l", "Take it from")
+                for i in rows {
+                    let st = v.style(ui.Style { bg: .Some(floor_ink()), hover_bg: .Some(wall_ink()), radius: 8.0, pad: ui.Insets.xy(12.0, 0.0), transition: .Curve(ui.motion.SWIFT.enter) })
+                    v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center, gap: 9.0, style: st }) { mut v =>
+                        v.on_click(.Craft(.Plug { id: b.id, hole, from: f.bricks[i].id }))
+                        badge(s, mut v, "n", f.bricks[i].id, i + 1, 20.0)
+                        v.text("w", trimmed(f.bricks[i].name, 150.0, 12.5, 1), say(mut v, 12.5, ui.FACE_MEDIUM, text_ink()))
+                        v.space()
+                        let shape: workshop.Shape = workshop.out_shape(f.bricks[i])
+                        v.text("g", if shape == .Unknown { "" } else { in_words(shape) }, say(mut v, 11.0, ui.FACE_MEDIUM, kind_ink(kind_of(shape))))
+                    }
+                }
+            }
+        }
+        if h.from == 0 && h.value.is_empty() && !b.starts() && p.shape != .Flag {
+            v.col("more", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+                small_title(mut v, "l", "Or a new brick that makes it")
+                picker(s, mut v, "From your shelf", room)
+            }
+        } else {
+            v.row("on", ui.Box { w: .Fill }) { mut v => push(mut v, "next", "Next", .Warm, .Craft(.Next)) }
+        }
+    }
+}
+
+/// The start of a build that only waits for a text.
+priv fn text_panel(mut v: ui.View<Msg>, b: workshop.Brick, h: workshop.Hole, room: f32) needs { Skin } {
+    v.scroll("in", panel_in()) { mut v =>
+        v.col("top", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+            v.text("t", "Your text", say(mut v, 24.0, ui.FACE_USER, text_ink()))
+            v.text_box("s", if h.loose { "It has what you pasted last. That's gone when you close this build." } else { "Copy it anywhere on your Mac, then press Paste and run. It stays on this Mac and isn't saved." }, .Fill, .Hug, say(mut v, 13.0, ui.FACE_REGULAR, soft_ink()))
+        }
+        v.col("typed", ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
+            small_title(mut v, "or", "Or type it here. This is saved with the build")
+            typed_in(mut v, b.id, 0, h, room)
+        }
+    }
+}
+
+/// Typing a value, or choosing it where there's only a few.
+priv fn typed_in(mut v: ui.View<Msg>, id: u64, hole: u64, h: workshop.Hole, room: f32) needs { Skin } {
+    let few: Vec<str> = if h.port.shape == .Flag { ["yes", "no"] } else { workshop.choices(h.port.ty) }
+    if !few.is_empty() {
+        let needs: Vec<f32> = []
+        for c in few { needs.push(v.measure_text(c, ui.Font.sized(12.0, ui.FACE_MEDIUM)) + 30.0) }
+        let lines: Vec<Vec<u64>> = wrapped(needs, room)
+        v.col("few", ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
+            for l in 0..lines.len() {
+                v.row_ix(l, ui.Box { w: .Fill, gap: 7.0 }) { mut v => for i in lines[l] { chip(mut v, few[i], few[i], h.value == few[i], .Craft(.Type { id, hole, text: if h.value == few[i] { "" } else { few[i].clone() } })) } }
+            }
+        }
+        return
+    }
+    v.col("type", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        box_field(mut v, "v", hint_for(h.port), h.value, .Fill, 36.0, |move x| .Craft(.Type { id, hole, text: x }))
+        v.on_key(.Enter, ui.Mods {}, .Craft(.Next))
+        if !h.value.is_empty() && workshop.misfit(h.port, h.value) { v.text("bad", "That isn't ${workshop.a_shape(h.port.shape)}.", say(mut v, 12.0, ui.FACE_REGULAR, bad_ink())) }
+    }
+}
+
+priv fn hint_for(p: workshop.Port) -> str {
+    if !p.base.is_empty() { return "Left out: ${trimmed(p.base, 200.0, 13.0, 1)}" }
+    match p.shape {
+        .Address => if p.name == "file" { "~/Documents/notes.txt" } else { "https://…" },
+        .Number => "A number",
+        .List => "One, two, three",
+        .Table | .Settings => "{\"key\": \"value\"}",
+        .Time => "2027-01-31",
+        _ => "Type it here",
+    }
+}
+
+priv fn brick_panel(s: State, mut v: ui.View<Msg>, at: u64, room: f32) needs { Skin } {
+    let f: view workshop.Flow = s.table.flow
+    let b: view workshop.Brick = f.bricks[at]
+    v.scroll("in", panel_in()) { mut v =>
+        v.col("top", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+            v.text("t", trimmed(b.name, room - 10.0, 19.0, 1), say(mut v, 17.0, if b.kind == .Part { ui.FACE_MONO } else { ui.FACE_SEMIBOLD }, text_ink()))
+            if !b.origin().is_empty() { one_line(mut v, "r", "${if b.kind == .Own { "Written again from " } else { "" }}${b.repo}  ·  ${if b.license.is_empty() { "no license" } else { b.license.clone() }}", 12.0, ui.FACE_REGULAR, faint_ink()) }
+            if !b.about.is_empty() && !for_editors(b.about) { v.text_box("a", trimmed(plain(b.about), room - 5.0, 13.0, 5), .Fill, .Hug, say(mut v, 13.0, ui.FACE_REGULAR, text_ink())) }
+        }
+        v.row("do", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            push(mut v, "add", "Add after it", .Quiet, .Craft(.Look { at: .After { id: b.id } }))
+            if s.part(b.origin()).is_some() { push(mut v, "part", "See the part", .Bare, .SeePart(b.origin())) }
+            v.space()
+            push(mut v, "rm", "Remove", .Bare, .Craft(.Remove { id: b.id }))
+        }
+        if s.table.gave_by(b.id) is .Some(t) && t.how == "+" {
+            v.col("gave", ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
+                v.row("h", ui.Box { w: .Fill, h: .Fixed(22.0), align: .Center }) { mut v =>
+                    small_title(mut v, "l", "What came out: ${workshop.told_text(t)}")
+                    v.space()
+                    if t.kind == .Text && !t.cut && t.size > 0 { small_button(mut v, "copy", "doc.on.doc", "Copy this text", .Craft(.Copy { text: t.text.clone() })) }
+                }
+                let st = v.style(ui.Style { bg: .Some(floor_ink()), radius: 8.0, pad: ui.Insets.xy(12.0, 10.0), clip_children: true })
+                v.col("box", ui.Box { w: .Fill, style: st }) { mut v => v.text_box("x", first_lines(if t.text.is_empty() { t.short } else { t.text }, 400, 24000), .Fill, .Hug, say(mut v, 11.0, ui.FACE_MONO, text_ink())) }
+            }
+        }
+        if !b.holes.is_empty() {
+            v.col("plugs", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                small_title(mut v, "l", "What goes in")
+                for i in 0..b.holes.len() { plug_row(s, mut v, b, i, room) }
+            }
+        }
+        if b.kind == .Own {
+            v.col("code", ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
+                small_title(mut v, "l", "Its code")
+                let st = v.style(ui.Style { bg: .Some(floor_ink()), radius: 8.0, pad: ui.Insets.xy(12.0, 10.0), clip_children: true })
+                v.col("box", ui.Box { w: .Fill, style: st }) { mut v => v.text_box("x", first_lines(b.code, 80, 4000), .Fill, .Hug, say(mut v, 11.0, ui.FACE_MONO, soft_ink())) }
+            }
+        }
+        if b.kind == .Part && s.part(b.ref) is .Some(p) { other_uses(mut v, b, workshop.bricks_of(s.parts[p]), room) }
+    }
+}
+
+/// What else the same part can do, a click each.
+priv fn other_uses(mut v: ui.View<Msg>, b: workshop.Brick, all: Vec<workshop.Brick>, room: f32) needs { Skin } {
+    let few: Vec<workshop.Brick> = []
+    for x in all { if x.name != b.name && x.what != "value" && few.len() < 10 { few.push(x.clone()) } }
+    if few.is_empty() { return }
+    let needs: Vec<f32> = []
+    for x in few { needs.push(v.measure_text(trimmed(x.name, room - 40.0, 12.0, 1), ui.Font.sized(12.0, ui.FACE_MEDIUM)) + 30.0) }
+    let lines: Vec<Vec<u64>> = wrapped(needs, room)
+    v.col("uses", ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
+        small_title(mut v, "l", "Use this instead")
+        for l in 0..lines.len() {
+            v.row_ix(l, ui.Box { w: .Fill, gap: 7.0 }) { mut v => for i in lines[l] { chip(mut v, few[i].name, trimmed(few[i].name, room - 40.0, 12.0, 1), false, .Craft(.Swap { id: b.id, brick: few[i].clone() })) } }
+        }
+    }
+}
+
+/// The start of a longer text.
+priv fn first_lines(s: str, lines: u64, most: u64) -> str {
+    let out: str = ""
+    let n: u64 = 0
+    for l in s.split("\n") {
+        if n >= lines || out.len() > most { return "$out…" }
+        out.push(if l.len() > 600 { "${l[0..l.floor_char_boundary(600)]}…" } else { l.clone() })
+        out.push("\n")
+        n += 1
+    }
+    out.trim_end().clone()
+}

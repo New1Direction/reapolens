@@ -1,0 +1,188 @@
+namespace repolen
+
+// Budgeted, Resumable Autonomous Orchestrator (`repolen auto`).
+// Chains: `radar -> memory filter -> workshop -> build/spec gate -> optional forge`
+// under hard stop-loss caps (tokens, requests, wall-clock minutes, topics) with per-stage JSON
+// checkpoints in `~/.repolen/auto/<run-id>.json` so runs survive laptop sleep/interruption cleanly.
+// NEVER bypasses research or spec gates autonomously.
+
+pub fn auto_dir(shelf: str) -> str { "${workshop.folder_of(shelf)}/auto" }
+
+priv fn checkpoint_path(shelf: str, run_id: str) -> str { "${auto_dir(shelf)}/${run_id}.json" }
+
+priv fn save_checkpoint(shelf: str, cp: workshop.AutoCheckpoint) needs { std.sys.Fs } {
+    if shelf.is_empty() || cp.run_id.is_empty() { return }
+    let _ = try write_whole(checkpoint_path(shelf, cp.run_id), "${workshop.checkpoint_json(cp)}\n")
+}
+
+priv fn load_checkpoint(shelf: str, run_id: str) -> Option<workshop.AutoCheckpoint> needs { std.sys.Fs } {
+    if shelf.is_empty() || run_id.is_empty() { return .None }
+    workshop.checkpoint_from(std.sys.Fs.read_text(checkpoint_path(shelf, run_id)) ?? return .None)
+}
+
+/// `repolen auto [domain] [--topic "<t>"] [--max-topics 2] [--budget-tokens 60000] [--max-minutes 15] [--offline] [--forge] [--synthesize] [--local-model <m>] [--resume <run-id>] [--json]`
+pub fn auto_command(args: Vec<str>, words: Vec<str>, set: Settings) -> str needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { rl.Thrown } {
+    let now: u64 = now_secs()
+    let offline: bool = args.contains("--offline")
+    let domain: str = std.text.join(words, " ").trim().clone()
+    let explicit_topic: str = option(args, "--topic")
+    let resume_id: str = option(args, "--resume")
+
+    let budget = workshop.AutoBudget {
+        max_requests: std.num.clamp(std.num.parse_u64(option(args, "--max-requests")) ?? 120, 5, 500),
+        max_tokens: std.num.clamp(std.num.parse_u64(option(args, "--budget-tokens")) ?? 60000, 1000, 500000),
+        max_minutes: std.num.clamp(std.num.parse_u64(option(args, "--max-minutes")) ?? 15, 1, 120),
+        max_topics: std.num.clamp(std.num.parse_u64(option(args, "--max-topics")) ?? 2, 1, 10),
+        allow_forge: args.contains("--forge"),
+    }
+
+    let cp: workshop.AutoCheckpoint = if !resume_id.is_empty() {
+        load_checkpoint(set.shelf, resume_id) ?? fail thrown("no saved auto checkpoint found for '$resume_id'")
+    } else {
+        workshop.AutoCheckpoint {
+            run_id: "auto-$now",
+            domain: domain.clone(),
+            started_at: now,
+            updated_at: now,
+        }
+    }
+
+    // Stage 1: Populate queued topics (explicit `--topic` or autonomous `repolen radar`).
+    if cp.topics_queued.is_empty() {
+        if !explicit_topic.is_empty() {
+            cp.topics_queued.push(explicit_topic.clone())
+        } else {
+            std.sys.Stdio.eprintln("repolen auto: [stage 1] scanning rising pain via radar ...")
+            let rargs: Vec<str> = ["--top", "${budget.max_topics}", "--json"]
+            if offline { rargs.push("--offline") }
+            let rwords: Vec<str> = if domain.is_empty() { [] } else { [domain.clone()] }
+            let rjson: str = radar_command(rargs, rwords, set)?
+            cp.requests_spent += if offline { 0 } else { 8 }
+            let rv = rl.V.of(rl.json_parse(rjson) ?? "{}")
+            for cl in rv.get("clusters").list() {
+                if cp.topics_queued.len() >= budget.max_topics { break }
+                if cl.get("memoryStatus").text() == "skip" { continue }
+                let q: str = cl.get("topicQuery").text()
+                if !q.is_empty() && !cp.topics_queued.contains(q) { cp.topics_queued.push(q) }
+            }
+            if cp.topics_queued.is_empty() && !domain.is_empty() {
+                cp.topics_queued.push(domain.clone())
+            }
+        }
+        cp.updated_at = now_secs()
+        save_checkpoint(set.shelf, cp)
+    }
+
+    // Stage 2 & 3: Process each queued topic under hard stop-loss caps!
+    let local_model: str = option(args, "--local-model")
+    loop {
+        let cur_now: u64 = now_secs()
+        if workshop.budget_stop_reason(budget, cp, cur_now) is .Some(why) {
+            cp.stopped_reason = why
+            cp.completed = workshop.next_pending_topic(cp).is_none()
+            break
+        }
+        let .Some(topic) = workshop.next_pending_topic(cp) else {
+            cp.completed = true
+            break
+        }
+        std.sys.Stdio.eprintln("repolen auto: [stage 2] investigating \"$topic\" ...")
+        let wargs: Vec<str> = ["--json"]
+        if offline { wargs.push("--offline") }
+        if args.contains("--synthesize") { wargs.push("--synthesize") }
+        if !local_model.is_empty() { wargs.push("--local-model"); wargs.push(local_model.clone()) }
+        let wjson: str = workshop_pipeline_command(wargs, [topic.clone()], set) catch {
+            rl.Thrown { msg } => {
+                cp.results.push(workshop.TopicOutcome { topic: topic.clone(), stage: "workshop-error", verdict: "unknown", note: msg })
+                cp.updated_at = now_secs()
+                save_checkpoint(set.shelf, cp)
+                continue
+            },
+        }
+        cp.requests_spent += if offline { 0 } else { 25 }
+        let wv = rl.V.of(rl.json_parse(wjson) ?? "{}")
+        let study_id: str = wv.get("id").text()
+        let verdict: str = wv.get("verdict").text()
+        let verdict_why: str = wv.get("verdictWhy").text()
+        let synth_toks: u64 = workshop.whole(wv.get("synthesisTokens"))
+        let spec_ready: bool = wv.get("specAudit").get("docCompliant").truthy()
+        let permit_str: str = wv.get("buildPermit").text()
+        let build_ok: bool = permit_str == "yes"
+        cp.tokens_spent += synth_toks
+
+        let outcome = workshop.TopicOutcome {
+            topic: topic.clone(),
+            stage: "workshop",
+            verdict: verdict.clone(),
+            spec_ready,
+            build_permitted: build_ok,
+            tokens_spent: synth_toks,
+            note: rl.one_line(verdict_why, 180),
+        }
+
+        // Stage 2b & 3: Crystallize strict CLI/JSON contract then autonomously forge ONLY when `--forge` is enabled AND gates say YES!
+        if budget.allow_forge && build_ok && workshop.budget_stop_reason(budget, cp, now_secs()).is_none() && !study_id.is_empty() {
+            if read_spec(set.shelf, study_id) is .Some(sp) && sp.cli_contract.trim().is_empty() {
+                std.sys.Stdio.eprintln("repolen auto: [stage 2b] crystallizing strict CLI/JSON contract for $study_id ...")
+                let sargs: Vec<str> = ["--crystallize", "--json"]
+                if !local_model.is_empty() { sargs.push("--local-model"); sargs.push(local_model.clone()) }
+                let _ = try spec_command(sargs, [study_id.clone()], set)
+            }
+            let fdir: str = "${auto_dir(set.shelf)}/${cp.run_id}/${workshop.slug_of(topic)}"
+            std.sys.Stdio.eprintln("repolen auto: [stage 3] build gate PERMITTED — forging into $fdir ...")
+            let fargs: Vec<str> = ["--out", fdir.clone(), "--redteam", "--package", "--json"]
+            if !local_model.is_empty() { fargs.push("--local-model"); fargs.push(local_model.clone()) }
+            match try forge_command(fargs, [study_id.clone()], set) {
+                .Ok(fjson) => {
+                    let fv = rl.V.of(rl.json_parse(fjson) ?? "{}")
+                    let ftoks: u64 = workshop.whole(fv.get("tokensUsed"))
+                    cp.tokens_spent += ftoks
+                    outcome.stage = "forged"
+                    outcome.forged = fv.get("passed").truthy()
+                    outcome.proof_bundle = fv.get("bundlePath").text()
+                    outcome.tokens_spent += ftoks
+                },
+                .Err(e) => {
+                    outcome.stage = "forge-blocked"
+                    outcome.note = e.msg
+                },
+            }
+        } else if budget.allow_forge && !build_ok {
+            outcome.note = "Forge skipped cleanly (gate refused: $permit_str)"
+        }
+
+        cp.results.push(outcome)
+        cp.updated_at = now_secs()
+        save_checkpoint(set.shelf, cp)
+    }
+
+    cp.updated_at = now_secs()
+    save_checkpoint(set.shelf, cp)
+
+    if args.contains("--json") {
+        return "${workshop.checkpoint_json(cp)}\n"
+    }
+    workshop.auto_summary_text(budget, cp)
+}
+
+test "auto_command runs offline checkpointed orchestration, enforces build gates cleanly, and supports --resume" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        let home: str = "${std.sys.Fs.resolve("/tmp") ?? ""}/repolen-auto-test-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let shelf: str = "$home/shelf"
+        std.sys.Fs.make_dir_all(shelf)?
+        let set = Settings {
+            github_token: "", provider: "", keys: [], models: [], model_timeout_ms: 0,
+            report_dir: "", chosen_dir: false, open_reports: false, shelf: shelf.clone(), me: [],
+        }
+        let out: str = auto_command(["--offline", "--topic", "Local MPS RL fallback watchdog", "--forge", "--json"], [], set)?
+        let v = rl.V.of(out)
+        assert v.get("completed").truthy() && v.get("results").list().len() == 1
+        // Offline topic with no cached research MUST NOT autonomously forge!
+        assert !v.get("results").at(0).get("buildPermitted").truthy() && !v.get("results").at(0).get("forged").truthy()
+        // Checkpoint file exists and `--resume` loads it cleanly!
+        let rid: str = v.get("runId").text()
+        let res: str = auto_command(["--offline", "--resume", rid, "--json"], [], set)?
+        assert res.contains("\"completed\":true")
+    }
+}

@@ -1,0 +1,349 @@
+namespace workshop
+
+// What the package files say: which packages the repo asks for and in which version, and which
+// packages live inside the repo itself.
+
+pub struct Manifests {
+    /// Package -> version as written there, by language: "js react", "rust serde".
+    versions: Map<str, str>,
+    /// JavaScript packages and Rust crates of this repo -> their folder.
+    homes: Map<str, str>,
+    /// The doors of those packages, `@a/b/errors`, and the files that can be behind each. `*` stands for anything.
+    doors: Vec<(str, str)>,
+    /// `#shared/*`: a package's own short names, with the folder they count in.
+    inner: Vec<(str, str, str)>,
+    /// Versions the repo writes down once for all its packages: "react", or "legacy react" for a named list.
+    shared: Map<str, str>,
+    crates: Map<str, str>,
+    /// Go modules of this repo and their folders.
+    mods: Vec<(str, str)>,
+}
+
+/// The files in which a project says what it needs.
+pub const MANIFEST_NAMES: [str; 9] = ["package.json", "Cargo.toml", "go.mod", "pyproject.toml", "requirements.txt", "setup.cfg", "pnpm-workspace.yaml", "pubspec.yaml", "Gemfile"]
+
+/// With `scripts`, the ones in folders of that name count too.
+pub fn is_manifest(path: str, scripts: bool = false) -> bool {
+    let name: str = file_name(path)
+    if !one_of(name, MANIFEST_NAMES) {
+        return false
+    }
+    for d in folder_of(path).split("/") {
+        if (one_of(d, SKIP_DIRS) && !(scripts && d == "scripts")) || one_of(d, TEST_DIRS) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Manifests.read(papers: Vec<Source>) -> Manifests {
+    let m = Manifests { versions: Map.new(), homes: Map.new(), doors: [], inner: [], shared: Map.new(), crates: Map.new(), mods: [] }
+    for p in papers {
+        let home: str = folder_of(p.path)
+        match file_name(p.path) {
+            "package.json" => m.package_json(home, p.text),
+            "Cargo.toml" => m.cargo(home, p.text),
+            "go.mod" => m.go_mod(home, p.text),
+            "pnpm-workspace.yaml" => m.pnpm(p.text),
+            "pubspec.yaml" => m.pubspec(p.text),
+            "Gemfile" => for l in p.text.lines() {
+                // `gem "rack", "~> 3.0"`
+                let bits: Vec<str> = l.trim().replace("'", "\"").split("\"")
+                if l.trim().starts_with("gem ") && bits.len() > 2 { m.versions.insert("ruby ${bits[1]}", if bits.len() > 4 && bits[2].trim() == "," { bits[3].clone() } else { "" }) }
+            },
+            "requirements.txt" => {
+                for l in p.text.lines() {
+                    m.python(l)
+                }
+            },
+            "pyproject.toml" | "setup.cfg" => {
+                let inside: bool = false
+                for l in p.text.lines() {
+                    let s: str = l.trim()
+                    if s.starts_with("[") {
+                        inside = s.contains("dependencies")
+                    }
+                    let head: bool = s.starts_with("dependencies") || s.starts_with("install_requires")
+                    if head && s.contains("[") && s.contains("]") {
+                        for q in s.split("\"") {
+                            m.python(q)
+                        }
+                        continue
+                    }
+                    if head {
+                        inside = true
+                        continue
+                    }
+                    if inside {
+                        m.python(s.replace("\"", "").replace("'", "").replace(",", ""))
+                    }
+                    if s == "]" {
+                        inside = false
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    m
+}
+
+priv fn Manifests.add(mut m: Manifests, key: str, version: str) {
+    if !m.versions.contains(key) {
+        m.versions.insert(key.clone(), version.clone())
+    }
+}
+
+priv fn Manifests.package_json(mut m: Manifests, home: str, text: str) {
+    let clean: str = try { rl.json_parse(text)? } catch { rl.Thrown { .. } => return }
+    let v = rl.V.of(clean)
+    if v.get("name").is_str() && !m.homes.contains(v.get("name").text()) {
+        m.homes.insert(v.get("name").text(), home.clone())
+    }
+    let name: str = v.get("name").text()
+    if !name.is_empty() {
+        let e = v.get("exports")
+        if e.is_str() { m.doors.push((name.clone(), under(home, e.text()))) }
+        if e.is_obj() {
+            for k in e.keys() {
+                let spec: str = if k == "." { name.clone() } else if k.starts_with("./") { "$name/${k[2..k.len()]}" } else { continue }
+                for f in leaves(e.get(k), 0) { m.doors.push((spec.clone(), under(home, f))) }
+            }
+            for f in if e.get(".").undef() { leaves(e, 0) } else { [] } { m.doors.push((name.clone(), under(home, f))) }
+        }
+        for k in ["source", "module", "main", "types"] { if v.get(k).is_str() { m.doors.push((name.clone(), under(home, v.get(k).text()))) } }
+    }
+    let own = v.get("imports")
+    if own.is_obj() { for k in own.keys() { for f in leaves(own.get(k), 0) { m.inner.push((home.clone(), k.clone(), under(home, f))) } } }
+    for c in [v.get("catalog"), v.get("workspaces").get("catalog")] { if c.is_obj() { for k in c.keys() { m.shared.insert(k.clone(), c.get(k).text()) } } }
+    for kind in ["dependencies", "peerDependencies", "optionalDependencies", "devDependencies"] {
+        let d = v.get(kind)
+        for k in d.keys() {
+            m.add("js $k", d.get(k).text())
+        }
+    }
+}
+
+/// Every file an entry of `exports` can lead to, whatever the conditions.
+priv fn leaves(v: rl.V, deep: u64) -> Vec<str> {
+    if v.is_str() { return [v.text()] }
+    let out: Vec<str> = []
+    if v.is_obj() && deep < 5 {
+        for k in v.keys() { if !k.starts_with(".") { for f in leaves(v.get(k), deep + 1) { if !out.contains(f) { out.push(f.clone()) } } } }
+    }
+    out
+}
+
+priv fn under(home: str, path: str) -> str { join_path(home, path) ?? "" }
+
+/// The `catalog:` lists of a pnpm workspace.
+priv fn Manifests.pnpm(mut m: Manifests, text: str) {
+    let list: str = ""
+    let on: bool = false
+    for l in text.lines() {
+        let s: str = l.trim().clone()
+        if s.is_empty() || s.starts_with("#") { continue }
+        let colon: u64 = s.find(": ") ?? if s.ends_with(":") { s.len() - 1 } else { continue }
+        let plain: str = s.replace("\"", " ")
+        let bare: str = plain.replace("'", " ")
+        let key: str = bare[0..colon].trim().clone()
+        let val: str = if colon + 1 < bare.len() { bare[colon + 1..bare.len()].trim().clone() } else { "" }
+        if !l.starts_with(" ") {
+            on = key == "catalog" || key == "catalogs"
+            list = ""
+        } else if on && val.is_empty() {
+            list = "$key "
+        } else if on {
+            let cut: u64 = val.find(" #") ?? val.len()
+            m.shared.insert("$list$key", val[0..cut].trim().clone())
+        }
+    }
+}
+
+/// The files a name of the repo's own can stand for: `@a/b/errors`, or `#shared/x` seen from a file.
+pub fn Manifests.behind(m: Manifests, spec: str, from: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if spec.starts_with("#") {
+        let near: u64 = 0
+        for x in m.inner { if fits(x.1, spec).is_some() && (x.0.is_empty() || from.starts_with("${x.0}/")) { near = std.num.max(near, x.0.len()) } }
+        for x in m.inner { if x.0.len() == near && (x.0.is_empty() || from.starts_with("${x.0}/")) { if fits(x.1, spec) is .Some(rest) { out.push(x.2.replace("*", rest)) } } }
+        return out
+    }
+    for x in m.doors { if fits(x.0, spec) is .Some(rest) { out.push(x.1.replace("*", rest)) } }
+    out
+}
+
+/// What `*` stands for when `spec` goes through `door`.
+priv fn fits(door: str, spec: str) -> Option<str> {
+    let star: u64 = door.find("*") ?? return if door == spec { .Some("") } else { .None }
+    let (a, b): (str, str) = (door[0..star].clone(), door[star + 1..door.len()].clone())
+    if spec.len() < a.len() + b.len() || !spec.starts_with(a) || !spec.ends_with(b) { return .None }
+    .Some(spec[a.len()..spec.len() - b.len()].clone())
+}
+
+priv fn Manifests.cargo(mut m: Manifests, home: str, text: str) {
+    let part: str = ""
+    for l in text.lines() {
+        let s: str = l.trim()
+        if s.starts_with("[") {
+            part = s.replace("[", "").replace("]", "").clone()
+            continue
+        }
+        let eq: u64 = s.find("=") ?? continue
+        let key: str = s[0..eq].trim()
+        let val: str = s[eq + 1..s.len()].trim()
+        if part == "package" && key == "name" {
+            m.crates.insert(val.replace("\"", "").replace("-", "_"), home.clone())
+        } else if part.ends_with("dependencies") && !key.contains(".") && !val.contains("path =") && !val.contains("workspace") {
+            m.add("rust ${key.replace("-", "_")}", "$key = $val")
+        }
+    }
+}
+
+priv fn Manifests.go_mod(mut m: Manifests, home: str, text: str) {
+    for l in text.lines() {
+        let s: str = l.trim().replace("require ", "").clone()
+        if s.starts_with("module ") {
+            m.mods.push((s[7..s.len()].trim(), home.clone()))
+            continue
+        }
+        let bits: Vec<str> = s.split(" ")
+        if bits.len() == 2 && bits[0] == "go" {
+            m.add("golang $home", bits[1])
+        } else if bits.len() >= 2 && bits[0].contains(".") && bits[1].starts_with("v") {
+            m.add("go ${bits[0]}", bits[1])
+        }
+    }
+}
+
+/// `name>=1.2; python_version < "3"` or `name = "^1.2"`.
+priv fn Manifests.python(mut m: Manifests, line: str) {
+    let end: u64 = 0
+    while end < line.len() && (is_word_byte(line.byte(end)) || line.byte(end) == 45 || line.byte(end) == 46) {
+        end += 1
+    }
+    if end == 0 || line[0..end] == "python" {
+        return
+    }
+    let head: str = line[0..end].clone()
+    let low: str = std.text.ascii_lower_str(head)
+    let name: str = low.replace("_", "-")
+    let stop: u64 = line.find(";") ?? line.len()
+    let rest: str = if stop > end { line[end..stop].trim() } else { "" }
+    // `PyJWT[crypto]>=2.10.1`
+    if rest.starts_with("[") {
+        let x: u64 = rest.find("]") ?? rest.len() - 1
+        rest = rest[x + 1..rest.len()].trim().clone()
+    }
+    m.add("python $name", if rest.starts_with(">") || rest.starts_with("=") || rest.starts_with("~") || rest.starts_with("<") { rest } else { "" })
+}
+
+/// The version of a package as this repo asks for it; "" when it doesn't say.
+pub fn Manifests.version(m: Manifests, lang: Lang, name: str) -> str {
+    let key: str = match lang {
+        .Js => "js $name",
+        .Python => "python ${std.text.ascii_lower_str(pip_name(name)).replace("_", "-")}",
+        .Rust | .Rattle => "rust ${name.replace("-", "_")}",
+        .Go => "go $name",
+        .Blood | .C | .Cpp => return "",
+        .Tongue(_) => "${std.text.ascii_lower_str(lang.label())} $name",
+    }
+    let v: str = m.versions.lookup(key) ?? ""
+    if lang == .Python && !m.versions.contains(key) {
+        let kin: str = m.pip_kin(name)
+        return if kin.is_empty() { "" } else { "$kin${m.versions.lookup("python $kin") ?? ""}" }
+    }
+    // `catalog:` and `catalog:legacy` point at a list the repo keeps in one place.
+    if lang == .Js && v.starts_with("catalog:") {
+        let list: str = v[8..v.len()].trim().clone()
+        return m.shared.lookup(if list.is_empty() || list == "default" { name } else { "$list $name" }) ?? ""
+    }
+    v
+}
+
+/// Whether the repo itself lists this package. One that it doesn't could be somebody else's under the same name.
+pub fn Manifests.lists(m: Manifests, lang: Lang, name: str) -> bool {
+    if lang == .Python { return m.versions.contains("python ${std.text.ascii_lower_str(pip_name(name)).replace("_", "-")}") || !m.pip_kin(name).is_empty() }
+    lang == .Js && m.versions.contains("js $name")
+}
+
+/// `import opencc` comes from `opencc-python-reimplemented`: the one package on the repo's list that starts with the name.
+priv fn Manifests.pip_kin(m: Manifests, name: str) -> str {
+    let start: str = "python ${std.text.ascii_lower_str(name).replace("_", "-")}-"
+    let found: str = ""
+    for k in m.versions.keys() {
+        if !k.starts_with(start) { continue }
+        if !found.is_empty() { return "" }
+        found = k[7..k.len()].clone()
+    }
+    found
+}
+
+/// What pip is asked for: the package, and which versions of it will do.
+pub fn pip_line(p: Pack) -> str {
+    let word: str = pip_word(p.version)
+    if word.is_empty() { "${pip_name(p.name)}${pip_version(p.version)}" } else { "$word${pip_version(p.version[word.len()..p.version.len()].clone())}" }
+}
+
+/// A version that starts with a word names the package too.
+pub fn pip_word(v: str) -> str {
+    if v.is_empty() || v.byte(0) < 97 || v.byte(0) > 122 { return "" }
+    let end: u64 = 0
+    while end < v.len() && (std.text.is_ascii_alnum(v.byte(end)) || v.byte(end) == 45) { end += 1 }
+    v[0..end].clone()
+}
+
+pub fn pip_name(name: str) -> str {
+    for p in PIP_NAMES {
+        if p.0 == name {
+            return p.1.clone()
+        }
+    }
+    name.clone()
+}
+
+/// Dart's list: its own name, then packages with their versions below `dependencies:`.
+priv fn Manifests.pubspec(mut m: Manifests, text: str) {
+    let inside: bool = false
+    for raw in text.lines() {
+        let l: str = raw.trim_end()
+        if l.starts_with("name:") { m.homes.insert("dart ${l[5..l.len()].trim()}", "") }
+        if !l.starts_with(" ") && !l.is_empty() { inside = l.starts_with("dependencies:") || l.starts_with("dev_dependencies:") }
+        if !inside || !l.starts_with("  ") || l.starts_with("   ") { continue }
+        let cut: u64 = l.find(":") ?? continue
+        m.versions.insert("dart ${l[0..cut].trim()}", l[cut + 1..l.len()].trim().replace("\"", "").replace("'", ""))
+    }
+}
+
+/// Whether a Dart package is one of the repo's own.
+fn Manifests.is_own(m: Manifests, name: str) -> bool { m.homes.contains("dart $name") }
+
+pub fn Manifests.home_of(m: Manifests, name: str) -> Option<str> { m.homes.lookup(name) }
+
+pub fn Manifests.crate_home(m: Manifests, name: str) -> Option<str> { m.crates.lookup(name) }
+
+/// The folder a Go import path stands for, when it is in this repo.
+pub fn Manifests.go_folder(m: Manifests, spec: str) -> Option<str> {
+    let best: u64 = 0
+    let out: Option<str> = .None
+    for x in m.mods {
+        if (spec == x.0 || spec.starts_with("${x.0}/")) && x.0.len() >= best {
+            best = x.0.len()
+            let rest: str = if spec.len() > x.0.len() { spec[x.0.len() + 1..spec.len()].clone() } else { "" }
+            out = .Some(if x.1.is_empty() { rest } else if rest.is_empty() { x.1.clone() } else { "${x.1}/$rest" })
+        }
+    }
+    out
+}
+
+/// The module that holds an outside Go package, as go.mod names it.
+pub fn Manifests.go_module(m: Manifests, spec: str) -> str {
+    let cur: str = spec.clone()
+    while !cur.is_empty() {
+        if m.versions.contains("go $cur") {
+            return cur
+        }
+        cur = folder_of(cur)
+    }
+    spec.clone()
+}
