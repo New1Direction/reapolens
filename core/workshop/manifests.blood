@@ -20,7 +20,7 @@ pub struct Manifests {
 }
 
 /// The files in which a project says what it needs.
-pub const MANIFEST_NAMES: [str; 9] = ["package.json", "Cargo.toml", "go.mod", "pyproject.toml", "requirements.txt", "setup.cfg", "pnpm-workspace.yaml", "pubspec.yaml", "Gemfile"]
+pub const MANIFEST_NAMES: [str; 10] = ["package.json", "Cargo.toml", "go.mod", "pyproject.toml", "requirements.txt", "setup.cfg", "setup.py", "pnpm-workspace.yaml", "pubspec.yaml", "Gemfile"]
 
 /// With `scripts`, the ones in folders of that name count too.
 pub fn is_manifest(path: str, scripts: bool = false) -> bool {
@@ -56,6 +56,7 @@ pub fn Manifests.read(papers: Vec<Source>) -> Manifests {
                     m.python(l)
                 }
             },
+            "setup.py" => m.setup_py(p.text),
             "pyproject.toml" | "setup.cfg" => {
                 let inside: bool = false
                 for l in p.text.lines() {
@@ -75,7 +76,9 @@ pub fn Manifests.read(papers: Vec<Source>) -> Manifests {
                         continue
                     }
                     if inside {
-                        m.python(s.replace("\"", "").replace("'", "").replace(",", ""))
+                        // `"a>=3.17,<5",`: the comma at the end belongs to the list, the one inside to the version.
+                        let one: str = s.replace("\"", "").replace("'", "").trim().clone()
+                        m.python(if one.ends_with(",") { one[0..one.len() - 1].clone() } else { one })
                     }
                     if s == "]" {
                         inside = false
@@ -238,6 +241,44 @@ priv fn Manifests.python(mut m: Manifests, line: str) {
     m.add("python $name", if rest.starts_with(">") || rest.starts_with("=") || rest.starts_with("~") || rest.starts_with("<") { rest } else { "" })
 }
 
+/// `install_requires=["numpy>=1.20"]` and lists with names like it in a setup.py. Read as text, never run.
+priv fn Manifests.setup_py(mut m: Manifests, text: str) {
+    let depth: u64 = 0
+    for l in text.lines() {
+        let i: u64 = 0
+        if depth == 0 {
+            let low: str = std.text.ascii_lower_str(l)
+            let at: u64 = low.find("requir") ?? continue
+            while at < l.len() && l.byte(at) != 61 { at += 1 }
+            at += 1
+            while at < l.len() && l.byte(at) == 32 { at += 1 }
+            // `python_requires=">=3.8"` and `requires = open(...)` hold no list.
+            if at >= l.len() || (l.byte(at) != 91 && l.byte(at) != 123 && l.byte(at) != 40) { continue }
+            i = at
+        }
+        while i < l.len() {
+            let b: u8 = l.byte(i)
+            i += 1
+            if b == 35 { break }
+            if b == 91 || b == 123 || b == 40 { depth += 1 }
+            if b == 93 || b == 125 || b == 41 {
+                depth -= std.num.min(depth, 1)
+                if depth == 0 { break }
+            }
+            if b != 34 && b != 39 { continue }
+            let from: u64 = i
+            while i < l.len() && l.byte(i) != b { i += 1 }
+            let word: str = l[from..i].trim().clone()
+            i += 1
+            // `"extra": [...]` is the name of a group.
+            let next: u64 = i
+            while next < l.len() && l.byte(next) == 32 { next += 1 }
+            if (next < l.len() && l.byte(next) == 58) || word.contains("://") { continue }
+            m.python(word)
+        }
+    }
+}
+
 /// The version of a package as this repo asks for it; "" when it doesn't say.
 pub fn Manifests.version(m: Manifests, lang: Lang, name: str) -> str {
     let key: str = match lang {
@@ -266,6 +307,9 @@ pub fn Manifests.lists(m: Manifests, lang: Lang, name: str) -> bool {
     if lang == .Python { return m.versions.contains("python ${std.text.ascii_lower_str(pip_name(name)).replace("_", "-")}") || !m.pip_kin(name).is_empty() }
     lang == .Js && m.versions.contains("js $name")
 }
+
+/// Whether the repo's own list has the Python package that this name is imported from, by its exact name.
+pub fn Manifests.asks_for(m: Manifests, name: str) -> bool { m.versions.contains("python ${std.text.ascii_lower_str(pip_name(name)).replace("_", "-")}") }
 
 /// `import opencc` comes from `opencc-python-reimplemented`: the one package on the repo's list that starts with the name.
 priv fn Manifests.pip_kin(m: Manifests, name: str) -> str {

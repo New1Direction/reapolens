@@ -163,6 +163,53 @@ test "packages of the same repo are found by what they say they offer, and share
 
 priv fn pip_asks(y: Yard, name: str) -> str { pip_line(Pack { name: name.clone(), version: y.parts_list.version(.Python, name) }) }
 
+test "files that pass on each other's names, or their own, are followed once" {
+    let own: str = ""
+    for i in 0..8 { own.push("from app.gone$i import Thing$i\n") }
+    let to_b: str = ""
+    let to_a: str = ""
+    for i in 0..8 {
+        to_b.push("export * from './b.js'\nexport { x$i } from './b.js'\n")
+        to_a.push("export * from './a.js'\nexport { x$i } from './a.js'\n")
+    }
+    let y: Yard = yard([("app/__init__.py", own), ("app/kit.py", "from app import Thing1\ndef go(x):\n    return Thing1(x)\n"), ("web/a.js", to_b), ("web/b.js", to_a), ("web/use.js", "import { x3, y } from './a.js'\nimport * as all from './a.js'\nexport const go = () => x3 + y + all\n")], [])
+    assert y.files.len() == 5
+}
+
+test "a file called like a package doesn't hide the package" {
+    let y: Yard = yard([
+        ("app/__init__.py", ""), ("app/kinds/__init__.py", ""), ("app/kinds/flask.py", "import flask\nfrom torch import nn\nimport near\n"),
+        ("app/kinds/torch/__init__.py", "nn = 1"), ("app/kinds/near.py", "X = 1"),
+    ], [("pyproject.toml", "[project]\ndependencies = [\"flask>=3\", \"torch\"]\n")])
+    assert wants(y, "app/kinds/flask.py") == "app/kinds/near.py package:flask package:torch"
+}
+
+test "an older project says in setup.py what it needs" {
+    let y: Yard = yard([("a.py", "import numpy\n")], [("setup.py", """
+from setuptools import setup
+import secret_tool
+extras_require = {"plots": ["matplotlib"], 'dev': ['git+https://example.com/own.git']}
+setup(
+    name="tool", packages=["tool"],
+    python_requires=">=3.10",
+    install_requires=[
+        "numpy>=1.20,<3.0",  # not "this"
+        'cloudpickle; python_version > "3"',
+    ],
+    keywords=["fast"],
+)
+""")])
+    assert pip_asks(y, "numpy") == "numpy>=1.20,<3.0"
+    for n in ["numpy", "cloudpickle", "matplotlib"] { assert y.parts_list.lists(.Python, n) }
+    for n in ["plots", "dev", "git", "this", "fast", "tool", "secret_tool", "3"] { assert !y.parts_list.lists(.Python, n) }
+}
+
+test "a version from pyproject.toml keeps both its ends" {
+    let y: Yard = yard([("a.py", "import Crypto\n")], [("pyproject.toml", "[project]\ndependencies = [\n  \"pycryptodome>=3.17,<5\",\n  'requests>=2'\n]\n")])
+    assert pip_asks(y, "Crypto") == "pycryptodome>=3.17,<5"
+    assert pip_asks(y, "requests") == "requests>=2"
+}
+
 test "Python packages are asked for by the name the repo has for them" {
     let y: Yard = yard([("a/x.py", "import opencc\nimport jwt\nimport dotenv\nimport google.genai\nopen('words.txt')\n")], [
         ("pyproject.toml", "[project]\ndependencies = [\n    \"opencc-python-reimplemented>=0.1.7\",\n    \"PyJWT[crypto]>=2.10.1\",\n    \"python-dotenv>=1.0.0\",\n    \"google-genai>=0.3.0\",\n    \"google-auth>=2.0\",\n]\n"),

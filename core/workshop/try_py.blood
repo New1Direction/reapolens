@@ -4,11 +4,13 @@ namespace workshop
 
 const PY_TRY: str = r#"
 import asyncio
+import collections.abc
 import dataclasses
 import datetime
 import enum
 import importlib
 import inspect
+import io
 import json
 import os
 import pathlib
@@ -84,7 +86,15 @@ def build(t, name, k, deep=0):
         return pick([texts_for(name)[0], 3, ["b", "a"], {"a": 1, "name": "b"}, "Hello world"], k)
     if t is None or t is type(None):
         return None
+    if isinstance(t, typing.ForwardRef):
+        t = meant(t.__forward_arg__, build)
+    if isinstance(t, typing.TypeVar):
+        return build(t.__bound__ or (t.__constraints__ or [typing.Any])[0], name, k, deep + 1)
     base, inside = typing.get_origin(t), typing.get_args(t)
+    if base is type or t is type:
+        return inside[0] if inside and isinstance(inside[0], type) else dict
+    if getattr(base or t, "__module__", "") == "collections.abc" and (base or t).__name__ in ("AsyncIterable", "AsyncIterator", "AsyncGenerator"):
+        return a_few([build(inside[0] if inside else str, name, k + n, deep + 1) for n in range(2)])
     if base is typing.Annotated:
         return build(inside[0], name, k, deep)
     if base in (typing.Union, types.UnionType):
@@ -151,10 +161,46 @@ def split_top(s):
     return [x.strip() for x in [*out, s[start:]] if x.strip()]
 
 
+# Something that can do what the code does with it: `.read()` is what a file has, `.isoformat()` a date.
+DUCKS = [lambda: "Hello world", lambda: ["b", "a"], lambda: {"a": 1, "name": "b"}, lambda: (lambda *a, **_: a[0] if a else None), lambda: {"a"}, lambda: b"Hello", lambda: datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc), lambda: datetime.timedelta(hours=1),
+    lambda: io.StringIO("Hello\nworld\n"), lambda: io.BytesIO(b"Hello"), lambda: pathlib.Path("example.txt"), lambda: re.compile("l+"), lambda: re.match("(H)e", "Hello"), lambda: ValueError("something broke"), lambda: 3, lambda: 2.5]
+
+
+def ducks(asks):
+    return [d for d in DUCKS if asks and all(hasattr(d(), a) for a in asks)]
+
+
+# A refusal often says what was wanted: `expected str`, `'int' object is not iterable`. Other examples for it, one way
+# after the other; none when it doesn't say.
+MEANT = {"str": "Hello world", "string": "Hello world", "strings": "Hello world", "int": 3, "integer": 3, "integers": 3, "number": 3, "numbers": 3, "float": 2.5, "bool": True, "boolean": True, "bytes": b"Hello", "bytes-like": b"Hello",
+    "list": [3, 1], "sequence": [3, 1], "iterable": [3, 1], "tuple": (3, 1), "dict": {"a": 1, "name": "b"}, "dictionary": {"a": 1, "name": "b"}, "mapping": {"a": 1, "name": "b"}, "set": {"a"}, "callable": lambda *a, **_: a[0] if a else None, "function": lambda *a, **_: a[0] if a else None,
+    "datetime": datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc), "datetime.datetime": datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc), "date": datetime.date(2026, 1, 2), "datetime.date": datetime.date(2026, 1, 2), "path": pathlib.Path("example.txt")}
+
+
+def heard(e, loose):
+    said = str(e)
+    m = re.search(r"'(\w+)' object (?:has no attribute '(\w+)'|is not (callable|iterable|subscriptable))|argument of type '(\w+)' is not iterable", said)
+    if m:
+        here = [n for n, v in loose.items() if type(v).__name__ == (m[1] or m[4])]
+        rows = [d() for d in ducks([m[2]])] if m[2] else [MEANT["callable"]] if m[3] == "callable" else [[3, 1], ["b", "a"], {"a": 1}, [[1, 2], [3, 4]]]
+        return [{n: rows} for n in here] if rows else []
+    m = re.search(r"(?:must be|[Ee]xpected|expects|should be|has to be|requires?|can only (?:concatenate|join))\s+(?:(?:an?|of|type|one|instance|to|be|the|non-empty|positive|valid|either|in|real)\s+)*[\"'`]?([\w.-]+)", said) or re.search(r"[Aa]n? ([\w-]+) (?:object )?is required", said)
+    want = MEANT.get(m[1].lower().rstrip(".")) if m else None
+    if want is None:
+        return []
+    words = set(re.split(r"\W+", said))
+    here = [n for n in loose if n in words] or [n for n, v in loose.items() if type(v) is not type(want)]
+    each = [{n: [want]} for n in here]
+    return [{n: [want] for n in here}, *each] if len(here) > 1 else each
+
+
 # A value of a type ReapoLens worked out from what the code does.
 def worked(ty, name, k):
     if ty.startswith("something"):
-        raise Unmade(ty)
+        fits = ducks(re.findall(r"\.(\w+)", ty))
+        if not fits:
+            raise Unmade(ty)
+        return pick(fits, k)()
     if ty.startswith("{"):
         return {n: worked(t, n, k) for n, t in (x.split(": ", 1) for x in split_top(ty[1:-1]) if ": " in x)}
     if ty == "float":  # worked out from arithmetic, which can't tell whole numbers from others
@@ -168,8 +214,33 @@ def worked(ty, name, k):
 BY_SHAPE = {"text": str, "number": int, "yes/no": bool, "list": list, "table": dict, "settings": dict, "function": typing.Callable, "time": datetime.datetime, "bytes": bytes}
 
 
+# The names a type written as text can use: those of its file, of `typing`, and the classes of the project's files that
+# are loaded. One that's only there for a type checker isn't known to the file itself.
+class Names(dict):
+    def __missing__(self, name):
+        for m in list(sys.modules.values()):
+            if (getattr(m, "__name__", None) or "").split(".")[0] in ours and isinstance(getattr(m, name, None), type):
+                return getattr(m, name)
+        raise KeyError(name)
+
+
+def meant(text, call):
+    home = sys.modules.get(getattr(call, "__module__", None) or "")
+    names = Names({**vars(collections.abc), **vars(typing), "t": typing, "te": typing, "typing": typing, "collections": collections, "datetime": datetime, **getattr(home, "__dict__", {})})
+    try:
+        t = eval(text, {}, names)
+        return eval(t, {}, names) if isinstance(t, str) else t
+    except Exception:
+        raise Unmade(text) from None
+
+
+async def a_few(rows):
+    for x in rows:
+        yield x
+
+
 # What a function has to be given. `takes` is what ReapoLens read; the function itself knows better.
-def inputs_for(call, takes, k, deep=0):
+def inputs_for(call, takes, k, deep=0, fixed=None, loose=None):
     try:
         params = [p for p in inspect.signature(call).parameters.values()]
     except (TypeError, ValueError):
@@ -186,8 +257,10 @@ def inputs_for(call, takes, k, deep=0):
             continue
         t = hints.get(p.name, p.annotation)
         if isinstance(t, str):
-            raise Unmade(t)
-        if t is p.empty:
+            t = meant(t, call)
+        if fixed and p.name in fixed:
+            v = pick(fixed[p.name], k)
+        elif t is p.empty:
             shape = shapes.get(p.name, "unknown")
             if p.name in types_seen:
                 v = worked(types_seen[p.name], p.name, k)
@@ -197,6 +270,8 @@ def inputs_for(call, takes, k, deep=0):
                 v = build(BY_SHAPE.get(shape, typing.Any), p.name, k, deep)
         else:
             v = build(t, p.name, k, deep)
+        if loose is not None and t is p.empty:
+            loose[p.name] = v
         if p.kind is p.KEYWORD_ONLY:
             named[p.name] = v
         else:
@@ -222,25 +297,44 @@ def short(v):
 # Calls it with one set of examples after the other, until something comes out.
 def attempt(call, takes):
     quiet = why = None
-    for k in range(6):
-        signal.alarm(3)
-        try:
-            given, named = inputs_for(call, takes, k)
-            got = settled(call(*given, **named))
-            out = {"how": "+", "gave": kind(got), "made": type(got).__name__ if kind(got) == "own type" else "", "given": short([*given, *named.values()]), "got": short(got), "value": got}
-            if out["gave"] != "nothing":
-                return out
-            quiet = quiet or {**out, "how": "."}
-            if not given and not named:
+    plans = [{}]
+    enough = time.monotonic() + 4
+    for plan in plans:
+        if time.monotonic() > enough:
+            break
+        told = set()
+        for k in range(6):
+            loose = {}
+            signal.alarm(3)
+            try:
+                given, named = inputs_for(call, takes, k, 0, plan, loose)
+                got = settled(call(*given, **named))
+                out = {"how": "+", "gave": kind(got), "made": type(got).__name__ if kind(got) == "own type" else "", "given": short([*given, *named.values()]), "got": short(got), "value": got}
+                if out["gave"] != "nothing":
+                    return out
+                quiet = quiet or {**out, "how": "."}
+                if not given and not named:
+                    break
+            except Unmade as e:
+                return quiet or {"how": "~", "why": "needs " + str(e) if str(e).startswith("something") else f"needs its own `{e}`", "wants": str(e)}
+            except Late:
+                why = why or ("~", "it waits for something that never comes")
+                enough = 0
                 break
-        except Unmade as e:
-            return quiet or {"how": "~", "why": "needs " + str(e) if str(e).startswith("something") else f"needs its own `{e}`", "wants": str(e)}
-        except Late:
-            why = why or ("~", "it waits for something that never comes")
-        except (Exception, SystemExit) as e:
-            why = why or trouble(e, False)
-        finally:
-            signal.alarm(0)
+            except (Exception, SystemExit) as e:
+                why = why or trouble(e, False)
+                signal.alarm(0)
+                if str(e) in told or len(told) > 1 or len(plans) > 6:
+                    continue
+                told.add(str(e))
+                for better in heard(e, loose):
+                    new = {**plan, **better}
+                    if len(plans) < 7 and not any(p.keys() == new.keys() and str(p) == str(new) for p in plans):
+                        plans.append(new)
+            finally:
+                signal.alarm(0)
+        if quiet:
+            break
     return quiet or {"how": "?" if why[0] == "?" else "~", "why": why[1]}
 
 

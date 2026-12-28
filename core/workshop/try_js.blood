@@ -143,6 +143,22 @@ const PLAIN = {
   File: () => just(() => new File(['Hello'], 'example.txt')),
   'NodeJS.ProcessEnv': () => just(() => ({ HOME: '/a', PATH: '/bin' })),
   'NodeJS.Platform': () => just('darwin', 'linux'),
+  'NodeJS.ReadableStream': () => just(() => Readable.from(['Hello', ' world'])),
+  'NodeJS.WritableStream': () => just(() => new PassThrough()),
+  'NodeJS.ReadWriteStream': () => just(() => new PassThrough()),
+  'NodeJS.ErrnoException': () => just(() => Object.assign(new Error('something broke'), { code: 'ENOENT' })),
+  ReadableStream: () => just(() => new Blob(['Hello']).stream()),
+  WritableStream: () => just(() => new WritableStream()),
+  // The way JSDoc writes them.
+  String: (name) => just(...textsFor(name)),
+  Number: (name) => just(...numbersFor(name)),
+  Boolean: () => just(true, false),
+  Object: () => just(() => ({ a: 1, name: 'b' }), () => ({})),
+  Mixed: (name) => just(() => ({ a: 1 }), ...textsFor(name).slice(0, 2), 3),
+  Stats: () => just(() => statSync(root + 'example.txt')),
+  TextEncoder: () => just(() => new TextEncoder()),
+  TextDecoder: () => just(() => new TextDecoder()),
+  FormData: () => just(() => { const f = new FormData(); f.set('name', 'b'); return f; }),
 };
 const listOf = (x) => ({ own: x.own, make: (k) => (k === 3 ? [] : [x.make(k), x.make(k + 1)]) });
 
@@ -267,6 +283,8 @@ const BY_SHAPE = {
   function: () => just(() => (x) => x),
   time: () => PLAIN.Date(),
   bytes: () => PLAIN.Uint8Array(),
+  stream: () => just(() => Readable.from(['Hello', ' world']), () => new PassThrough()),
+  'web request': () => just(() => new Request('https://example.com/a'), () => PLAIN.IncomingMessage().make(0)),
   address: (n) => just(...textsFor(/path|file|dir/i.test(n) ? n : 'url')),
   unknown: (n) => just(textsFor(n)[0], 3, () => ['b', 'a'], () => ({ a: 1, name: 'b' }), 'Hello world'),
 };
@@ -290,9 +308,41 @@ const opened = (sig) => {
   }
   return out;
 };
+// Something that can do what the code does with it: `.apply()` is what a function has, `.getTime()` a date.
+const DUCKS = [() => (x) => x, () => [3, 1], () => 'Hello world', () => new Date('2026-01-02T03:04:05Z'), () => /l+/g, () => new Map([['a', 1]]), () => new Set(['a']), () => new Uint8Array([72, 101, 108, 108, 111]), () => Buffer.from('Hello'),
+  () => new URL('https://example.com/a/b?c=1'), () => new URLSearchParams('a=1'), () => new EventEmitter(), () => new PassThrough(), () => Readable.from(['Hello', ' world']), () => new Headers({ a: 'b' }), () => new Error('something broke'),
+  () => new AbortController().signal, () => new AbortController(), () => new Response('{"a":1}'), () => new Blob(['Hello']), () => Promise.resolve(1)];
+const duck = (text) => {
+  const asks = [...text.matchAll(/\.([\w$]+)(\(\))?/g)];
+  const fits = asks.length ? DUCKS.filter((d) => { const v = d(); return asks.every(([, name, call]) => (call ? typeof v[name] === 'function' : v[name] !== undefined)); }) : [];
+  return fits.length ? just(...fits) : null;
+};
+// A refusal often says what was wanted: `Expected a function`, `arguments must be numbers`, `list.map is not a function`.
+const LISTS = () => just(() => [3, 1], () => ['b', 'a'], () => [{ a: 1 }, { a: 2 }], () => [[1, 2], [3, 4]]);
+const MEANT = { string: PLAIN.string, text: PLAIN.string, number: PLAIN.number, integer: PLAIN.number, finite: PLAIN.number, bigint: PLAIN.bigint, boolean: PLAIN.boolean, function: PLAIN.Function, callback: PLAIN.Function, array: LISTS, list: LISTS, iterable: LISTS, object: PLAIN.Object, buffer: PLAIN.Buffer, uint8array: PLAIN.Uint8Array, typedarray: PLAIN.Uint8Array, date: PLAIN.Date, regexp: PLAIN.RegExp, regex: PLAIN.RegExp, url: PLAIN.URL, stream: PLAIN.Readable, readable: PLAIN.Readable, error: PLAIN.Error };
+const OPEN_TYPE = /^(any|unknown|object|Object|Mixed|\*)?$/;
+// Other examples for what was refused, one way after the other. None when it doesn't say.
+const heard = (e, needed) => {
+  const said = String(e?.message ?? e);
+  const names = needed.map((p) => p.name);
+  const loose = needed.flatMap((p, n) => (OPEN_TYPE.test(p.type ?? '') || p.type.startsWith('something') ? [n] : []));
+  const lost = /(?:^|[^\w$.])([\w$]+)((?:\.[\w$]+)?) is not (a function|iterable)/.exec(said);
+  if (lost && names.includes(lost[1])) {
+    const made = lost[2] ? duck(`${lost[2]}()`) : lost[3] === 'iterable' ? LISTS() : PLAIN.Function();
+    return made ? [new Map([[names.indexOf(lost[1]), made]])] : [];
+  }
+  const m = /(?:must be|expected|expects|should be|has to be|needs to be|requires|is not|isn't)\s+(?:(?:an?|of|type|one|instance|to|be|the|non-empty|positive|valid|either|in|first|argument)\s+)*["'`]?(\w+)/i.exec(said);
+  const word = m?.[1].toLowerCase();
+  const want = MEANT[word] ?? MEANT[word?.replace(/s$/, '')];
+  if (!want) return [];
+  const about = names.findIndex((n) => said.split(/[^\w$]+/).includes(n));
+  if (about >= 0) return [new Map([[about, want(names[about])]])];
+  const each = loose.map((n) => new Map([[n, want(names[n])]]));
+  return loose.length > 1 ? [new Map(loose.map((n) => [n, want(names[n])])), ...each] : each;
+};
 const inputFor = (p) => {
   const n = p.name.replace(/[^\w$]/g, '') || 'input';
-  if (p.type?.startsWith('something')) return lack(p.type);
+  if (p.type?.startsWith('something')) return duck(p.type) ?? lack(p.type);
   if (p.type) {
     const x = typeAt(p.type, n, OPEN);
     if (x.own && p.shape in BY_SHAPE && !['settings', 'unknown'].includes(p.shape) && !/[A-Z]\w+/.test(p.type.replace(/\b(Array|ReadonlyArray|Record|Map|Set|Promise|Readonly|Partial)\b/g, ''))) return BY_SHAPE[p.shape](n);
@@ -319,19 +369,29 @@ const attempt = async (takes, call) => {
   const lost = inputs.find((x) => x.own);
   if (lost) return { how: '~', why: `needs ${/^(a|something) /.test(lost.own) ? lost.own : `its own \`${lost.own}\``}`, wants: lost.own };
   let quiet = null, why = null;
-  for (let k = 0; k < (inputs.length ? 6 : 1); k += 1) {
-    allow(5);
-    let given = [];
-    try {
-      given = inputs.map((x, n) => x.make(needed[n].name === 'at' ? 0 : k));
-      const got = await settled(call(...given));
-      const out = { how: '+', gave: kind(got), made: kind(got) === 'own type' ? got.constructor?.name ?? '' : '', given: short(given), got: short(got), value: got };
-      if (out.gave !== 'nothing') return out;
-      quiet ??= { ...out, how: '.' };
-    } catch (e) {
-      if (e instanceof Unmade) return { how: '~', why: `needs its own \`${e.message}\``, wants: e.message };
-      why ??= trouble(e, false);
+  const plans = [inputs];
+  for (let round = 0; round < plans.length && round < 7; round += 1) {
+    const using = plans[round];
+    const told = new Set();
+    for (let k = 0; k < (using.length ? 6 : 1); k += 1) {
+      allow(5);
+      let given = [];
+      try {
+        given = using.map((x, n) => x.make(needed[n].name === 'at' ? 0 : k));
+        const got = await settled(call(...given));
+        const out = { how: '+', gave: kind(got), made: kind(got) === 'own type' ? got.constructor?.name ?? '' : '', given: short(given), got: short(got), value: got };
+        if (out.gave !== 'nothing') return out;
+        quiet ??= { ...out, how: '.' };
+      } catch (e) {
+        if (e instanceof Unmade) return { how: '~', why: `needs its own \`${e.message}\``, wants: e.message };
+        why ??= trouble(e, false);
+        const said = String(e?.message ?? e);
+        if (quiet || told.has(said) || told.size > 1) continue;
+        told.add(said);
+        for (const better of heard(e, needed)) if (![...better.keys()].every((n) => using[n].learnt === said)) plans.push(using.map((x, n) => (better.has(n) ? { ...better.get(n), learnt: said } : x)));
+      }
     }
+    if (quiet) break;
   }
   return quiet ?? { how: why[0] === '?' ? '?' : '~', why: why[1] };
 };

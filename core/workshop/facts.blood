@@ -820,7 +820,7 @@ priv fn js_export(c: Code, i: u64, mut f: FileFacts, mut later: Vec<(str, str)>,
         if c.is_word(j) && !c.sym(j + 1, 40) && !c.sym(j + 1, 46) && !c.word(j, "new") {
             later.push((c.text(j), slot))
         } else {
-            let g: Give = give(name_from(f.path), slot, "value", "default", c.toks[i].line, c.doc(i))
+            let g: Give = wrapped(c, j, name_from(f.path), slot, c.toks[i].line, c.doc(i)) ?? give(name_from(f.path), slot, "value", "default", c.toks[i].line, c.doc(i))
             f.gives.push(move g)
         }
     }
@@ -979,12 +979,45 @@ priv fn js_const(c: Code, i: u64, doc: str) -> Give {
         g.takes = [Port.of(c.text(v), jsdoc_type(doc, "@param", c.text(v)))]
         return g
     }
+    if wrapped(c, v, name, name, line, doc) is .Some(g) { return g }
     if ty.is_empty() {
         ty = if c.is_str(v) { "string" } else if c.sym(v, 91) { "[]" } else if c.sym(v, 123) { "{}" } else if c.word(v, "new") { c.text(v + 1) } else { "" }
     }
     let g: Give = give(name, name, "value", if ty.is_empty() { name } else { "$name: $ty" }, line, doc)
     g.gives.ty = ty
     g
+}
+
+/// What makes a function out of a function: `curry(function add(a, b) { … })`.
+const FUNCTION_MAKERS: [str; 14] = ["curry", "memo", "once", "debounce", "throttle", "wrap", "forwardref", "partial", "promisify", "deprecate", "variadic", "overload", "universalify", "callable"]
+
+/// The function inside such a call at `i`. It's what somebody has to know to call the whole.
+priv fn wrapped(c: Code, i: u64, name: str, slot: str, line: u64, doc: str) -> Option<Give> {
+    let v: u64 = i
+    if !c.is_word(v) { return .None }
+    while c.sym(v + 1, 46) && c.is_word(v + 2) { v += 2 }
+    let low: str = std.text.ascii_lower_str(c.text(v))
+    let known: bool = false
+    for w in FUNCTION_MAKERS { known = known || low.contains(w) }
+    v = past_angles(c, v + 1)
+    if !known || !c.sym(v, 40) { return .None }
+    v += 1
+    if c.word(v, "async") { v += 1 }
+    let named: bool = c.word(v, "function")
+    if named {
+        v += if c.sym(v + 1, 42) { 2 } else { 1 }
+        if c.is_word(v) { v += 1 }
+    }
+    v = past_angles(c, v)
+    if !c.sym(v, 40) { return .None }
+    let k: u64 = c.past(v)
+    let end: u64 = js_return_end(c, k, true)
+    if !named && !c.arrow(end, 61) { return .None }
+    let g: Give = give(name, slot, "function", "$name${c.slice(v, if named { k } else { end })}", line, doc)
+    g.takes = ports(c, v, doc)
+    g.gives.ty = if c.sym(k, 58) && !named { c.slice(k + 1, end) } else { jsdoc_type(doc, "@return", "") }
+    if g.gives.ty.is_empty() { g.gives.ty = jsdoc_type(doc, "@returns", "") }
+    .Some(g)
 }
 
 /// `class Name extends Parent { … }` at `j`; returns where its body starts, so what is in it is read too.
@@ -1109,7 +1142,7 @@ priv fn common_js(c: Code, i: u64, mut f: FileFacts, mut later: Vec<(str, str)>)
     } else if c.is_word(v) && !c.sym(v + 1, 40) && !c.word(v, "new") {
         later.push((c.text(v), "default"))
     } else {
-        let g: Give = give(name_from(f.path), "default", "value", "module.exports", c.toks[i].line, c.doc(i))
+        let g: Give = wrapped(c, v, name_from(f.path), "default", c.toks[i].line, c.doc(i)) ?? give(name_from(f.path), "default", "value", "module.exports", c.toks[i].line, c.doc(i))
         f.gives.push(move g)
     }
 }

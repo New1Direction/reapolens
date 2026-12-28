@@ -294,14 +294,15 @@ if (!nodeModule.registerHooks || !nodeModule.stripTypeScriptTypes) {
   console.log('This needs Node 22.15 or newer.');
   process.exit(3);
 }
-// Code that never ends, or whose ReapoLens has gone, is stopped from outside its own thread.
+// Code that never ends, eats all memory, or whose ReapoLens has gone, is stopped from outside its own thread. Node itself
+// would give up over the memory with a crash, and the Mac would open a window about it.
 const LIMIT = 40;
 const until = new Float64Array(new SharedArrayBuffer(8));
 const allow = (seconds) => {
   until[0] = process.hrtime()[0] + seconds;
 };
 allow(LIMIT);
-if (mark) new Worker(`const until = require('node:worker_threads').workerData, boss = process.ppid; setInterval(() => { if (boss === 1 || process.ppid !== boss || process.hrtime()[0] > until[0]) process.kill(process.pid, 'SIGKILL'); }, 500);`, { eval: true, workerData: until }).unref();
+if (mark) new Worker(`const until = require('node:worker_threads').workerData, boss = process.ppid; setInterval(() => { if (boss === 1 || process.ppid !== boss || process.hrtime()[0] > until[0] || process.memoryUsage.rss() > 9e8) process.kill(process.pid, 'SIGKILL'); }, 25);`, { eval: true, workerData: until }).unref();
 
 const here = new URL('./', import.meta.url);
 const root = fileURLToPath(here);
@@ -324,13 +325,71 @@ const declares = (source, name) => {
   }
   return 0;
 };
+// `export { a as name }`: given out in a list of its own.
+const listed = (source, name) => [...source.matchAll(/^[ \\t]*export\\s*\\{([^}]*)\\}/gm)].some((m) => m[1].split(',').some((x) => x.trim().split(/\\s+as\\s+/).pop() === name));
+// TypeScript drops an import that nothing uses once the types are gone: it only was about a type. So does this.
+const lighter = (source) => {
+  const IMPORT = /^[ \\t]*import\\s+(?!type\\b)([\\w$$]+)?\\s*,?\\s*(\\*\\s*as\\s+[\\w$$]+|\\{[^{}]*\\})?\\s*from\\s*(['"][^'"\\n]+['"])([^;\\n]*);?/gm;
+  const words = new Set(source.replace(IMPORT, '').match(/[\\w$$]+/g));
+  return source.replace(IMPORT, (all, main, rest, from, more) => {
+    const one = main && words.has(main) ? main : '';
+    let list = '';
+    if (rest?.[0] === '*') list = words.has(rest.split(/\\s+/).pop()) ? rest : '';
+    else if (rest) {
+      const kept = rest.slice(1, -1).replace(/\\/\\*[^]*?\\*\\/|\\/\\/.*/g, '').split(',').map((x) => x.trim()).filter((x) => x && words.has(x.split(/\\s+as\\s+/).pop()));
+      list = kept.length ? `{ $${kept.join(', ')} }` : '';
+    }
+    // The lines stay where they are, so an error still names the right one.
+    const lines = '\\n'.repeat(all.split('\\n').length - 1);
+    return one || list ? `import $${[one, list].filter(Boolean).join(', ')} from $${from}$${more};$${lines}` : lines;
+  });
+};
+// An older package gives everything out as one thing, and Node often can't tell the names in it. Bundlers can, so
+// `import { some } from 'lodash'` is what people write. Here the names are taken from the whole.
+const olds = new Map();
+const old = (spec, from) => {
+  if (/^[.\\/#]|^node:/.test(spec) || Object.hasOwn(ALIAS, spec) || nodeModule.isBuiltin(spec)) return false;
+  if (!olds.has(spec)) {
+    let is = false;
+    try {
+      const its = JSON.parse(readFileSync(nodeModule.findPackageJSON(spec, from), 'utf8'));
+      is = its.type !== 'module' && !JSON.stringify(its.exports ?? '').includes('"import"');
+    } catch {}
+    olds.set(spec, is);
+  }
+  return olds.get(spec);
+};
+// `import` and `require` in one file: fine for a bundler.
+const asking = (source, url) => (/\\brequire\\(/.test(source) && !/\\b(const|let|var|function)\\s+require\\b/.test(source) ? `const require = process.getBuiltinModule('node:module').createRequire($${JSON.stringify(url)});$${source}` : source);
+const named = (source, from) => {
+  let n = 0;
+  return source.replace(/^([ \\t]*)import\\s+(?:([\\w$$]+)\\s*,\\s*)?\\{([^{}]*)\\}\\s*from\\s*(['"])([^'"\\n]+)\\4[ \\t]*;?/gm, (all, gap, main, list, _, spec) => {
+    if (!old(spec, from)) return all;
+    n += 1;
+    const names = list.replace(/\\/\\*[^]*?\\*\\/|\\/\\/.*/g, '').split(',').map((x) => x.trim().split(/\\s+as\\s+/)).filter((x) => x[0] && !x[0].startsWith('type '));
+    const take = names.map(([a, b = a]) => `$${b} = $${JSON.stringify(a)} in __all$${n} ? __all$${n}[$${JSON.stringify(a)}] : __all$${n}.default?.[$${JSON.stringify(a)}]`);
+    if (main) take.push(`$${main} = __all$${n}.default`);
+    return `$${gap}import * as __all$${n} from $${JSON.stringify(spec)};$${take.length ? ` const $${take.join(', ')};` : ''}$${'\\n'.repeat(all.split('\\n').length - 1)}`;
+  });
+};
 nodeModule.registerHooks({
   resolve(spec, context, next) {
     let target = null;
     if (Object.hasOwn(ALIAS, spec)) target = new URL(ALIAS[spec], here);
     else if (/^\\.{1,2}(\\/|$$)/.test(spec) && context.parentURL && inside(context.parentURL)) target = new URL(spec, context.parentURL);
     const found = target && find(target);
-    return found ? { url: found, shortCircuit: true } : next(spec, context);
+    if (found) return { url: found, shortCircuit: true };
+    try {
+      return next(spec, context);
+    } catch (e) {
+      // `lodash/fp`, `some-package/lib/helper`: without its ending Node only finds that the old way.
+      if (!/^(@[^/]+\\/)?[^./@][^/]*\\/./.test(spec) || !context.parentURL?.startsWith('file:')) throw e;
+      try {
+        return { url: pathToFileURL(nodeModule.createRequire(context.parentURL).resolve(spec)).href, shortCircuit: true };
+      } catch {
+        throw e;
+      }
+    }
   },
   load(url, context, next) {
     if (!inside(url)) return next(url, context);
@@ -339,15 +398,20 @@ nodeModule.registerHooks({
       // Old and new style files can live side by side: each says for itself which one it is.
       const source = readFileSync(path, 'utf8');
       const modern = /^\\s*(import|export)\\b/m.test(source);
-      return modern ? { format: 'module', source, shortCircuit: true } : next(url, { ...context, format: 'commonjs' });
+      return modern ? { format: 'module', source: asking(named(source, url), url), shortCircuit: true } : next(url, { ...context, format: 'commonjs' });
     }
     if (!/\\.m?ts$$/.test(path)) return next(url, context);
-    let source = nodeModule.stripTypeScriptTypes(readFileSync(path, 'utf8'), { mode: 'transform' });
+    // `import { type A } from 'x'` is all about types. Without them only `import 'x'` would be left, and x may hold nothing else.
+    const plain = readFileSync(path, 'utf8').replace(/^[ \\t]*(?:import|export)\\s*\\{\\s*(?:type\\s+[\\w$$]+(?:\\s+as\\s+[\\w$$]+)?\\s*(?:,\\s*|(?=\\})))+\\}\\s*from\\s*(['"])[^'"\\n]+\\1;?/gm, (all) => '\\n'.repeat(all.split('\\n').length - 1));
+    let source = nodeModule.stripTypeScriptTypes(plain, { mode: 'transform' });
     // `import { type A } from` was all about a type, so there's nothing left to load.
     source = source.replace(/^[ \\t]*import[ \\t]*\\{\\s*(,\\s*)*\\}\\s*from\\s*(['"])[^'"\\n]+\\2;?/gm, '');
+    source = named(lighter(source), url);
+    source = asking(source, url);
     for (const name of TYPES[path.slice(root.length)] ?? []) {
       if (name === 'default') source += '\\nexport default undefined;';
       else if (declares(source, name) === 2) continue;
+      else if (listed(source, name)) source += declares(source, name) || new RegExp(`\\\\b(var|enum|class|function)\\\\s+$${name}\\\\b|\\\\bas\\\\s+$${name}\\\\b`).test(source) ? '' : `\\nconst $${name} = undefined;`;
       else if (declares(source, name)) source += `\\nexport { $${name} };`;
       else source += `\\nexport const $${name} = undefined;`;
     }
@@ -367,7 +431,7 @@ const trouble = (e, mine) => {
   // A brick in another language has already said it in words.
   if (typeof e?.how === 'string') return [e.how, clean(e.message)];
   const text = clean(String(e?.message ?? e).split('\\n').slice(0, 6).join(' '));
-  const pack = /Cannot find package '([^']+)'/.exec(text)?.[1];
+  const pack = /Cannot find package '([^']+)'/.exec(text)?.[1].replace(/^.*\\/node_modules\\/((?:@[^/]+\\/)?[^/]+).*$$/, '$$1');
   const web = /^(window|document|navigator|self|localStorage|sessionStorage|location|HTML\\w*|SVG\\w*|Element|Node|Audio\\w*|customElements|chrome|browser|requestAnimationFrame|matchMedia) is not defined/.exec(text);
   if (pack) return !mine || packs.includes(pack) ? ['?', `needs the package $${pack}; run npm install, then check again`] : ['x', `wants the package $${pack}, which this project doesn't have`];
   if (web) return ['?', `only loads in a web page (it wants $${web[1]})`];
@@ -482,7 +546,27 @@ def watch(boss):
 
 # Code that never ends, or whose ReapoLens has gone, is stopped.
 LIMIT = 40
+
+
+# Code that crashes, such as one that wants to open a window, just ends this run. Without this the Mac would say
+# "Python quit unexpectedly" each time.
+def crash_quietly():
+    import ctypes
+    import faulthandler
+
+    class Act(ctypes.Structure):
+        _fields_ = [("call", ctypes.c_void_p), ("mask", ctypes.c_uint32), ("flags", ctypes.c_int)]
+
+    faulthandler.enable(open(os.devnull, "w"))
+    c = ctypes.CDLL(None)
+    end = Act(ctypes.cast(c._exit, ctypes.c_void_p).value, 0, 1)
+    for s in (signal.SIGILL, signal.SIGTRAP, signal.SIGABRT, signal.SIGFPE, signal.SIGBUS, signal.SIGSEGV):
+        c.sigaction(int(s), ctypes.byref(end), None)
+
+
 if MARK:
+    if sys.platform == "darwin":
+        crash_quietly()
     signal.alarm(LIMIT)
     threading.Thread(target=watch, args=(os.getppid(),), daemon=True).start()
 
