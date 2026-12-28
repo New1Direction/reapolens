@@ -40,10 +40,9 @@ Then ask things like:
 - *Take rough-stuff/rough apart and find the part that draws a curve.*
 - *Which parts on my shelf turn text into a list?*
 
-It works with every program that speaks MCP. The parts, the shelf and the dependency check need no AI key.
+It works with every program that speaks MCP. No AI key is needed: your agent does the judging.
 
-**In the next download, and already in the code here:** your agent can use every main tool without an AI key, and Rust and Rattle
-parts run, too. With a [TypeSafe](https://console.typesafe.ai/keys) key, a small model called Jev says how well each
+**Better search, if you like.** With a [TypeSafe](https://console.typesafe.ai/keys) key, a small model called Jev says how well each
 part fits what you asked. On 120 test questions the right part came first 91 times instead of 34. It can also look on GitHub for
 what your shelf doesn't have. A search costs about 0.03 cents. Paste the key in **Settings**.
 
@@ -52,7 +51,7 @@ what your shelf doesn't have. A search costs about 0.03 cents. Paste the key in 
 - **It stays on your Mac.** The app goes online only for what you ask, and has no account and no tracking.
   If you switch Jev on, TypeSafe gets what you search for and descriptions of public parts, never code or anything private.
 - **Licences stay with the code.** Every part remembers its repo, its commit and its licence.
-- **Parts run from** JavaScript, TypeScript, Python, C, C++, Java and Go. Many more languages can be taken apart and read.
+- **Parts run from** JavaScript, TypeScript, Python, C, C++, Java, Go, Rust and Rattle. Many more languages can be taken apart and read.
 - **It's early.** Blood is brand new and nobody has audited its network code. "Runs" means a part ran, not that its answer is right. See [Security](docs/SECURITY.md).
 - **Apple hasn't signed it.** The install line checks the download before it puts it in Applications.
 
