@@ -114,7 +114,7 @@ describe('protocol', () => {
   it('offers valid schemas, and its answers fit them', async () => {
     await serve({}, KEY);
     const { tools } = (await c.ask('tools/list')).result;
-    expect(tools.map((t) => t.name)).toEqual(['scan_repo', 'blueprint_scene', 'deep_dive', 'compare_repos', 'evaluate_for_goal', 'analyze_product', 'check_dependency', 'take_apart', 'find_parts', 'fit_parts', 'spark_ideas', 'build_project', 'verify_quote', 'challenge_assumptions', 'check_spec', 'consult_memory', 'research_problem']);
+    expect(tools.map((t) => t.name)).toEqual(['check_dependency', 'find_parts', 'read_part', 'copy_parts', 'take_apart', 'pick_up', 'scan_repo', 'blueprint_scene', 'deep_dive', 'compare_repos', 'evaluate_for_goal', 'analyze_product', 'fit_parts', 'spark_ideas', 'build_project', 'verify_quote', 'challenge_assumptions', 'check_spec', 'consult_memory', 'research_problem']);
     const ajv = new Ajv({ allErrors: true });
     const calls = { scan_repo: { repo: 'acme/tool' }, check_dependency: { repo: 'npm:tool' }, compare_repos: { repos: ['acme/tool', 'acme/other'] }, evaluate_for_goal: { repo: 'acme/tool', goal: 'g' } };
     for (const t of tools) {
@@ -387,7 +387,7 @@ describe('secrets and the network', () => {
 describe('workshop', () => {
   let home;
   const put = (path, body) => { const p = join(home, path); mkdirSync(join(p, '..'), { recursive: true }); writeFileSync(p, body); return p; };
-  const open = async (over = {}) => { home = mkdtempSync(join(tmpdir(), 'workshop-')); await serve(over, { REPOLEN_HOME: join(home, 'lens') }); };
+  const open = async (over = {}, env = {}) => { home = mkdtempSync(join(tmpdir(), 'workshop-')); await serve(over, { REPOLEN_HOME: join(home, 'lens'), ...env }); };
   const ask = async (name, args) => { const r = await c.call(name, args); if (r.isError) throw new Error(r.content[0].text); return JSON.parse(r.content[0].text); };
   const twoProjects = () => {
     put('beat/package.json', '{"name":"beat","type":"module","license":"MIT"}');
@@ -397,6 +397,15 @@ describe('workshop', () => {
     put('pen/pen.js', "import { round } from './round.js';\n/** Draws a line on a canvas.\n * @param {number[]} points\n * @returns {string} */\nexport function pen(points) {\n  return points.map(round).join(' ');\n}\n");
     put('pen/round.js', 'export const round = (x) => Math.round(x);\nexport default round;\n');
   };
+  const tar = (...files) => Buffer.concat([...files.map(([name, body, type = '0']) => {
+    const h = Buffer.alloc(512);
+    h.write(name, 0); h.write('0000644\0', 100); h.write('0000000\0', 108); h.write('0000000\0', 116);
+    h.write(Buffer.byteLength(type === '0' ? body : '').toString(8).padStart(11, '0') + '\0', 124); h.write('00000000000\0', 136);
+    h.write('        ', 148); h.write(type, 156); if (type === '2') h.write(body, 157); h.write('ustar\0' + '00', 257);
+    h.write([...h].reduce((a, b) => a + b, 0).toString(8).padStart(6, '0') + '\0 ', 148);
+    const data = Buffer.from(type === '0' ? body : '');
+    return Buffer.concat([h, data, Buffer.alloc((512 - (data.length % 512)) % 512)]);
+  }), Buffer.alloc(1024)]);
   afterEach(() => rmSync(home, { recursive: true, force: true }));
 
   it('goes from two folders to a project that runs, without an AI key', async () => {
@@ -426,23 +435,92 @@ describe('workshop', () => {
   });
 
   it('reads a GitHub archive, inspects the project and leaves its links and tricks alone', async () => {
-    const tar = (...files) => Buffer.concat([...files.map(([name, body, type = '0']) => {
-      const h = Buffer.alloc(512);
-      h.write(name, 0); h.write('0000644\0', 100); h.write('0000000\0', 108); h.write('0000000\0', 116);
-      h.write(Buffer.byteLength(type === '0' ? body : '').toString(8).padStart(11, '0') + '\0', 124); h.write('00000000000\0', 136);
-      h.write('        ', 148); h.write(type, 156); if (type === '2') h.write(body, 157); h.write('ustar\0' + '00', 257);
-      h.write([...h].reduce((a, b) => a + b, 0).toString(8).padStart(6, '0') + '\0 ', 148);
-      const data = Buffer.from(type === '0' ? body : '');
-      return Buffer.concat([h, data, Buffer.alloc((512 - (data.length % 512)) % 512)]);
-    }), Buffer.alloc(1024)]);
     const gz = gzipSync(tar(['tool-1/parse.js', 'export function parse(text) { return text.split(" "); }\n'], ['tool-1/../../../evil.js', 'export function evil() {}\n'], ['tool-1/passwd.js', '/etc/passwd', '2']));
     await open({ 'codeload.github.com': () => ({ status: 200, bytes: gz }) });
     const t = await ask('take_apart', { repo: 'acme/tool' });
     expect(t.verdict).toBe('USE IT');
-    expect(t.parts.map((p) => p.name)).toEqual(['tool parse']);
+    expect(t.parts.map((p) => p.id)).toEqual(['acme/tool#tool-parse']);
     await ask('build_project', { parts: ['parse'], folder: join(home, 'deep/er/new') });
     expect(readdirSync(join(home, 'deep/er/new/parts/acme-tool')).sort()).toEqual(['package.json', 'parse.js']);
     expect([home, join(home, 'deep'), join(home, 'deep/er')].map((d) => existsSync(join(d, 'evil.js')))).toEqual([false, false, false]);
+  });
+
+  it('takes parts into a project that is already there, and never over what somebody changed', async () => {
+    await open();
+    twoProjects();
+    for (const n of ['beat', 'pen']) await ask('take_apart', { repo: join(home, n) });
+    const read = (await c.call('read_part', { part: 'local/pen#pen' })).content[0].text;
+    expect(read).toMatch(/To use it once it's copied: import \{ pen \} from '.\/local-pen\/pen.js'/);
+    expect(read.indexOf('export function pen')).toBeGreaterThan(0);
+    expect(read.indexOf('export function pen')).toBeLessThan(read.indexOf('Math.round'));
+    const vendor = join(home, 'app/vendor');
+    mkdirSync(join(home, 'app'));
+    const got = await ask('copy_parts', { parts: ['local/pen#pen'], folder: vendor });
+    expect(got.wrote).toEqual(expect.arrayContaining(['local-pen/pen.js', 'local-pen/round.js', 'NOTICE.md']));
+    writeFileSync(join(vendor, 'use.mjs'), `${got.use[0]};\nconsole.log(pen([1.2, 2.6]));\n`);
+    expect(execFileSync(process.execPath, ['--no-warnings', join(vendor, 'use.mjs')], { encoding: 'utf8' })).toBe('1 3\n');
+    // The same again changes nothing. A file somebody fitted to the project stays, and others still go in next to it.
+    expect((await ask('copy_parts', { parts: ['local/pen#pen'], folder: vendor })).wrote).toEqual([]);
+    writeFileSync(join(vendor, 'local-pen/round.js'), '// mine\n');
+    const more = await ask('copy_parts', { parts: ['local/beat#clock'], folder: vendor });
+    expect(more.changedByYouAndLeftAlone).toEqual(['local-pen/round.js']);
+    expect(readFileSync(join(vendor, 'local-pen/round.js'), 'utf8')).toBe('// mine\n');
+    expect(JSON.parse(readFileSync(join(vendor, 'parts.json'), 'utf8')).parts.map((p) => p.id).sort()).toEqual(['local/beat#clock', 'local/pen#pen']);
+    // Somebody else's file is never written over, and then nothing is written at all.
+    put('other/local-beat/src/clock.js', 'theirs');
+    const say = async (args) => (await c.call('copy_parts', args)).content[0].text;
+    expect(await say({ parts: ['local/beat#clock'], folder: join(home, 'other') })).toMatch(/nothing was written/);
+    expect(readdirSync(join(home, 'other'))).toEqual(['local-beat']);
+    mkdirSync(join(home, 'linked'));
+    symlinkSync(join(home, 'beat'), join(home, 'linked/local-pen'));
+    expect(await say({ parts: ['local/pen#pen'], folder: join(home, 'linked') })).toMatch(/is a link to somewhere else/);
+    expect(existsSync(join(home, 'beat/pen.js'))).toBe(false);
+    for (const folder of ['/', 'vendor', `${home}/app/../x`]) expect(await say({ parts: ['local/pen#pen'], folder })).toMatch(/folder/);
+    expect(c.seen).toEqual([]);
+  });
+
+  it('lets the next session go on where this one stopped', async () => {
+    home = mkdtempSync(join(tmpdir(), 'workshop-'));
+    const env = { REPOLEN_HOME: join(home, 'lens'), CLAUDE_PROJECT_DIR: join(home, 'app'), REPOLEN_NO_NOTES: '' };
+    mkdirSync(join(home, 'app/.git'), { recursive: true });
+    await serve({}, env);
+    expect((await ask('pick_up', {})).next).toMatch(/nothing to pick up/);
+    twoProjects();
+    await ask('take_apart', { repo: join(home, 'pen') });
+    const found = await ask('find_parts', { pieces: ['draws a line on a canvas; pen', 'decode a jpeg'] });
+    expect(found.pieces.map((p) => p.parts.length)).toEqual([1, 0]);
+    expect(found.next).toMatch(/read_part.*(Nothing like "decode a jpeg"|none is clearly for that piece)/);
+    await ask('copy_parts', { parts: ['local/pen#pen'], folder: join(home, 'app/vendor') });
+    await ask('pick_up', { note: 'Lines are drawn. Next: the pictures.' });
+    expect((await c.call('pick_up', { note: `key is ghp_${'0123456789abcdefghij'.repeat(2)}` })).content[0].text).toMatch(/password or a key/);
+    await c.stop();
+    c = await start(world(), { ...NO_KEYS, GITHUB_TOKEN: '', ...env });
+    expect((await c.hello()).instructions).toMatch(/1 note, 1 copied part.*call pick_up first/);
+    const at = await ask('pick_up', {});
+    expect(at.notes[0]).toMatch(/Next: the pictures/);
+    expect(at.copied[0].now).toBe('all there, as copied');
+    expect(at.noClearAnswerOnTheShelfFor).toEqual(['decode a jpeg']);
+    const work = join(home, 'lens/work');
+    for (const f of readdirSync(work)) expect(statSync(join(work, f)).mode & 0o777).toBe(0o600);
+    await c.stop();
+    c = await start(world(), { ...NO_KEYS, GITHUB_TOKEN: '', ...env, REPOLEN_NO_NOTES: '1' });
+    expect((await c.hello()).instructions).not.toMatch(/pick_up first/);
+    expect((await c.call('pick_up', {})).content[0].text).toMatch(/switched off/);
+  });
+
+  it('needs no AI key: the agent gets the evidence and judges', async () => {
+    await open();
+    const { tools } = (await c.ask('tools/list')).result;
+    const names = tools.map((t) => t.name);
+    expect(names).toEqual(expect.arrayContaining(['scan_repo', 'compare_repos', 'deep_dive']));
+    for (const n of ['evaluate_for_goal', 'blueprint_scene', 'analyze_product']) expect(names).not.toContain(n);
+    expect(tools.filter((t) => t.outputSchema).map((t) => t.name)).toEqual(['check_dependency']);
+    const one = await ask('scan_repo', { repo: 'acme/tool', report: false, openReport: false });
+    expect(one).toMatchObject({ repoId: 'acme/tool', evidence_verdict: { call: 'use' }, readmeStart: expect.stringMatching(/Solid docs/) });
+    const both = await ask('compare_repos', { repos: ['acme/tool', 'lonely'] });
+    expect(both.repos[0].call).toBe('use');
+    expect(both.repos[1].trouble).toMatch(/npm:lonely, pypi:lonely/);
+    expect(c.seen.every((q) => !/anthropic|openai|openrouter|googleapis/.test(q.url))).toBe(true);
   });
 
   it('says what is wrong in one sentence', async () => {
@@ -450,6 +528,9 @@ describe('workshop', () => {
     const say = async (name, args) => (await c.call(name, args)).content[0].text;
     expect(await say('fit_parts', { parts: ['a', 'b'] })).toMatch(/the shelf is empty/);
     expect(await say('take_apart', { repo: 'acme/gone' })).toMatch(/not found/);
+    expect(await say('find_parts', { qurey: 'x' })).toMatch(/no argument called qurey. It takes pieces, query/);
+    expect(await say('check_dependency', { repo: 'left-pad' })).toMatch(/npm:left-pad, pypi:left-pad/);
+    expect(await say('read_part', { part: 'a/b#c' })).toMatch(/take_apart/);
     expect(await say('take_apart', { repo: './here' })).toMatch(/absolute folder path/);
     twoProjects();
     await ask('take_apart', { repo: join(home, 'pen') });
@@ -457,5 +538,111 @@ describe('workshop', () => {
     expect(await say('fit_parts', { parts: ['pen', 'nothing'] })).toMatch(/no part called nothing|could be more than one/);
     put('lens/shelf/broken.json', '{"parts":');
     expect((await ask('find_parts', {})).projects.length).toBe(1);
+  });
+
+  // A pretend Jev: `says(card, wanted)` is how likely it finds a part or a project.
+  const JEV = { TYPESAFE_API_KEY: 'k'.repeat(60), REPOLEN_NO_JEV: '' };
+  const jev = (says) => (url, init) => {
+    const q = JSON.parse(init.body);
+    return json({ model: q.model, answers: Object.fromEntries(Object.entries(q.questions).map(([k, v]) => [k, { type: 'noul', noul: says(v.instructions.part ?? v.instructions.project, q.state.wanted) }])), usage: { input_tokens: 9 } });
+  };
+  const toJev = () => c.seen.filter((q) => q.url.includes('typesafe'));
+  const packed = (name, files) => gzipSync(tar(...Object.entries(files).map(([f, body]) => [`${name}-1/${f}`, body])));
+  const TEXT = {
+    'wrap.js': '/** Wraps text into lines of a given width.\n * @param {string} text\n * @returns {string} */\nexport function wrapText(text) { return "SECRET-CODE" + text; }\n',
+    'width.js': '/** Tells how wide a line of text is when it is wrapped.\n * @param {string} text\n * @returns {number} */\nexport function textWidth(text) { return text.length; }\n',
+  };
+  const archive = () => ({ status: 200, bytes: packed('tool', TEXT) });
+  // With a login the archive comes from another address.
+  const texts = { 'codeload.github.com/acme/tool': archive, 'repos/acme/tool/tarball': archive };
+
+  it('has Jev put the parts in order, and tells it no more than it needs', async () => {
+    await open({ ...texts, 'api.github.com/repos/acme/tool': (url) => (/\/tool$/.test(url) ? json(repo({ private: false })) : json({}, 404)), 'api.typesafe.ai': jev((p) => (/width/i.test(p.name) ? 0.97 : 0.2)) }, { ...JEV, GITHUB_TOKEN: 'ghp_secret_token' });
+    await ask('take_apart', { repo: 'acme/tool' });
+    const got = await ask('find_parts', { query: 'wrap text into lines', also: ['break lines'] });
+    expect(got.parts.map((p) => [p.id, p.fit])).toEqual([['acme/tool#text-width', 97]]);
+    expect(got.maybe.map((p) => [p.id, p.fit])).toEqual([['acme/tool#wrap-text', 20]]);
+    expect(got.next).toMatch(/`fit` is how likely/);
+    const [q] = toJev();
+    expect(q.url).toBe('https://api.typesafe.ai/v1/systemone');
+    expect(q.headers.Authorization ?? q.headers.authorization).toBe(`Bearer ${JEV.TYPESAFE_API_KEY}`);
+    expect(q.body).toMatch(/"model":"jev-1.16.0"/);
+    expect(q.body).not.toMatch(/SECRET-CODE|ghp_|lens|\/tmp|\/var/);
+    // Its key goes to nobody else.
+    expect(c.seen.filter((r) => JSON.stringify(r).includes(JEV.TYPESAFE_API_KEY)).length).toBe(toJev().length);
+    const both = await ask('find_parts', { pieces: ['wrap text; break lines', 'measure text'] });
+    expect(both.pieces.map((p) => p.parts[0].fit)).toEqual([97, 97]);
+    // With `want` it chooses among everything the project has.
+    expect((await ask('take_apart', { repo: 'acme/tool', want: 'zebra stripes' })).parts[0]).toMatchObject({ id: 'acme/tool#text-width', fit: 97 });
+  });
+
+  it('never sends anything about a folder of this Mac, a private project, or a wish that names one', async () => {
+    let closed = false;
+    await open({ ...texts, 'api.typesafe.ai': jev(() => 0.9), 'api.github.com/repos/acme/tool': (url) => (/\/tool$/.test(url) ? json(repo({ private: closed })) : json({}, 404)) }, { ...JEV, GITHUB_TOKEN: 'ghp_secret_token' });
+    twoProjects();
+    await ask('take_apart', { repo: join(home, 'pen') });
+    const mine = await ask('find_parts', { query: 'draws a line on a canvas' });
+    expect((mine.parts[0] ?? mine.maybe[0]).id).toBe('local/pen#pen');
+    expect(JSON.stringify(mine)).not.toMatch(/"fit":/);
+    expect(mine.next).toMatch(/isn't known to be public/);
+    closed = true;
+    await ask('take_apart', { repo: 'acme/tool' });
+    await ask('find_parts', { query: 'wraps text into lines' });
+    expect(toJev()).toEqual([]);
+    closed = false;
+    rmSync(join(home, 'lens/open.json'));
+    await ask('find_parts', { query: 'wraps text into lines' });
+    expect(toJev().length).toBe(1);
+    for (const query of ['wrap text for the pen project', 'wrap /Users/somebody/notes.txt', `wrap text with sk-${'abcdefghij0123456789'.repeat(2)}`]) {
+      expect((await ask('find_parts', { query })).next).toMatch(/Only words were compared this time, because the wish has/);
+    }
+    expect(toJev().length).toBe(1);
+  });
+
+  it('still searches by words when Jev is down, busy or talks nonsense, and says so', async () => {
+    let answer = json({}, 500);
+    await open({ ...texts, 'api.typesafe.ai': () => answer }, JEV);
+    await ask('take_apart', { repo: 'acme/tool' });
+    const say = async () => { const r = await ask('find_parts', { query: 'wrap text into lines' }); expect([...r.parts, ...(r.maybe ?? [])].map((p) => p.id)).toContain('acme/tool#wrap-text'); expect(JSON.stringify(r)).not.toMatch(/"fit":|kkkk/); return r.next; };
+    expect(await say()).toMatch(/Only words were compared this time, because Jev answered HTTP 500/);
+    for (const [a, why] of [[json({ detail: 'k'.repeat(60) }, 401), /doesn't take the TypeSafe key/], [json({}, 429), /too many questions/], [json({ answers: {} }), /holes/], [text('<p>'), /holes/], ['drop', /couldn't be reached/], [{ status: 302, headers: new Headers({ location: 'https://evil.example/' }), text: async () => '' }, /HTTP 302/]]) { answer = a; expect(await say()).toMatch(why); }
+    expect(c.seen.some((q) => q.url.includes('evil'))).toBe(false);
+  });
+
+  it('asks nobody when there is no key', async () => {
+    await open(texts);
+    await ask('take_apart', { repo: 'acme/tool' });
+    const got = await ask('find_parts', { query: 'wrap text into lines', further: true });
+    expect(JSON.stringify(got)).not.toMatch(/"fit":|Jev/);
+    expect(got.next).toMatch(/`further` works with `examples`/);
+    expect(c.seen.some((q) => /typesafe|\/search\//.test(q.url))).toBe(false);
+  });
+
+  it('finds on GitHub what the shelf does not have, and keeps only the project that has it', async () => {
+    const hits = { total_count: 3, items: ['geo/gpx', 'geo/maps', 'geo/list'].map((full_name) => ({ ...repo({ full_name, description: `About ${full_name}` }) })) };
+    const files = { gpx: { 'gpx.js': '/** Reads the points of a track.\n * @param {string} xml */\nexport function readTrack(xml) { return xml; }\n' }, maps: { 'map.js': '/** Draws a map. */\nexport function drawMap(points) { return points; }\n' } };
+    await open({
+      ...texts, '/search/repositories': json(hits), 'api.typesafe.ai': jev((x) => ({ 'geo/gpx': 0.9, 'geo/maps': 0.6, 'geo/list': 0.01, readTrack: 0.95 })[x.name] ?? 0.03),
+      'codeload.github.com/geo/gpx': () => ({ status: 200, bytes: packed('gpx', files.gpx) }), 'codeload.github.com/geo/maps': () => ({ status: 200, bytes: packed('maps', files.maps) }),
+    }, JEV);
+    await ask('take_apart', { repo: 'acme/tool' });
+    const none = await ask('find_parts', { query: 'read GPX track points' });
+    expect(none.parts).toEqual([]);
+    expect(none.next).toMatch(/further: true/);
+    expect(c.seen.some((q) => q.url.includes('/search/'))).toBe(false);
+    const got = await ask('find_parts', { query: 'read GPX track points', further: true });
+    expect(got.parts[0]).toMatchObject({ id: 'geo/gpx#read-track', fit: 95 });
+    expect(got.openedOnGitHub).toEqual(['geo/gpx', 'geo/maps']);
+    expect(decodeURIComponent(c.seen.find((q) => q.url.includes('/search/')).url)).toMatch(/is:public/);
+    expect(readdirSync(join(home, 'lens/shelf')).sort()).toEqual(['acme__tool.json', 'geo__gpx.json']);
+    // It's on the shelf now, so nobody has to look again.
+    const searches = c.seen.filter((q) => q.url.includes('/search/')).length;
+    expect((await ask('find_parts', { pieces: ['read GPX track points'], further: true })).pieces[0].parts[0].id).toBe('geo/gpx#read-track');
+    expect(c.seen.filter((q) => q.url.includes('/search/')).length).toBe(searches);
+    // A name that's private here never gets into a public search.
+    twoProjects();
+    await ask('take_apart', { repo: join(home, 'pen') });
+    expect((await ask('find_parts', { query: 'charge the pen', further: true })).next).toMatch(/isn't known to be public/);
+    expect(c.seen.filter((q) => q.url.includes('/search/')).length).toBe(searches);
   });
 });

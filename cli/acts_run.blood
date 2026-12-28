@@ -1,0 +1,454 @@
+namespace repolen
+
+// Finds parts by an example: everything on the shelf that could take it is run with it, in the sandbox and offline, and
+// what gives back what was wanted is the answer. Each repo is laid out once for this, next to the shelf, and then stays.
+
+/// Where the repos are laid out to be called.
+pub fn ready_dir(shelf: str) -> str { "${workshop.folder_of(shelf)}/ready" }
+
+/// Some parts of one repo in one language, in a folder where they can be called.
+priv struct ActRoom { dir: str, kit: workshop.Kit, side: str, parts: Vec<workshop.Part> }
+
+/// What a search by example came to.
+pub struct ByExample {
+    pub found: Vec<workshop.Doer>,
+    /// The parts it's about, in the same order.
+    pub parts: Vec<workshop.Part>,
+    /// How many things were called, and from how many projects.
+    pub ran: u64 = 0,
+    pub repos: u64 = 0,
+    /// Parts that couldn't be asked, since they need packages first.
+    pub packs: u64 = 0,
+    pub late: bool = false,
+    /// Projects that take too long to fetch for somebody to wait for, and so weren't asked.
+    pub big: Vec<str> = [],
+}
+
+/// A project that didn't come in this many seconds isn't tried again for a search, until it's another version of it.
+const ACT_FAIR: u64 = 20
+/// Compiling isn't started with less than this left.
+const ACT_COMPILE: u64 = 15
+/// How long a search may start new work, and how long one program may take.
+const ACT_SECONDS: u64 = 50
+const ACT_GO: u64 = 20
+/// Rust compiles what's in one room together, and one that doesn't fit takes the others with it.
+const ACT_RUST: u64 = 16
+/// Each thing says when it starts, and none gets longer than three seconds. One that's silent for longer hangs in a way
+/// that only ending the program helps; the next ones go on in a new one, as long as the room has time left.
+const ACT_SILENT: u64 = 4
+const ACT_ROUNDS: u64 = 12
+const ACT_ROOM_NS: i64 = 25000000000
+/// How many projects are asked at the same time. Most of the time goes into starting Node and Python.
+const ACT_AT_ONCE: u64 = 5
+/// How many each of them does before the clock is looked at again.
+const ACT_LANE: u64 = 6
+/// Packages are only fetched for projects that are opened to look for something, and only for parts with few of them.
+const ACT_PACKS: u64 = 5
+
+/// Whether calling it makes sense at all. What has to be compiled has to have worked before.
+priv fn can_act(p: workshop.Part, fetch: bool) -> bool {
+    if p.packs.len() > (if fetch { ACT_PACKS } else { 0 }) || !workshop.not_here(p).is_empty() { return false }
+    if p.lang.compiled() { return p.fared == .Some(.Works) }
+    workshop.runs_in_builds(p.lang) && p.fared != .Some(.Broken) && p.fared != .Some(.Packs) && p.fared != .Some(.Place)
+}
+
+/// Whether this version of a project took too long to come before.
+priv fn is_big(s: Shelved, dir: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.read_text("${ready_dir(dir)}/${shelf_file(s.teardown.repo).replace(".json", "")}/big") ?? "-") == s.teardown.commit }
+
+/// Lays a repo out, unless that's done. Nothing new is fetched or compiled that can't be there by `until`, in seconds; what
+/// was left out for that is in `skipped`.
+priv fn act_rooms(s: Shelved, shelf: Vec<Shelved>, dir: str, token: str, by: Ways, fetch: bool, until: u64, mut skipped: Vec<str>) -> Vec<ActRoom> needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    let groups: Vec<(str, Vec<workshop.Part>)> = []
+    for p in s.teardown.parts {
+        if !can_act(p, fetch) { continue }
+        let side: str = if p.lang == .Js { "js" } else { workshop.side_name(p.lang) }
+        let had: bool = false
+        for g in mut groups { if g.0 == side && (side != "rust" || g.1.len() < ACT_RUST) {
+            g.1.push(p.clone())
+            had = true
+            break
+        } }
+        if !had { groups.push((side, [p.clone()])) }
+    }
+    let out: Vec<ActRoom> = []
+    let open: Option<(Vec<workshop.Stock>, Vec<Vec<(str, Vec<u8>)>>)> = .None
+    for i in 0..groups.len() {
+        let (side, parts): (str, Vec<workshop.Part>) = (groups[i].0.clone(), groups[i].1.clone())
+        if !workshop.one_of(side, ["js", "python"]) && !no_tool(side, by).is_empty() { continue }
+        let place: str = "${ready_dir(dir)}/${shelf_file(s.teardown.repo).replace(".json", "")}/$side-$i"
+        let stamp: str = "${parts_key(parts, [s.clone()], side == "python", [side.clone()])}${if fetch { "+packages" } else { "" }}"
+        if (std.sys.Fs.read_text("$place/stamp") ?? "") == stamp {
+            let kit: workshop.Kit = workshop.kit_from(rl.V.of(rl.json_parse(std.sys.Fs.read_text("$place/kit.json") ?? "{}") ?? "{}"))
+            // A room that couldn't be compiled stays empty until its parts are others.
+            if !kit.homes.is_empty() { out.push(ActRoom { dir: std.sys.Fs.resolve(place) ?? place, kit, side, parts }) }
+            continue
+        }
+        let now: u64 = now_s()
+        let left: u64 = if until > now { until - now } else { 0 }
+        if left < (if workshop.one_of(side, ["js", "python"]) { 2 } else { ACT_COMPILE }) { skipped.push(side.clone()); continue }
+        if open.is_none() {
+            if is_big(s, dir) { return out }
+            open = .Some(open_stocks(shelf, s.teardown.parts, token, "", left * 1000) catch { e => {
+                // It had its chance. Asking for it on every search would make every search as slow as this one.
+                if left >= ACT_FAIR && now_s() >= until { write_below(make_folder("${ready_dir(dir)}/${shelf_file(s.teardown.repo).replace(".json", "")}")?, "big", std.bytes.of_str(s.teardown.commit))? }
+                if now_s() >= until { skipped.push(side.clone()) }
+                return out
+            } })
+        }
+        let _ = try std.sys.Fs.remove_tree(place)
+        make_folder(place)?
+        let full: str = std.sys.Fs.resolve(place) ?? place
+        let .Some(o) = open else { continue }
+        let made: Option<workshop.Kit> = try {
+            let (plan, kit) = if workshop.one_of(side, ["js", "python"]) { workshop.flow_kit(parts, o.0, side == "python")? } else { workshop.side_kit(side, parts, o.0)? }
+            let _ = write_plan(full, plan, o.1)?
+            if fetch && workshop.one_of(side, ["js", "python"]) { for k in o.0 {
+                let want: Vec<workshop.Pack> = workshop.larder_packs(parts, k, side == "python")
+                if !want.is_empty() { let _ = stock_up(full, want, side == "python", by)? }
+            } }
+            if side == "js" { write_below(full, "package.json", std.bytes.of_str("{\"private\":true,\"type\":\"module\"}\n"))? }
+            if !workshop.one_of(side, ["js", "python"]) && make_ready(side, full, by, "${ready_dir(dir)}/.$side")? is .Some(why) { fail thrown(why) }
+            .Some(kit)
+        } catch { _ => .None }
+        write_below(full, "kit.json", std.bytes.of_str(workshop.kit_json(if made is .Some(k) { k.clone() } else { workshop.Kit { py: false, license: "" } })))?
+        write_below(full, "stamp", std.bytes.of_str(stamp))?
+        if made is .Some(k) { out.push(ActRoom { dir: full, kit: k.clone(), side, parts }) }
+    }
+    out
+}
+
+/// Asks one room for all of the examples. Gives back what each way to call something answered, by its number.
+priv fn act_in(r: ActRoom, deeds: Vec<workshop.Deed>, samples: Vec<workshop.Sample>, by: Ways, look: str = "") -> Vec<workshop.CallSaid> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    let out: Vec<workshop.CallSaid> = []
+    if deeds.is_empty() { return out }
+    let script: bool = workshop.one_of(r.side, ["js", "python"])
+    let tag: str = "${std.sys.Process.pid()}-${sum_of("${r.dir} ${std.time.wall_ns()}")}"
+    // Several searches can be on at the same time, and each has a room of its own to write in.
+    let tmp: str = "${r.dir}/.tmp-$tag"
+    make_folder(tmp)?
+    let got: Vec<workshop.CallSaid> = try { if script { act_script(r, deeds, samples, tmp, by, look)? } else { act_side(r, deeds, samples, tmp, by)? } } catch { _ => out.clone() }
+    let _ = try std.sys.Fs.remove_tree(tmp)
+    got
+}
+
+priv fn act_script(r: ActRoom, deeds: Vec<workshop.Deed>, samples: Vec<workshop.Sample>, tmp: str, by: Ways, look: str) -> Vec<workshop.CallSaid> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    let out: Vec<workshop.CallSaid> = []
+    let py: bool = r.side == "python"
+    let room: u64 = 4000
+    for s in samples { room = std.num.max(room, s.out.len() * 4) }
+    // The program finds the parts next to itself, so it's written there, under a name of its own.
+    let own: str = workshop.file_name(tmp).replace(".tmp-", "")
+    let name: str = if py { "do_${own.replace("-", "_")}.py" } else { "do-$own.mjs" }
+    let ask: str = "do-$own.json"
+    write_below(r.dir, name, std.bytes.of_str(workshop.do_script(r.kit).replace("do.json", ask)))?
+    write_below(r.dir, ask, std.bytes.of_str(workshop.do_json(deeds, samples, room, look)))?
+    let tool: str = find_program(if py { "python3" } else { "node" }, by) ?? fail thrown("${if py { "Python" } else { "Node" }} isn't installed on this Mac")
+    let home: str = workshop.folder_of(workshop.folder_of(tool))
+    let rules: str = "${cage(r.dir, home, by.home)?}(allow file-write* (subpath ${quoted(tmp)?}))"
+    let from: u64 = 0
+    // One that never ends takes the program with it; the next one goes on behind it.
+    let since: i64 = std.time.wall_ns()
+    for round in 0..ACT_ROUNDS {
+        if from >= deeds.len() || std.time.wall_ns() - since > ACT_ROOM_NS { break }
+        let mark: str = "d${sum_of("$tmp ${std.time.wall_ns()} $round")}"
+        let args: Vec<str> = ["-i", "PATH=/usr/bin:/bin", "HOME=$tmp", "TMPDIR=$tmp", "LANG=en_US.UTF-8", "TZ=UTC", "/usr/bin/sandbox-exec", "-p", rules.clone(), tool.clone()]
+        let rest: Vec<str> = if py { ["-I", "-S", "-B", "${r.dir}/$name", "--for=$mark", "--from=$from"] } else { ["--no-warnings", "--max-old-space-size=2500", "${r.dir}/$name", "--for=$mark", "--from=$from"] }
+        for a in rest { args.push(a.clone()) }
+        let ran: Ran = run_short("/usr/bin/env", args, r.dir, ACT_GO, ACT_SILENT)?
+        let h: workshop.Done = workshop.hear_done(ran.out, mark)
+        for x in h.answers { out.push(x.clone()) }
+        if h.done || !h.started { break }
+        from = h.now + 1
+    }
+    for f in [name, ask] { let _ = try std.sys.Fs.remove("${r.dir}/$f") }
+    out
+}
+
+priv fn act_side(r: ActRoom, deeds: Vec<workshop.Deed>, samples: Vec<workshop.Sample>, tmp: str, by: Ways) -> Vec<workshop.CallSaid> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    let out: Vec<workshop.CallSaid> = []
+    let tool: SideTool = side_tool(r.side, r.dir, by)?
+    let rules: str = "${cage(r.dir, tool.home, by.home)?}${tool.rules}"
+    // What each line is an answer to; the first of two only makes the thing.
+    let lines: Vec<(str, u64, u64, bool)> = []
+    for n in 0..deeds.len() { for s in 0..samples.len() {
+        let some: Vec<str> = workshop.do_lines(deeds[n], samples[s])
+        for k in 0..some.len() { lines.push((some[k].clone(), n, s, k + 1 == some.len())) }
+    } }
+    let from: u64 = 0
+    for _ in 0..12 {
+        if from >= lines.len() { break }
+        let left: str = ""
+        for i in from..lines.len() { left.push("${lines[i].0}\n") }
+        write_below(tmp, "ask.txt", std.bytes.of_str(left))?
+        let words: Vec<str> = ["-i", "PATH=/usr/bin:/bin", "HOME=/var/empty", "LANG=en_US.UTF-8", "/usr/bin/sandbox-exec", "-p", rules.clone()]
+        for w in tool.words { words.push(w.clone()) }
+        words.push("$tmp/ask.txt")
+        let ran: Ran = run_short("/usr/bin/env", words, r.dir, ACT_GO)?
+        for l in ran.out.split("\n") {
+            if !l.starts_with("{") || from >= lines.len() { continue }
+            if lines[from].3 && l.starts_with("{\"ok\":") { out.push(workshop.CallSaid { n: lines[from].1, s: lines[from].2, out: rl.V.of(l.clone()).get("ok").json() }) }
+            from += 1
+        }
+        if from >= lines.len() { break }
+        // This one took the program with it. The rest of what's about the same thing would do so, too.
+        let bad: u64 = lines[from].1
+        while from < lines.len() && lines[from].1 == bad { from += 1 }
+    }
+    out
+}
+
+/// Runs everything on the shelf that could take the examples, and gives back what did what they say.
+pub fn find_by_example(dir: str, samples: Vec<workshop.Sample>, lang: str, token: str, by: Ways, max: u64) -> ByExample needs { std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    if std.os.target() != .MacOs { fail thrown("parts can only be run on a Mac so far") }
+    if samples.is_empty() { fail thrown("give at least one example: what goes in, and what should come out") }
+    let bad: Vec<str> = []
+    let shelf: Vec<Shelved> = only_in_language(read_shelf(dir, mut bad), lang)
+    run_example(shelf, dir, samples, token, by, max, false)?
+}
+
+/// The shelf with nothing on it but parts in this language, if one is asked for.
+priv fn only_in_language(all: Vec<Shelved>, lang: str) -> Vec<Shelved> {
+    let want: str = std.text.ascii_lower_str(lang.trim())
+    if want.is_empty() { return all.clone() }
+    let out: Vec<Shelved> = []
+    for s in all {
+        let one: Shelved = s.clone()
+        one.teardown.parts = []
+        for p in s.teardown.parts { if std.text.ascii_lower_str(p.lang.label()) == want || (p.lang == .Js && workshop.one_of(want, ["javascript", "typescript", "js", "ts"])) { one.teardown.parts.push(p.clone()) } }
+        if !one.teardown.parts.is_empty() { out.push(one) }
+    }
+    out
+}
+
+/// Those that are laid out already come first: they answer in a moment. The others have to be fetched and compiled before
+/// that, the small ones first, so when time runs out, asking again gets further.
+priv fn laid_out_first(all: Vec<Shelved>, dir: str) -> Vec<Shelved> needs { std.sys.Fs } {
+    let (out, rest): (Vec<Shelved>, Vec<Shelved>) = ([], [])
+    for s in all { if std.sys.Fs.exists("${ready_dir(dir)}/${shelf_file(s.teardown.repo).replace(".json", "")}") ?? false { out.push(s.clone()) } else { rest.push(s.clone()) } }
+    rest.sort_by { a, b => a.teardown.lines.cmp(b.teardown.lines) }
+    for s in rest { out.push(s.clone()) }
+    out
+}
+
+/// The same for these projects.
+fn run_example(all_of_it: Vec<Shelved>, dir: str, samples: Vec<workshop.Sample>, token: str, by: Ways, max: u64, fetch: bool) -> ByExample needs { std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    let out = ByExample { found: [], parts: [] }
+    let puts: Vec<workshop.Shape> = workshop.put_shapes(samples[0])
+    let want: workshop.Shape = workshop.want_shape(samples[0])
+    let since: u64 = (std.time.wall_ns() / 1000000000).to_u64()
+    let shelf: Vec<Shelved> = laid_out_first(all_of_it, dir)
+    for s in shelf { for p in s.teardown.parts { if !p.packs.is_empty() && workshop.not_here(p).is_empty() { out.packs += 1 } } }
+    let at: u64 = 0
+    let good: Vec<workshop.Doer> = []
+    let all: Vec<workshop.Part> = []
+    while at < shelf.len() {
+        if (std.time.wall_ns() / 1000000000).to_u64() - since > ACT_SECONDS { out.late = true; break }
+        let next: Vec<Vec<Shelved>> = in_lanes(shelf.slice(at, std.num.min(at + ACT_LANE * ACT_AT_ONCE, shelf.len())))
+        let before: u64 = at
+        for l in next { at += l.len() }
+        let did: Vec<Vec<(Vec<workshop.Doer>, Vec<workshop.Part>, u64, bool)>> = std.tasks.par_map(next, |l| act_all(l, shelf, dir, samples, puts, want, token, by, fetch, since + ACT_SECONDS))
+        let asked: u64 = 0
+        for lane in did { asked += lane.len() }
+        if asked < std.num.min(ACT_LANE * ACT_AT_ONCE, shelf.len() - before) { out.late = true }
+        for lane in did { for d in lane {
+            for x in d.0 { good.push(x.clone()) }
+            for x in d.1 { all.push(x.clone()) }
+            out.ran += d.2
+            if d.2 > 0 { out.repos += 1 }
+            out.late = out.late || d.3
+        } }
+    }
+    for s in shelf { if is_big(s, dir) { out.big.push(s.teardown.repo.clone()) } }
+    for d in workshop.best_doers(good, all) {
+        if out.found.len() >= max { break }
+        for p in all { if p.id == d.deed.part { out.parts.push(p.clone()); break } }
+        out.found.push(d.clone())
+    }
+    out
+}
+
+/// One repo: what did it, the parts that's about, and how many things were called.
+/// Projects one behind the other in as many lanes as may run at once, so that a slow one only holds up its own lane.
+fn in_lanes(some: Vec<Shelved>) -> Vec<Vec<Shelved>> {
+    let out: Vec<Vec<Shelved>> = []
+    for i in 0..some.len() { if i < ACT_AT_ONCE { out.push([some[i].clone()]) } else { out[i % ACT_AT_ONCE].push(some[i].clone()) } }
+    out
+}
+
+priv fn act_all(some: Vec<Shelved>, shelf: Vec<Shelved>, dir: str, samples: Vec<workshop.Sample>, puts: Vec<workshop.Shape>, want: workshop.Shape, token: str, by: Ways, fetch: bool, until: u64) -> Vec<(Vec<workshop.Doer>, Vec<workshop.Part>, u64, bool)> needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let out: Vec<(Vec<workshop.Doer>, Vec<workshop.Part>, u64, bool)> = []
+    for s in some {
+        // Fetching and compiling one can take a while, so this looks at the clock before each of them.
+        if (std.time.wall_ns() / 1000000000).to_u64() > until { break }
+        out.push(act_one(s, shelf, dir, samples, puts, want, token, by, fetch, until))
+    }
+    out
+}
+
+priv fn act_one(s: Shelved, shelf: Vec<Shelved>, dir: str, samples: Vec<workshop.Sample>, puts: Vec<workshop.Shape>, want: workshop.Shape, token: str, by: Ways, fetch: bool, until: u64) -> (Vec<workshop.Doer>, Vec<workshop.Part>, u64, bool) needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let good: Vec<workshop.Doer> = []
+    let parts: Vec<workshop.Part> = []
+    let ran: u64 = 0
+    let skipped: Vec<str> = []
+    let rooms: Vec<ActRoom> = try { act_rooms(s, shelf, dir, token, by, fetch, until, mut skipped)? } catch { _ => [] }
+    for r in rooms {
+        let todo: Vec<workshop.Deed> = []
+        for p in r.parts { for d in workshop.deeds(p, r.kit, puts, want) { todo.push(d.clone()) } }
+        ran += todo.len()
+        let said: Vec<workshop.CallSaid> = try { act_in(r, todo, samples, by)? } catch { _ => [] }
+        let held: Map<u64, (u64, str)> = Map.new()
+        for x in said {
+            let spot: str = workshop.spot_of(samples[x.s].out, x.out) ?? continue
+            let (n, was): (u64, str) = held.lookup(x.n) ?? (0, spot.clone())
+            // It has to be in the same place every time.
+            if was == spot { held.insert(x.n, (n + 1, was)) }
+        }
+        for n in 0..todo.len() {
+            let h: (u64, str) = held.lookup(n) ?? continue
+            if h.0 < samples.len() { continue }
+            good.push(workshop.Doer { deed: todo[n].clone(), at: h.1.clone(), held: h.0 })
+            let had: bool = false
+            for p in parts { had = had || p.id == todo[n].part }
+            if !had { for p in r.parts { if p.id == todo[n].part { parts.push(p.clone()) } } }
+        }
+    }
+    (good, parts, ran, !skipped.is_empty())
+}
+
+/// Examples as typed: in and out in turn, or `3 4 = 7` when several things go in. Plain words are text.
+fn typed_samples(words: Vec<str>) -> Option<Vec<workshop.Sample>> {
+    let rows: Vec<(Vec<str>, str)> = []
+    let puts: Vec<str> = []
+    let i: u64 = 0
+    while i < words.len() {
+        if words[i] == "=" {
+            if i + 1 >= words.len() || puts.is_empty() { return .None }
+            rows.push((puts.clone(), words[i + 1].clone()))
+            puts = []
+            i += 2
+            continue
+        }
+        puts.push(words[i].clone())
+        i += 1
+        if !words.contains("=") && puts.len() == 2 {
+            rows.push(([puts[0].clone()], puts[1].clone()))
+            puts = []
+        }
+    }
+    if rows.is_empty() || !puts.is_empty() { return .None }
+    let out: Vec<workshop.Sample> = []
+    for r in rows {
+        let goes: Vec<str> = []
+        for x in r.0 { goes.push(rl.json_parse(x) ?? rl.jstr(x)) }
+        if goes.len() > 6 || goes.len() != rows[0].0.len() { return .None }
+        out.push(workshop.Sample { puts: goes, out: rl.json_parse(r.1) ?? rl.jstr(r.1) })
+    }
+    .Some(out)
+}
+
+/// `repolen like '["a-b"]' '"aB"'`: finds parts that turn the first into the second. More pairs may follow.
+pub fn like_command(words: Vec<str>, dir: str, token: str) -> str needs { std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { rl.Thrown } {
+    let samples: Vec<workshop.Sample> = typed_samples(words) ?? fail thrown("say what goes in and what should come out: repolen like 'hello world' helloWorld. When more than one thing goes in, put = before what comes out: repolen like 3 4 = 7")
+    let r: ByExample = find_by_example(dir, samples.slice(0, std.num.min(samples.len(), workshop.MOST_SAMPLES)), "", token, ways(), 12)?
+    let o: str = "\n  Called ${workshop.count(r.ran, "function")} from ${workshop.count(r.repos, "project")}. ${if r.found.is_empty() { "None does that." } else { "${workshop.count(r.found.len(), "part")} did it:" }}\n"
+    for i in 0..r.found.len() { o.push("\n  ${r.parts[i].id}\n    ${r.found[i].call(r.parts[i], samples[0])}  ->  ${rl.one_line(samples[0].out, 100)}\n") }
+    if r.late { o.push("\n  Time ran out before every project was asked. Ask again: it goes on where it was.\n") }
+    o
+}
+
+/// How many projects from GitHub are opened when the shelf has nothing, and how long that may take.
+const FURTHER_REPOS: u64 = 9
+const FURTHER_SECONDS: u64 = 60
+
+/// Looks for the same on GitHub: projects that go by these words are taken apart and run with the examples. The ones that
+/// had it go on the shelf, so it's there the next time. Gives back how many were opened, too.
+pub fn find_further(dir: str, words: Vec<str>, samples: Vec<workshop.Sample>, lang: str, token: str, by: Ways, max: u64) -> (ByExample, Vec<str>) needs { std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    let bad: Vec<str> = []
+    let known: Vec<str> = []
+    for s in read_shelf(dir, mut bad) { known.push(std.text.ascii_lower_str(s.teardown.repo)) }
+    let rows: Vec<Vec<workshop.Repo>> = []
+    for w in words.slice(0, std.num.min(words.len(), 3)) {
+        if w.trim().is_empty() { continue }
+        let some: Vec<workshop.Repo> = []
+        // Only what can be run right away: the others would have to be compiled first.
+        let langs: Vec<str> = if lang.is_empty() { ["JavaScript", "Python"] } else { [lang.clone()] }
+        for l in langs { for r in try { search_github(w, .Best, l, 1, token)?.repos } catch { _ => [] } { some.push(r.clone()) } }
+        rows.push(some)
+    }
+    // From each list in turn, so that one wording can't take all the room.
+    let picks: Vec<str> = []
+    for n in 0..30 { for r in rows {
+        if n >= r.len() || picks.len() >= FURTHER_REPOS || known.contains(std.text.ascii_lower_str(r[n].name)) || picks.contains(r[n].name) { continue }
+        picks.push(r[n].name.clone())
+    } }
+    let out = ByExample { found: [], parts: [] }
+    let since: u64 = (std.time.wall_ns() / 1000000000).to_u64()
+    let at: u64 = 0
+    while at < picks.len() && out.found.len() < max {
+        if (std.time.wall_ns() / 1000000000).to_u64() - since > FURTHER_SECONDS { out.late = true; break }
+        let next: Vec<str> = picks.slice(at, std.num.min(at + ACT_AT_ONCE, picks.len()))
+        at += next.len()
+        let opened: Vec<Option<Shelved>> = std.tasks.par_map(next, |x| fetch_apart(x, token))
+        let some: Vec<Shelved> = []
+        for o in opened { if o is .Some(s) { some.push(s.clone()) } }
+        let r: ByExample = run_example(only_in_language(some, lang), dir, samples, token, by, max, true)?
+        out.ran += r.ran
+        out.repos += r.repos
+        out.packs += r.packs
+        for i in 0..r.found.len() {
+            out.found.push(r.found[i].clone())
+            out.parts.push(r.parts[i].clone())
+        }
+        for s in some { if r.parts.any(|p| p.repo == s.teardown.repo) { put_on_shelf(dir, s.teardown, "")? } }
+    }
+    (out, picks.slice(0, at))
+}
+
+fn fetch_apart(slug: str, token: str) -> Option<Shelved> needs { http.Client, std.sys.Fs } {
+    try {
+        // Somebody is waiting: nine small projects say more than one that takes minutes to come.
+        let o: Opened = open_github(slug, "", token, [], FIRST_LOOK, 30000)?
+        .Some(Shelved { teardown: take_apart(o, lay_out(o), MOST_PARTS)?, source: "" })
+    } catch { _ => .None }
+}
+
+/// `find_parts` with examples: what was found, how it's called, and how much was asked.
+pub fn example_tool(args: rl.V, set: Settings, by: Ways, brief: bool) -> str needs { std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    let samples: Vec<workshop.Sample> = []
+    for x in args.get("examples").list() { if samples.len() < workshop.MOST_SAMPLES { samples.push(workshop.sample_from(x) ?? fail thrown("each example is {\"in\": [what goes in, up to six things], \"out\": what should come out}")) } }
+    if samples.is_empty() { fail thrown("give at least one example") }
+    let n: u64 = samples[0].puts.len()
+    for s in samples { if s.puts.len() != n { fail thrown("every example has to take the same number of things") } }
+    let lang: str = args.get("language").text().trim().clone()
+    let r: ByExample = find_by_example(set.shelf, samples, lang, set.github_token, by, 8)?
+    let (ran, repos): (u64, u64) = (r.ran, r.repos)
+    let looked: Vec<str> = []
+    let words: Vec<str> = workshop.wordings(args.get("query").text(), args.get("also").strs())
+    if r.found.is_empty() && args.get("further").truthy() {
+        if words.is_empty() { fail thrown("to look on GitHub, say in query what it should do, in two or three words") }
+        for w in words { may_search(w, own_guard(set.shelf, set.me))? }
+        let (more, names): (ByExample, Vec<str>) = find_further(set.shelf, words, samples, lang, set.github_token, by, 8)?
+        r = more
+        looked = names
+        ran += r.ran
+        repos += r.repos
+    }
+    let rows: Vec<str> = []
+    let bonds: Vec<workshop.Bond> = read_bonds(set.shelf)
+    for i in 0..r.found.len() {
+        let o = rl.Obj.new()
+        o.text("call", r.found[i].call(r.parts[i], samples[0]))
+        let p: workshop.Part = r.parts[i].clone()
+        p.telling = []
+        o.raw("part", workshop.with_bonds(if brief { workshop.brief_json(p) } else { workshop.offer_json(p) }, p.id, bonds))
+        rows.push(o.done())
+    }
+    let o = rl.Obj.new()
+    o.raw("parts", rl.json_arr(rows))
+    o.int("called", ran)
+    o.int("projects", repos)
+    if !looked.is_empty() { o.raw("openedOnGitHub", rl.json_list(looked)) }
+    let tail: str = "${if r.late { " Time ran out before every project was asked. Asking again gets further, since what was set up stays." } else { "" }}${if r.big.is_empty() { "" } else { " Too big to set up for this, so not asked: ${std.text.join(r.big, ", ")}." }}"
+    o.text("note", if !rows.is_empty() { "Every part here was run with your examples and gave exactly that. `call` shows how.$tail" } else if looked.is_empty() { "None of them does that.$tail Pass further: true and two or three words in query to have ReapoLens open projects on GitHub and run those, or write it yourself." } else { "Nothing there does that either. Write it yourself.$tail" })
+    o.done()
+}

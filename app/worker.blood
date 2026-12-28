@@ -20,6 +20,8 @@ pub enum Job {
     /// Check the user's own key for this AI and put it in the Keychain, or take it out of there.
     KeepKey { brain: repolen.Brain, key: str },
     DropKey { brain: repolen.Brain },
+    KeepJev { key: str },
+    DropJev,
     /// Is the Mac dark now?
     AskMac,
     Ring,
@@ -76,6 +78,12 @@ pub enum Job {
     /// Try the parts of this repo, or with "" of all that weren't tried yet. Has a worker of its own.
     TryParts { repo: str },
     StopTry,
+    /// Calls everything on the shelf, to see what does the same or undoes another.
+    FindBonds,
+    /// Runs everything with one example. `asked` is how it was typed.
+    LikeThis { asked: str },
+    /// One move of a way to think, made with a part. "" lets it pick one, by `seed`.
+    Think { part: str, seed: u64, way: u64, gambit: u64, nth: u64 },
     Prove { dir: str, kind: str },
     /// An address or a file for the Mac to open.
     Open { url: str },
@@ -134,6 +142,7 @@ pub enum News {
     ToolsAdded { why: str },
     /// What came of a key: "" when it's kept, or gone as asked.
     KeyKept { brain: repolen.Brain, why: str },
+    JevKept { why: str },
     MacLook { dark: bool },
     /// `claude`: whether the chat can run.
     Shelf { all: Vec<repolen.Shelved>, bad: Vec<str>, feed: repolen.Feed, ai: Option<repolen.Brain>, bill: str, chats: Vec<ChatName>, trend: repolen.Trend, forecasts: Vec<workshop.Forecast>, builds: Vec<repolen.BuildName> },
@@ -143,6 +152,8 @@ pub enum News {
     ChatRead { chat: Option<Chat> },
     Said { line: str },
     Looked { feed: repolen.Feed },
+    /// What new repos are suddenly about: a while after the rising ones, or why not.
+    Themed { language: str, themes: Vec<workshop.Theme>, read: u64, fakes: u64, why: str },
     LookFailed { why: str },
     FoundBefore { finds: repolen.Finds },
     Dug { finds: repolen.Finds },
@@ -189,6 +200,12 @@ pub enum News {
     /// `n` of its parts were tried; none while the packages are on their way.
     Tried { repo: str, n: u64, all: u64 },
     TriesOver { why: str },
+    Bonds { all: Vec<workshop.Bond> },
+    BondStep { n: u64, all: u64 },
+    BondsOver { why: str },
+    /// The parts that did it, each with the call, and in words how many were asked.
+    Thought { part: str, way: u64, gambit: u64, nth: u64, thought: Option<workshop.Thought> },
+    LikeOver { asked: str, found: Vec<(str, str)>, note: str },
     /// What Claude is doing while it looks for ideas, the ideas that worked, and the end of it.
     Making { heard: Heard },
     Made { all: Vec<workshop.Made>, asked: bool },
@@ -279,7 +296,7 @@ priv fn token() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } { repo
 
 pub fn do_job(job: Job, mut d: Desk, news: std.sync.Channel<News>) needs { http.Client, http.HostLookup, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     match job {
-        .Stop | .Talk { .. } | .Hush | .RunBuild { .. } | .StopRun | .StartLive { .. } | .StopLive { .. } | .GetPacks { .. } | .TryParts { .. } | .StopTry | .Make { .. } | .Problems { .. } | .BuildIdea { .. } | .LookUp { .. } | .Rewrite { .. } | .TestHard { .. } | .StopMake | .Workshop { .. } | .ForgeSpec { .. } => {},
+        .Stop | .Talk { .. } | .Hush | .RunBuild { .. } | .StopRun | .StartLive { .. } | .StopLive { .. } | .GetPacks { .. } | .TryParts { .. } | .StopTry | .FindBonds | .LikeThis { .. } | .Make { .. } | .Problems { .. } | .BuildIdea { .. } | .LookUp { .. } | .Rewrite { .. } | .TestHard { .. } | .StopMake | .Workshop { .. } | .ForgeSpec { .. } => {},
         .Judge { id, kind } => judge_job(id, kind, d.parts, news),
         .JudgeBundle { id, title, kind } => judge_bundle_job(id, title, kind, news),
         .Who { id } => {
@@ -296,6 +313,12 @@ pub fn do_job(job: Job, mut d: Desk, news: std.sync.Channel<News>) needs { http.
             if why.is_empty() { try { repolen.keep_key(brain, key)? } catch { rl.Thrown { msg } => why = sentence(msg) } }
             tell(news, .KeyKept { brain, why })
         },
+        .KeepJev { key } => {
+            let why: str = repolen.why_not_jev(key)
+            if why.is_empty() { try { repolen.keep_jev(key)? } catch { rl.Thrown { msg } => why = msg } }
+            tell(news, .JevKept { why: if why.is_empty() { "" } else { "The key wasn't kept: $why." } })
+        },
+        .DropJev => { repolen.drop_jev(); tell(news, .JevKept { why: "" }) },
         .DropKey { brain } => { repolen.drop_key(brain); tell(news, .KeyKept { brain, why: "" }) },
         .AskMac => tell(news, .MacLook { dark: repolen.mac_is_dark() }),
         .Ring => repolen.ring(),
@@ -306,6 +329,7 @@ pub fn do_job(job: Job, mut d: Desk, news: std.sync.Channel<News>) needs { http.
             let bad: Vec<str> = fill_desk(mut d)
             let feed: repolen.Feed = repolen.feed_from(std.sys.Fs.read_text(repolen.feed_path(repolen.shelf_dir() ?? "")) ?? "{}")
             let who: Option<repolen.Ai> = repolen.near_ai()
+            tell(news, .Bonds { all: repolen.read_bonds(repolen.shelf_dir() ?? "") })
             tell(news, .Shelf { all: d.all.clone(), bad, feed, ai: if who is .Some(a) { .Some(a.brain) } else { .None }, bill: if who is .Some(a) { a.bill() } else { "" }, chats: chat_names(), trend: repolen.trend_from(std.sys.Fs.read_text(repolen.trend_path(repolen.shelf_dir() ?? "")) ?? "{}"), forecasts: repolen.read_forecasts(repolen.shelf_dir() ?? ""), builds: repolen.build_names(repolen.shelf_dir() ?? "") })
             tell_made(d.parts, false, news)
             tell(news, .Judged { all: judged(repolen.shelf_dir() ?? "") })
@@ -374,7 +398,18 @@ pub fn do_job(job: Job, mut d: Desk, news: std.sync.Channel<News>) needs { http.
         },
         .Look { language } => try {
             let feed: repolen.Feed = repolen.look_for_rising(repolen.shelf_dir()?, language, token())?
-            tell(news, .Looked { feed })
+            tell(news, .Looked { feed: feed.clone() })
+            // What new repos are about takes another half a minute, so the list is shown first.
+            try {
+                let t: repolen.Themes = repolen.look_at_themes(repolen.shelf_dir()?, language, token())?
+                feed.themes = t.all.clone()
+                feed.read = t.read
+                feed.fakes = t.fakes
+                repolen.keep_themes(repolen.shelf_dir()?, feed)
+                tell(news, .Themed { language: language.clone(), themes: t.all, read: t.read, fakes: t.fakes, why: "" })
+            } catch {
+                rl.Thrown { msg } => tell(news, .Themed { language: language.clone(), themes: [], read: 0, fakes: 0, why: sentence(msg) }),
+            }
         } catch {
             rl.Thrown { msg } => tell(news, .LookFailed { why: sentence(msg) }),
         },
@@ -395,6 +430,15 @@ pub fn do_job(job: Job, mut d: Desk, news: std.sync.Channel<News>) needs { http.
             // If it can't be removed it stays on the list, which says enough.
             try { repolen.put_forecast_away(dir, file)? } catch { rl.Thrown { .. } => {} }
             tell(news, .Forecasts { all: repolen.read_forecasts(dir), asked: false, done: 0, why: "" })
+        },
+        .Think { part, seed, way, gambit, nth } => {
+            let bonds: Vec<workshop.Bond> = repolen.read_bonds(repolen.shelf_dir() ?? "")
+            let at: Option<u64> = .None
+            for i in 0..d.parts.len() { if d.parts[i].id == part { at = .Some(i) } }
+            if at.is_none() { at = workshop.good_to_think(d.parts, bonds, seed) }
+            let all: Vec<workshop.Method> = workshop.methods()
+            let t: Option<workshop.Thought> = if at is .Some(i) { workshop.thought(d.parts, i, all[way % all.len()], gambit, nth, bonds) } else { .None }
+            tell(news, .Thought { part: if at is .Some(i) { d.parts[i].id.clone() } else { "" }, way, gambit, nth, thought: t })
         },
         .Match { id } => tell(news, .Mates { id: id.clone(), mates: mates_of(d.parts, [id.clone()], 6) }),
         .Fits { n, flow, after, into, asked } => tell(news, .Fitting { n, fits: workshop.next_bricks(flow, d.parts, after, into, asked, 10) }),
@@ -451,8 +495,35 @@ pub fn try_work(jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>, env: 
             let job: Job = jobs.recv() catch { _ => return }
             if job is .Stop { return }
             if job is .TryParts { repo } { try_job(repo, jobs, news) }
+            if job is .FindBonds { bonds_job(jobs, news) }
+            if job is .LikeThis { asked } { like_job(asked, news) }
         }
     }
+}
+
+/// One press of "Find links".
+pub fn bonds_job(jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>) needs { std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let why: str = try {
+        let r: repolen.Bonds = repolen.find_bonds(repolen.shelf_dir()?, token(), repolen.ways(), |n, all| {
+            tell(news, .BondStep { n, all })
+            !(jobs.try_recv() is .Ok(j) && (j is .StopTry || j is .Stop))
+        })?
+        tell(news, .Bonds { all: r.all.clone() })
+        ""
+    } catch { rl.Thrown { msg } => if msg == "stopped" { "" } else { sentence(msg) } }
+    tell(news, .BondsOver { why })
+}
+
+/// One press of "Run every part with it".
+pub fn like_job(asked: str, news: std.sync.Channel<News>) needs { std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let found: Vec<(str, str)> = []
+    let note: str = try {
+        let s: workshop.Sample = workshop.typed_example(asked) ?? fail rl.Thrown { msg: "that isn't an example" }
+        let r: repolen.ByExample = repolen.find_by_example(repolen.shelf_dir()?, [s.clone()], "", token(), repolen.ways(), 12)?
+        for i in 0..r.found.len() { found.push((r.parts[i].id.clone(), r.found[i].call(r.parts[i], s))) }
+        "${if r.found.is_empty() { "Nothing does that" } else { "${workshop.count(r.found.len(), "part")} did it" }}. ${workshop.grouped(r.ran)} ${if r.ran == 1 { "function was" } else { "functions were" }} asked.${if r.late { " Not all of them yet: ask again to go on." } else { "" }}"
+    } catch { rl.Thrown { msg } => sentence(msg) }
+    tell(news, .LikeOver { asked: asked.clone(), found, note })
 }
 
 /// One press of "Try the parts", from the start to the end.

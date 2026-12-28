@@ -21,11 +21,12 @@ const WORKSHOP_TOOLS: str = """
   },
   {
     "name": "find_parts",
-    "description": "Search the user's shelf by what a part does, such as \\"something that keeps time\\". It goes by words, so a part is easily missed when its author called it something else: always give other wordings, too. Without a query it lists the projects on the shelf.",
+    "description": "Find parts on the user's shelf. Best way: give examples of what goes in and what should come out. ReapoLens then runs everything on the shelf that could take them, offline in a sandbox, and gives back only the parts that did exactly that, with the call. No name has to match, and an empty answer means there is none. With further: true it also opens fitting projects on GitHub and runs those. Do this before writing any piece that turns one thing into another: parsing, formatting, converting, checking, calculating. For what has no plain in and out, search by words with query alone: that goes by words, so give other wordings, too. Without anything it lists the projects on the shelf.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "query": { "type": "string", "description": "What the part should do" },
+        "examples": { "type": "array", "maxItems": 6, "description": "Two or three are best, one of them an edge case. Example: [{\\"in\\": [\\"Hello World\\"], \\"out\\": \\"hello-world\\"}]", "items": { "type": "object", "properties": { "in": { "type": "array", "maxItems": 6, "description": "The arguments, in order, as JSON" }, "out": { "description": "What has to come back, as JSON" } }, "required": ["in", "out"] } }, "language": { "type": "string", "description": "Only parts in this language, such as Python or JavaScript" }, "further": { "type": "boolean", "description": "When the shelf has none, open up to nine projects on GitHub that go by the words in query, and run those. Takes up to a minute" },
         "also": { "type": "array", "maxItems": 3, "items": { "type": "string" }, "description": "The same wish in other words, two or three times: how a programmer would name it, and how its code or its comments would say it. For \\"stop a button from firing twice\\": \\"debounce\\", \\"ignore repeated clicks within milliseconds\\"" }
       },
       "additionalProperties": false
@@ -157,12 +158,8 @@ const WORKSHOP_TOOLS: str = """
 
 pub const WORKSHOP_TOOL_NAMES: [str; 10] = ["take_apart", "find_parts", "fit_parts", "spark_ideas", "build_project", "verify_quote", "challenge_assumptions", "check_spec", "consult_memory", "research_problem"]
 
-/// RepoLens's tools and the workshop's, as one JSON list.
-pub fn all_tools() -> str {
-    let first: str = rl.mcp_tools()
-    let more: str = rl.json_canon(WORKSHOP_TOOLS) ?? "[]"
-    "${first[0..first.len() - 1]},${more[1..more.len()]}"
-}
+/// Everything an agent can be offered, as one JSON list.
+pub fn all_tools() -> str { agent_tools(true) }
 
 pub fn workshop_tool(name: str, args: rl.V, set: Settings) -> str needs { http.Client, std.sys.Clock, std.sys.Fs } fails { rl.Thrown } {
     if set.shelf.is_empty() {
@@ -172,17 +169,7 @@ pub fn workshop_tool(name: str, args: rl.V, set: Settings) -> str needs { http.C
     let bad: Vec<str> = []
     match name {
         "take_apart" => {
-            let place: Place = place_of(args.get("repo").text())?
-            if place is .Folder { path } && !path.starts_with("/") {
-                fail thrown("repo must be owner/name, a GitHub URL, or an absolute folder path")
-            }
-            let opened: Opened = open_place(place, "", set.github_token, [])?
-            let t: workshop.Teardown = take_apart(opened, lay_out(opened), MOST_PARTS)?
-            if place is .GitHub { slug } {
-                inspect(slug, mut t, set.github_token)
-            }
-            put_on_shelf(dir, t, if place is .Folder { path } { std.sys.Fs.resolve(path) ?? path } else { "" })?
-            if place is .GitHub { slug } { note_open(dir, slug, set.github_token) }
+            let t: workshop.Teardown = take_it_apart(args.get("repo").text(), set)?
             brief_teardown(t)
         },
         "find_parts" => {
@@ -208,10 +195,11 @@ pub fn workshop_tool(name: str, args: rl.V, set: Settings) -> str needs { http.C
             let rows: Vec<str> = []
             let found: OnShelf = find_on_shelf(dir, workshop.wordings(q, args.get("also").strs()), 12)
             // The words a part is found by are for searching, not for reading.
+            let bonds: Vec<workshop.Bond> = read_bonds(dir)
             for x in found.parts {
                 let p: workshop.Part = x.clone()
                 p.telling = []
-                rows.push(workshop.part_json(p))
+                rows.push(workshop.with_bonds(workshop.part_json(p), p.id, bonds))
             }
             o.raw("parts", rl.json_arr(rows))
             if !found.parts.is_empty() && !found.fits { o.text("note", "Nothing on the shelf does all of that. These only come closest.") }
@@ -328,6 +316,22 @@ pub fn workshop_tool(name: str, args: rl.V, set: Settings) -> str needs { http.C
         },
         _ => fail thrown("Unknown tool: $name"),
     }
+}
+
+/// Takes a repo or a folder apart, inspects it when it's on GitHub, and puts it on the shelf.
+fn take_it_apart(typed: str, set: Settings) -> workshop.Teardown needs { http.Client, std.sys.Clock, std.sys.Fs } fails { rl.Thrown } {
+    let place: Place = place_of(typed)?
+    if place is .Folder { path } && !path.starts_with("/") {
+        fail thrown("repo must be owner/name, a GitHub URL, or an absolute folder path")
+    }
+    let opened: Opened = open_place(place, "", set.github_token, [])?
+    let t: workshop.Teardown = take_apart(opened, lay_out(opened), MOST_PARTS)?
+    if place is .GitHub { slug } {
+        inspect(slug, mut t, set.github_token)
+    }
+    put_on_shelf(set.shelf, t, if place is .Folder { path } { std.sys.Fs.resolve(path) ?? path } else { "" })?
+    if place is .GitHub { slug } { note_open(set.shelf, slug, set.github_token) }
+    t
 }
 
 priv fn chosen(parts: Vec<workshop.Part>, args: rl.V) -> Vec<workshop.Part> fails { rl.Thrown } {

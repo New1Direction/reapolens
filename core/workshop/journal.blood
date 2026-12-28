@@ -1,0 +1,135 @@
+namespace workshop
+
+// What agents have done for one project, kept on disk instead of in their memory. A session ends, a long one is cut
+// short, another agent takes over: whoever goes on asks for this and doesn't look for the same things again.
+
+/// One thing that was done. `kind` is one of STEP_KINDS.
+pub struct Step {
+    pub at: u64,
+    pub kind: str,
+    /// The wish, the part, the package, the repo or the note.
+    pub what: str,
+    /// Ids that were found, or that were copied.
+    pub gave: Vec<str> = [],
+    /// Why, or how it was judged.
+    pub why: str = "",
+    /// Where it was copied to.
+    pub folder: str = "",
+}
+
+pub const STEP_KINDS: [str; 5] = ["found", "copied", "checked", "opened", "note"]
+
+pub fn step_json(s: Step) -> str {
+    let o = rl.Obj.new()
+    o.int("at", s.at)
+    o.text("kind", s.kind)
+    o.text("what", rl.one_line(s.what, 600))
+    if !s.gave.is_empty() { o.raw("gave", rl.json_list(s.gave)) }
+    if !s.why.is_empty() { o.text("why", rl.one_line(s.why, 400)) }
+    if !s.folder.is_empty() { o.text("folder", s.folder) }
+    o.done()
+}
+
+/// One step on each line. A line that was cut off by a crash is left out.
+pub fn steps_from(text: str) -> Vec<Step> {
+    let out: Vec<Step> = []
+    for l in text.lines() {
+        let v: rl.V = rl.V.of(rl.json_parse(l) ?? continue)
+        let kind: str = v.get("kind").text()
+        if !one_of(kind, STEP_KINDS) { continue }
+        out.push(Step { at: whole(v.get("at")), kind, what: v.get("what").text(), gave: v.get("gave").strs(), why: v.get("why").text(), folder: v.get("folder").text() })
+    }
+    out
+}
+
+/// The newest of each: asking twice for the same thing is one thing. The newest first.
+pub fn latest_steps(all: Vec<Step>) -> Vec<Step> {
+    let out: Vec<Step> = []
+    let had: Set<str> = Set.new()
+    for n in 0..all.len() {
+        let s: view Step = all[all.len() - 1 - n]
+        if had.insert("${s.kind} ${s.what} ${s.folder}") { out.push(s.to_owned()) }
+    }
+    out
+}
+
+priv const MOST_OF_EACH: u64 = 8
+
+/// Where the work stands. `now_there` says how the files in a folder are today; `when` puts a time in words.
+pub fn pick_up_json(project: str, all: Vec<Step>, now_there: |str| -> str, when: |u64| -> str) -> str {
+    let steps: Vec<Step> = latest_steps(all)
+    let o = rl.Obj.new()
+    o.text("project", project)
+    if steps.is_empty() {
+        o.text("next", "Nothing was done with ReapoLens in this project yet, so there's nothing to pick up.")
+        return o.done()
+    }
+    o.text("lastWork", when(steps[0].at))
+    let copied: Vec<str> = []
+    // By folder: what was copied into it in one go or in five is all there together.
+    let homes: Vec<(str, Vec<str>)> = []
+    for s in steps {
+        if s.kind != "copied" { continue }
+        let at: u64 = homes.len()
+        for i in 0..homes.len() { if homes[i].0 == s.folder { at = i } }
+        if at == homes.len() { homes.push((s.folder.clone(), [])) }
+        for p in s.gave {
+            if !copied.contains(p) { copied.push(p.clone()) }
+            if !homes[at].1.contains(p) { homes[at].1.push(p.clone()) }
+        }
+    }
+    let (notes, there, checked, opened, nothing, found): (Vec<str>, Vec<str>, Vec<str>, Vec<str>, Vec<str>, Vec<str>) = ([], [], [], [], [], [])
+    let waiting: Vec<str> = []
+    for h in homes {
+        if there.len() >= MOST_OF_EACH { break }
+        let x = rl.Obj.new()
+        x.text("folder", h.0)
+        x.raw("parts", rl.json_list(h.1))
+        x.text("now", now_there(h.0))
+        there.push(x.done())
+    }
+    for s in steps {
+        match s.kind {
+            "note" => if notes.len() < MOST_OF_EACH { notes.push("${when(s.at)}: ${s.what}") },
+            "checked" => if checked.len() < MOST_OF_EACH { checked.push("${s.what}: ${s.why} (${when(s.at)})") },
+            "opened" => if opened.len() < MOST_OF_EACH { opened.push(s.what.clone()) },
+            "found" => {
+                if s.gave.is_empty() {
+                    if nothing.len() < MOST_OF_EACH { nothing.push(s.what.clone()) }
+                    continue
+                }
+                let used: bool = false
+                for g in s.gave { used = used || copied.contains(g) }
+                if used || found.len() >= MOST_OF_EACH { continue }
+                waiting.push(s.gave[0].clone())
+                let x = rl.Obj.new()
+                x.text("for", s.what)
+                x.raw("parts", rl.json_list(s.gave))
+                found.push(x.done())
+            },
+            _ => (),
+        }
+    }
+    if !notes.is_empty() { o.raw("notes", rl.json_list(notes)) }
+    if !there.is_empty() { o.raw("copied", rl.json_arr(there)) }
+    if !checked.is_empty() { o.raw("checked", rl.json_list(checked)) }
+    if !found.is_empty() { o.raw("foundNotCopied", rl.json_arr(found)) }
+    if !nothing.is_empty() { o.raw("noClearAnswerOnTheShelfFor", rl.json_list(nothing)) }
+    if !opened.is_empty() { o.raw("takenApart", rl.json_list(opened)) }
+    o.text("next", if !notes.is_empty() { "Go on from the newest note. Look at the files themselves before you rely on any of this." } else if !waiting.is_empty() { "Parts were found but not copied. If they're still wanted: read_part ${waiting[0]}, then copy_parts. Don't ask the shelf again for what it had no clear answer to." } else { "Nothing is left open here. Go on with the project." })
+    o.done()
+}
+
+/// One sentence for an agent that has just arrived, or "" when there's nothing to say.
+pub fn been_here(all: Vec<Step>) -> str {
+    let steps: Vec<Step> = latest_steps(all)
+    let (notes, checked): (u64, u64) = (0, 0)
+    let parts: Set<str> = Set.new()
+    for s in steps { match s.kind { "note" => notes += 1, "copied" => for p in s.gave { parts.insert(p.clone()) }, "checked" => checked += 1, _ => () } }
+    let copied: u64 = parts.len()
+    let has: Vec<str> = []
+    if notes > 0 { has.push(count(notes, "note")) }
+    if copied > 0 { has.push(count(copied, "copied part")) }
+    if checked > 0 { has.push(count(checked, "checked package")) }
+    if has.is_empty() { "" } else { "Work was done in this project before (${std.text.join(has, ", ")}): call pick_up first." }
+}

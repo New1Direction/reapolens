@@ -58,8 +58,8 @@ C++, C and Blood, and since 2026-12-25 also Rattle and:
 What's left is counted and named, not read: HTML and CSS, assembly, COBOL, Prolog and settings files. Shell and SQL only count
 in a repo that's mostly about them, because nearly every repo has a few.
 
-**All of these but Java are for reading and copying.** Their parts are whole files with what they bring along; builds run JavaScript,
-TypeScript, Python, Java, Go, C and C++ only. ReapoLens doesn't compile or test the others. To use a small one in a build, [make it a brick](#making-a-brick-of-a-part-builds-cant-run). A file that finds others without naming them (Swift, Java and C# do) is linked by the names
+**All of these but Java and Rattle are for reading and copying.** Their parts are whole files with what they bring along; builds run JavaScript,
+TypeScript, Python, Java, Go, Rust, Rattle, C and C++ only. ReapoLens doesn't compile or test the others. To use a small one in a build, [make it a brick](#making-a-brick-of-a-part-builds-cant-run). A file that finds others without naming them (Swift, Java and C# do) is linked by the names
 it uses, so a link can be missing or one too many.
 
 **Rattle** is Rust with proofs written in between. ReapoLens leaves out what's promised (`requires`, `ensures`, `ghost`) and reads the
@@ -124,8 +124,8 @@ ask for in other words than code does ("smooth a noisy sensor" is a low-pass, me
 A part's own name, typed in any spelling, comes first.
 
 When no part has about two thirds of what you asked, the shelf says so and shows the few that come closest. **Ask in the
-chat** then lets the agent look. It searches in several wordings at once, and so does Claude Code: `find_parts` takes up
-to three more in `also`. That helps more than anything else here.
+chat** then lets the agent look. It searches in several wordings at once, and so does Claude Code: in
+`find_parts` it names up to twelve `pieces` at a time, each in up to four wordings. That helps more than anything else here.
 
 How good is it? On 60 questions about a shelf of 5,027 parts, written by a separate AI agent, with the answers unseen
 while the search was made:
@@ -139,6 +139,34 @@ while the search was made:
 The extra wordings were written by Claude without seeing the answers. On 120 newer questions that nobody tuned on, it does
 worse: the right part is in the first five for 39 of them with one wording (33%) and for 62 with four (52%). So typed by
 hand, in one wording, it misses more than half: try another word, the way a programmer would say it, or ask in the chat.
+
+**With Jev it's a different search.** Give ReapoLens a TypeSafe key, in Settings or with `pbpaste | repolen jev key`, and a small model
+judges the 50 parts that the words found. On the same 120 questions in four wordings the right part then comes first 91 times instead
+of 34, and is in the first five 97 times (81%). It works in `find_parts`, in the chat and in `repolen shelf "..."`. The app's own search
+box still goes by words. What it sends, and what never leaves your Mac, is in [the MCP server's README](../mcp/README.md#jev-the-judge).
+
+### Finding a part by an example
+
+Type what should happen instead of what it's called: `a-b -> aB`. ReapoLens then runs the parts with `a-b` and shows the ones
+that really give `aB`, whatever they're called and whatever is written about them. In the app, type it into the Shelf's
+search box and press **Run every part with it**. In the terminal it's `repolen like "a-b -> aB"`, and an AI passes `examples` to
+`find_parts`. Values are written as in JSON; plain words count as text.
+
+One example fits many parts by chance. A second one, with something odd in it, sorts most of them out. Only functions that take a
+few plain values can be asked this way, in the languages builds run. A part that needs a class to be set up first isn't.
+
+### Links between parts
+
+`repolen links`, or **Find links** on the Shelf, gives every function that takes one plain value the same ten values and
+compares what comes back. From that it says three things, each with the values that show it:
+
+- **does the same as**: the same answer every time, from two different projects.
+- **does nearly the same as**: mostly the same answer, and where the two differ.
+- **is undone by**: what one makes, the other turns back.
+
+On a shelf of 192 projects it asked 10,191 functions in a bit over two minutes and found 44 that undo another, 278 that do the
+same and 182 that nearly do. Ten values prove nothing about the eleventh, so read it as "looks the same", with the example next to
+it. A part's page shows its links, and an AI gets them with the part.
 
 ### Cutting it again
 
@@ -154,7 +182,7 @@ version it has and keeps its verdict, and the parts your builds use stay on the 
     repolen try Thysrael/Horizon        # only this project
     repolen try --offline               # without fetching the repo or its packages again
 
-`try` (**Try the parts** in the app) loads every JavaScript, Python, Java, Go, C and C++ part in the sandbox, without network and without your
+`try` (**Try the parts** in the app) loads every JavaScript, Python, Java, Go, Rust, Rattle, C and C++ part in the sandbox, without network and without your
 files, and calls what it offers with made-up example input. After that the shelf says how each one did, with the call that
 worked, and parts that ran come first when you or the agent pick bricks.
 
@@ -184,7 +212,7 @@ installers put them. The first Go part takes longer: Go's own library is compile
 Go libraries 28 of 41 did. What doesn't run:
 
 - Java that uses Android, or a library in C that the project brings along.
-- Java and Go parts that need outside packages. ReapoLens doesn't fetch those yet.
+- Java, Go and Rust parts that need outside packages. ReapoLens doesn't fetch those yet.
 - Go that embeds files (`go:embed`), calls C or comes with assembly.
 
 A Go part brings the whole folder it's in, because Go compiles folders and not files.
@@ -274,6 +302,17 @@ a plan, a measure, and research from the last two weeks without holes: every sea
 - A repo is public only when GitHub says so. Private names never go into a search.
 - What you build yourself or ask for in the chat isn't checked.
 
+### Ways to think
+
+**Think**, on the Shelf, shows seven known ways to get to an idea: first principles, SCAMPER with its seven moves, sideways
+(lateral thinking), against the rule, both at once, fill the grid, and like nature. Each goes in three steps, once with something
+from everyday life and once with a part of yours, and a click moves both on. What's said about your part is only what is known: what
+goes in and comes out, what it needs, and the links found by running it. Everything else is a question, and nobody has answered
+it. No AI is asked, until you press **Think it through**. In the terminal: `repolen think`, `repolen think reverse --with <part>`.
+
+An earlier version let the computer combine parts by these rules and present the result as ideas. Most were nonsense, so that was
+thrown out.
+
 ## 5. Build
 
 Copies the parts into a new folder:
@@ -319,7 +358,7 @@ the next one takes it, and so on. Each connector has a shape, and only what fits
   sandbox. What you paste is written to no file, and **Copy it** puts the result back on the clipboard.
 - What runs ends with ReapoLens. Stop it, quit ReapoLens or have it crash: nothing it started keeps running.
 
-One build has up to 40 bricks in JavaScript (with TypeScript), Python, Java, Go, C and C++, also mixed. Bricks in a second language run in a program of their own next to the build, in a sandbox like its own. C and C++ need Apple's command line tools: ReapoLens compiles the part together with one line of C++ for everything it offers, in a sandbox that may only write to the build's folder, and offers what can be called: what gave something back in `try` comes first, and what only wanted better input than made-up numbers is there too. Memory errors end with a message instead of a wrong answer. A function that leans on code the part didn't bring says which code when it's called. A function that wants another C function as an argument can't be called, because a build has none to give. Java and Go are compiled the same way, with the JDK and the Go that are on this Mac. Go's generic functions work with any value, text, numbers and whole numbers; ReapoLens picks what fits. When a Java or Go function changes its input instead of giving something back, that's what comes out. A build with Java, Go, C or C++ in it can't be kept as a project yet. Plain data goes between them; a class or an open connection stays with the bricks of its language. Parts that need a web page,
+One build has up to 40 bricks in JavaScript (with TypeScript), Python, Java, Go, Rust, Rattle, C and C++, also mixed. Bricks in a second language run in a program of their own next to the build, in a sandbox like its own. C and C++ need Apple's command line tools: ReapoLens compiles the part together with one line of C++ for everything it offers, in a sandbox that may only write to the build's folder, and offers what can be called: what gave something back in `try` comes first, and what only wanted better input than made-up numbers is there too. Memory errors end with a message instead of a wrong answer. A function that leans on code the part didn't bring says which code when it's called. A function that wants another C function as an argument can't be called, because a build has none to give. Java and Go are compiled the same way, with the JDK and the Go that are on this Mac. Go's generic functions work with any value, text, numbers and whole numbers; ReapoLens picks what fits. When a Java or Go function changes its input instead of giving something back, that's what comes out. **Rust becomes WebAssembly**, with the Rust that's on this Mac: a brick in it has no files, no network, no other programs and no clock to reach for, whatever its code says. A function that needs one of those says so when it's called. ReapoLens compiles the whole crate as it is, with the switches that are on by themselves, and writes a line for everything it offers; what Rust doesn't take is left out. Rattle runs the same way, without its proofs. A build with Java, Go, Rust, C or C++ in it can't be kept as a project yet. Plain data goes between them; a class or an open connection stays with the bricks of its language. Parts that need a web page,
 or that only run in Bun or Deno, can be laid out but not run.
 
 ### Making a brick of a part builds can't run
@@ -347,7 +386,7 @@ JavaScript, or in Python when the build you're working on is in Python. You can 
 
 **Share** on the Build page, or `repolen share build.json`, writes a build into one small `.repolen` file in
 `~/ReapoLens Projects/Shared builds`. ReapoLens sends it nowhere: you pass it on yourself. Whoever gets it picks **Open a shared build**, presses
-**Get the parts**, and has the same bricks. In the terminal that's `repolen run news.repolen --parts`. A C, C++, Java or Go part is compiled there on the first run, and whether it runs on that Mac shows then.
+**Get the parts**, and has the same bricks. In the terminal that's `repolen run news.repolen --parts`. A C, C++, Java, Go or Rust part is compiled there on the first run, and whether it runs on that Mac shows then.
 
 - **What's in it:** the bricks, how they're plugged, what you typed into them, the code of the build's own pieces, and which version of which repo each
   part is from. The parts themselves aren't copied in.
@@ -430,6 +469,26 @@ it can only guess from forks and open issues, and says so.
     repolen person sindresorhus          somebody's year, repos and latest stars
     repolen habits sharkdp/bat           what a project does well, and in which file (--text: as a list for an AI)
 
+### What people suddenly build
+
+`repolen trends`, and the row on top of **Rising**, name what far more new repos are about than three months ago. It reads about 900
+repos from the last three weeks and 900 that were as young three months earlier, and counts their topics and the words of their
+descriptions. A theme needs at least six different owners, twice the share it had before, and a difference that chance rarely makes.
+No AI is asked. A click shows the repos behind it, and **What's still missing?** has your AI read a few of them.
+
+On 2026-12-28 it named Skydive (27 new repos, none before), Blood (17, 2), WebAssembly (14, 2), Rattle (9, 0), WebGPU (16, 4),
+Blender (24, 9), formal verification (10, 1), GTA VI (7, 0) and Ollama (16, 5).
+
+How often is it wrong? Splitting the older repos in two halves at random, where nothing can be new, it still named 7 themes in 12
+tries. So about one in fifteen on the page is chance. It says what people build, not whether anybody uses it.
+
+### Fakes
+
+On the same day, 426 of the 600 most starred repos from the last two weeks were fakes: "Synthogy Ivory 3" or "Autodesk Mudbox 2026"
+with about 640 bought stars each, made to be found by people who look for a paid program. ReapoLens leaves out a young repo when three
+or more of its topics are its own name with "download", "course", "portable" or a year added. It does so in Rising, in trends and in the search. Of 2,098
+other repos it left out one, and that was a fake CCleaner. Fakes that look different still get through.
+
 ### How good are Rising stars and Underrated?
 
 Rising stars was tested on the past. From 3,000 projects drawn at random, those with 30 to 1,000 stars on 27 September 2026
@@ -498,7 +557,7 @@ and puts their parts on your shelf. Ideas then have fresh material. It runs when
 ## The Mac app
 
 `./dev.sh app` makes `ReapoLens.app`: the same workshop in a window, on the same shelf. It has four pages: **Chat**,
-**Discover** (with Trending, Rising and Forecasts), **Shelf** (with your parts, the map and the basics of each repo) and **Build**.
+**Discover** (with Trending, Rising and Forecasts), **Shelf** (with your parts, the map, the basics of each repo and ways to think) and **Build**.
 
 - **Chat** is the first page. Send a repo, or ask for anything in the shop, and an agent does it with ReapoLens's own
   tools: search GitHub, read its trending list, read a repo's README and code, take apart, search the shelf, read a part's
@@ -524,7 +583,7 @@ and puts their parts on your shelf. Ideas then have fresh material. It runs when
   arrow keys. What you keep waits under **Kept**, in `~/.repolen/kept.json` on this Mac. The star button gives the repo a star
   on GitHub, and **Star what I keep** does that for everything you keep. That's off until you turn it on, because stars are public.
 - **A mark on each repo** says what its code is good for before you take it apart: *fits builds* for JavaScript, TypeScript
-  and Python, *some fits builds* for Java, Go, C and C++, *not for builds* for the other languages you can take apart and read (section 1), and *can't read it* for the rest.
+  and Python, *some fits builds* for Java, Go, Rust, Rattle, C and C++, *not for builds* for the other languages you can take apart and read (section 1), and *can't read it* for the rest.
   It goes by the main language, so it's a first guess. Click the repo and it says what else is in there: TensorFlow is mostly
   C++, but a quarter of it is Python that builds can use. On your shelf the mark is the number of parts that ran.
 - **Add to chat** picks a repo, up to six. Then choose a question (the rundown, what to take, what to learn, where

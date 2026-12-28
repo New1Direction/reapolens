@@ -1,0 +1,112 @@
+namespace workshop
+
+const RUST_LIB: str = """
+//! Cuts lines.
+#![no_main]
+#![doc = include_str!("../README.md")]
+use std::{fmt, collections::{HashMap, HashSet as Set}};
+use crate::wide::{Width, spare};
+/// Not here.
+#[cfg(feature = "gone")] mod gone;
+#[macro_use] mod marks;
+mod wide;
+pub(crate) mod kept;
+
+/// How a line is cut.
+#[derive(Clone)]
+pub enum Cut { /// At a space.
+    Space, Every(usize), Named { by: String } }
+
+/// A line.
+pub struct Line<'a, W: Width = usize> { pub text: &'a str, /* how wide */ pub width: W }
+
+pub struct Meters(pub f64);
+
+impl From<usize> for Cut { fn from(n: usize) -> Cut { Cut::Every(n) } }
+impl std::str::FromStr for Mark { type Err = (); fn from_str(s: &str) -> Result<Self, ()> { Ok(Mark(s.len())) } }
+pub struct Mark(usize);
+
+pub fn cut<C: Into<Cut>>(line: &str, how: C) -> Vec<String> { vec![] }
+pub fn each<'a, F>(all: &'a [String], mut f: F) -> usize where F: FnMut(&str, u8) -> bool { 0 }
+pub fn widest(all: &[impl Width], out: &mut impl fmt::Write) {}
+static HELP: &str = include_str!("../data/help.txt");
+pub fn help() -> &'static str { HELP }
+pub struct Row<const N: usize> { all: [u8; N] }
+impl<const N: usize> Row<N> { pub fn wide(&self) -> usize { N } }
+pub const fn last() -> u8 { 1 }
+const SHOWN: Row<2> = Row { all: [1, 2] };
+pub fn after() {}
+"""
+
+test "a crate's files are cut down to what's there, and every line stays where it was" {
+    let k = RustKeep { rest: true, mods: ["wide", "kept", "marks"], lost: ["crate::wide::spare"], here: [] }
+    let (t, has): (str, Vec<str>) = rust_cut(RUST_LIB, k)
+    assert t.split("\n").len() == RUST_LIB.split("\n").len() && has == ["marks", "wide", "kept"]
+    for w in ["no_main", "README.md", "mod gone", "Not here", "spare"] { assert !t.contains(w) }
+    for w in ["#[macro_use] pub mod marks;", "\npub mod wide;", "\npub mod kept;", "use crate::wide::Width;", "use std::{fmt, collections::{HashMap, HashSet as Set}};", "include_str!(\"../data/help.txt\")"] { assert t.contains(w) }
+    // The whole crate is there: nothing goes, and what's closed is opened.
+    let (whole, _): (str, Vec<str>) = rust_cut(RUST_LIB, RustKeep { all: true, rest: true, mods: ["wide", "kept", "marks"], lost: [], here: [] })
+    for w in ["mod gone;", "use crate::wide::{Width, spare};", "#[macro_use] pub mod marks;"] { assert whole.contains(w) }
+    assert !whole.contains("README.md") && !whole.contains("no_main")
+    // Of a file that only holds others together, only that stays.
+    let (frame, _): (str, Vec<str>) = rust_cut(RUST_LIB, RustKeep { rest: false, mods: ["wide"], lost: [], here: ["crate::wide::Width"] })
+    assert frame.contains("pub mod wide;") && frame.contains("use crate::wide::Width;") && !frame.contains("fn cut") && !frame.contains("A line.") && frame.split("\n").len() == RUST_LIB.split("\n").len()
+}
+
+test "what a Rust file offers comes with everything the compiler wants to know" {
+    let (fns, types, meets): (Vec<RustFn>, Vec<RustType>, Vec<(str, str)>) = rust_forms(RUST_LIB)
+    assert fns.len() == 7 && fns[3].gives == "&'static str" && fns[4].name == "wide" && fns[4].owner == "Row" && fns[5].name == "last" && fns[6].name == "after" && fns[1].name == "each" && fns[1].open == "'a, F" && fns[1].needs == "F: FnMut(&str, u8) -> bool" && fns[1].takes == [("all", "&'a [String]"), ("f", "F")] && fns[1].gives == "usize"
+    assert types.len() == 5 && types[4].open == "const N: usize" && types[0].names == ["Space"] && !types[0].plain && types[0].holds == [("Every", ["usize"])]
+    assert types[1].clear && types[1].fields == [("text", "&'a str"), ("width", "W")] && types[2].bare && types[2].fields == [("0", "f64")] && !types[3].clear
+    assert meets == [("From<usize>", "Cut"), ("std::str::FromStr", "Mark")]
+}
+
+test "a line for every way something can be made, and names for what the project calls its own" {
+    let known: Vec<RustOpen> = [RustOpen { name: "Cut", with: ["O0"], how: "own", path: "rk0::Cut" }, RustOpen { name: "Wide", with: ["O2"], how: "own", path: "rk0::Wide" }]
+    rust_meetings([("From<usize>", "Cut"), ("From<Vec<Cut>>", "Cut"), ("crate::Width", "Wide"), ("Width", "u32"), ("Clone", "Wide")], mut known)
+    let (fns, _, _): (Vec<RustFn>, Vec<RustType>, Vec<(str, str)>) = rust_forms(RUST_LIB)
+    let cut: Vec<Vec<str>> = rust_calls(fns[0], "rk0::cut", known)
+    assert cut.len() == 2 && cut[0][0] == "rk0::cut::<O0>(a.arg(0)?, a.arg::<O0, _>(1)?)" && cut[1][0] == "rk0::cut::<usize>(a.arg(0)?, a.arg::<usize, _>(1)?)"
+    let each: Vec<Vec<str>> = rust_calls(fns[1], "rk0::each", known)
+    assert each[0][0] == "rk0::each::<_>(a.arg(0)?, { let h = a.help(1)?; move |x0, x1| h.run(vec![side::told_as(side::now(x0)), side::told_as(x1)]) })"
+    // The project's own trait: what has it is what goes in.
+    assert rust_wants("Width + Copy", known, 0).with == ["O2", "u32"] && rust_wants("AsRef<str>", known, 0).with == ["&'static str"] && rust_wants("Iterator<Item = &'a str>", known, 0).how == "row"
+    assert rust_said("Option<&'a Wide<'a>>", known, 0) == "Option<&'static rk0::Wide<'static>>" && rust_said("std::time::Wide", known, 0) == "std::time::Wide" && rust_said("Cut", known, 0) == "O0"
+}
+
+fn rust_line_of(p: RustPlan, w: str) -> u64 {
+    let n: u64 = 1
+    for l in p.list([0, 0], [0, 0]).split("\n") {
+        if l == w { return n }
+        n += 1
+    }
+    0
+}
+
+test "what Rust doesn't take is written another way, and goes when there's none left" {
+    let p = RustPlan { types: [RustLine { tries: ["type O0 = A;", "type O0 = B;"] }, RustLine { tries: ["impl X for O0 {}"], of: .Some(0) }], calls: [RustLine { tries: ["one", "two"] }, RustLine { tries: ["three"] }] }
+    let types: Vec<u64> = [0, 0]
+    let calls: Vec<u64> = [0, 0]
+    // Something about a type that doesn't work out makes the type try its next way first.
+    assert p.moved("rust/main.rs:${rust_line_of(p, "impl X for O0 {}")}:3: error[E0277]: no\nrust/main.rs:${rust_line_of(p, "one")}:9: error: no", mut types, mut calls) && types == [1, 0] && calls == [1, 0]
+    assert p.moved("rust/main.rs:${rust_line_of(p, "three")}:1: error: no", mut types, mut calls) && calls == [1, 1] && !p.list(types, calls).contains("three") && p.list(types, calls).contains("two")
+    assert !p.moved("rust/side.rs:3:1: error: no\nerror: aborting", mut types, mut calls)
+    let again: RustPlan = rust_plan_from(rl.V.of(p.json()))
+    assert again.types[1].of == .Some(0) && again.types[0].of == .None && again.calls[0].tries == ["one", "two"]
+}
+
+test "the switches of a crate that are on by themselves, and the ones that would bring something along" {
+    let m: Manifests = Manifests.read([
+        Source { path: "kit/Cargo.toml", text: "[package]\nname = \"my-kit\"\nversion = \"1.2.0\"\nedition.workspace = true\n[features]\ndefault = [\n  \"std\", # always\n  \"fast\",\n]\nstd = [\"alloc\"]\nalloc = []\nfast = [\"dep:simd\"]\nother = []\n[dependencies]\nsimd = { version = \"1\", optional = true }\n" },
+        Source { path: "Cargo.toml", text: "[workspace]\nmembers = [\"kit\"]\n[workspace.package]\nedition = \"2024\"\n" },
+        Source { path: "old/Cargo.toml", text: "[package]\nname = \"old\"\n[lib]\nproc-macro = true\n" },
+    ])
+    assert rust_about(m, "kit/src/lib.rs") == ("2024", ["std", "alloc"], "my-kit 1.2.0") && rust_about(m, "old/src/lib.rs").0 == "2015"
+    assert rust_for_compiler(m, "old/src/lib.rs") && !rust_for_compiler(m, "kit/src/lib.rs")
+}
+
+test "a Rust brick shows what it takes, whatever way its type is made" {
+    let t: str = told("src/lib.rs", RUST_LIB)
+    assert t.contains("Meters") && t.contains("value:f64") && t.contains("text:&str") && t.contains("name:\"Space\"")
+    assert example_of(.Rust, "x", "\"Space\" | \"Line\"", 1) == "\"Line\"" && example_of(.Rust, "x", "Option<&'a [f32]>", 0).starts_with("[") && example_of(.Rust, "to", "impl Into<Width>", 1) == "20" && example_of(.Rust, "to", "impl Into<String>", 1) == "\"1\"" && example_of(.Rust, "at", "SystemTime", 0).contains("time") && example_of(.Rust, "x", "&mut HashMap<String, u8>", 0).starts_with("{")
+}

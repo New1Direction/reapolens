@@ -1,0 +1,1362 @@
+namespace repolen
+
+// The program that Rust bricks run in, next to a build. It's compiled on this Mac together with the parts and the lines from
+// core/workshop/rust_lines.blood, into WebAssembly. It stands here and not in the core only because of the core's rule about
+// words that say what a program needs.
+
+const SIDE_RUST: str = r#"
+// ReapoLens's half of a program made of Rust parts: it hears what to call, turns plain values into what Rust wants, and
+// back. The other half is a list with a line for everything the parts offer. Which conversion a value needs, the compiler
+// picks by its type; a line it can't find one for is taken out, and the rest still works.
+
+use std::any::{type_name, Any};
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell, UnsafeCell};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
+use std::hash::{Hash, Hasher};
+use std::marker::PhantomData;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+
+pub type Res<T> = Result<T, String>;
+
+// ---- What goes over: JSON, and a few things JSON has no words for ----
+
+#[derive(Clone, Debug)]
+pub enum Json {
+    Nothing,
+    Flag(bool),
+    Whole(i128),
+    Number(f64),
+    Text(String),
+    List(Vec<Json>),
+    Table(Vec<(String, Json)>),
+    Bytes(Vec<u8>),
+    Time(String),
+    Thing(i64),
+    Call(i64),
+    Brick(String, String),
+    /// Whoever tries a part out can't make this up, so it's made up here.
+    Made,
+}
+
+const NOTHING: &Json = &Json::Nothing;
+
+impl Json {
+    pub fn get(&self, name: &str) -> Option<&Json> {
+        match self {
+            Json::Table(rows) => rows.iter().find(|r| r.0 == name).map(|r| &r.1),
+            _ => None,
+        }
+    }
+    fn text(&self) -> &str {
+        match self {
+            Json::Text(s) => s,
+            _ => "",
+        }
+    }
+    fn whole(&self) -> i64 {
+        match self {
+            Json::Whole(n) => *n as i64,
+            Json::Text(s) => s.parse().unwrap_or(0),
+            _ => 0,
+        }
+    }
+    fn kind(&self) -> &'static str {
+        match self {
+            Json::Nothing => "nothing",
+            Json::Flag(_) => "yes or no",
+            Json::Whole(_) => "a whole number",
+            Json::Number(_) => "a number",
+            Json::Text(_) => "text",
+            Json::List(_) => "a list",
+            Json::Table(_) => "a table",
+            Json::Bytes(_) => "bytes",
+            Json::Time(_) => "a time",
+            Json::Thing(_) => "a thing of another kind",
+            Json::Call(_) | Json::Brick(..) => "a function",
+            Json::Made => "made up",
+        }
+    }
+}
+
+fn not_a<T>(v: &Json, what: &str) -> Res<T> { Err(format!("it takes {what}, and this is {}", v.kind())) }
+
+struct Reader<'a> { s: &'a [u8], i: usize }
+
+impl Reader<'_> {
+    fn bad<T>(&self) -> Res<T> { Err("ReapoLens sent something that can't be read".into()) }
+    fn skip(&mut self) { while self.i < self.s.len() && self.s[self.i] <= b' ' { self.i += 1 } }
+    fn take(&mut self, c: u8) -> bool {
+        self.skip();
+        let yes = self.s.get(self.i) == Some(&c);
+        self.i += yes as usize;
+        yes
+    }
+    fn hex(&mut self) -> Res<u32> {
+        let four = self.s.get(self.i..self.i + 4).and_then(|x| std::str::from_utf8(x).ok()).and_then(|x| u32::from_str_radix(x, 16).ok());
+        self.i += 4;
+        four.map_or_else(|| self.bad(), Ok)
+    }
+    fn text(&mut self) -> Res<String> {
+        let mut o: Vec<u8> = Vec::new();
+        loop {
+            let Some(&c) = self.s.get(self.i) else { return self.bad() };
+            self.i += 1;
+            if c == b'"' { return Ok(String::from_utf8_lossy(&o).into_owned()) }
+            if c != b'\\' { o.push(c); continue }
+            let Some(&c) = self.s.get(self.i) else { return self.bad() };
+            self.i += 1;
+            let one = match c {
+                b'n' => '\n',
+                b't' => '\t',
+                b'r' => '\r',
+                b'b' => '\u{8}',
+                b'f' => '\u{c}',
+                b'u' => {
+                    let mut u = self.hex()?;
+                    if (0xD800..0xDC00).contains(&u) && self.s.get(self.i) == Some(&b'\\') && self.s.get(self.i + 1) == Some(&b'u') {
+                        self.i += 2;
+                        u = (0x10000 + ((u - 0xD800) << 10)).wrapping_add(self.hex()?.wrapping_sub(0xDC00));
+                    }
+                    char::from_u32(u).unwrap_or('\u{FFFD}')
+                }
+                c => c as char,
+            };
+            o.extend_from_slice(one.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+    }
+    fn value(&mut self, deep: u32) -> Res<Json> {
+        self.skip();
+        if deep > 200 { return self.bad() }
+        if self.take(b'"') { return Ok(Json::Text(self.text()?)) }
+        if self.take(b'[') {
+            let mut o = Vec::new();
+            if self.take(b']') { return Ok(Json::List(o)) }
+            loop {
+                o.push(self.value(deep + 1)?);
+                if self.take(b']') { return Ok(Json::List(o)) }
+                if !self.take(b',') { return self.bad() }
+            }
+        }
+        if self.take(b'{') {
+            let mut o = Vec::new();
+            if self.take(b'}') { return Ok(Json::Table(o)) }
+            loop {
+                if !self.take(b'"') { return self.bad() }
+                let k = self.text()?;
+                if !self.take(b':') { return self.bad() }
+                o.push((k, self.value(deep + 1)?));
+                if self.take(b'}') { return Ok(marked(o)) }
+                if !self.take(b',') { return self.bad() }
+            }
+        }
+        for (word, v) in [("true", Json::Flag(true)), ("false", Json::Flag(false)), ("null", Json::Nothing)] {
+            if self.s[self.i..].starts_with(word.as_bytes()) {
+                self.i += word.len();
+                return Ok(v);
+            }
+        }
+        let a = self.i;
+        while self.i < self.s.len() && (self.s[self.i].is_ascii_digit() || b"+-.eE".contains(&self.s[self.i])) { self.i += 1 }
+        number(std::str::from_utf8(&self.s[a..self.i]).unwrap_or("")).map_or_else(|| self.bad(), Ok)
+    }
+}
+
+fn number(s: &str) -> Option<Json> {
+    match s {
+        "NaN" => return Some(Json::Number(f64::NAN)),
+        "Infinity" => return Some(Json::Number(f64::INFINITY)),
+        "-Infinity" => return Some(Json::Number(f64::NEG_INFINITY)),
+        _ => {}
+    }
+    s.parse().map(Json::Whole).ok().or_else(|| s.parse().map(Json::Number).ok())
+}
+
+/// `{"$":"bytes","v":"…"}` and the others that stand for something JSON can't say.
+fn marked(rows: Vec<(String, Json)>) -> Json {
+    if !rows.iter().any(|r| r.0 == "$") { return Json::Table(rows) }
+    let all = Json::Table(rows);
+    let v = all.get("v").unwrap_or(NOTHING);
+    match all.get("$").unwrap_or(NOTHING).text() {
+        "number" => number(v.text()).unwrap_or(Json::Nothing),
+        "bytes" => Json::Bytes(from_64(v.text())),
+        "time" => Json::Time(v.text().into()),
+        "thing" => Json::Thing(v.whole()),
+        "call" => Json::Call(v.whole()),
+        "any" => Json::Made,
+        "brick" => match v {
+            Json::List(at) if at.len() == 2 => Json::Brick(at[0].text().into(), at[1].text().into()),
+            _ => Json::Nothing,
+        },
+        "table" => match v {
+            Json::List(rows) => Json::Table(rows.iter().filter_map(|r| match r {
+                Json::List(two) if two.len() == 2 => Some((two[0].text().to_string(), two[1].clone())),
+                _ => None,
+            }).collect()),
+            _ => Json::Nothing,
+        },
+        _ => all,
+    }
+}
+
+fn read(s: &str) -> Res<Json> { Reader { s: s.as_bytes(), i: 0 }.value(0) }
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn from_64(s: &str) -> Vec<u8> {
+    let (mut o, mut u, mut bits) = (Vec::new(), 0u32, 0);
+    for c in s.bytes() {
+        let Some(at) = B64.iter().position(|x| *x == c) else { break };
+        u = u << 6 | at as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            o.push((u >> bits) as u8);
+        }
+    }
+    o
+}
+
+fn put_bytes(b: &[u8], o: &mut String) {
+    o.push_str("{\"$\":\"bytes\",\"v\":\"");
+    for c in b.chunks(3) {
+        let u = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for k in 0..4 { o.push(if k <= c.len() { B64[(u >> (18 - 6 * k) & 63) as usize] as char } else { '=' }) }
+    }
+    o.push_str("\"}");
+}
+
+fn put_text(s: &str, o: &mut String) {
+    o.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            c if c < ' ' => { let _ = write!(o, "\\u{:04x}", c as u32); }
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+}
+
+fn put_whole(n: i128, o: &mut String) {
+    let _ = if n.unsigned_abs() > 9007199254740991 { write!(o, "{{\"$\":\"number\",\"v\":\"{n}\"}}") } else { write!(o, "{n}") };
+}
+
+fn put_number(n: f64, plain: String, o: &mut String) {
+    if n.is_finite() { o.push_str(&plain) } else { let _ = write!(o, "{{\"$\":\"number\",\"v\":\"{}\"}}", if n.is_nan() { "NaN" } else if n < 0.0 { "-Infinity" } else { "Infinity" }); }
+}
+
+fn put_rows(rows: Vec<(String, String)>, o: &mut String) {
+    // A name that would be taken for one of the marks goes over as a list of rows.
+    let odd = rows.iter().any(|r| r.0 == "$" || r.0 == "__proto__");
+    o.push_str(if odd { "{\"$\":\"table\",\"v\":[" } else { "{" });
+    for (i, (k, v)) in rows.iter().enumerate() {
+        if i > 0 { o.push(',') }
+        if odd { o.push('[') }
+        put_text(k, o);
+        o.push(if odd { ',' } else { ':' });
+        o.push_str(v);
+        if odd { o.push(']') }
+    }
+    o.push_str(if odd { "]}" } else { "}" });
+}
+
+// ---- What stays here: the project's own things, under a number ----
+
+/// A place that can be emptied: some Rust functions use up what they're given.
+struct Room<T>(UnsafeCell<Option<T>>);
+
+struct Slot {
+    room: Rc<dyn Any>,
+    at: *const (),
+    /// What it still points into.
+    keeps: Vec<Rc<Vec<Rc<dyn Any>>>>,
+}
+
+#[derive(Default)]
+struct Shop {
+    things: BTreeMap<i64, Slot>,
+    made: i64,
+    /// Made for the call that's running: the texts and lists that go in as references.
+    kept: Vec<Rc<dyn Any>>,
+    lent: Vec<(i64, bool)>,
+    fresh: Vec<i64>,
+    /// What went in to be written on, and is part of the answer.
+    written: Vec<Box<dyn FnOnce(&mut String)>>,
+}
+
+thread_local! {
+    static SHOP: RefCell<Shop> = RefCell::new(Shop::default());
+    static LIST: RefCell<Reg> = RefCell::new(Reg::default());
+    static WORDS: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+fn shop<R>(f: impl FnOnce(&mut Shop) -> R) -> R { SHOP.with(|s| f(&mut s.borrow_mut())) }
+
+fn keep<T: 'static>(v: T) -> &'static mut T {
+    let room = Rc::new(UnsafeCell::new(v));
+    let at = room.get();
+    shop(|s| s.kept.push(room));
+    // It lives as long as the call, or as whatever the call made.
+    unsafe { &mut *at }
+}
+
+fn store<T: 'static>(v: T) -> i64 {
+    let room = Rc::new(Room(UnsafeCell::new(Some(v))));
+    let at = unsafe { (*room.0.get()).as_ref() }.map_or(std::ptr::null(), |x| x as *const T as *const ());
+    shop(|s| {
+        s.made += 1;
+        s.things.insert(s.made, Slot { room, at, keeps: Vec::new() });
+        s.fresh.push(s.made);
+        s.made
+    })
+}
+
+fn short(full: &str) -> String {
+    // `rk0::text::Parser<side::Loose>` -> `Parser`.
+    let head = full.split('<').next().unwrap_or(full);
+    head.rsplit("::").next().unwrap_or(head).to_string()
+}
+
+fn put_thing(n: i64, name: &str, shown: &str, o: &mut String) {
+    let _ = write!(o, "{{\"$\":\"thing\",\"v\":{n},\"made\":");
+    put_text(name, o);
+    o.push_str(",\"show\":");
+    o.push_str(if shown.is_empty() || shown.len() > 20000 { "{}" } else { shown });
+    o.push('}');
+}
+
+fn room_of<T: 'static>(n: i64) -> Option<&'static mut Option<T>> {
+    let room = shop(|s| s.things.get(&n).map(|x| x.room.clone()))?;
+    let at = room.downcast_ref::<Room<T>>()?.0.get();
+    Some(unsafe { &mut *at })
+}
+
+fn find<T: Thing>(v: &Json, change: bool) -> Res<&'static mut Option<T>> {
+    let n = match v {
+        Json::Thing(0) => shop(|s| s.made),
+        Json::Thing(n) => *n,
+        Json::Made => {
+            let all: Vec<i64> = shop(|s| s.things.keys().rev().copied().collect());
+            match all.into_iter().find(|n| room_of::<T>(*n).is_some_and(|r| r.is_some())) {
+                Some(n) => n,
+                None => match T::fresh() {
+                    Some(new) => store(new),
+                    None => return Err(format!("it takes {}, and none has been made yet", a(T::NAME))),
+                },
+            }
+        }
+        _ => return not_a(v, &a(T::NAME)),
+    };
+    if shop(|s| !s.things.contains_key(&n)) { return Err("it isn't there any more".into()) }
+    let Some(room) = room_of::<T>(n) else { return not_a(v, &a(T::NAME)) };
+    if room.is_none() { return Err(format!("this {} is used up: what it was given to kept it", T::NAME)) }
+    let twice = shop(|s| {
+        let twice = s.lent.iter().any(|l| l.0 == n && (l.1 || change));
+        s.lent.push((n, change));
+        twice
+    });
+    if twice { return Err(format!("the same {} can't go in twice when it's changed", T::NAME)) }
+    Ok(room)
+}
+
+fn a(name: &str) -> String { format!("{} {name}", if name.starts_with(['A', 'E', 'I', 'O', 'U']) { "an" } else { "a" }) }
+
+/// A type of the project's own. There's one line for each in the list.
+pub trait Thing: Sized + 'static {
+    const NAME: &'static str;
+    /// It can hold on to what it's given by reference.
+    const HOLDS: bool = false;
+    fn copy(&self) -> Option<Self> { None }
+    fn fresh() -> Option<Self> { None }
+    fn shown(&self, _: &mut String) {}
+    /// Made from a table with its fields, or from its name.
+    fn table(_: &Json) -> Option<Res<Self>> { None }
+}
+
+// ---- Which conversion a type has ----
+
+pub trait Own: Sized + 'static {
+    fn own(v: &Json) -> Res<Self>;
+    fn show(&self, o: &mut String);
+    fn put(self, o: &mut String) { self.show(o) }
+    fn refer(v: &Json, _change: bool) -> Res<&'static mut Self> { Ok(keep(Self::own(v)?)) }
+    /// Whether what a call wrote on it belongs to the answer.
+    const PLAIN: bool = true;
+    fn own_row(v: &Json) -> Res<Vec<Self>> {
+        match v {
+            Json::List(x) => x.iter().map(Self::own).collect(),
+            Json::Made => Ok(vec![Self::own(v)?]),
+            _ => not_a(v, "a list"),
+        }
+    }
+    fn show_row(row: &[Self], o: &mut String) {
+        o.push('[');
+        for (i, x) in row.iter().enumerate() {
+            if i > 0 { o.push(',') }
+            x.show(o);
+        }
+        o.push(']');
+    }
+}
+
+macro_rules! whole {
+    ($($t:ty)*) => { $(impl Own for $t {
+        fn own(v: &Json) -> Res<Self> {
+            let n = match v {
+                Json::Whole(n) => *n,
+                Json::Number(n) if n.fract() == 0.0 && n.abs() < 1e30 => *n as i128,
+                Json::Made => 1,
+                _ => return not_a(v, "a whole number"),
+            };
+            <$t>::try_from(n).map_err(|_| format!("{n} doesn't fit: this takes {} to {}", <$t>::MIN, <$t>::MAX))
+        }
+        fn show(&self, o: &mut String) { match i128::try_from(*self) { Ok(n) => put_whole(n, o), _ => { let _ = write!(o, "{{\"$\":\"number\",\"v\":\"{self}\"}}"); } } }
+    } impl Key for $t {
+        fn key(s: &str) -> Res<Self> { s.parse().map_err(|_| format!("{s:?} is no whole number that fits")) }
+        fn name(&self) -> String { self.to_string() }
+    })* };
+}
+whole!(i8 i16 i32 i64 i128 isize u16 u32 u64 u128 usize);
+
+impl Own for u8 {
+    fn own(v: &Json) -> Res<Self> {
+        let n = u16::own(v)?;
+        u8::try_from(n).map_err(|_| format!("{n} doesn't fit: this takes 0 to 255"))
+    }
+    fn show(&self, o: &mut String) { put_whole(*self as i128, o) }
+    fn own_row(v: &Json) -> Res<Vec<u8>> {
+        match v {
+            Json::Bytes(b) => Ok(b.clone()),
+            Json::Text(s) => Ok(s.as_bytes().to_vec()),
+            Json::List(x) => x.iter().map(u8::own).collect(),
+            Json::Made => Ok(b"Hello".to_vec()),
+            _ => not_a(v, "bytes, text or a list"),
+        }
+    }
+    fn show_row(row: &[u8], o: &mut String) { put_bytes(row, o) }
+}
+impl Key for u8 {
+    fn key(s: &str) -> Res<Self> { s.parse().map_err(|_| format!("{s:?} is no whole number that fits")) }
+    fn name(&self) -> String { self.to_string() }
+}
+
+macro_rules! real {
+    ($($t:ty)*) => { $(impl Own for $t {
+        fn own(v: &Json) -> Res<Self> {
+            match v {
+                Json::Whole(n) => Ok(*n as $t),
+                Json::Number(n) => Ok(*n as $t),
+                Json::Made => Ok(0.5),
+                _ => not_a(v, "a number"),
+            }
+        }
+        fn show(&self, o: &mut String) { put_number(*self as f64, if *self != 0.0 && !(1e-6..1e21).contains(&self.abs()) { format!("{self:e}") } else { format!("{self}") }, o) }
+    })* };
+}
+real!(f32 f64);
+
+impl Own for bool {
+    fn own(v: &Json) -> Res<Self> {
+        match v {
+            Json::Flag(b) => Ok(*b),
+            Json::Made => Ok(true),
+            _ => not_a(v, "yes or no"),
+        }
+    }
+    fn show(&self, o: &mut String) { o.push_str(if *self { "true" } else { "false" }) }
+}
+impl Key for bool {
+    fn key(s: &str) -> Res<Self> { s.parse().map_err(|_| format!("{s:?} is neither true nor false")) }
+    fn name(&self) -> String { self.to_string() }
+}
+
+impl Own for char {
+    fn own(v: &Json) -> Res<Self> {
+        let Json::Text(s) = v else { return if let Json::Made = v { Ok('a') } else { not_a(v, "one letter") } };
+        let mut all = s.chars();
+        match (all.next(), all.next()) {
+            (Some(c), None) => Ok(c),
+            _ => Err(format!("it takes one letter, and this has {}", s.chars().count())),
+        }
+    }
+    fn show(&self, o: &mut String) { put_text(self.encode_utf8(&mut [0; 4]), o) }
+    fn own_row(v: &Json) -> Res<Vec<char>> {
+        match v {
+            Json::Text(s) => Ok(s.chars().collect()),
+            Json::List(x) => x.iter().map(char::own).collect(),
+            Json::Made => Ok(vec!['a']),
+            _ => not_a(v, "text or a list of letters"),
+        }
+    }
+    fn show_row(row: &[char], o: &mut String) { put_text(&row.iter().collect::<String>(), o) }
+}
+impl Key for char {
+    fn key(s: &str) -> Res<Self> { char::own(&Json::Text(s.into())) }
+    fn name(&self) -> String { self.to_string() }
+}
+
+fn text_of(v: &Json) -> Res<String> {
+    match v {
+        Json::Text(s) | Json::Time(s) => Ok(s.clone()),
+        Json::Bytes(b) => String::from_utf8(b.clone()).map_err(|_| "it takes text, and these bytes aren't any".into()),
+        Json::Made => Ok("Hello".into()),
+        _ => not_a(v, "text"),
+    }
+}
+
+macro_rules! words {
+    ($($t:ty, $from:expr, $to:expr;)*) => { $(impl Own for $t {
+        fn own(v: &Json) -> Res<Self> { Ok($from(text_of(v)?)) }
+        fn show(&self, o: &mut String) { put_text(&$to(self), o) }
+    } impl Key for $t {
+        fn key(s: &str) -> Res<Self> { Ok($from(s.to_string())) }
+        fn name(&self) -> String { $to(self).to_string() }
+    })* };
+}
+words! {
+    String, |s: String| s, |s: &String| s.clone();
+    &'static str, |s: String| &**keep(s), |s: &&'static str| s.to_string();
+    Box<str>, |s: String| s.into_boxed_str(), |s: &Box<str>| s.to_string();
+    Rc<str>, |s: String| Rc::from(s), |s: &Rc<str>| s.to_string();
+    Arc<str>, |s: String| Arc::from(s), |s: &Arc<str>| s.to_string();
+    Cow<'static, str>, |s: String| Cow::Owned(s), |s: &Cow<'static, str>| s.to_string();
+    PathBuf, |s: String| PathBuf::from(s), |s: &PathBuf| s.to_string_lossy().into_owned();
+    &'static Path, |s: String| keep(PathBuf::from(s)).as_path(), |s: &&'static Path| s.to_string_lossy().into_owned();
+    std::ffi::OsString, |s: String| std::ffi::OsString::from(s), |s: &std::ffi::OsString| s.to_string_lossy().into_owned();
+    &'static std::ffi::OsStr, |s: String| keep(std::ffi::OsString::from(s)).as_os_str(), |s: &&'static std::ffi::OsStr| s.to_string_lossy().into_owned();
+}
+
+impl Own for () {
+    fn own(_: &Json) -> Res<Self> { Ok(()) }
+    fn show(&self, o: &mut String) { o.push_str("null") }
+}
+
+impl<T: Own> Own for Vec<T> {
+    fn own(v: &Json) -> Res<Self> { T::own_row(v) }
+    fn show(&self, o: &mut String) { T::show_row(self, o) }
+    fn put(self, o: &mut String) {
+        if !T::PLAIN {
+            o.push('[');
+            for (i, x) in self.into_iter().enumerate() {
+                if i > 0 { o.push(',') }
+                x.put(o);
+            }
+            o.push(']');
+        } else { T::show_row(&self, o) }
+    }
+}
+impl<T: Own> Own for &'static [T] {
+    fn own(v: &Json) -> Res<Self> { Ok(&**keep(T::own_row(v)?)) }
+    fn show(&self, o: &mut String) { T::show_row(self, o) }
+}
+impl<T: Own> Own for Box<[T]> {
+    fn own(v: &Json) -> Res<Self> { Ok(T::own_row(v)?.into_boxed_slice()) }
+    fn show(&self, o: &mut String) { T::show_row(self, o) }
+}
+impl<T: Own + Clone> Own for Cow<'static, [T]> {
+    fn own(v: &Json) -> Res<Self> { Ok(Cow::Owned(T::own_row(v)?)) }
+    fn show(&self, o: &mut String) { T::show_row(self, o) }
+}
+impl<T: Own, const N: usize> Own for [T; N] {
+    fn own(v: &Json) -> Res<Self> {
+        if let Json::Made = v {
+            let all: Res<Vec<T>> = (0..N).map(|_| T::own(v)).collect();
+            return all?.try_into().map_err(|_| String::new());
+        }
+        let row = T::own_row(v)?;
+        let n = row.len();
+        row.try_into().map_err(|_| format!("it takes exactly {N} of them, and this has {n}"))
+    }
+    fn show(&self, o: &mut String) { T::show_row(self, o) }
+}
+macro_rules! rows {
+    ($($t:ident $(: $($b:path),*)?;)*) => { $(impl<T: Own $($(+ $b)*)?> Own for $t<T> {
+        fn own(v: &Json) -> Res<Self> { Ok(T::own_row(v)?.into_iter().collect()) }
+        fn show(&self, o: &mut String) {
+            let mut all = Vec::new();
+            for x in self {
+                let mut one = String::new();
+                x.show(&mut one);
+                all.push(one);
+            }
+            // These have no order of their own, and the same answer should look the same twice.
+            if stringify!($t).starts_with("Hash") { all.sort() }
+            let _ = write!(o, "[{}]", all.join(","));
+        }
+    })* };
+}
+rows! { VecDeque; HashSet: Eq, Hash; BTreeSet: Ord; BinaryHeap: Ord; }
+
+pub trait Key: Own {
+    fn key(s: &str) -> Res<Self>;
+    fn name(&self) -> String;
+}
+macro_rules! tables {
+    ($($t:ident $($b:path),*;)*) => { $(impl<K: Key $(+ $b)*, V: Own> Own for $t<K, V> {
+        fn own(v: &Json) -> Res<Self> {
+            match v {
+                Json::Table(rows) => rows.iter().map(|(k, v)| Ok((K::key(k)?, V::own(v)?))).collect(),
+                Json::Made => Ok(Default::default()),
+                _ => not_a(v, "a table"),
+            }
+        }
+        fn show(&self, o: &mut String) {
+            let mut rows: Vec<(String, String)> = self.iter().map(|(k, v)| {
+                let mut one = String::new();
+                v.show(&mut one);
+                (k.name(), one)
+            }).collect();
+            if stringify!($t) == "HashMap" { rows.sort() }
+            put_rows(rows, o);
+        }
+    })* };
+}
+tables! { HashMap Eq, Hash; BTreeMap Ord; }
+
+impl<T: Own> Own for Option<T> {
+    fn own(v: &Json) -> Res<Self> { if let Json::Nothing = v { Ok(None) } else { Ok(Some(T::own(v)?)) } }
+    fn show(&self, o: &mut String) { match self { Some(x) => x.show(o), None => o.push_str("null") } }
+    fn put(self, o: &mut String) { match self { Some(x) => x.put(o), None => o.push_str("null") } }
+    const PLAIN: bool = T::PLAIN;
+}
+macro_rules! holders {
+    ($($t:ident)*) => { $(impl<T: Own> Own for $t<T> {
+        fn own(v: &Json) -> Res<Self> { Ok($t::new(T::own(v)?)) }
+        fn show(&self, o: &mut String) { (**self).show(o) }
+    })* };
+}
+holders!(Rc Arc);
+macro_rules! together {
+    ($($n:literal: $($t:ident $i:tt)*;)*) => { $(impl<$($t: Own),*> Own for ($($t,)*) {
+        fn own(v: &Json) -> Res<Self> {
+            match v {
+                Json::List(x) if x.len() == $n => Ok(($($t::own(&x[$i])?,)*)),
+                Json::Made => Ok(($($t::own(v)?,)*)),
+                Json::List(x) => Err(format!("it takes {} things together, and this has {}", $n, x.len())),
+                _ => not_a(v, "a list"),
+            }
+        }
+        fn show(&self, o: &mut String) {
+            o.push('[');
+            $(if $i > 0 { o.push(',') } self.$i.show(o);)*
+            o.push(']');
+        }
+        fn put(self, o: &mut String) {
+            o.push('[');
+            $(if $i > 0 { o.push(',') } self.$i.put(o);)*
+            o.push(']');
+        }
+    })* };
+}
+together! { 1: A 0; 2: A 0 B 1; 3: A 0 B 1 C 2; 4: A 0 B 1 C 2 D 3; 5: A 0 B 1 C 2 D 3 E 4; 6: A 0 B 1 C 2 D 3 E 4 F 5; }
+
+impl Own for std::time::Duration {
+    fn own(v: &Json) -> Res<Self> { std::time::Duration::try_from_secs_f64(f64::own(v)?).map_err(|_| "it takes a number of seconds".into()) }
+    fn show(&self, o: &mut String) { self.as_secs_f64().show(o) }
+}
+/// Moments travel as `2026-01-02T03:04:05Z`. They're worked out here, since a program without a clock has no help for it.
+impl Own for std::time::SystemTime {
+    fn own(v: &Json) -> Res<Self> {
+        let (days, secs, nanos) = match v {
+            Json::Time(s) | Json::Text(s) => {
+                let n: Vec<i64> = s.split(|c: char| !c.is_ascii_digit()).filter(|x| !x.is_empty()).map(|x| x.parse().unwrap_or(0)).collect();
+                if n.len() < 3 { return Err("it takes a moment, like 2026-01-02T03:04:05Z".into()) }
+                let (y, m) = if n[1] > 2 { (n[0], n[1] - 3) } else { (n[0] - 1, n[1] + 9) };
+                let part = s.split('.').nth(1).map(|x| x.chars().take_while(|c| c.is_ascii_digit()).take(9).collect::<String>()).unwrap_or_default();
+                let at = |i: usize| n.get(i).copied().unwrap_or(0);
+                (365 * y + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400) + (153 * m + 2) / 5 + n[2] - 719469, at(3) * 3600 + at(4) * 60 + at(5), format!("{part:0<9}").parse().unwrap_or(0))
+            }
+            // The milliseconds that JavaScript counts.
+            _ => { let ms = f64::own(v)?; (0, (ms / 1000.0).floor() as i64, ((ms.rem_euclid(1000.0)) * 1e6) as u32) }
+        };
+        let all = days * 86400 + secs;
+        let gap = std::time::Duration::new(all.unsigned_abs(), 0);
+        let t = if all < 0 { std::time::UNIX_EPOCH.checked_sub(gap) } else { std::time::UNIX_EPOCH.checked_add(gap) };
+        t.and_then(|t| t.checked_add(std::time::Duration::from_nanos(nanos as u64))).ok_or_else(|| "that moment is too far away".into())
+    }
+    fn show(&self, o: &mut String) {
+        let (all, nanos) = match self.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+            Err(e) => { let d = e.duration(); if d.subsec_nanos() > 0 { (-(d.as_secs() as i64) - 1, 1_000_000_000 - d.subsec_nanos()) } else { (-(d.as_secs() as i64), 0) } }
+        };
+        let (z, s) = (all.div_euclid(86400) + 719468, all.rem_euclid(86400));
+        let era = z.div_euclid(146097);
+        let doe = z.rem_euclid(146097);
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+        let y = yoe + era * 400 + (m <= 2) as i64;
+        let part = if nanos > 0 { format!(".{nanos:09}").trim_end_matches('0').to_string() } else { String::new() };
+        o.push_str(&format!("{{\"$\":\"time\",\"v\":\"{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}{part}Z\"}}", s / 3600, s / 60 % 60, s % 60));
+    }
+}
+impl Own for std::cmp::Ordering {
+    fn own(v: &Json) -> Res<Self> { Ok(i64::own(v)?.cmp(&0)) }
+    fn show(&self, o: &mut String) { (*self as i8).show(o) }
+}
+impl<T: Own> Own for std::ops::Range<T> {
+    fn own(v: &Json) -> Res<Self> { <(T, T)>::own(v).map(|r| r.0..r.1) }
+    fn show(&self, o: &mut String) {
+        o.push('[');
+        self.start.show(o);
+        o.push(',');
+        self.end.show(o);
+        o.push(']');
+    }
+}
+
+/// Somewhere to write to. What was written is part of the answer.
+#[derive(Default)]
+pub struct Sink(Vec<u8>);
+impl std::io::Write for Sink {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { self.0.extend_from_slice(b); Ok(b.len()) }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+impl std::fmt::Write for Sink {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result { self.0.extend_from_slice(s.as_bytes()); Ok(()) }
+}
+impl Own for Sink {
+    fn own(_: &Json) -> Res<Self> { Ok(Sink::default()) }
+    fn show(&self, o: &mut String) { match std::str::from_utf8(&self.0) { Ok(s) => put_text(s, o), _ => put_bytes(&self.0, o) } }
+}
+/// Something to read from.
+pub type Source = std::io::Cursor<Vec<u8>>;
+impl Own for Source {
+    fn own(v: &Json) -> Res<Self> { Ok(std::io::Cursor::new(u8::own_row(v)?)) }
+    fn show(&self, o: &mut String) { put_bytes(self.get_ref(), o) }
+    const PLAIN: bool = false;
+}
+
+/// Any plain value, where a part doesn't care what it holds.
+#[derive(Clone, Debug)]
+pub struct Loose(Json);
+impl Loose {
+    fn line(&self) -> String {
+        let mut o = String::new();
+        self.show(&mut o);
+        o
+    }
+    fn rank(&self) -> (u8, f64) {
+        match &self.0 {
+            Json::Nothing => (0, 0.0),
+            Json::Flag(b) => (1, *b as u8 as f64),
+            Json::Whole(n) => (2, *n as f64),
+            Json::Number(n) => (2, *n),
+            _ => (3, 0.0),
+        }
+    }
+}
+impl Default for Loose { fn default() -> Self { Loose(Json::Nothing) } }
+impl PartialEq for Loose { fn eq(&self, b: &Self) -> bool { self.cmp(b).is_eq() } }
+impl Eq for Loose {}
+impl PartialOrd for Loose { fn partial_cmp(&self, b: &Self) -> Option<std::cmp::Ordering> { Some(self.cmp(b)) } }
+impl Ord for Loose {
+    fn cmp(&self, b: &Self) -> std::cmp::Ordering {
+        let (x, y) = (self.rank(), b.rank());
+        x.0.cmp(&y.0).then(x.1.total_cmp(&y.1)).then_with(|| if x.0 < 3 { std::cmp::Ordering::Equal } else { self.line().cmp(&b.line()) })
+    }
+}
+impl Hash for Loose { fn hash<H: Hasher>(&self, h: &mut H) { self.line().hash(h) } }
+impl std::fmt::Display for Loose { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { if let Json::Text(s) = &self.0 { f.write_str(s) } else { f.write_str(&self.line()) } } }
+impl Own for Loose {
+    fn own(v: &Json) -> Res<Self> {
+        match v {
+            Json::Thing(_) | Json::Call(_) | Json::Brick(..) => Err(format!("it holds plain values, and this is {}", if let Json::Thing(_) = v { "a thing" } else { v.kind() })),
+            Json::Made => Ok(Loose(Json::Text("Hello".into()))),
+            v => Ok(Loose(v.clone())),
+        }
+    }
+    fn show(&self, o: &mut String) {
+        match &self.0 {
+            Json::Flag(b) => b.show(o),
+            Json::Whole(n) => put_whole(*n, o),
+            Json::Number(n) => n.show(o),
+            Json::Text(s) => put_text(s, o),
+            Json::Bytes(b) => put_bytes(b, o),
+            Json::Time(s) => { o.push_str("{\"$\":\"time\",\"v\":"); put_text(s, o); o.push('}'); }
+            Json::List(x) => {
+                o.push('[');
+                for (i, x) in x.iter().enumerate() {
+                    if i > 0 { o.push(',') }
+                    Loose(x.clone()).show(o);
+                }
+                o.push(']');
+            }
+            Json::Table(rows) => put_rows(rows.iter().map(|(k, v)| (k.clone(), Loose(v.clone()).line())).collect(), o),
+            _ => o.push_str("null"),
+        }
+    }
+}
+impl Key for Loose {
+    fn key(s: &str) -> Res<Self> { Ok(Loose(Json::Text(s.into()))) }
+    fn name(&self) -> String { self.to_string() }
+}
+
+impl<T: Thing> Own for T {
+    fn own(v: &Json) -> Res<Self> {
+        if let Json::Table(_) | Json::Text(_) = v { if let Some(made) = T::table(v) { return made } }
+        let room = find::<T>(v, false)?;
+        // Rust gives it away. With a copy it's still there for the next one.
+        match room.as_ref().and_then(T::copy) { Some(x) => Ok(x), None => room.take().ok_or_else(|| "it isn't there any more".into()) }
+    }
+    fn refer(v: &Json, change: bool) -> Res<&'static mut Self> {
+        if let Json::Table(_) | Json::Text(_) = v { if let Some(made) = T::table(v) { return Ok(keep(made?)) } }
+        find::<T>(v, change)?.as_mut().ok_or_else(|| "it isn't there any more".into())
+    }
+    fn put(self, o: &mut String) {
+        let mut shown = String::new();
+        self.shown(&mut shown);
+        put_thing(store(self), T::NAME, &shown, o);
+    }
+    fn show(&self, o: &mut String) {
+        let mut shown = String::new();
+        self.shown(&mut shown);
+        // One that's here already keeps its number.
+        let at = self as *const T as *const ();
+        let old = shop(|s| s.things.iter().find(|x| x.1.at == at && x.1.room.is::<Room<T>>()).map(|x| *x.0));
+        match (old, self.copy()) {
+            (Some(n), _) => put_thing(n, T::NAME, &shown, o),
+            (None, Some(x)) => put_thing(store(x), T::NAME, &shown, o),
+            _ => o.push_str(if shown.is_empty() { "{}" } else { &shown }),
+        }
+    }
+    const PLAIN: bool = false;
+}
+
+// Why something fits: without these, the compiler thinks two of the rules could count for the same type.
+pub struct ByIt; pub struct ByRef; pub struct ByMut; pub struct ByRow; pub struct ByMay; pub struct ByMayMut; pub struct ByRefs; pub struct ByHeld;
+
+pub trait In<M>: Sized { fn take(v: &Json) -> Res<Self>; }
+impl<T: Own> In<ByIt> for T { fn take(v: &Json) -> Res<Self> { T::own(v) } }
+impl<T: Own> In<ByRef> for &'static T { fn take(v: &Json) -> Res<Self> { Ok(&*T::refer(v, false)?) } }
+impl<T: Own> In<ByMut> for &'static mut T {
+    fn take(v: &Json) -> Res<Self> {
+        let at: *mut T = T::refer(v, true)?;
+        if T::PLAIN { shop(|s| s.written.push(Box::new(move |o| unsafe { &*at }.show(o)))) }
+        Ok(unsafe { &mut *at })
+    }
+}
+impl<T: Own> In<ByRow> for &'static mut [T] {
+    fn take(v: &Json) -> Res<Self> { Ok(&mut **<&'static mut Vec<T> as In<ByMut>>::take(v)?) }
+}
+impl<T: Own> In<ByMay> for Option<&'static T> {
+    fn take(v: &Json) -> Res<Self> { if let Json::Nothing = v { Ok(None) } else { <&'static T as In<ByRef>>::take(v).map(Some) } }
+}
+impl<T: Own> In<ByMayMut> for Option<&'static mut T> {
+    fn take(v: &Json) -> Res<Self> { if let Json::Nothing = v { Ok(None) } else { <&'static mut T as In<ByMut>>::take(v).map(Some) } }
+}
+impl<T: Own> In<ByRefs> for &'static [&'static T] {
+    fn take(v: &Json) -> Res<Self> {
+        let Json::List(x) = v else { return not_a(v, "a list") };
+        let all: Res<Vec<&'static T>> = x.iter().map(<&'static T as In<ByRef>>::take).collect();
+        Ok(&**keep(all?))
+    }
+}
+
+// Rust thinks of a box as of what's in it, so it can't have a rule of its own above.
+impl<T: Own> In<ByHeld> for Box<T> { fn take(v: &Json) -> Res<Self> { T::own(v).map(Box::new) } }
+
+pub trait Out<M>: Sized { fn out(self, o: &mut String); }
+impl<T: Own> Out<ByIt> for T { fn out(self, o: &mut String) { self.put(o) } }
+impl<T: Own> Out<ByRef> for &'static T { fn out(self, o: &mut String) { self.show(o) } }
+impl<T: Own> Out<ByMut> for &'static mut T { fn out(self, o: &mut String) { self.show(o) } }
+impl<T: Own> Out<ByRow> for &'static mut [T] { fn out(self, o: &mut String) { T::show_row(self, o) } }
+impl<T: Own> Out<ByMay> for Option<&'static T> { fn out(self, o: &mut String) { match self { Some(x) => x.show(o), None => o.push_str("null") } } }
+impl<T: Own> Out<ByMayMut> for Option<&'static mut T> { fn out(self, o: &mut String) { match self { Some(x) => x.show(o), None => o.push_str("null") } } }
+impl<T: Own> Out<ByHeld> for Box<T> { fn out(self, o: &mut String) { (*self).put(o) } }
+impl<T: Own> Out<ByRefs> for Vec<&'static T> {
+    fn out(self, o: &mut String) {
+        o.push('[');
+        for (i, x) in self.into_iter().enumerate() {
+            if i > 0 { o.push(',') }
+            x.show(o);
+        }
+        o.push(']');
+    }
+}
+
+// ---- Lines of the list ----
+
+pub struct W<T>(Cell<Option<T>>);
+pub fn w<T>(t: T) -> W<T> { W(Cell::new(Some(t))) }
+impl<T> W<T> { fn it(&self) -> T { self.0.take().expect("asked for once") } }
+
+/// An answer, ready to go over. What a call wrote on is part of it.
+fn told(out: String) -> Res<String> {
+    let more: Vec<_> = shop(|s| std::mem::take(&mut s.written));
+    if more.is_empty() { return Ok(out) }
+    let mut all = Vec::new();
+    if out != "null" { all.push(out) }
+    for m in more {
+        let mut one = String::new();
+        m(&mut one);
+        all.push(one);
+    }
+    Ok(if all.len() == 1 { all.remove(0) } else { format!("[{}]", all.join(",")) })
+}
+
+const MOST: usize = 10_000;
+
+/// The compiler takes the first of these that fits: written `(&&&&w(…)).gave()`, the one for the most `&` comes first.
+pub mod via {
+    use super::*;
+    pub trait OpenShown { type T; fn open(&self) -> Res<Self::T>; }
+    pub trait OpenLoud { type T; fn open(&self) -> Res<Self::T>; }
+    pub trait OpenMute { type T; fn open(&self) -> Res<Self::T>; }
+    pub trait OpenSame { type T; fn open(&self) -> Res<Self::T>; }
+    impl<T, E: std::fmt::Display> OpenShown for &&&W<Result<T, E>> { type T = T; fn open(&self) -> Res<T> { self.it().map_err(|e| format!("it says: {e}")) } }
+    impl<T, E: std::fmt::Debug> OpenLoud for &&W<Result<T, E>> { type T = T; fn open(&self) -> Res<T> { self.it().map_err(|e| format!("it says: {e:?}")) } }
+    impl<T, E> OpenMute for &W<Result<T, E>> { type T = T; fn open(&self) -> Res<T> { self.it().map_err(|_| "it couldn't do that, and doesn't say why".into()) } }
+    impl<T> OpenSame for W<T> { type T = T; fn open(&self) -> Res<T> { Ok(self.it()) } }
+
+    pub trait ViaOut<M> { fn gave(&self) -> Res<String>; }
+    pub trait ViaRow<M> { fn gave(&self) -> Res<String>; }
+    pub trait ViaWait<M> { fn gave(&self) -> Res<String>; }
+    pub trait ViaNew { fn gave(&self) -> Res<String>; }
+    impl<T: Out<M>, M> ViaOut<M> for &&&W<T> {
+        fn gave(&self) -> Res<String> {
+            let mut o = String::new();
+            self.it().out(&mut o);
+            told(o)
+        }
+    }
+    impl<T: Iterator, M> ViaRow<M> for &&W<T> where T::Item: Out<M> {
+        fn gave(&self) -> Res<String> {
+            let mut o = String::from("[");
+            for (i, x) in self.it().take(MOST).enumerate() {
+                if i > 0 { o.push(',') }
+                x.out(&mut o);
+            }
+            o.push(']');
+            told(o)
+        }
+    }
+    impl<T: std::future::Future, M> ViaWait<M> for &W<T> where T::Output: Out<M> {
+        fn gave(&self) -> Res<String> {
+            let mut it = Box::pin(self.it());
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            for _ in 0..100_000 {
+                if let std::task::Poll::Ready(x) = it.as_mut().poll(&mut cx) {
+                    let mut o = String::new();
+                    x.out(&mut o);
+                    return told(o);
+                }
+            }
+            Err("it waits for something from outside, which never comes here".into())
+        }
+    }
+    impl<T: 'static> ViaNew for W<T> {
+        fn gave(&self) -> Res<String> {
+            let mut o = String::new();
+            put_thing(store(self.it()), &short(type_name::<T>()), "", &mut o);
+            told(o)
+        }
+    }
+
+    pub struct Dup<'a, T>(pub &'a T);
+    pub trait DupYes<T> { fn dup(&self) -> Option<T>; }
+    pub trait DupNo<T> { fn dup(&self) -> Option<T>; }
+    impl<T: Clone> DupYes<T> for &Dup<'_, T> { fn dup(&self) -> Option<T> { Some(self.0.clone()) } }
+    impl<T> DupNo<T> for Dup<'_, T> { fn dup(&self) -> Option<T> { None } }
+
+    pub struct New<T>(pub PhantomData<T>);
+    pub trait NewYes<T> { fn fresh(&self) -> Option<T>; }
+    pub trait NewNo<T> { fn fresh(&self) -> Option<T>; }
+    impl<T: Default> NewYes<T> for &New<T> { fn fresh(&self) -> Option<T> { Some(T::default()) } }
+    impl<T> NewNo<T> for New<T> { fn fresh(&self) -> Option<T> { None } }
+
+    /// What there is to see of something: how it reads, or nothing.
+    pub struct Look<'a, T>(pub &'a T);
+    pub trait LookOwn { fn look(&self) -> Option<String>; }
+    pub trait LookText { fn look(&self) -> Option<String>; }
+    pub trait LookNo { fn look(&self) -> Option<String>; }
+    impl<T: Own> LookOwn for &&Look<'_, T> {
+        fn look(&self) -> Option<String> {
+            if !T::PLAIN { return None }
+            let mut o = String::new();
+            self.0.show(&mut o);
+            Some(o)
+        }
+    }
+    impl<T: std::fmt::Display> LookText for &Look<'_, T> {
+        fn look(&self) -> Option<String> {
+            let mut o = String::new();
+            put_text(&self.0.to_string(), &mut o);
+            Some(o)
+        }
+    }
+    impl<T> LookNo for Look<'_, T> { fn look(&self) -> Option<String> { None } }
+    pub trait ReadsText { fn reads(&self) -> Option<String>; }
+    pub trait ReadsNo { fn reads(&self) -> Option<String>; }
+    impl<T: std::fmt::Display> ReadsText for &&Look<'_, T> { fn reads(&self) -> Option<String> { self.look() } }
+    impl<T> ReadsNo for Look<'_, T> { fn reads(&self) -> Option<String> { None } }
+}
+
+/// The fields of something that can be seen, or how it reads when it has none.
+pub fn see(rows: Vec<(&str, Option<String>)>, reads: Option<String>, o: &mut String) {
+    let rows: Vec<(String, String)> = rows.into_iter().filter_map(|(k, v)| Some((k.to_string(), v?))).collect();
+    if !rows.is_empty() { put_rows(rows, o) } else if let Some(s) = reads { o.push_str(&s) }
+}
+
+/// One field of a table that becomes a struct.
+pub fn field<T: Own>(v: &Json, name: &str) -> Res<T> {
+    if let Json::Made = v { return T::own(v) }
+    if !matches!(v, Json::Table(_)) { return not_a(v, "a table") }
+    match v.get(name) {
+        Some(x) => T::own(x).map_err(|e| format!("{name}: {e}")),
+        // What can be left out is.
+        None => T::own(NOTHING).map_err(|_| format!("{name} is missing")),
+    }
+}
+
+pub struct Args<'a>(&'a [Json]);
+impl Args<'_> {
+    pub fn arg<T: In<M>, M>(&self, i: usize) -> Res<T> { T::take(self.0.get(i).unwrap_or(NOTHING)) }
+    pub fn help(&self, i: usize) -> Res<Help> {
+        match self.0.get(i).unwrap_or(NOTHING) {
+            v @ (Json::Call(_) | Json::Brick(..) | Json::Made) => Ok(Help(Rc::new(v.clone()))),
+            v => not_a(v, "a function"),
+        }
+    }
+}
+
+/// A function from the rest of the build, handed to a part.
+#[derive(Clone)]
+pub struct Help(Rc<Json>);
+impl Help {
+    pub fn run<T: In<M>, M>(&self, given: Vec<String>) -> T {
+        let got = match &*self.0 {
+            Json::Call(n) => back(*n, &given),
+            Json::Brick(home, slot) => given.iter().map(|g| read(g)).collect::<Res<Vec<_>>>().and_then(|all| call(home, slot, &all)).and_then(|s| read(&s)),
+            _ => {
+                // Nobody said what it does: what came in goes out, or else something small.
+                let mut tries: Vec<Json> = given.iter().filter_map(|g| read(g).ok()).collect();
+                tries.extend([Json::Flag(true), Json::Whole(0), Json::Nothing, Json::Text(String::new()), Json::List(vec![])]);
+                match tries.iter().find_map(|t| T::take(t).ok()) { Some(x) => return x, None => Err("it takes a function that gives back something of the project's own".into()) }
+            }
+        };
+        match got.and_then(|v| T::take(&v)) { Ok(x) => x, Err(why) => std::panic::panic_any(why) }
+    }
+}
+/// What a part hands to such a function only lives as long as that call, and so does what's done with it.
+pub fn now<T: ?Sized>(x: &T) -> &'static T { unsafe { &*(x as *const T) } }
+pub fn now_mut<T: ?Sized>(x: &mut T) -> &'static mut T { unsafe { &mut *(x as *mut T) } }
+pub fn told_as<T: Out<M>, M>(x: T) -> String {
+    let mut o = String::new();
+    x.out(&mut o);
+    o
+}
+
+/// A constant of a part.
+pub fn given_out<T: ?Sized>(x: &'static T) -> &'static T { x }
+
+type Does = Box<dyn Fn(&Args) -> Res<String>>;
+type DoesOn = Box<dyn Fn(i64, &Args) -> Res<String>>;
+#[derive(Default)]
+pub struct Reg {
+    calls: HashMap<(String, String), Vec<(usize, Rc<Does>)>>,
+    ways: HashMap<(std::any::TypeId, String), (usize, Rc<DoesOn>)>,
+}
+impl Reg {
+    /// Something to call. When there are more ways to make the same thing, the first that fits counts.
+    pub fn call(&mut self, home: &str, slot: &str, n: usize, f: impl Fn(&Args) -> Res<String> + 'static) {
+        self.calls.entry((home.into(), slot.into())).or_default().push((n, Rc::new(Box::new(f))));
+    }
+    /// Something that this project leaves out, and why.
+    pub fn shut(&mut self, home: &str, slot: &str, why: &'static str) { self.call(home, slot, 0, move |_| Err(why.into())); }
+    pub fn way<T: Thing>(&mut self, name: &str, n: usize, change: bool, f: impl Fn(&'static mut T, &Args) -> Res<String> + 'static) {
+        let does: DoesOn = Box::new(move |on, a| {
+            let it: *mut T = T::refer(&Json::Thing(on), change)?;
+            let said = f(unsafe { &mut *it }, a)?;
+            if T::HOLDS { shop(|s| s.fresh.push(on)) }
+            Ok(said)
+        });
+        self.ways.entry((std::any::TypeId::of::<Room<T>>(), name.into())).or_insert((n, Rc::new(does)));
+    }
+}
+/// For what takes the thing itself: a copy of it where there is one, or else it's gone after this.
+pub fn given<T: Thing>(it: &'static mut T) -> Res<T> {
+    if let Some(x) = it.copy() { return Ok(x) }
+    let at = it as *const T as *const ();
+    let n = shop(|s| s.things.iter().find(|x| x.1.at == at && x.1.room.is::<Room<T>>()).map(|x| *x.0));
+    n.and_then(room_of::<T>).and_then(|r| r.take()).ok_or_else(|| "it isn't there any more".into())
+}
+
+fn fits(n: usize, name: &str, a: &[Json]) -> Res<()> {
+    if a.len() < n { return Err(format!("{name} takes {n} {} and got {}", if n == 1 { "thing" } else { "things" }, a.len())) }
+    Ok(())
+}
+
+fn call(home: &str, slot: &str, a: &[Json]) -> Res<String> {
+    let all = LIST.with(|l| l.borrow().calls.get(&(home.into(), slot.into())).cloned()).unwrap_or_default();
+    if all.is_empty() { return Err(format!("there is no {slot} to call")) }
+    // One that takes as many as were given comes before the others.
+    let mut order: Vec<_> = all.iter().filter(|f| f.0 == a.len()).collect();
+    order.extend(all.iter().filter(|f| f.0 < a.len()));
+    let Some(_) = order.first() else { return fits(all.iter().map(|f| f.0).min().unwrap_or(0), slot, a).map(|_| String::new()) };
+    let mut sad = None;
+    let many = order.len();
+    for f in order {
+        match (f.1)(&Args(a)) {
+            Ok(s) => return Ok(s),
+            Err(e) => {
+                sad.get_or_insert(e);
+                if many > 1 { shop(|s| { s.lent.clear(); s.written.clear() }) }
+            }
+        }
+    }
+    Err(sad.unwrap_or_default())
+}
+
+fn serve(said: &Json) -> Res<String> {
+    if let Some(Json::List(gone)) = said.get("gone") {
+        let old: Vec<Option<Slot>> = shop(|s| gone.iter().map(|n| s.things.remove(&n.whole())).collect());
+        // Dropped out here: what a thing does at its end may ask for the shop again.
+        drop(old);
+    }
+    let none = Vec::new();
+    let a = if let Some(Json::List(a)) = said.get("args") { a } else { &none };
+    if let Some(Json::List(at)) = said.get("call") { if at.len() == 2 { return call(at[0].text(), at[1].text(), a) } }
+    if said.get("value").is_some() { return Err("there is nothing to read here".into()) }
+    match said.get("on") {
+        Some(Json::Brick(home, slot)) => call(home, slot, a),
+        Some(Json::Thing(n)) => {
+            let n = if *n == 0 { shop(|s| s.made) } else { *n };
+            let kind = shop(|s| s.things.get(&n).map(|x| (*x.room).type_id())).ok_or("it isn't there any more")?;
+            let name = said.get("way").or_else(|| said.get("field")).unwrap_or(NOTHING).text().to_string();
+            let does = LIST.with(|l| l.borrow().ways.get(&(kind, name.clone())).cloned()).ok_or_else(|| format!("there is no {name} to call"))?;
+            fits(does.0, &name, a)?;
+            (does.1)(n, &Args(a))
+        }
+        Some(v) => not_a(v, "something of the project's own"),
+        None => Err("there is nothing to call".into()),
+    }
+}
+
+/// One line in, one line out.
+fn answer(line: &str) -> String {
+    let before = shop(|s| (std::mem::take(&mut s.kept), std::mem::take(&mut s.lent), std::mem::take(&mut s.fresh), std::mem::take(&mut s.written)));
+    let said = read(line).and_then(|j| guarded(|| serve(&j)));
+    // What was made for this call lives on in what the call made, and goes with the rest otherwise.
+    let kept = shop(|s| {
+        let kept = Rc::new(std::mem::replace(&mut s.kept, before.0));
+        let fresh = std::mem::replace(&mut s.fresh, before.2);
+        s.lent = before.1;
+        s.written = before.3;
+        if !kept.is_empty() { for n in fresh { if let Some(x) = s.things.get_mut(&n) { x.keeps.push(kept.clone()) } } }
+        kept
+    });
+    drop(kept);
+    match said {
+        Ok(s) if s.len() > 64 << 20 => "{\"how\":\"x\",\"why\":\"what it gives back is too big to pass on\"}".into(),
+        Ok(s) => format!("{{\"ok\":{s}}}"),
+        Err(why) => refused(&why),
+    }
+}
+
+fn refused(why: &str) -> String {
+    let mut o = String::from("{\"how\":\"x\",\"why\":");
+    put_text(why.trim(), &mut o);
+    o.push('}');
+    o
+}
+
+/// What a part says when it gives up.
+fn listen() {
+    std::panic::set_hook(Box::new(|p| {
+        let said = p.payload();
+        let why = if let Some(why) = said.downcast_ref::<String>().filter(|_| p.location().is_some_and(|l| l.file().ends_with("side.rs"))) { why.clone() }
+            else { format!("it gave up: {}", said.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| said.downcast_ref::<String>().cloned()).unwrap_or_else(|| "it doesn't say why".into())) };
+        WORDS.with(|w| *w.borrow_mut() = why);
+    }));
+}
+
+pub fn ready(lines: fn(&mut Reg)) {
+    listen();
+    LIST.with(|l| lines(&mut l.borrow_mut()));
+}
+
+// ---- As a program of its own ----
+
+#[cfg(not(target_arch = "wasm32"))]
+mod here {
+    use super::*;
+    use std::io::{BufRead, Write};
+    type Pipes = (Box<dyn BufRead>, std::fs::File);
+    thread_local! { static PIPES: RefCell<Option<Pipes>> = const { RefCell::new(None) }; }
+    extern "C" {
+        fn dup(fd: i32) -> i32;
+        fn dup2(from: i32, to: i32) -> i32;
+        fn atexit(f: extern "C" fn()) -> i32;
+        fn _exit(code: i32) -> !;
+        fn write(fd: i32, at: *const u8, n: usize) -> isize;
+    }
+    pub fn guarded(f: impl FnOnce() -> Res<String>) -> Res<String> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Err(WORDS.with(|w| w.borrow().clone())))
+    }
+    fn say(line: &str) {
+        PIPES.with(|p| {
+            let mut p = p.borrow_mut();
+            let Some(p) = p.as_mut() else { return };
+            if p.1.write_all(format!("{line}\n").as_bytes()).is_err() { unsafe { _exit(0) } }
+        });
+    }
+    fn hear() -> String {
+        let mut line = String::new();
+        let n = PIPES.with(|p| p.borrow_mut().as_mut().map_or(0, |p| p.0.read_line(&mut line).unwrap_or(0)));
+        if n == 0 { unsafe { _exit(0) } }
+        line
+    }
+    pub fn back(n: i64, given: &[String]) -> Res<Json> {
+        say(&format!("{{\"back\":{n},\"args\":[{}]}}", given.join(",")));
+        loop {
+            let line = hear();
+            let said = read(&line)?;
+            if let Some(v) = said.get("ok") { return Ok(v.clone()) }
+            if let Some(v) = said.get("why") { return Err(v.text().into()) }
+            say(&answer(&line));
+        }
+    }
+    static ANSWERS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
+    /// By now Rust has put its own things away already.
+    extern "C" fn over() {
+        let why = "{\"how\":\"x\",\"why\":\"it ends the whole program\"}\n";
+        unsafe { write(ANSWERS.load(std::sync::atomic::Ordering::Relaxed), why.as_ptr(), why.len()); }
+    }
+    pub fn run() {
+        use std::os::fd::FromRawFd;
+        let from: Box<dyn BufRead> = match std::env::args().nth(1).and_then(|p| std::fs::File::open(p).ok()) {
+            Some(f) => Box::new(std::io::BufReader::new(f)),
+            None => Box::new(std::io::BufReader::new(unsafe { std::fs::File::from_raw_fd(dup(0)) })),
+        };
+        let to = unsafe { std::fs::File::from_raw_fd(dup(1)) };
+        ANSWERS.store(unsafe { dup(1) }, std::sync::atomic::Ordering::Relaxed);
+        // What the parts print is no answer, so it goes where the errors go.
+        unsafe {
+            if let Ok(null) = std::fs::File::open("/dev/null") { dup2(std::os::fd::AsRawFd::as_raw_fd(&null), 0); }
+            dup2(2, 1);
+            atexit(over);
+        }
+        PIPES.with(|p| *p.borrow_mut() = Some((from, to)));
+        loop { let line = hear(); say(&answer(&line)); }
+    }
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub use here::run;
+#[cfg(not(target_arch = "wasm32"))]
+use here::{back, guarded};
+
+// ---- As WebAssembly, for whoever holds it: a browser, Node or anything else ----
+
+#[cfg(target_arch = "wasm32")]
+mod there {
+    use super::*;
+    #[link(wasm_import_module = "reapolens")]
+    extern "C" {
+        /// Runs a function of the rest of the build, and says how long its answer is.
+        fn back_(at: *const u8, n: usize) -> usize;
+        fn fetch_(to: *mut u8);
+    }
+    thread_local! { static ROOM: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) }; }
+    /// Here a part that gives up ends the call from outside, and what it said is still in `words`.
+    pub fn guarded(f: impl FnOnce() -> Res<String>) -> Res<String> { f() }
+    pub fn back(n: i64, given: &[String]) -> Res<Json> {
+        let line = format!("{{\"back\":{n},\"args\":[{}]}}", given.join(","));
+        let mut got = vec![0u8; unsafe { back_(line.as_ptr(), line.len()) }];
+        unsafe { fetch_(got.as_mut_ptr()) };
+        let said = read(&String::from_utf8_lossy(&got))?;
+        match (said.get("ok"), said.get("why")) {
+            (Some(v), _) => Ok(v.clone()),
+            (_, Some(v)) => Err(v.text().into()),
+            _ => Err("the function gave no answer".into()),
+        }
+    }
+    fn leave(s: String) -> u64 {
+        // Where it is and how long, in one number.
+        let b = s.into_bytes();
+        let two = (b.as_ptr() as u64) << 32 | b.len() as u64;
+        ROOM.with(|r| *r.borrow_mut() = b);
+        two
+    }
+    #[no_mangle]
+    pub extern "C" fn room(n: usize) -> *mut u8 {
+        ROOM.with(|r| {
+            let mut r = r.borrow_mut();
+            *r = vec![0; n];
+            r.as_mut_ptr()
+        })
+    }
+    #[no_mangle]
+    pub extern "C" fn ask() -> u64 {
+        let line = ROOM.with(|r| std::mem::take(&mut *r.borrow_mut()));
+        leave(answer(&String::from_utf8_lossy(&line)))
+    }
+    /// After a call that ended early: cleans up and gives the answer for it.
+    #[no_mangle]
+    pub extern "C" fn fell() -> u64 {
+        shop(|s| { s.lent.clear(); s.written.clear(); s.fresh.clear(); std::mem::forget(std::mem::take(&mut s.kept)) });
+        let why = WORDS.with(|w| std::mem::take(&mut *w.borrow_mut()));
+        leave(refused(if why.is_empty() { "it crashed" } else { &why }))
+    }
+}
+#[cfg(target_arch = "wasm32")]
+use there::{back, guarded};
+#[cfg(target_arch = "wasm32")]
+pub fn run() {}
+"#
+
+/// What holds that program: Node on this Mac, and the same calls work in a browser.
+const SIDE_WEB: str = r#"
+// Holds a program made of Rust parts, by ReapoLens: one line in, one line out. The program is WebAssembly, so all it can
+// reach is what stands here.
+import { readFileSync, readSync, writeSync, openSync } from "node:fs";
+const said = new TextDecoder(), says = new TextEncoder();
+const nap = new Int32Array(new SharedArrayBuffer(4));
+let from = 0, rest = Buffer.alloc(0), over = false, waits;
+function hear() {
+  for (;;) {
+    const at = rest.indexOf(10);
+    if (at >= 0) { const l = rest.subarray(0, at); rest = rest.subarray(at + 1); return l; }
+    if (over) process.exit(0);
+    const more = Buffer.alloc(65536);
+    let n = 0;
+    try { n = readSync(from, more, 0, more.length, null); } catch (e) { if (e.code === "EAGAIN") { Atomics.wait(nap, 0, 0, 5); continue; } if (e.code !== "EOF") throw e; }
+    if (!n) over = true; else rest = Buffer.concat([rest, more.subarray(0, n)]);
+  }
+}
+const say = (b) => { for (let i = 0; i < b.length;) i += writeSync(1, b, i); writeSync(1, "\n"); };
+const it = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(process.argv[2])), { reapolens: {
+  back_(at, n) {
+    say(new Uint8Array(it.exports.memory.buffer, at, n));
+    for (;;) {
+      const l = hear();
+      if (/^\s*\{"(ok|how|why)"/.test(said.decode(l.subarray(0, 40)))) { waits = Uint8Array.from(l); return waits.length; }
+      say(ask(l));
+    }
+  },
+  fetch_(to) { new Uint8Array(it.exports.memory.buffer, to, waits.length).set(waits); },
+} });
+function ask(line) {
+  const x = it.exports, top = x.__stack_pointer.value;
+  let two;
+  try {
+    new Uint8Array(x.memory.buffer, x.room(line.length), line.length).set(line);
+    two = x.ask();
+  } catch (e) {
+    x.__stack_pointer.value = top;
+    if (e instanceof RangeError) return says.encode('{"how":"x","why":"it calls itself without end"}');
+    two = x.fell();
+  }
+  two = BigInt.asUintN(64, two);
+  return new Uint8Array(x.memory.buffer, Number(two >> 32n), Number(two & 0xffffffffn)).slice();
+}
+if (process.argv[3]) from = openSync(process.argv[3]);
+it.exports.start();
+for (;;) say(ask(hear()));
+"#

@@ -4,7 +4,7 @@ namespace app
 // jobs go into the outbox, and `main` hands them to the workers.
 
 @derive(Copy, Eq)
-pub enum Page { Chat, Discover, Shelf, Map, Roots, Build, Forecasts, Settings, Person }
+pub enum Page { Chat, Discover, Shelf, Map, Roots, Think, Build, Forecasts, Settings, Person }
 
 /// A repo on its way to the shelf.
 pub struct Taking {
@@ -17,7 +17,7 @@ pub struct Taking {
 }
 
 /// What the window wants from the Mac's clipboard. `main` has it.
-pub enum Clip { Nothing, Give { text: str }, Want, WantText, WantKey { brain: repolen.Brain } }
+pub enum Clip { Nothing, Give { text: str }, Want, WantText, WantKey { brain: repolen.Brain }, WantJev }
 
 pub struct State {
     pub page: Page = .Chat,
@@ -41,6 +41,9 @@ pub struct State {
     /// The key of this one is being checked, and what came of the last one.
     pub keying: Option<repolen.Brain> = .None,
     pub key_failed: str = "",
+    /// The same for the TypeSafe key.
+    pub jev_busy: bool = false,
+    pub jev_failed: str = "",
     /// What was copied for the Terminal, until that worked.
     pub signing: str = "",
     /// The start guide was asked for.
@@ -68,6 +71,9 @@ pub struct State {
     pub feed: repolen.Feed = repolen.Feed {},
     pub language: str = "",
     pub looking: bool = false,
+    /// What new repos are about is still being counted; which of the themes is open, by its name.
+    pub counting: bool = false,
+    pub theme: str = "",
     pub look_failed: str = "",
     /// The underrated repos of the last look.
     pub finds: repolen.Finds = repolen.Finds {},
@@ -123,6 +129,16 @@ pub struct State {
     pub sure_only: bool = false,
     /// The repo whose parts are being tried, how many are done and how many there are.
     pub trying: Option<(str, u64, u64)> = .None,
+    /// How far comparing what parts do is, and what it found the last time.
+    pub comparing: Option<(u64, u64)> = .None,
+    /// The ways to think, and where one is in them.
+    pub mind: Mind = Mind {},
+    pub bonds: Vec<workshop.Bond> = [],
+    /// Everything is being run with an example. Then what was typed for it, who did it with which call, and a sentence.
+    pub liking: bool = false,
+    pub like_for: str = "",
+    pub liked: Vec<(str, str)> = [],
+    pub like_note: str = "",
     pub try_stop: bool = false,
     pub try_failed: str = "",
     /// The part in the drawer.
@@ -312,6 +328,13 @@ pub enum Msg {
     OnlySure,
     /// Try the parts that weren't tried yet, of the chosen project or of all.
     TryParts,
+    FindBonds,
+    LikeThis,
+    /// Shows the repos behind something people suddenly build; the same again closes it.
+    SeeTheme(str),
+    /// Has the AI read a few of them, and say what's still missing.
+    AskTheme,
+    Think(ThinkMsg),
     /// Two small repos for somebody whose shelf is empty: taken apart, and their parts tried.
     Starter,
     StopTrying,
@@ -453,7 +476,12 @@ pub fn in_turns(parts: Vec<workshop.Part>) -> Vec<u64> {
 pub fn State.sift(mut s: State) {
     let out: Vec<u64> = []
     s.closest = false
-    if s.asked.trim().is_empty() {
+    if s.by_example() {
+        // Only what did it with the example, the best first.
+        for x in s.liked { if s.part(x.0) is .Some(i) { out.push(i) } }
+    } else if workshop.typed_example(s.asked).is_some() {
+        // An example isn't words to look for. There's nothing to show until it ran.
+    } else if s.asked.trim().is_empty() {
         // What runs comes first.
         let rest: Vec<u64> = []
         for i in in_turns(s.parts) { if s.parts[i].runs() { out.push(i) } else { rest.push(i) } }
@@ -488,6 +516,12 @@ pub fn State.sift(mut s: State) {
     s.hits = move out
     s.shown = PAGE_OF_CARDS
 }
+
+/// Whether what's typed is an example that everything was run with.
+pub fn State.by_example(s: State) -> bool { !s.like_for.is_empty() && s.like_for == s.asked.trim() }
+
+/// Whether the worker that runs parts is at something.
+pub fn State.trying_out(s: State) -> bool { s.trying.is_some() || s.comparing.is_some() || s.liking }
 
 /// Of the parts in sight that builds could run, bricks made of others among them: how many do, how many were tried, how many could still be, and all of them.
 pub fn State.tried(s: State) -> (u64, u64, u64, u64) {
@@ -560,6 +594,7 @@ pub fn update(mut s: State, msg: Msg) {
             s.want_keys = p == .Chat
             if p == .Discover && s.tab == .Trending { s.ask_trend(false) }
             if p == .Discover && s.tab == .Swipe { update(mut s, .Tab(.Swipe)) }
+            if p == .Think && s.mind.thought.is_none() { s.think_on() }
             if p == .Forecasts { s.ask_faces(foretold_repos(s.forecasts), false) }
             if p == .Build { s.own_up() }
             if p == .Build && s.table.fits.is_empty() && !s.table.asking { s.ask_fits() }
@@ -678,13 +713,30 @@ pub fn update(mut s: State, msg: Msg) {
             for r in STARTERS { s.forget(r) }
             s.start_next()
         },
-        .TryParts => if s.trying.is_none() {
+        .Think(x) => s.think(x),
+        .SeeTheme(name) => {
+            s.theme = if s.theme == name { "" } else { name.clone() }
+            if s.open_theme() is .Some(t) { s.ask_faces(t.repos) }
+        },
+        .AskTheme => if s.open_theme() is .Some(t) && s.ai.is_some() { let words: str = t.to_ask(); update(mut s, .SayNow(words)) },
+        .FindBonds => if !s.trying_out() {
+            s.comparing = .Some((0, 0))
+            s.try_stop = false
+            s.try_failed = ""
+            s.send(.FindBonds)
+        },
+        .LikeThis => if !s.trying_out() && workshop.typed_example(s.asked).is_some() {
+            s.liking = true
+            s.try_failed = ""
+            s.send(.LikeThis { asked: s.asked.trim().clone() })
+        },
+        .TryParts => if !s.trying_out() {
             s.trying = .Some((s.only.clone(), 0, 0))
             s.try_stop = false
             s.try_failed = ""
             s.send(.TryParts { repo: s.only.clone() })
         },
-        .StopTrying => if s.trying.is_some() && !s.try_stop {
+        .StopTrying => if (s.trying.is_some() || s.comparing.is_some()) && !s.try_stop {
             s.try_stop = true
             s.send(.StopTry, 0)
         },
@@ -992,7 +1044,7 @@ pub fn hear(mut s: State, news: News) {
     s.chime(news)
     s.react(news)
     match news {
-        .Links { .. } | .ToolsAdded { .. } | .KeyKept { .. } | .MacLook { .. } => s.linked(news),
+        .Links { .. } | .ToolsAdded { .. } | .KeyKept { .. } | .JevKept { .. } | .MacLook { .. } => s.linked(news),
         .Covered { .. } | .Starred { .. } => s.swiped(news),
         .Said { line } => s.line = line.clone(),
         .Shelf { all, bad, feed, ai, bill, chats, trend, forecasts, builds } => {
@@ -1055,6 +1107,7 @@ pub fn hear(mut s: State, news: News) {
         .Looked { feed } => {
             s.answered()
             s.looking = false
+            s.counting = true
             s.feed = feed.clone()
             s.ask_faces(climbers(s.feed))
         },
@@ -1162,6 +1215,30 @@ pub fn hear(mut s: State, news: News) {
             }
         },
         .Tried { repo, n, all } => if s.trying.is_some() { s.trying = .Some((repo.clone(), n, all)) },
+        .Bonds { all } => { s.bonds = all.clone() },
+        .Themed { language, themes, read, fakes, why } => {
+            s.counting = false
+            if !why.is_empty() || s.feed.language != language { return }
+            s.feed.themes = themes.clone()
+            s.feed.read = read
+            s.feed.fakes = fakes
+        },
+        .Thought { part, way, gambit, nth, thought } => s.thought_of(part, way, gambit, nth, thought),
+        .BondStep { n, all } => if s.comparing.is_some() { s.comparing = .Some((n, all)) },
+        .BondsOver { why } => {
+            s.answered()
+            s.comparing = .None
+            s.try_stop = false
+            s.try_failed = why.clone()
+        },
+        .LikeOver { asked, found, note } => {
+            s.answered()
+            s.liking = false
+            s.like_for = asked.clone()
+            s.liked = found.clone()
+            s.like_note = note.clone()
+            s.sift()
+        },
         .TriesOver { why } => {
             s.answered()
             s.trying = .None

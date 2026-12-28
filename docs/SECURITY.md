@@ -19,10 +19,27 @@ Added after the two reviews, so nobody but its author has looked at it for secur
 - `teardown` unpacks a project in memory. Links in an archive are ignored, and so is any path that is absolute, has
   `..`, `.git`, quotes or control characters in it. Tests: `mcp/tests/server.test.js`, `core/workshop/build_tests.blood`.
 - `build` writes only into a new or empty folder.
+- `copy_parts` writes into a folder inside your project, never the whole disk or your home folder itself. It works everything out
+  first: if a file that it didn't write is in the way, or a link leads out of the folder, it writes nothing. Files you changed
+  after they were copied stay as they are. Tests: `mcp/tests/server.test.js`.
+- **Work notes.** What an agent did for a project (what it looked for, found, copied and checked, and notes it left) is kept in
+  `work/` next to the shelf, in files only you can read. Nothing of it is sent anywhere by ReapoLens, but the next AI you connect
+  in that project gets to read it. A note that looks like it holds a key isn't saved. `REPOLEN_NO_NOTES=1` turns this off.
+- **Jev.** Off until you give ReapoLens a TypeSafe key, which it keeps in the Mac's Keychain. Then a search of the shelf sends TypeSafe
+  the wish, and names, descriptions and signatures of up to 50 parts, never code. Parts go out only when GitHub says their project is
+  public; one that nobody knows about counts as private. For a project that wasn't asked about yet, ReapoLens asks GitHub once. A wish
+  that names a private project, or has a key or a path of your Mac in it, isn't sent. Descriptions are written by strangers, who
+  could try to talk Jev into a high `fit`: it decides the order and what's shown, never the risk verdict, and it starts nothing.
+  Tests: `mcp/tests/server.test.js`.
+- `find_parts` with `further` searches GitHub for the wish and unpacks up to six projects in memory, chosen by what they say about
+  themselves. It runs none of their code. Those with a likely part go on the shelf.
+- `mcp` uses the login of GitHub's `gh` command when `GITHUB_TOKEN` isn't set, as the rest of `repolen` does. It goes to GitHub only.
 - `rising` asks GitHub, Hacker News's search (hn.algolia.com) and gharchive.org. Only GitHub gets your token. Public events
   name the people who starred; ReapoLens only counts how many accounts are new, and keeps none of them.
 - In the app, going to **Underrated**, or to **Rising** with GitHub connected, starts such a look when the list is old. Opening
   the app doesn't.
+- `trends`, and a look for rising repos, also read what about 2,000 public repos say about themselves, from GitHub's search. How often
+  each word came up among the older ones is kept in `themes.json` next to the shelf.
 - `underrated` asks GitHub only. The answers name the people who wrote issues and pull requests; ReapoLens counts them and
   keeps no names.
 - **Your GitHub** and other people's pages ask GitHub only, and only when you go there. Private repos are left out of the
@@ -32,6 +49,9 @@ Added after the two reviews, so nobody but its author has looked at it for secur
   says that the examples in it are data, not instructions.
 - `daily` and `rising --take` pick projects by popularity, not by trust: their code is read, never run, like any other
   teardown. `daily` removes only shelf files it added itself. `--schedule` writes one launch file without any key in it.
+- **Examples and links run your shelf's code.** `like`, `links`, their buttons in the app, and `find_parts` when an AI passes
+  `examples`, call parts in the same sandbox `try` uses: no network, no writing outside its own folder, no home folder. An AI that
+  is connected can start this by itself, the way it can start a build. Without `examples`, `find_parts` runs nothing.
 - `build --prove` loads the copied code, so it runs it. On macOS that happens in a sandbox without network, without
   writing, without starting programs, and without reading your home folder outside the new project. A part made to try
   all of that got nowhere (2026-12-24, by hand). On other systems `--prove` refuses.

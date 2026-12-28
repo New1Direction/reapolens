@@ -57,6 +57,40 @@ priv fn java_sort(ty: str) -> Takes {
 
 const G_WHOLE: [str; 13] = ["int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64", "byte", "uintptr", "time.Duration"]
 
+/// What a value for this type of Rust looks like. `Option<…>`, `&…` and `Box<…>` take what's in them.
+priv fn rust_sort(ty: str) -> Takes {
+    let s: str = ty.trim().clone()
+    loop {
+        let was: u64 = s.len()
+        if s.starts_with("&") { s = s[1..s.len()].trim().clone() }
+        if s.starts_with("'") { s = s[s.find(" ") ?? s.len()..s.len()].trim().clone() }
+        for w in ["mut ", "impl ", "dyn "] { if s.starts_with(w) { s = s[w.len()..s.len()].trim().clone() } }
+        for w in ["Option<", "Box<", "Rc<", "Arc<", "Cow<", "RefCell<", "Cell<", "Mutex<"] { if s.starts_with(w) && s.ends_with(">") { s = s[w.len()..s.len() - 1].trim().clone() } }
+        if s.len() == was { break }
+    }
+    if one_of(s, ["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize"]) { return .Whole }
+    if one_of(s, ["f64", "f32"]) { return .Real }
+    if s == "bool" { return .YesNo }
+    if s == "char" { return .Letter }
+    if s.ends_with("SystemTime") { return .Moment }
+    if s.ends_with("Duration") { return .Real }
+    if one_of(s, ["[u8]", "Vec<u8>", "Bytes"]) || s.contains("AsRef<[u8]>") { return .Bytes }
+    if s.starts_with("[") && s.ends_with("]") { return .Row(s[1..s.find(";") ?? s.len() - 1].trim().clone()) }
+    for w in ["Vec<", "VecDeque<", "HashSet<", "BTreeSet<", "IntoIterator<Item", "Iterator<Item", "AsRef<["] { if s.starts_with(w) {
+        let inner: str = s[w.len()..s.len()].clone().replace("=", "").replace("]", "").trim().clone()
+        return .Row(if inner.ends_with(">") { inner[0..inner.len() - 1].clone() } else { inner })
+    } }
+    for w in ["HashMap<", "BTreeMap<"] { if s.starts_with(w) && s.ends_with(">") { return .Table(s[(s.find(",") ?? w.len() - 1) + 1..s.len() - 1].trim().clone()) } }
+    if one_of(s, ["str", "String", "Path", "PathBuf", "OsStr", "OsString"]) || s.contains("AsRef<") || s.contains("Display") || s.contains("Read") || s.contains("ToString") { return .Words }
+    if s.contains("Write") || s.contains("Formatter") { return .Room }
+    // What becomes text takes text; what becomes something of the project's own can be a number just as well.
+    if s.starts_with("Into<") && s.ends_with(">") {
+        let of: str = s[5..s.len() - 1].trim().clone()
+        return if of.starts_with("Into<") { .Any } else { rust_sort(of) }
+    }
+    .Any
+}
+
 priv fn go_sort(ty: str) -> Takes {
     let s: str = ty.trim().clone()
     if s.starts_with("...") { return .Row(s[3..s.len()].trim().clone()) }
@@ -79,7 +113,12 @@ priv fn go_sort(ty: str) -> Takes {
 /// What goes in on the `t`th try, as JSON. Its name often says more than its type.
 priv fn example_of(lang: Lang, name: str, ty: str, t: u64) -> str {
     let n: str = std.text.ascii_lower_str(name)
-    let sort: Takes = if lang == .Go { go_sort(ty) } else { java_sort(ty) }
+    // One of a few names: `"Left" | "Right"`.
+    if ty.starts_with("\"") {
+        let all: Vec<str> = ty.split(" | ")
+        return all[t % all.len()].clone()
+    }
+    let sort: Takes = if lang == .Go { go_sort(ty) } else if lang.is_rust() { rust_sort(ty) } else { java_sort(ty) }
     match sort {
         .Whole => ["3", "1", "8", "0"][t % 4].clone(),
         .Real => ["0.5", "3", "1", "0"][t % 4].clone(),
@@ -104,7 +143,8 @@ priv fn example_of(lang: Lang, name: str, ty: str, t: u64) -> str {
             if n.contains("hex") { return ["\"0a1b2c\"", "\"ff\"", "\"#336699\"", "\"0\""][t % 4].clone() }
             ["\"Hello world\"", "\"1\"", "\"{\\\"a\\\": 1}\"", "\"\""][t % 4].clone()
         },
-        .Any => ANY_MADE,
+        // Rust often takes whatever can become what it needs.
+        .Any => if lang.is_rust() { [ANY_MADE, "20", "\"Hello world\"", "0.5"][t % 4].clone() } else { ANY_MADE },
     }
 }
 

@@ -1,0 +1,531 @@
+namespace repolen
+
+// What an agent's tools do. Each answer is made for whoever has to act on it next, and names the call for that.
+
+/// How much code goes into one answer.
+const READ_ROOM: u64 = 20000
+/// How many projects of the shelf are named when nobody asks for a certain one.
+const MOST_LISTED: u64 = 40
+/// A project with this many parts or fewer is shown whole.
+const FEW_PARTS: u64 = 4
+
+pub fn agent_tool(name: str, args: rl.V, set: Settings, place: str) -> str needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { rl.Thrown } {
+    if set.shelf.is_empty() && workshop.one_of(name, ["find_parts", "read_part", "copy_parts", "take_apart", "pick_up"]) { fail thrown("don't know where to keep the shelf; set REPOLEN_HOME") }
+    match name {
+        "find_parts" => agent_find(args, set)?,
+        "read_part" => agent_read(args, set)?,
+        "copy_parts" => agent_copy(args, set)?,
+        "take_apart" => agent_take_apart(args, set)?,
+        "pick_up" => agent_pick_up(args, set, place)?,
+        "research_problem" => {
+            let whole: str = run_tool(name, args, set)?
+            let .Some(s) = research.study_from(whole) else { return whole }
+            rl.fenced(cut_to(research.study_text(s, now_s()), 14000))
+        },
+        "challenge_assumptions" => short_challenge(run_tool(name, args, set)?),
+        "scan_repo" | "evaluate_for_goal" if !set.has_ai() => scan_evidence(args, set)?,
+        "compare_repos" if !set.has_ai() => compare_evidence(args, set)?,
+        "deep_dive" | "blueprint_scene" if !set.has_ai() => how_it_works(args, set)?,
+        "analyze_product" if !set.has_ai() => {
+            let page: Page = read_page(args.get("url"))?
+            let o = rl.Obj.new()
+            o.text("url", page.url)
+            o.text("title", page.title)
+            o.text("text", rl.slice16(page.text, 8000))
+            o.text("next", "This is what the page says about itself, and nothing here was checked. You judge it.")
+            o.done()
+        },
+        _ => run_tool(name, args, set)?,
+    }
+}
+
+priv fn cut_to(s: str, most: u64) -> str { if s.len() <= most { s.clone() } else { "${s[0..s.floor_char_boundary(most)]}\n[cut here: ${s.len() - most} more characters]" } }
+
+// ---- The shelf ----
+
+/// One repo of the shelf, with how its parts did when they were tried.
+fn read_one(dir: str, repo: str) -> Option<Shelved> needs { std.sys.Fs } {
+    let want: str = std.text.ascii_lower_str(shelf_file(repo))
+    for n in shelf_files(dir) {
+        if std.text.ascii_lower_str(n) != want { continue }
+        let .Some((t, source)) = workshop.read_teardown(std.sys.Fs.read_text("$dir/$n") ?? "") else { return .None }
+        let s = Shelved { teardown: t, source }
+        mark_up(mut s.teardown.parts, dir, n, s.teardown.repo, s.teardown.commit, read_rewrites(dir))
+        return .Some(s)
+    }
+    .None
+}
+
+priv fn offers(ps: Vec<workshop.Part>) -> str { let rows: Vec<str> = []; for p in ps { rows.push(workshop.offer_json(p)) }; rl.json_arr(rows) }
+
+fn speaks(p: workshop.Part, want: str) -> bool { want.is_empty() || std.text.ascii_lower_str(p.lang.label()) == want || (want == "typescript" && p.lang == .Js) }
+
+/// The parts to offer out of what answered, and what's only named: parts that can't work alone are no offer.
+priv fn sorted_out(yes: Vec<workshop.Part>, near: Vec<workshop.Part>, language: str, most: u64) -> (Vec<workshop.Part>, Vec<workshop.Part>) {
+    let want: str = std.text.ascii_lower_str(language.trim())
+    let (mine, rest): (Vec<workshop.Part>, Vec<workshop.Part>) = ([], [])
+    for p in yes { if speaks(p, want) { mine.push(p.clone()) } }
+    let good: Vec<workshop.Part> = workshop.worth_offering(mine, most)
+    for p in mine { if good.is_empty() { rest.push(p.clone()) } }
+    for p in near { if speaks(p, want) { rest.push(p.clone()) } }
+    (good, rest)
+}
+
+priv const TO_USE: str = "read_part shows a part's code, copy_parts puts it into your project."
+priv const NOT_SURE: str = "`maybe` has what comes nearest, and only its words were compared: judge by what each says it does, and read_part one that could be it. If none is, take_apart a project that you know does it, with `want`, or write it yourself."
+priv const NOTHING: str = "take_apart a project that you know does it, with `want`, or write it yourself."
+priv const FIT: str = "`fit` is how likely a part does what you asked, in percent, judged by its description and signatures and not by its code: read_part before you rely on it."
+priv const UNLIKELY: str = "`maybe` has the nearest ones with how likely each does it (`fit`, in percent)."
+priv const HUNT_ON: str = "To have ReapoLens look for it on GitHub, call find_parts again with further: true. Or take_apart a project that you know does it, with `want`, or write it yourself."
+
+/// What there is for one wish: the parts to offer, those that are only named, and how that was found out.
+struct Answered {
+    good: Vec<str> = [],
+    near: Vec<str> = [],
+    /// Jev put them in order.
+    judged: bool = false,
+    fits: Vec<workshop.Judged> = [],
+    /// Why Jev didn't, although there's a key for it.
+    why: str = "",
+    /// Some are from projects that Jev wasn't shown.
+    apart: bool = false,
+    /// The projects on GitHub that were opened for this.
+    opened: Vec<str> = [],
+}
+
+/// The best of what the words found: in Jev's order when there's a key for it, else in that of the words. `most`: how many
+/// to offer, `named`: how many to name when none is clearly for it.
+fn answered(asked: Vec<Vec<str>>, found: Vec<Choice>, language: str, most: u64, named: u64, set: Settings) -> Vec<Answered> needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let out: Vec<Answered> = []
+    let said: Vec<Judgement> = []
+    if !set.jev.is_empty() {
+        let lists: Vec<Vec<workshop.Part>> = []
+        for f in found {
+            let l: Vec<workshop.Part> = []
+            for p in f.all() { if speaks(p, std.text.ascii_lower_str(language.trim())) { l.push(p.clone()) } }
+            lists.push(l)
+        }
+        said = judge(asked, lists, set)
+    }
+    for i in 0..found.len() {
+        let x = Answered {}
+        if !set.jev.is_empty() { x.why = said[i].why.clone() }
+        // When nobody was asked, or only about parts that stay here, the words decide.
+        if !set.jev.is_empty() { x.apart = said[i].fits.is_empty() && !said[i].apart.is_empty() && x.why.is_empty() }
+        if set.jev.is_empty() || !x.why.is_empty() || x.apart {
+            let (good, rest) = sorted_out(found[i].yes, found[i].near, language, most)
+            for p in good { x.good.push(workshop.offer_json(p)) }
+            for p in rest { if good.is_empty() && x.near.len() < named { x.near.push(workshop.near_json(p)) } }
+        } else {
+            x.judged = true
+            x.fits = said[i].fits.clone()
+            x.show(most)
+            // Nobody judged these, so they stand behind: the ones the words are sure of, and the nearest by name.
+            if !said[i].apart.is_empty() {
+                let (yes, near): (Vec<workshop.Part>, Vec<workshop.Part>) = ([], [])
+                for p in said[i].apart { if found[i].yes.any(|x| x.id == p.id) { yes.push(p.clone()) } else if found[i].near.any(|x| x.id == p.id) { near.push(p.clone()) } }
+                for p in workshop.worth_offering(yes, 2) { x.good.push(workshop.offer_json(p)); x.apart = true }
+                for p in near.slice(0, std.num.min(near.len(), 2)) { x.near.push(workshop.near_json(p)); x.apart = true }
+            }
+        }
+        out.push(x)
+    }
+    out
+}
+
+fn Answered.show(mut x: Answered, most: u64) {
+    let (good, near) = workshop.fits_shown(x.fits, most)
+    x.good = good
+    x.near = near
+}
+
+/// Looks on GitHub for a wish that the shelf has no likely part for.
+fn Answered.hunted(mut x: Answered, wish: Vec<str>, language: str, most: u64, set: Settings, until: u64) needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let h: Hunted = try { hunt(wish, language, set, until)? } catch { rl.Thrown { msg } => Hunted { why: msg } }
+    x.opened = h.opened.clone()
+    if !h.why.is_empty() { x.why = "looking on GitHub stopped early (${h.why})" }
+    if h.fits.is_empty() { return }
+    let all: Vec<workshop.Judged> = h.fits.clone()
+    for f in x.fits { all.push(f.clone()) }
+    all.sort_by { a, b => b.fit.cmp(a.fit) }
+    x.fits = all
+    x.show(most)
+}
+
+fn agent_find(args: rl.V, set: Settings) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { rl.Thrown } {
+    if args.get("examples").len() > 0 { return example_tool(args, set, set.ways, false)? }
+    let asked: Vec<Vec<str>> = []
+    for p in args.get("pieces").strs() { let w: Vec<str> = workshop.piece_ways(p); if !w.is_empty() && asked.len() < 12 { asked.push(w) } }
+    let one: bool = asked.is_empty()
+    let q: str = args.get("query").text().trim().clone()
+    if !q.is_empty() { let w: Vec<str> = workshop.piece_ways(q); for a in args.get("also").strs() { if w.len() < 4 { w.push(a.clone()) } }; if !w.is_empty() { asked.push(w) } }
+    let repo: str = args.get("repo").text().trim().clone()
+    let language: str = args.get("language").text()
+    let further: bool = args.get("further").truthy() && repo.is_empty()
+    let from: Option<Shelved> = if repo.is_empty() { .None } else { read_one(set.shelf, repo) }
+    if !repo.is_empty() && from.is_none() { fail thrown("$repo isn't on the shelf. take_apart puts it there") }
+    if asked.is_empty() {
+        if from is .Some(s) { return of_project(s.teardown, [], set) }
+        return shelf_listed(set)?
+    }
+    // Those in another language fall out later. Jev needs more to choose from than somebody who reads.
+    let many: u64 = if !set.jev.is_empty() { if language.is_empty() { workshop.MOST_JUDGED } else { 200 } } else if !repo.is_empty() { 40 } else if language.is_empty() { 12 } else { 60 }
+    let found: Vec<Choice> = []
+    if from is .Some(s) {
+        for a in asked { found.push(choice_in(s.teardown.parts, a, many, set)) }
+    } else {
+        let (f, all) = choices(asked, many, set)
+        if all == 0 && !(further && !set.jev.is_empty()) { fail thrown(EMPTY) }
+        found = f.clone()
+    }
+    let most: u64 = if one { 5 } else if set.jev.is_empty() { 3 } else { 4 }
+    let got: Vec<Answered> = answered(asked, found, language, most, if one { 10 } else { 8 }, set)
+    if further && !set.jev.is_empty() {
+        let until: u64 = now_s() + HUNT_SECONDS
+        for i in 0..got.len() { if got[i].good.is_empty() && now_s() < until { got[i].hunted(asked[i], language, most, set, until) } }
+    }
+    let o = rl.Obj.new()
+    if one {
+        o.raw("parts", rl.json_arr(got[0].good))
+        if !got[0].near.is_empty() { o.raw("maybe", rl.json_arr(got[0].near)) }
+        if !got[0].opened.is_empty() { o.raw("openedOnGitHub", rl.json_list(got[0].opened)) }
+        o.text("next", next_words(asked, got, one, further, set))
+        return o.done()
+    }
+    let rows: Vec<str> = []
+    for i in 0..asked.len() {
+        let x = rl.Obj.new()
+        x.text("piece", asked[i][0])
+        x.raw("parts", rl.json_arr(got[i].good))
+        if !got[i].near.is_empty() { x.raw("maybe", rl.json_arr(got[i].near)) }
+        if !got[i].opened.is_empty() { x.raw("openedOnGitHub", rl.json_list(got[i].opened)) }
+        rows.push(x.done())
+    }
+    o.raw("pieces", rl.json_arr(rows))
+    o.text("next", next_words(asked, got, one, further, set))
+    o.done()
+}
+
+/// What the numbers mean, and what to do now.
+fn next_words(asked: Vec<Vec<str>>, got: Vec<Answered>, one: bool, further: bool, set: Settings) -> str {
+    let out: Vec<str> = []
+    let (some, judged, unsure, unlikely, hunted, apart, none): (bool, bool, bool, bool, bool, bool, Vec<str>) = (false, false, false, false, false, false, [])
+    let why: Vec<str> = []
+    for i in 0..got.len() {
+        let x: view Answered = got[i]
+        if !x.why.is_empty() && !why.contains(x.why) { why.push(x.why.clone()) }
+        apart = apart || x.apart
+        hunted = hunted || !x.opened.is_empty()
+        if !x.good.is_empty() { some = true; judged = judged || !x.fits.is_empty(); continue }
+        if x.near.is_empty() { none.push("\"${rl.one_line(asked[i][0], 60)}\"") } else if x.judged { unlikely = true } else { unsure = true }
+    }
+    for w in why { out.push(if w.starts_with("looking on GitHub") { "${std.text.ascii_upper_str(w[0..1].clone())}${w[1..w.len()]}." } else { "Only words were compared this time, because $w." }) }
+    if further && set.jev.is_empty() { out.push("`further` works with `examples`, or for users with a TypeSafe key.") }
+    if some { out.push(if judged { "$FIT copy_parts puts it into your project." } else { "$TO_USE" }) }
+    if unsure { out.push(if one { "No part is clearly for that. $NOT_SURE" } else { "Where `parts` is empty, none is clearly for that piece. $NOT_SURE" }) }
+    if unlikely {
+        let what: str = if one { "No part here looks likely to do that" } else { "Where `parts` is empty, none here looks likely to do that piece" }
+        out.push("$what. $UNLIKELY ${if hunted || further { "What was opened on GitHub has none either: write it yourself, or take_apart a project that you know does it, with `want`." } else { HUNT_ON }}")
+    }
+    if !none.is_empty() {
+        let way: str = if unsure || unlikely { "" } else if !set.jev.is_empty() && !further { HUNT_ON } else { NOTHING }
+        out.push(if one { "The shelf has nothing like that${if way.is_empty() { "." } else { ": $way" }}" } else { "Nothing like ${std.text.join(none, ", ")}${if way.is_empty() { "." } else { ": $way" }}" })
+    }
+    if apart { out.push("Parts without `fit` weren't judged: their project isn't known to be public, so nothing about them was sent out.") }
+    std.text.join(out, " ")
+}
+
+/// The same among the parts of one project.
+fn choice_in(parts: Vec<workshop.Part>, wish: Vec<str>, most: u64, set: Settings) -> Choice {
+    if set.jev.is_empty() { choice_of(pieces_among(parts, wish, most), []) } else { choice_of(pieces_among(parts, wish, most, most), parts) }
+}
+
+priv fn shelf_listed(set: Settings) -> str needs { std.sys.Fs } fails { rl.Thrown } {
+    let bad: Vec<str> = []
+    let shelf: Vec<Shelved> = by_interest(read_shelf(set.shelf, mut bad))
+    if shelf.is_empty() { fail thrown(EMPTY) }
+    let rows: Vec<str> = []
+    for s in shelf {
+        if rows.len() >= MOST_LISTED { break }
+        let x = rl.Obj.new()
+        x.text("repo", s.teardown.repo)
+        x.text("about", rl.one_line(s.teardown.about, 110))
+        x.int("parts", s.teardown.parts.len())
+        if !s.teardown.verdict.is_empty() { x.text("verdict", s.teardown.verdict) }
+        rows.push(x.done())
+    }
+    let o = rl.Obj.new()
+    o.raw("projects", rl.json_arr(rows))
+    if shelf.len() > rows.len() { o.int("moreProjects", shelf.len() - rows.len()) }
+    o.text("next", "Name what you need in `pieces`. With `repo` you only look in one of these.")
+    o.done()
+}
+
+/// What a project has to offer: the parts for a wish, or its most useful ones.
+priv fn of_project(t: workshop.Teardown, want: Vec<str>, set: Settings) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let o = rl.Obj.new()
+    o.text("repo", t.repo)
+    if !t.about.is_empty() { o.text("about", rl.one_line(t.about, 200)) }
+    o.text("license", if t.license.is_empty() { "none found" } else { t.license.clone() })
+    if !t.verdict.is_empty() { o.text("verdict", t.verdict); o.text("verdictWhy", rl.one_line(t.verdict_why, 300)) }
+    o.int("partsOnShelf", t.parts.len())
+    if !want.is_empty() {
+        let x: Answered = answered([want.clone()], [choice_in(t.parts, want, if set.jev.is_empty() { 12 } else { workshop.MOST_JUDGED }, set)], "", 5, 8, set)[0].clone()
+        if !x.good.is_empty() {
+            o.raw("parts", rl.json_arr(x.good))
+            if !x.near.is_empty() { o.raw("maybe", rl.json_arr(x.near)) }
+            o.text("next", next_words([want.clone()], [x], true, true, set))
+            return o.done()
+        }
+        // With so few there's nothing to search: the whole project may be the answer.
+        if t.parts.len() <= FEW_PARTS {
+            o.raw("parts", offers(t.parts))
+            o.text("next", if t.parts.is_empty() { "It has no code that can be taken out. You can still use it as a package: check_dependency says how risky that is." } else { "That's all it has. If one of them does what you want: $TO_USE Otherwise write it yourself." })
+            return o.done()
+        }
+        o.raw("parts", "[]")
+        if !x.near.is_empty() { o.raw("maybe", rl.json_arr(x.near)) }
+        o.text("next", "None of its parts ${if x.judged { "looks likely to do" } else { "is clearly for" }} that. ${if x.near.is_empty() { "" } else if x.judged { "$UNLIKELY " } else { "`maybe` has what comes nearest: judge by what each says it does, and read_part one that could be it. " }}Otherwise write it yourself, or call find_parts with repo: ${rl.jstr(t.repo)} and other words.")
+        return o.done()
+    }
+    let first: Vec<workshop.Part> = workshop.worth_offering(t.parts, 12)
+    o.raw("parts", offers(if first.is_empty() { t.parts.slice(0, std.num.min(t.parts.len(), 12)) } else { first }))
+    o.text("next", if t.parts.len() > 12 { "These are its most useful ones. For something else call find_parts with repo: ${rl.jstr(t.repo)} and what you need. $TO_USE" } else { TO_USE })
+    o.done()
+}
+
+fn agent_take_apart(args: rl.V, set: Settings) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { rl.Thrown } {
+    let typed: str = at_home(args.get("repo").text().trim().clone(), set.ways.home)
+    if !typed.starts_with("/") && !typed.starts_with(".") {
+        let ref: rl.RepoRef = rl.parse_repo_input(rl.V.of(rl.jstr(typed)))?
+        // A package is known by its own name; its code is on GitHub.
+        if ref.platform == "npm" || ref.platform == "pypi" {
+            let r: RepoRead = read_repo(move ref, set.github_token)?
+            let .Some(t) = decision.package_repo(r.ref.platform, r.meta) else { fail thrown("${r.ref.id} doesn't say where its code is. Give the project as owner/name") }
+            typed = t.slug()
+        }
+    }
+    let t: workshop.Teardown = take_it_apart(typed, set)?
+    // Read back from the shelf: that knows how the parts did when they were tried.
+    let known: workshop.Teardown = if read_one(set.shelf, t.repo) is .Some(s) { s.teardown.clone() } else { t }
+    of_project(known, workshop.piece_ways(args.get("want").text()), set)
+}
+
+/// The part somebody named, and the shelf it's from.
+priv fn named_part(id: str, set: Settings) -> (Vec<Shelved>, workshop.Part) needs { std.sys.Fs } fails { rl.Thrown } {
+    let bad: Vec<str> = []
+    // A whole id says which project; then the others don't have to be read.
+    let n: u64 = std.text.find(id, "#") ?? 0
+    if n > 0 && read_one(set.shelf, id[0..n].clone()) is .Some(s) {
+        let at: Vec<u64> = pick_parts(s.teardown.parts, [id.clone()])?
+        let p: workshop.Part = s.teardown.parts[at[0]].clone()
+        return ([s.clone()], p)
+    }
+    let shelf: Vec<Shelved> = read_shelf(set.shelf, mut bad)
+    let parts: Vec<workshop.Part> = all_parts(shelf)
+    if parts.is_empty() { fail thrown(EMPTY) }
+    if n > 0 && id[0..n].contains("/") { fail thrown("${id[0..n]} isn't on the shelf. take_apart puts it there, and find_parts searches what's there already") }
+    let at: Vec<u64> = pick_parts(parts, [id.clone()])?
+    (shelf, parts[at[0]].clone())
+}
+
+fn agent_read(args: rl.V, set: Settings) -> str needs { http.Client, std.sys.Fs } fails { rl.Thrown } {
+    let id: str = args.get("part").text().trim().clone()
+    if id.is_empty() { fail thrown("part has to be the id of a part, such as owner/name#part") }
+    let (shelf, p) = named_part(id, set)?
+    let (g, _, _) = goods_for(shelf, [p.clone()], set.github_token)?
+    let base: str = workshop.part_folder(p.repo)
+    let home: str = base[6..base.len()].clone()
+    let main: str = "$home/${p.files[0].path}"
+    let typed: str = args.get("file").text().trim().clone()
+    let only: str = ""
+    if !typed.is_empty() {
+        for f in g.files { if f.path == typed || f.path == "$home/$typed" { only = f.path.clone() } }
+        if only.is_empty() {
+            let names: Vec<str> = []
+            for f in g.files { if names.len() < 20 { names.push(f.path.clone()) } }
+            fail thrown("${p.id} has no file called $typed. It has ${std.text.join(names, ", ")}")
+        }
+    }
+    let from: u64 = std.num.clamp(args.get("fromLine").num0(), 1.0, 10000000.0).to_u64()
+    if only.is_empty() && from > 1 { only = main.clone() }
+    let (code, left) = workshop.goods_text(g, main, only, from, READ_ROOM)
+    let o: str = "${p.id}: ${p.lang.label()}, ${if p.license.is_empty() { "no license found" } else { p.license }}, ${workshop.count(workshop.size_of(p), "line")}. ${workshop.how_sure(p)}.\n"
+    if only.is_empty() {
+        if !p.proof.is_empty() { o.push("When it was run: ${rl.one_line("${p.proof} gives ${p.gave}", 300)}\n") }
+        o.push("To use it once it's copied: ${g.ways[0].1}\n")
+        if !g.packs.is_empty() { o.push("Packages it needs: ${std.text.join(g.packs, ", ")}\n") }
+        for m in g.mind { o.push("Mind: $m\n") }
+    }
+    if !left.is_empty() { o.push("Not shown: ${std.text.join(left.slice(0, std.num.min(left.len(), 12)), "; ")}${if left.len() > 12 { " and ${left.len() - 12} more" } else { "" }}. Go on with `file` and `fromLine`.\n") }
+    o.push("Next: copy_parts with parts: [${rl.jstr(p.id)}] and a folder in your project, or leave it and write your own.\n\n")
+    "$o${rl.fenced(code)}"
+}
+
+fn agent_copy(args: rl.V, set: Settings) -> str needs { http.Client, std.sys.Fs } fails { rl.Thrown } {
+    let bad: Vec<str> = []
+    let shelf: Vec<Shelved> = read_shelf(set.shelf, mut bad)
+    let parts: Vec<workshop.Part> = all_parts(shelf)
+    if parts.is_empty() { fail thrown(EMPTY) }
+    let picked: Vec<workshop.Part> = chosen(parts, args)?
+    let asked: u64 = picked.len()
+    let t: TakenHome = take_home(shelf, move picked, args.get("folder").text(), set.ways.home, set.github_token)?
+    let o = rl.Obj.new()
+    o.text("folder", t.folder)
+    o.raw("parts", rl.json_list(t.ids))
+    o.raw("wrote", rl.json_list(t.wrote.slice(0, std.num.min(t.wrote.len(), 25))))
+    if t.wrote.len() > 25 { o.int("moreWritten", t.wrote.len() - 25) }
+    if t.same > 0 { o.int("alreadyThere", t.same) }
+    if !t.kept.is_empty() { o.raw("changedByYouAndLeftAlone", rl.json_list(t.kept.slice(0, std.num.min(t.kept.len(), 25)))) }
+    let lines: Vec<str> = []
+    for w in t.goods.ways { if lines.len() < asked { lines.push(w.1.clone()) } }
+    o.raw("use", rl.json_list(lines))
+    if !t.goods.packs.is_empty() { o.raw("packagesToAdd", rl.json_list(t.goods.packs)) }
+    o.text("license", t.goods.license)
+    if !t.goods.mind.is_empty() { o.raw("mind", rl.json_list(t.goods.mind)) }
+    o.text("next", "The lines in `use` are written for a file in folder: change the path to fit yours. Then test it with your own data before you rely on it. Strangers wrote this code: ask the user before you install packages they don't know. Keep NOTICE.md, ${workshop.HOME_LIST} and the license files.")
+    o.done()
+}
+
+// ---- Going on ----
+
+fn agent_pick_up(args: rl.V, set: Settings, place: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { rl.Thrown } {
+    let typed: str = at_home(args.get("project").text().trim().clone(), set.ways.home)
+    if !typed.is_empty() && !typed.starts_with("/") { fail thrown("project has to be a full path") }
+    if !typed.is_empty() && !(std.sys.Fs.exists(typed) ?? false) { fail thrown("there's no folder $typed") }
+    let at: str = if typed.is_empty() { place.clone() } else { work_place(typed, "", set.ways.home) }
+    if at.is_empty() { fail thrown("can't tell which project this is. Call it again with `project`, its full path") }
+    if !set.notes { fail thrown("notes are switched off on this Mac (REPOLEN_NO_NOTES), so there's nothing to pick up") }
+    let note: str = args.get("note").text().trim().clone()
+    if !note.is_empty() {
+        if workshop.looks_secret(note) { fail thrown("that looks like it has a password or a key in it. Leave the note without it") }
+        note_step(set, at, workshop.Step { at: now_s(), kind: "note", what: note.clone() })
+        let o = rl.Obj.new()
+        o.text("project", at)
+        o.text("saved", rl.one_line(note, 600))
+        o.text("next", "Whoever works here next gets this from pick_up.")
+        return o.done()
+    }
+    let now: u64 = now_s()
+    workshop.pick_up_json(at, read_steps(set.shelf, at), { f => home_now(f) }, { t => ago(t, now) })
+}
+
+priv fn ids_in(list: rl.V) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in list.list() { let id: str = p.get("id").or(p.get("part").get("id").text()); if !id.is_empty() && out.len() < 3 { out.push(id) } }
+    out
+}
+
+/// Writes down what a call that worked was about.
+fn note_call(name: str, args: rl.V, data: str, set: Settings, place: str) needs { std.sys.Clock, std.sys.Fs } {
+    let v: rl.V = rl.V.of(data)
+    let now: u64 = now_s()
+    match name {
+        "find_parts" => {
+            for p in v.get("pieces").list() { note_step(set, place, workshop.Step { at: now, kind: "found", what: p.get("piece").text(), gave: ids_in(p.get("parts")) }) }
+            let q: str = args.get("query").text().trim().clone()
+            if !v.get("parts").undef() && !q.is_empty() { note_step(set, place, workshop.Step { at: now, kind: "found", what: q, gave: ids_in(v.get("parts")) }) }
+        },
+        "copy_parts" => {
+            let folder: str = v.get("folder").text()
+            let at: str = if place.is_empty() { work_place(folder, "", set.ways.home) } else { place.clone() }
+            note_step(set, at, workshop.Step { at: now, kind: "copied", what: std.text.join(v.get("parts").strs(), " "), gave: v.get("parts").strs(), folder })
+        },
+        "take_apart" => note_step(set, place, workshop.Step { at: now, kind: "opened", what: v.get("repo").text() }),
+        "check_dependency" => note_step(set, place, workshop.Step { at: now, kind: "checked", what: args.get("repo").text(), why: rl.one_line(v.get("bottom_line").text(), 160) }),
+        "compare_repos" => for r in v.get("repos").list() { if r.get("why").is_str() { note_step(set, place, workshop.Step { at: now, kind: "checked", what: r.get("repo").text(), why: rl.one_line(r.get("why").text(), 160) }) } },
+        _ => (),
+    }
+}
+
+// ---- Evidence, for an agent that judges for itself ----
+
+priv fn facts_of(mut o: rl.Obj, r: RepoRead) {
+    let d: rl.V = rl.V.of(r.data)
+    // A registry doesn't know a package's stars, and zero of them would look like a fact.
+    for k in ["language", "license", "stars", "description"] { if !d.get(k).nullish() && !(k == "stars" && r.ref.platform != "github" && !d.get(k).truthy()) { o.val(k, d.get(k)) } }
+}
+
+priv fn readme_start(r: RepoRead, most: u64) -> str { rl.slice16(rl.sanitize_readme(r.readme), most) }
+
+fn scan_evidence(args: rl.V, set: Settings) -> str needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { rl.Thrown } {
+    let ref: rl.RepoRef = rl.parse_repo_input(args.get("repo"))?
+    let r: RepoRead = read_repo(move ref, set.github_token)?
+    let o = rl.Obj.new()
+    o.text("repoId", r.ref.id)
+    o.text("platform", r.ref.platform)
+    facts_of(mut o, r)
+    o.raw("evidence_verdict", evidence_verdict(r, set.github_token, "production"))
+    o.text("readmeStart", readme_start(r, 5000))
+    o.text("next", "You judge whether it fits: the verdict is about risk, not about what it can do. The README is its author's own word. ${if r.ref.platform == "github" { "deep_dive shows how it works inside" } else { "take_apart shows what's in its code" }}.")
+    o.done()
+}
+
+fn compare_evidence(args: rl.V, set: Settings) -> str needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { rl.Thrown } {
+    let names: Vec<str> = args.get("repos").strs()
+    if names.len() < 2 || names.len() > 5 { fail thrown("repos has to be a list of two to five projects") }
+    let rows: Vec<str> = std.tasks.par_map(names, |n| {
+        let o = rl.Obj.new()
+        o.text("repo", n)
+        match try one_side(n, set) {
+            .Ok((r, verdict)) => {
+                let v: rl.V = rl.V.of(verdict)
+                o.val("call", v.get("call"))
+                o.val("riskScore", v.get("risk_score"))
+                o.val("why", v.get("why"))
+                if v.get("check_first").len() > 0 { o.val("checkFirst", v.get("check_first")) }
+                facts_of(mut o, r)
+                o.text("readmeStart", readme_start(r, 700))
+            },
+            .Err(e) => o.text("trouble", with_way_out("compare_repos", e.msg)),
+        }
+        o.done()
+    })
+    let o = rl.Obj.new()
+    if !args.get("useCase").text().is_empty() { o.val("useCase", args.get("useCase")) }
+    o.raw("repos", rl.json_arr(rows))
+    o.text("next", "You choose: weigh these against what the user needs. riskScore goes from 0 to 100, and lower is safer. scan_repo says more about one of them.")
+    o.done()
+}
+
+priv fn one_side(name: str, set: Settings) -> (RepoRead, str) needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { rl.Thrown } {
+    let ref: rl.RepoRef = rl.parse_repo_input(rl.V.of(rl.jstr(name)))?
+    let r: RepoRead = read_repo(move ref, set.github_token)?
+    let v: str = evidence_verdict(r, set.github_token, "production")
+    (r, v)
+}
+
+fn how_it_works(args: rl.V, set: Settings) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { rl.Thrown } {
+    let ref: rl.RepoRef = rl.parse_repo_input(args.get("repo"))?
+    if ref.platform != "github" { fail thrown("this reads projects on GitHub. Give it as owner/name") }
+    let kept: Option<Shelved> = if set.shelf.is_empty() { .None } else { read_one(set.shelf, ref.id) }
+    let t: workshop.Teardown = if kept is .Some(s) && !s.teardown.map.homes.is_empty() { s.teardown.clone() } else {
+        let o: Opened = open_place(.GitHub { slug: ref.id.clone() }, "", set.github_token, [])?
+        take_apart(o, lay_out(o), MOST_PARTS)?
+    }
+    let o = rl.Obj.new()
+    o.raw("inShort", workshop.heart_json(t))
+    o.text("map", cut_to(rl.sanitize_readme(workshop.repo_map_text(t.repo, t.map)), 9000))
+    o.text("next", "Worked out from the code, without an AI: what it does you can rely on, what it's for you judge. take_apart puts its parts on the shelf, and read_part shows the code of one.")
+    o.done()
+}
+
+/// The questions and the three ways out, without what only the app shows.
+priv fn short_challenge(whole: str) -> str {
+    let v: rl.V = rl.V.of(whole)
+    let o = rl.Obj.new()
+    o.val("problem", v.get("problem"))
+    let probes: Vec<str> = []
+    for p in v.get("probes").list() { let x = rl.Obj.new(); x.val("question", p.get("question")); x.val("challenge", p.get("challenge")); probes.push(x.done()) }
+    o.raw("probes", rl.json_arr(probes))
+    let ways: Vec<str> = []
+    for c in v.get("candidates").list() {
+        let x = rl.Obj.new()
+        for k in ["slot", "name", "mechanism", "shelfParts", "falsificationTest"] { x.val(k, c.get(k)) }
+        x.val("verdict", c.get("evaluation").get("verdictReason"))
+        ways.push(x.done())
+    }
+    o.raw("candidates", rl.json_arr(ways))
+    o.text("next", "These are the same questions for every problem: answer them for this one. research_problem says whether somebody has solved it already.")
+    o.done()
+}

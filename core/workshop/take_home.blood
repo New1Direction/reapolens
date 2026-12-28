@@ -1,0 +1,127 @@
+namespace workshop
+
+// Parts for a project that's already there: the same files a new project would get, without the draft around them. What
+// was copied is written down next to it in `parts.json`, so that the next agent knows what came from where, and so that
+// a file somebody has changed since is never written over.
+
+pub const HOME_LIST: str = "parts.json"
+
+pub struct Goods {
+    /// Paths begin at the folder the parts go into.
+    pub files: Vec<Source>,
+    /// Pictures, sounds and the like: which stock, the path there, and the path here.
+    pub assets: Vec<(u64, str, str)>,
+    /// The line that gets each part into the user's code, by its id.
+    pub ways: Vec<(str, str)>,
+    /// `name@version`, the way it goes into the project's own list.
+    pub packs: Vec<str>,
+    /// What somebody has to look after: versions that differ, names that need an alias.
+    pub mind: Vec<str>,
+    /// The license of each repo that something came from.
+    pub license: str,
+}
+
+priv fn at_home_path(path: str) -> str { if path.starts_with("parts/") { path[6..path.len()].clone() } else { path.clone() } }
+
+/// How a file in the folder with the parts gets at the first thing a part offers.
+priv fn line_for(p: Part, stocks: Vec<Stock>) -> str {
+    let s: u64 = stock_of(stocks, p.repo) ?? return ""
+    let base: str = at_home_path(part_folder(p.repo))
+    let main: str = "$base/${p.files[0].path}"
+    if p.lang != .Js && p.lang != .Python { return "$main (${p.lang.label()})" }
+    for g in p.gives {
+        if g.kind == "type" { continue }
+        let i: u64 = home_file(stocks[s], p, g) ?? continue
+        let path: str = stocks[s].yard.files[i].path.clone()
+        let name: str = ident(g.name)
+        if p.lang == .Js {
+            let shown: str = "./$base/${if one_of(extension(path), ["ts", "tsx", "mts"]) { stem_of(path) } else { path }}"
+            return if g.slot == "default" { "import $name from '$shown'" } else if g.slot == name { "import { ${g.slot} } from '$shown'" } else { "import { ${g.slot} as $name } from '$shown'" }
+        }
+        let root: str = python_root(stocks[s].yard, path)
+        let full: str = if root.is_empty() { base.clone() } else { "$base/$root" }
+        return "sys.path.insert(0, str(pathlib.Path(__file__).parent / ${rl.jstr(full)})); from ${dotted(root, path)} import ${g.slot}"
+    }
+    main
+}
+
+/// Everything `picked` needs, for a folder in somebody's project.
+pub fn goods_of(picked: Vec<Part>, stocks: Vec<Stock>) -> Goods fails { rl.Thrown } {
+    let js: bool = false
+    for p in picked { js = js || p.lang == .Js }
+    let got: Brought = bring(picked, stocks, if js { "js" } else { "" })?
+    let out = Goods { files: [], assets: [], ways: [], packs: [], mind: got.clash.clone(), license: "" }
+    for f in got.files {
+        let text: str = if f.path == "NOTICE.md" { f.text.replace("Everything below `parts/`", "Everything in the folders next to this file").clone() } else { f.text.clone() }
+        out.files.push(Source { path: at_home_path(f.path), text })
+    }
+    for a in got.assets { out.assets.push((a.0, a.1.clone(), at_home_path(a.2))) }
+    for k in got.packs { out.packs.push(if k.0.version.is_empty() { k.0.name.clone() } else { "${k.0.name}@${k.0.version}" }) }
+    for a in got.alias { out.mind.push("the copied code imports `${a.0}`: point that name to ./${at_home_path(a.1)}") }
+    for p in picked { out.ways.push((p.id.clone(), line_for(p, stocks))) }
+    let (_, notes) = license_check(picked)
+    for n in notes { out.mind.push(n.clone()) }
+    let had: Set<str> = Set.new()
+    for p in picked {
+        if had.insert(p.repo.clone()) { out.license.push("${if out.license.is_empty() { "" } else { ", " }}${if p.license.is_empty() { "none found" } else { p.license }} (${p.repo})") }
+    }
+    out
+}
+
+/// What `parts.json` says: the parts by id, and how each file looked when it was written.
+pub struct HomeList { pub parts: Vec<str> = [], pub sums: Map<str, str> = Map.new() }
+
+pub fn home_list_from(text: str) -> HomeList {
+    let v: rl.V = rl.V.of(rl.json_parse(text) ?? "{}")
+    let out = HomeList {}
+    for p in v.get("parts").list() { out.parts.push(p.get("id").text()) }
+    let f: rl.V = v.get("files")
+    for k in f.keys() { let _ = out.sums.insert(k.clone(), f.get(k).text()) }
+    out
+}
+
+pub fn home_list_json(picked: Vec<Part>, stocks: Vec<Stock>, sums: Vec<(str, str)>) -> str {
+    let rows: Vec<str> = []
+    for p in picked {
+        let o = rl.Obj.new()
+        o.text("id", p.id)
+        o.text("license", p.license)
+        for s in stocks { if s.repo == p.repo { o.text("commit", s.commit) } }
+        rows.push("    ${o.done()}")
+    }
+    let files: Vec<str> = []
+    for s in sums { files.push("    ${rl.jstr(s.0)}: ${rl.jstr(s.1)}") }
+    "{\n  \"about\": \"Code copied by ReapoLens. Keep this file: with it, more parts can go in here and changed files are left alone.\",\n  \"parts\": [\n${std.text.join(rows, ",\n")}\n  ],\n  \"files\": {\n${std.text.join(files, ",\n")}\n  }\n}\n"
+}
+
+/// The files of one part as text, for reading: its main file first, no more than `room`. `only` and `from` go on in one
+/// file from a line. Gives back the text and what didn't fit.
+pub fn goods_text(g: Goods, main: str, only: str, from: u64, room: u64) -> (str, Vec<str>) {
+    let order: Vec<u64> = []
+    for i in 0..g.files.len() { if g.files[i].path == main { order.push(i) } }
+    for i in 0..g.files.len() { if g.files[i].path != main { order.push(i) } }
+    let out: str = ""
+    let left: Vec<str> = []
+    for i in order {
+        let f: view Source = g.files[i]
+        let name: str = file_name(f.path)
+        if only.is_empty() && (name == "NOTICE.md" || name == "package.json" || name == "__init__.py" || std.text.ascii_lower_str(name).starts_with("licen") || std.text.ascii_lower_str(name).starts_with("copying")) { continue }
+        if !only.is_empty() && f.path != only { continue }
+        let lines: Vec<str> = []
+        for l in f.text.lines() { lines.push(l.clone()) }
+        let start: u64 = std.num.clamp(if only.is_empty() { 1 } else { from }, 1, std.num.max<u64>(lines.len(), 1))
+        // A few lines of a file are no use to anybody.
+        if out.len() + 400 > room { left.push("${f.path} (${count(lines.len(), "line")})"); continue }
+        let end: u64 = start - 1
+        let body: str = ""
+        while end < lines.len() && out.len() + body.len() + lines[end].len() < room {
+            body.push("${lines[end]}\n")
+            end += 1
+        }
+        // One endless line, such as code that was packed.
+        if body.is_empty() && !lines.is_empty() { left.push("${f.path} (its lines are too long to show)"); continue }
+        out.push("\n--- ${f.path}, lines $start to $end of ${lines.len()} ---\n$body")
+        if end < lines.len() { left.push("${f.path} from line ${end + 1}") }
+    }
+    (out, left)
+}

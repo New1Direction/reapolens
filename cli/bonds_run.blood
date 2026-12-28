@@ -1,0 +1,165 @@
+namespace repolen
+
+// Links between parts, made from what they do. Everything on the shelf that takes one plain thing is called with a few
+// values, in the sandbox and offline. Then what changes its values is given to all the others, to see who turns it back.
+
+pub fn bonds_path(shelf: str) -> str { "${workshop.folder_of(shelf)}/links.json" }
+
+/// How long both rounds together may take. What isn't asked by then is left out, and the answer says so.
+const BOND_SECONDS: u64 = 240
+const BOND_LANE: u64 = 12
+
+pub struct Bonds {
+    pub all: Vec<workshop.Bond>,
+    /// How many things were called, from how many projects.
+    pub ran: u64 = 0,
+    pub repos: u64 = 0,
+    pub late: bool = false,
+}
+
+/// The links that were found the last time.
+pub fn read_bonds(shelf: str) -> Vec<workshop.Bond> needs { std.sys.Fs } {
+    let out: Vec<workshop.Bond> = []
+    let v = rl.V.of(rl.json_parse(std.sys.Fs.read_text(bonds_path(shelf)) ?? "{}") ?? "{}")
+    for x in v.get("links").list() { out.push(workshop.bond_from(x)) }
+    out
+}
+
+/// One project's things that take a single value, and what they said.
+priv struct BondRoom { room: ActRoom, doings: Vec<workshop.Doing>, asked: u64 }
+
+priv fn doings_in(s: Shelved, shelf: Vec<Shelved>, dir: str, token: str, by: Ways) -> Vec<BondRoom> needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let out: Vec<BondRoom> = []
+    let skipped: Vec<str> = []
+    let rooms: Vec<ActRoom> = try { act_rooms(s, shelf, dir, token, by, false, now_s() + ACT_SECONDS, mut skipped)? } catch { _ => [] }
+    for r in rooms {
+        let b = BondRoom { room: r.clone(), doings: [], asked: 0 }
+        let since: i64 = std.time.wall_ns()
+        for shape in workshop.doing_shapes() {
+            // One project full of slow things doesn't get everybody's time.
+            if std.time.wall_ns() - since > ACT_ROOM_NS { break }
+            let deeds: Vec<workshop.Deed> = deeds_for(r, shape)
+            if deeds.is_empty() { continue }
+            let samples: Vec<workshop.Sample> = []
+            for x in workshop.doing_puts(shape) { samples.push(workshop.Sample { puts: [x.clone()], out: "null" }) }
+            b.asked += deeds.len()
+            let said: Vec<workshop.CallSaid> = try { act_in(r, deeds, samples, by, "twice")? } catch { _ => [] }
+            for h in workshop.doings_from(deeds, shape, said) { b.doings.push(h.clone()) }
+        }
+        out.push(b)
+    }
+    out
+}
+
+priv fn deeds_for(r: ActRoom, shape: workshop.Shape) -> Vec<workshop.Deed> {
+    let out: Vec<workshop.Deed> = []
+    for p in r.parts { for d in workshop.deeds(p, r.kit, [shape], .Unknown) { out.push(d.clone()) } }
+    out
+}
+
+/// Who in this project turns answers back: the riddle's habit, and what solved all of it.
+priv fn solve_in(r: ActRoom, asked: Vec<workshop.Riddle>, by: Ways) -> Vec<(u64, workshop.Deed)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let out: Vec<(u64, workshop.Deed)> = []
+    let since: i64 = std.time.wall_ns()
+    for shape in workshop.doing_shapes() {
+        if std.time.wall_ns() - since > ACT_ROOM_NS { break }
+        let mine: Vec<workshop.Riddle> = []
+        let samples: Vec<workshop.Sample> = []
+        for x in asked { if workshop.shape_of_json(x.put) == shape { mine.push(x.clone()); samples.push(workshop.Sample { puts: [x.put.clone()], out: x.out.clone() }) } }
+        let deeds: Vec<workshop.Deed> = deeds_for(r, shape)
+        if deeds.is_empty() || mine.is_empty() { continue }
+        let right: Map<str, u64> = Map.new()
+        for a in try { act_in(r, deeds, samples, by, "only")? } catch { _ => [] } {
+            if workshop.spot_of(samples[a.s].out, a.out) != .Some("") { continue }
+            let key: str = "${mine[a.s].of} ${a.n}"
+            let n: u64 = (right.lookup(key) ?? 0) + 1
+            right.insert(key, n)
+            if n == workshop.RIDDLES_EACH { out.push((mine[a.s].of, deeds[a.n].clone())) }
+        }
+    }
+    out
+}
+
+priv fn doings_in_all(some: Vec<Shelved>, shelf: Vec<Shelved>, dir: str, token: str, by: Ways) -> Vec<Vec<BondRoom>> needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let out: Vec<Vec<BondRoom>> = []
+    for s in some { out.push(doings_in(s, shelf, dir, token, by)) }
+    out
+}
+
+priv fn solve_in_all(some: Vec<ActRoom>, asked: Vec<workshop.Riddle>, by: Ways) -> Vec<(u64, workshop.Deed)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let out: Vec<(u64, workshop.Deed)> = []
+    for r in some { for x in solve_in(r, asked, by) { out.push(x.clone()) } }
+    out
+}
+
+/// Finds the links for the whole shelf and keeps them.
+pub fn find_bonds(dir: str, token: str, by: Ways, on: (u64, u64) -> bool) -> Bonds needs { std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    let bad: Vec<str> = []
+    let shelf: Vec<Shelved> = read_shelf(dir, mut bad)
+    let out = Bonds { all: [] }
+    let since: u64 = (std.time.wall_ns() / 1000000000).to_u64()
+    let rooms: Vec<ActRoom> = []
+    let doings: Vec<workshop.Doing> = []
+    let at: u64 = 0
+    while at < shelf.len() {
+        if (std.time.wall_ns() / 1000000000).to_u64() - since > BOND_SECONDS * 2 / 3 { out.late = true; break }
+        if !on(at, shelf.len() * 2) { fail thrown("stopped") }
+        let next: Vec<Vec<Shelved>> = in_lanes(shelf.slice(at, std.num.min(at + BOND_LANE * ACT_AT_ONCE, shelf.len())))
+        for l in next { at += l.len() }
+        for lane in std.tasks.par_map(next, |l| doings_in_all(l, shelf, dir, token, by)) { for some in lane {
+            let any: bool = false
+            for b in some {
+                out.ran += b.asked
+                any = any || b.asked > 0
+                rooms.push(b.room.clone())
+                for h in b.doings { doings.push(h.clone()) }
+            }
+            if any { out.repos += 1 }
+        } }
+    }
+    let asked: Vec<workshop.Riddle> = workshop.riddles(doings)
+    let solved: Vec<(u64, workshop.Deed)> = []
+    let k: u64 = 0
+    while k < rooms.len() && !asked.is_empty() {
+        if (std.time.wall_ns() / 1000000000).to_u64() - since > BOND_SECONDS { out.late = true; break }
+        if !on(shelf.len() + k * shelf.len() / rooms.len(), shelf.len() * 2) { fail thrown("stopped") }
+        let next: Vec<Vec<ActRoom>> = []
+        for i in 0..BOND_LANE * ACT_AT_ONCE {
+            if k >= rooms.len() { break }
+            if i < ACT_AT_ONCE { next.push([rooms[k].clone()]) } else { next[i % ACT_AT_ONCE].push(rooms[k].clone()) }
+            k += 1
+        }
+        for some in std.tasks.par_map(next, |l| solve_in_all(l, asked, by)) { for x in some { solved.push(x.clone()) } }
+    }
+    let parts: Vec<workshop.Part> = all_parts(shelf)
+    for b in workshop.undo_bonds(doings, solved, parts) { out.all.push(b.clone()) }
+    for b in workshop.same_bonds(doings, parts) { out.all.push(b.clone()) }
+    let rows: Vec<str> = []
+    for b in out.all { rows.push(workshop.bond_json(b)) }
+    write_whole(bonds_path(dir), "{\"links\":${rl.json_arr(rows)}}\n")?
+    out
+}
+
+/// `repolen links [part]`: finds them, or shows those of one part.
+pub fn bonds_command(words: Vec<str>, dir: str, token: str) -> str needs { std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { rl.Thrown } {
+    let o: str = ""
+    if !words.is_empty() {
+        let n: u64 = 0
+        for b in read_bonds(dir) { if b.part == words[0] || b.part.starts_with("${words[0]}#") { o.push("\n  ${b.told()}\n    ${b.other}\n"); n += 1 } }
+        if n == 0 { fail thrown("no links are known for ${words[0]}. `repolen links` looks for them") }
+        return o
+    }
+    let r: Bonds = find_bonds(dir, token, ways(), { _, _ => true })?
+    let kinds: [(workshop.BondKind, str); 3] = [(.Undone, "undone by another"), (.Same, "do the same"), (.Near, "do nearly the same")]
+    o.push("\n  Called ${workshop.count(r.ran, "thing")} from ${workshop.count(r.repos, "project")}.\n")
+    for k in kinds {
+        let some: Vec<str> = []
+        let had: Vec<str> = []
+        // Each pair is kept from both sides; one of them is enough to read.
+        for b in r.all { if b.kind == k.0 && !had.contains("${b.other} ${b.part}") { had.push("${b.part} ${b.other}"); some.push(b.told()) } }
+        o.push("\n  ${some.len()} ${k.1}\n")
+        for i in 0..std.num.min(some.len(), 12) { o.push("    ${some[i]}\n") }
+    }
+    if r.late { o.push("\n  Time ran out before every project was asked. Ask again: what's laid out already goes quicker.\n") }
+    o
+}

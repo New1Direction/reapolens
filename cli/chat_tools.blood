@@ -57,8 +57,8 @@ const CHAT_TOOLS: str = """
   },
   {
     "name": "find_parts",
-    "description": "Search the user's shelf by what a part does, such as \\"something that keeps time\\". It goes by words, so a part is easily missed when its author called it something else: always give other wordings, too. Without a query it lists the projects on the shelf.",
-    "inputSchema": { "type": "object", "properties": { "query": { "type": "string", "description": "What the part should do" }, "also": { "type": "array", "maxItems": 3, "items": { "type": "string" }, "description": "The same wish in other words, two or three times: how a programmer would name it, and how its code or its comments would say it. For \\"stop a button from firing twice\\": \\"debounce\\", \\"ignore repeated clicks within milliseconds\\"" } }, "additionalProperties": false },
+    "description": "Find parts on the user's shelf. Best way: give examples of what goes in and what should come out. ReapoLens then runs everything on the shelf that could take them, offline in a sandbox, and gives back only the parts that did exactly that, with the call. No name has to match, and an empty answer means there is none. With further: true it also opens fitting projects on GitHub and runs those. Do this before writing any piece that turns one thing into another: parsing, formatting, converting, checking, calculating. For what has no plain in and out, search by words with query alone: that goes by words, so give other wordings, too. Without anything it lists the projects on the shelf.",
+    "inputSchema": { "type": "object", "properties": { "query": { "type": "string", "description": "What the part should do" }, "examples": { "type": "array", "maxItems": 6, "description": "Two or three are best, one of them an edge case. Example: [{\\"in\\": [\\"Hello World\\"], \\"out\\": \\"hello-world\\"}]", "items": { "type": "object", "properties": { "in": { "type": "array", "maxItems": 6, "description": "The arguments, in order, as JSON" }, "out": { "description": "What has to come back, as JSON" } }, "required": ["in", "out"] } }, "language": { "type": "string", "description": "Only parts in this language, such as Python or JavaScript" }, "further": { "type": "boolean", "description": "When the shelf has none, open up to nine projects on GitHub that go by the words in query, and run those. Takes up to a minute" }, "also": { "type": "array", "maxItems": 3, "items": { "type": "string" }, "description": "The same wish in other words, two or three times: how a programmer would name it, and how its code or its comments would say it. For \\"stop a button from firing twice\\": \\"debounce\\", \\"ignore repeated clicks within milliseconds\\"" } }, "additionalProperties": false },
     "annotations": { "readOnlyHint": true, "openWorldHint": false }
   },
   {
@@ -87,7 +87,7 @@ const CHAT_TOOLS: str = """
   },
   {
     "name": "find_bricks",
-    "description": "Bricks from the parts on the user's shelf, ready for make_build: how to name them, what goes in, what comes out. With words: the ones that do that. With build and after: the ones that take what that brick gives. With build, into and plug: the ones that can fill that plug. JavaScript, TypeScript and Python parts, and Java, Go, C and C++ parts that ran when they were tried. One build can mix them: plain data goes between them, while a class or an open connection only works with bricks of its own language.",
+    "description": "Bricks from the parts on the user's shelf, ready for make_build: how to name them, what goes in, what comes out. With words: the ones that do that. With build and after: the ones that take what that brick gives. With build, into and plug: the ones that can fill that plug. JavaScript, TypeScript and Python parts, and Java, Go, Rust, C and C++ parts that ran when they were tried. One build can mix them: plain data goes between them, while a class or an open connection only works with bricks of its own language.",
     "inputSchema": { "type": "object", "properties": { "words": { "type": "string", "description": "What it should do, in one to four words" }, "also": { "type": "array", "maxItems": 3, "items": { "type": "string" }, "description": "The same in other words, the way a programmer or the code itself would say it" }, "build": { "type": "string", "description": "The build's number" }, "after": { "type": "number", "description": "Number of a brick in it" }, "into": { "type": "number", "description": "Number of a brick in it" }, "plug": { "type": "string", "description": "The plug of that brick" } }, "additionalProperties": false },
     "annotations": { "readOnlyHint": true, "openWorldHint": false }
   },
@@ -141,7 +141,7 @@ const CHAT_TOOLS: str = """
   },
   {
     "name": "rising",
-    "description": "Small GitHub repos whose stars are speeding up but that aren't on the trending page yet, and why each one is here. Also rising stars, which gained many stars in four weeks while a lot of work went in, and underrated ones, which many strangers use and few have starred. Gives the last look; with lookAgain it looks now, which takes about 40 seconds and most of the requests GitHub allows in an hour, so only do that when the user wants it fresh or nobody has looked yet.",
+    "description": "Small GitHub repos whose stars are speeding up but that aren't on the trending page yet, and why each one is here. Also what people suddenly build: what far more new repos are about than three months ago, counted (`suddenlyBuilt`). Also rising stars, which gained many stars in four weeks while a lot of work went in, and underrated ones, which many strangers use and few have starred. Gives the last look; with lookAgain it looks now, which takes about 40 seconds and most of the requests GitHub allows in an hour, so only do that when the user wants it fresh or nobody has looked yet.",
     "inputSchema": { "type": "object", "properties": { "language": { "type": "string", "description": "Only this language, such as Rust" }, "lookAgain": { "type": "boolean", "description": "Look now instead of giving the last look. Default: false." } }, "additionalProperties": false },
     "annotations": { "readOnlyHint": true, "openWorldHint": true }
   },
@@ -328,16 +328,23 @@ pub fn chat_tool(name: str, args: rl.V, set: Settings, rules: ChatRules) -> str 
             workshop_tool("take_apart", rl.V.of(asked), set)?
         },
         "find_parts" => {
+            if args.get("examples").len() > 0 { return example_tool(args, set, rules.ways, true)? }
             let q: str = args.get("query").text()
             if q.trim().is_empty() {
                 return workshop_tool(name, args, set)?
             }
-            let parts: Vec<workshop.Part> = shelf_parts(set.shelf)?
+            if shelf_files(set.shelf).is_empty() { fail thrown(EMPTY) }
             let rows: Vec<str> = []
-            let (hits, fits) = workshop.look_up_any(parts, workshop.wordings(q, args.get("also").strs()), 12)
-            for i in hits { rows.push(workshop.brief_json(parts[i])) }
+            let found: ShelfAnswer = ask_shelf(workshop.wordings(q, args.get("also").strs()), 12, set)
+            let fits: bool = found.sure
+            let bonds: Vec<workshop.Bond> = read_bonds(set.shelf)
+            for i in 0..found.parts.len() {
+                let row: str = workshop.with_bonds(workshop.brief_json(found.parts[i]), found.parts[i].id, bonds)
+                rows.push(if i < found.fits.len() { workshop.with_fit(row, found.fits[i]) } else { row })
+            }
             let o = rl.Obj.new()
             o.raw("parts", rl.json_arr(rows))
+            if !found.fits.is_empty() { o.text("aboutFit", "How likely a part does what was asked, in percent, judged by its description and signatures and not by its code.") }
             if rows.is_empty() {
                 o.text("note", "Nothing on the shelf answers to that. Try other words, or list the projects without a query.")
             } else if !fits {
@@ -788,6 +795,9 @@ priv fn rising_text(args: rl.V, set: Settings) -> str needs { http.Client, std.s
     let steady: Vec<str> = []
     for c in f.steady { if want.is_empty() || std.text.ascii_lower_str(c.language) == want { steady.push(seen_row(workshop.repo_of(c), workshop.steady_reason(c))) } }
     o.raw("risingStars", rl.json_arr(steady))
+    let new: Vec<str> = []
+    for t in f.themes { let names: Vec<str> = []; for r in t.repos { names.push(r.name.clone()) }; new.push("{\"about\":${rl.jstr(t.name)},\"how\":${rl.jstr(t.told())},\"repos\":${rl.json_list(names)}}") }
+    if !new.is_empty() { o.raw("suddenlyBuilt", rl.json_arr(new)) }
     // From the page beside it, as it was looked for last.
     let gems: Vec<str> = []
     for g in finds_from(std.sys.Fs.read_text(finds_path(set.shelf)) ?? "{}").list { if want.is_empty() || std.text.ascii_lower_str(g.repo.language) == want { gems.push(seen_row(g.repo, workshop.gem_reason(g))) } }

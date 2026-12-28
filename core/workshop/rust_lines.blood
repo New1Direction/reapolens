@@ -1,0 +1,801 @@
+namespace workshop
+
+// What Rust parts offer, a line each: how to call it with what came over, and what to do with what comes back. The
+// compiler works out most types by itself. Where it can't, because a function takes anything that can be read from, or
+// any number, something is put there that fits what the function asks for.
+
+/// A function or method as it's written.
+priv struct RustFn {
+    /// The type it belongs to; "" for one on its own.
+    owner: str = "",
+    name: str = "",
+    /// `'a, T: Ord`, and everything behind `where`.
+    open: str = "",
+    needs: str = "",
+    takes: Vec<(str, str)> = [],
+    /// "", "&", "&mut", "self", or "?" when it's something else.
+    me: str = "",
+    gives: str = "",
+    danger: bool = false,
+    line: u64 = 0,
+}
+
+/// A struct or an enum of the project's own.
+priv struct RustType {
+    name: str = "",
+    open: str = "",
+    needs: str = "",
+    /// Every field with its type, when all of them can be seen.
+    fields: Vec<(str, str)> = [],
+    clear: bool = false,
+    /// Its fields have no names.
+    bare: bool = false,
+    /// The variants of an enum that are only names, and whether that's all of them.
+    names: Vec<str> = [],
+    plain: bool = true,
+    /// The ones that hold something, with what.
+    holds: Vec<(str, Vec<str>)> = [],
+}
+
+/// Cuts at every `by` that isn't inside brackets. The `>` of an arrow closes nothing.
+priv fn rust_split(s: str, by: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let deep: u64 = 0
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == by && deep == 0 {
+            out.push(s[from..i].trim().clone())
+            from = i + 1
+        } else if b == 60 || b == 40 || b == 91 || b == 123 {
+            deep += 1
+        } else if (b == 62 && !(i > 0 && (s.byte(i - 1) == 45 || s.byte(i - 1) == 61))) || b == 41 || b == 93 || b == 125 {
+            if deep > 0 { deep -= 1 }
+        }
+    }
+    let last: str = s[from..s.len()].trim().clone()
+    if !last.is_empty() { out.push(last) }
+    out
+}
+
+/// `name: Type`, at the first `:` that isn't one of two.
+priv fn rust_pair(s: str) -> Option<(str, str)> {
+    let deep: u64 = 0
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 40 || b == 60 { deep += 1 }
+        if (b == 41 || b == 62) && deep > 0 { deep -= 1 }
+        if b != 58 || deep > 0 { continue }
+        if (i + 1 < s.len() && s.byte(i + 1) == 58) || (i > 0 && s.byte(i - 1) == 58) { continue }
+        return .Some((s[0..i].trim().clone(), s[i + 1..s.len()].trim().clone()))
+    }
+    .None
+}
+
+/// What stands between `<` and `>` at `i`, and the token behind it.
+priv fn rust_angles(c: Code, i: u64) -> (str, u64) {
+    let e: u64 = past_angles(c, i)
+    (if e > i + 1 { rust_unmarked(c, i + 1, e - 1) } else { "" }, e)
+}
+
+/// The function whose `fn` stands at `i`.
+priv fn rust_fn_at(c: Code, i: u64, owner: str) -> RustFn {
+    let f = RustFn { owner: owner.clone(), name: c.text(i + 1), line: c.toks[i].line }
+    for b in 1..5 { if i >= b { if c.word(i - b, "unsafe") { f.danger = true } } }
+    let (open, k): (str, u64) = rust_angles(c, i + 2)
+    f.open = open
+    if !c.sym(k, 40) { return f }
+    let e: u64 = c.past(k)
+    let all: Vec<str> = rust_split(rust_unmarked(c, k + 1, e - 1), 44)
+    for n in 0..all.len() {
+        // `#[x] name: Type` and `mut name: Type`.
+        let one: str = all[n].clone()
+        let bare: str = one.replace("mut ", " ").replace("&", " ").trim().clone()
+        let last: str = if (try std.text.rfind(bare, " ")) is .Ok(z) { bare[z + 1..bare.len()].clone() } else { bare.clone() }
+        if n == 0 && !owner.is_empty() && last == "self" && !one.contains(":") {
+            f.me = if !one.contains("&") { "self" } else if one.contains("mut") { "&mut" } else { "&" }
+            continue
+        }
+        if n == 0 && one.replace("mut ", "").trim().starts_with("self") {
+            f.me = if one.contains("&mut Self") { "&mut" } else if one.contains("&Self") || one.contains("& Self") { "&" } else if one.contains(": Self") || one.contains(":Self") { "self" } else { "?" }
+            continue
+        }
+        if rust_pair(one) is .Some(p) { f.takes.push((p.0.replace("mut ", "").trim().clone(), p.1.clone())) }
+    }
+    let end: u64 = e
+    while end < c.toks.len() && !c.sym(end, 123) && !c.sym(end, 59) && !c.word(end, "where") { end = if c.sym(end, 40) || c.sym(end, 91) { c.past(end) } else { end + 1 } }
+    if c.arrow(e, 45) { f.gives = rust_unmarked(c, e + 2, end) }
+    if c.word(end, "where") { f.needs = rust_where(c, end) }
+    f
+}
+
+/// Everything from `where` to the body.
+priv fn rust_where(c: Code, i: u64) -> str {
+    let e: u64 = i + 1
+    while e < c.toks.len() && !c.sym(e, 123) && !c.sym(e, 59) { e = if c.sym(e, 40) || c.sym(e, 91) { c.past(e) } else { e + 1 } }
+    rust_unmarked(c, i + 1, e)
+}
+
+/// Everything in a file that others may use, with its full form.
+priv fn rust_forms(text: str) -> (Vec<RustFn>, Vec<RustType>, Vec<(str, str)>) {
+    let c: Code = lex(text, .Rust)
+    // `impl Engine for Fast` as ("Engine", "Fast").
+    let meets: Vec<(str, str)> = []
+    let fns: Vec<RustFn> = []
+    let types: Vec<RustType> = []
+    let i: u64 = 0
+    while i < c.toks.len() {
+        if !c.toks[i].first || c.toks[i].col != 0 {
+            i += 1
+            continue
+        }
+        if c.sym(i, 35) {
+            i = std.num.max(c.past(if c.sym(i + 1, 33) { i + 2 } else { i + 1 }), i + 1)
+            continue
+        }
+        let e: u64 = std.num.max(rust_past(c, i), i + 1)
+        if c.word(i, "impl") || (c.word(i, "unsafe") && c.word(i + 1, "impl")) {
+            rust_impl_forms(c, if c.word(i, "impl") { i + 1 } else { i + 2 }, mut fns)
+            let k: u64 = rust_angles(c, if c.word(i, "impl") { i + 1 } else { i + 2 }).1
+            let j: u64 = k
+            while j < e && !c.word(j, "for") && !c.sym(j, 123) { j += 1 }
+            let z: u64 = j
+            while z < e && !c.word(z, "where") && !c.sym(z, 123) { z += 1 }
+            if c.word(j, "for") && !c.sym(k, 33) { meets.push((rust_unmarked(c, k, j).replace(" ", ""), rust_unmarked(c, j + 1, z))) }
+        } else if c.word(i, "pub") && !c.sym(i + 1, 40) {
+            let j: u64 = i + 1
+            while c.any(j, ["async", "unsafe", "extern", "default"]) || c.is_str(j) || (c.word(j, "const") && c.any(j + 1, ["fn", "unsafe", "async", "extern"])) { j += 1 }
+            if c.word(j, "fn") { fns.push(rust_fn_at(c, j, "")) } else if c.any(j, ["struct", "enum", "union"]) { types.push(rust_type_at(c, j)) }
+        }
+        i = e
+    }
+    (fns, types, meets)
+}
+
+priv fn rust_impl_forms(c: Code, i: u64, mut fns: Vec<RustFn>) {
+    let (open, j): (str, u64) = rust_angles(c, i)
+    let name: str = ""
+    let k: u64 = j
+    while k < c.toks.len() && !c.sym(k, 123) && !c.sym(k, 59) && !c.word(k, "where") {
+        if c.word(k, "for") { return }
+        if c.is_word(k) { name = c.text(k) }
+        k = if c.sym(k, 60) { std.num.max(past_angles(c, k), k + 1) } else { k + 1 }
+    }
+    let needs: str = if c.word(k, "where") { rust_where(c, k) } else { "" }
+    while k < c.toks.len() && !c.sym(k, 123) && !c.sym(k, 59) { k += 1 }
+    if name.is_empty() || !c.sym(k, 123) { return }
+    let end: u64 = c.past(k)
+    let m: u64 = k + 1
+    while m < end {
+        if c.sym(m, 123) {
+            m = std.num.max(c.past(m), m + 1)
+            continue
+        }
+        if c.word(m, "pub") && !c.sym(m + 1, 40) {
+            let j: u64 = m + 1
+            while c.any(j, ["async", "unsafe", "const", "extern"]) || c.is_str(j) { j += 1 }
+            if c.word(j, "fn") {
+                let f: RustFn = rust_fn_at(c, j, name)
+                // What the block asks of its open types counts for everything in it.
+                f.needs = std.text.join([f.needs.clone(), needs.clone(), open.clone()], ",")
+                fns.push(f)
+            }
+        }
+        m += 1
+    }
+}
+
+priv fn rust_type_at(c: Code, i: u64) -> RustType {
+    let (open, j): (str, u64) = rust_angles(c, i + 2)
+    let t = RustType { name: c.text(i + 1), open }
+    let k: u64 = j
+    if c.word(k, "where") {
+        t.needs = rust_where(c, k)
+        while k < c.toks.len() && !c.sym(k, 123) && !c.sym(k, 59) { k += 1 }
+    }
+    // `struct Meters(pub f64)`: its fields are called 0, 1 and so on.
+    if c.sym(k, 40) && c.word(i, "struct") {
+        let rows: Vec<str> = rust_split(rust_unmarked(c, k + 1, c.past(k) - 1), 44)
+        t.clear = !rows.is_empty() && rows.len() <= 8
+        t.bare = true
+        for n in 0..rows.len() { if rows[n].starts_with("pub ") { t.fields.push(("$n", rows[n][4..rows[n].len()].trim().clone())) } else { t.clear = false } }
+        return t
+    }
+    if !c.sym(k, 123) { return t }
+    let rows: Vec<str> = rust_split(rust_unmarked(c, k + 1, c.past(k) - 1), 44)
+    if c.word(i, "enum") {
+        for r in rows {
+            let e: u64 = 0
+            while e < r.len() && is_word_byte(r.byte(e)) { e += 1 }
+            let name: str = r[0..e].clone()
+            let rest: str = r[e..r.len()].trim().clone()
+            if name.is_empty() { continue }
+            if rest.is_empty() || rest.starts_with("=") {
+                t.names.push(name)
+                continue
+            }
+            t.plain = false
+            if rest.starts_with("(") && rest.ends_with(")") { t.holds.push((name, rust_split(rest[1..rest.len() - 1].clone(), 44))) }
+        }
+        return t
+    }
+    t.clear = c.word(i, "struct") && !rows.is_empty() && rows.len() <= 24
+    for r in rows {
+        if !r.starts_with("pub ") { 
+            t.clear = false
+            continue
+        }
+        if rust_pair(r[4..r.len()].clone()) is .Some(p) { t.fields.push(p) }
+    }
+    t
+}
+
+/// The code between two tokens without its comments and `#[…]`.
+priv fn rust_unmarked(c: Code, a: u64, b: u64) -> str {
+    let o: str = ""
+    let i: u64 = a
+    while i < b {
+        if c.sym(i, 35) && c.sym(i + 1, 91) {
+            i = std.num.max(c.past(i + 1), i + 1)
+            continue
+        }
+        if i > a && !o.is_empty() && c.toks[i].a > c.toks[i - 1].b { o.push(" ") }
+        o.push(c.slice(i, i + 1))
+        i += 1
+    }
+    o
+}
+
+// ---- What goes where a type is open ----
+
+/// One open type and what can stand there, best first. `how` is "" for a type, "call" for a function of the build, and
+/// "row" for something that hands over one thing after the other. The project's own types and traits are in the same list:
+/// "own" with its short name here and its `path`, "from" with what one can be made from, "trait" with what can do that.
+priv struct RustOpen { name: str, with: Vec<str>, how: str = "", asks: str = "", path: str = "", many: u64 = 1 }
+
+/// What stands there this time. The ones of `turn` say which of the ways to write the line it is, the tens which of the types
+/// that all count: a width can be made from a number and from a text, and each of them gets a line.
+priv fn RustOpen.now(o: RustOpen, turn: u64) -> str { if o.with.is_empty() { "()" } else { o.with[std.num.min(turn % 10, o.with.len() - 1)].clone() } }
+
+const LOOSE: str = "side::Loose"
+
+/// `Item = &'a str` in `Iterator<Item = &'a str>`.
+priv fn rust_inside(asks: str, word: str) -> str {
+    let at: u64 = std.text.find(asks, word) ?? return ""
+    let rest: str = asks[at + word.len()..asks.len()].trim().clone()
+    if !rest.starts_with("<") { return "" }
+    let deep: u64 = 0
+    for i in 0..rest.len() {
+        if rest.byte(i) == 60 { deep += 1 }
+        if rest.byte(i) == 62 && !(rest.byte(i - 1) == 45) { deep -= 1 }
+        if deep == 0 { return rest[1..i].trim().clone() }
+    }
+    ""
+}
+
+/// The type with every lifetime as long as can be, and open names filled. What stands behind `impl` is filled too.
+priv fn rust_said(ty: str, open: Vec<RustOpen>, turn: u64) -> str {
+    let s: str = ty.trim().clone()
+    if s.starts_with("impl ") || s.starts_with("dyn ") {
+        let o: RustOpen = rust_wants(s[s.find(" ") ?? 0..s.len()].trim().clone(), open, turn)
+        return o.now(turn)
+    }
+    let out: str = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 39 {
+            // A lifetime, or a letter in quotes.
+            let e: u64 = i + 1
+            while e < s.len() && is_word_byte(s.byte(e)) { e += 1 }
+            out.push("'static")
+            i = std.num.max(e, i + 1)
+            continue
+        }
+        if b == 38 {
+            out.push("&")
+            i += 1
+            while i < s.len() && s.byte(i) == 32 { i += 1 }
+            if i < s.len() && s.byte(i) != 39 { out.push("'static ") }
+            continue
+        }
+        if !is_word_byte(b) {
+            out.push(s[i..s.floor_char_boundary(i + 1)])
+            i += 1
+            continue
+        }
+        let e: u64 = i
+        while e < s.len() && is_word_byte(s.byte(e)) { e += 1 }
+        let w: str = s[i..e].clone()
+        let inside: bool = i > 1 && s.byte(i - 1) == 58
+        for o in open {
+            if o.name != w || inside || o.with.is_empty() || one_of(o.how, ["trait", "from"]) { continue }
+            w = if o.how == "own" && e < s.len() && s.byte(e) == 60 { o.path.clone() } else { o.now(turn) }
+            break
+        }
+        out.push(w)
+        i = e
+    }
+    out
+}
+
+priv fn has_any(s: str, ws: [str]) -> bool {
+    for w in ws { if s.contains(w) { return true } }
+    false
+}
+
+/// What fits something that has to be able to do `asks`: `AsRef<str> + Clone`.
+priv fn rust_wants(asks: str, open: Vec<RustOpen>, turn: u64) -> RustOpen {
+    let a: str = asks.replace(" ", "")
+    let o = RustOpen { name: "", with: [], asks: asks.clone() }
+    if has_any(a, ["Fn(", "FnMut(", "FnOnce("]) {
+        o.how = "call"
+        return o
+    }
+    if has_any(a, ["IntoIterator", "Iterator", "Stream<"]) {
+        let into: bool = a.contains("IntoIterator")
+        let item: str = rust_inside(asks, if into { "IntoIterator" } else if a.contains("DoubleEndedIterator") { "DoubleEndedIterator" } else if a.contains("ExactSizeIterator") { "ExactSizeIterator" } else { "Iterator" })
+        let one: str = "&'static str"
+        if (try std.text.find(item, "=")) is .Ok(z) { one = rust_said(item[z + 1..item.len()].clone(), open, turn) }
+        o.how = if into { "" } else { "row" }
+        o.with = ["Vec<$one>"]
+        return o
+    }
+    // Something the project says itself what it is.
+    for x in open { if x.how == "trait" { for one in rust_split(asks, 43) {
+        if rust_head(one) == x.name {
+            o.with = x.with.clone()
+            return o
+        }
+    } } }
+    let with: [str] = if has_any(a, ["AsRef<str>", "Borrow<str>", "Into<&", "Pattern", "Deref<Target=str>", "AsRef<Path>", "AsRef<OsStr>", "AsRef<std::path::Path>", "ToSocketAddrs"]) { ["&'static str"] }
+        else if has_any(a, ["Into<String>", "Into<Cow<", "Into<std::borrow::Cow<", "ToString", "Into<PathBuf>", "Into<Box<str>>", "Into<Rc<str>>", "Into<Arc<str>>", "Display", "ToOwned"]) { ["&'static str", "String", "f64"] }
+        else if has_any(a, ["AsRef<[u8]>", "Into<Vec<u8>>", "Borrow<[u8]>", "Into<Bytes>"]) { ["Vec<u8>", "&'static [u8]"] }
+        else if has_any(a, ["Write"]) { ["&'static mut side::Sink"] }
+        else if has_any(a, ["BufRead", "Read", "Seek"]) { ["side::Source"] }
+        else if has_any(a, ["Float", "Real", "FloatCore", "Neg", "Div<", "Into<f64>", "Into<f32>"]) { ["f64", "f32"] }
+        else if has_any(a, ["PrimInt", "Integer", "Unsigned", "BitXor", "BitAnd", "BitOr", "Shl", "Shr"]) { ["u32", "i64", "u64"] }
+        else if has_any(a, ["Add", "Sub", "Mul", "Sum", "Num", "Zero", "One", "AddAssign"]) { ["f64", "i64"] }
+        else if has_any(a, ["Copy"]) { if has_any(a, ["Ord", "Eq", "Hash"]) && !a.contains("PartialOrd") { ["i64", "u32"] } else { ["f64", "i64"] } }
+        else { [LOOSE, "&'static str", "i64", "f64"] }
+    for w in with { o.with.push(w.clone()) }
+    // `AsRef<[T]>` and `Into<Color>` say themselves what they are.
+    for word in ["AsRef", "Into", "TryInto"] {
+        let inner: str = rust_inside(asks, word)
+        if inner.is_empty() || one_of(inner, ["str", "String", "[u8]", "Vec<u8>", "Path", "OsStr", "PathBuf"]) || inner.contains("Cow") || inner.contains("Path") { continue }
+        let own: Vec<str> = []
+        if word != "AsRef" { for x in open { if x.name == rust_head(inner) && x.how == "own" { own.push(rust_said(inner, open, turn)) } } }
+        if !own.is_empty() {
+            for x in open { if x.name == rust_head(inner) && x.how == "from" { for w in x.with { add_once(mut own, w) } } }
+            o.many = own.len()
+            o.with = [own[std.num.min(turn / 10, own.len() - 1)].clone()]
+            return o
+        }
+        o.with = [if inner.starts_with("[") && inner.ends_with("]") { "Vec<${rust_said(inner[1..inner.len() - 1].clone(), open, turn)}>" } else { rust_said(inner, open, turn) }]
+    }
+    o
+}
+
+/// `Engine` in `crate::engine::Engine<X>`.
+priv fn rust_head(s: str) -> str {
+    let t: str = s.trim().clone()
+    let e: u64 = t.len()
+    for i in 0..t.len() { if t.byte(i) == 60 {
+        e = i
+        break
+    } }
+    head_of(t[0..e].trim().clone())
+}
+
+/// Every open type of `<…>` with what can stand there. `more` is what's asked of them elsewhere.
+priv fn rust_opens(form: str, more: str, around: Vec<RustOpen>, turn: u64) -> Vec<RustOpen> {
+    let out: Vec<RustOpen> = around.clone()
+    let asked: Vec<str> = rust_split(more, 44)
+    let from: u64 = out.len()
+    for p in rust_split(form, 44) {
+        if p.starts_with("'") || p.is_empty() { continue }
+        if p.starts_with("const ") {
+            let name: str = p[6..p.find(":") ?? p.len()].trim().clone()
+            out.push(RustOpen { name, with: [if p.contains("bool") { "true" } else { "4" }] })
+            continue
+        }
+        let own: str = if (try std.text.rfind(p, "=")) is .Ok(z) { if z > 0 && !p[z..p.len()].contains(">") { p[0..z].trim().clone() } else { p.clone() } } else { p.clone() }
+        let (name, asks): (str, str) = rust_pair(own) ?? (own.clone(), "")
+        for w in asked { if rust_pair(w) is .Some(q) { if q.0 == name { asks = "$asks + ${q.1}" } } }
+        out.push(RustOpen { name, with: [], asks })
+    }
+    // Some lean on others: `I: Iterator<Item = T>`. The plain ones are known first.
+    for round in 0..2 { for i in from..out.len() {
+        if out[i].asks.is_empty() && !out[i].with.is_empty() { continue }
+        let o: RustOpen = rust_wants(out[i].asks, out, turn)
+        out[i].with = o.with.clone()
+        out[i].how = o.how.clone()
+        out[i].many = o.many
+    } }
+    out
+}
+
+/// A function of the build in the shape a part wants it: `|x0, x1| …`, by what stands in `Fn(&str, u32) -> bool`.
+priv fn rust_help(asks: str, i: u64) -> str {
+    let at: u64 = std.text.find(asks, "Fn") ?? 0
+    let a: u64 = at + (std.text.find(asks[at..asks.len()], "(") ?? 0)
+    let e: u64 = a
+    let deep: u64 = 0
+    for z in a..asks.len() {
+        if asks.byte(z) == 40 { deep += 1 }
+        if asks.byte(z) == 41 { deep -= 1 }
+        if deep == 0 {
+            e = z
+            break
+        }
+    }
+    let names: Vec<str> = []
+    let given: Vec<str> = []
+    for p in rust_split(if e > a + 1 { asks[a + 1..e].clone() } else { "" }, 44) {
+        let x: str = "x${names.len()}"
+        names.push(x.clone())
+        let bare: str = p.trim().clone()
+        given.push("side::told_as(${if bare.starts_with("&") { if bare.contains("mut ") { "side::now_mut($x)" } else { "side::now($x)" } } else { x.clone() }})")
+    }
+    "{ let h = a.help($i)?; move |${std.text.join(names, ", ")}| h.run(vec![${std.text.join(given, ", ")}]) }"
+}
+
+/// What goes in at place `i`.
+priv fn rust_arg(ty: str, i: u64, open: Vec<RustOpen>, turn: u64) -> str {
+    let s: str = ty.trim().clone()
+    // What's behind `&`, `&mut` or `Box<…>`, and how it's put back.
+    let (front, inner, back): (str, str, str) = ("", s.clone(), "")
+    if s.starts_with("&") {
+        let rest: str = s[1..s.len()].trim().clone()
+        if rest.starts_with("'") { rest = rest[rest.find(" ") ?? 0..rest.len()].trim().clone() }
+        let change: bool = rest.starts_with("mut ")
+        front = if change { "&mut " } else { "&" }
+        inner = if change { rest[4..rest.len()].trim().clone() } else { rest }
+        if inner.starts_with("(") && inner.contains("dyn ") { inner = inner[1..inner.len() - 1].trim().clone() }
+    } else if s.starts_with("Box<dyn ") {
+        front = "Box::new("
+        inner = s[4..s.len() - 1].clone()
+        back = ")"
+    }
+    let any: bool = inner.starts_with("impl ") || inner.starts_with("dyn ")
+    let o: Option<RustOpen> = .None
+    if any { o = .Some(rust_wants(inner[inner.find(" ") ?? 0..inner.len()].trim().clone(), open, turn)) }
+    for x in open { if x.name == inner && !one_of(x.how, ["own", "from", "trait"]) { o = .Some(x.clone()) } }
+    let .Some(x) = o else { return "a.arg($i)?" }
+    if x.how == "call" { return "$front${rust_help(x.asks, i)}$back" }
+    if x.with.is_empty() { return "a.arg($i)?" }
+    let with: str = x.now(turn)
+    if x.how == "row" { return "$front(a.arg::<$with, _>($i)?.into_iter())$back" }
+    if !any && front.is_empty() { return "a.arg::<$with, _>($i)?" }
+    if front.is_empty() { return "a.arg::<$with, _>($i)?" }
+    // `&mut impl Write` wants the place itself.
+    if with.starts_with("&'static mut ") { return "a.arg::<$with, _>($i)?" }
+    "$front(a.arg::<$with, _>($i)?)$back"
+}
+
+/// What stands between a name and its brackets: `::<_, f64>`.
+priv fn rust_turbo(form: str, open: Vec<RustOpen>, turn: u64) -> str {
+    let row: Vec<str> = []
+    for p in rust_split(form, 44) {
+        if p.starts_with("'") || p.is_empty() { continue }
+        let name: str = if p.starts_with("const ") { p[6..p.find(":") ?? p.len()].trim().clone() } else { p[0..p.find(":") ?? p.find("=") ?? p.len()].trim().clone() }
+        let one: str = "_"
+        for o in open { if o.name == name && o.how.is_empty() && !o.with.is_empty() { one = o.now(turn) } }
+        row.push(one)
+    }
+    if row.is_empty() { "" } else { "::<${std.text.join(row, ", ")}>" }
+}
+
+/// How many have to be given: what can be left out at the end is.
+priv fn rust_least(takes: Vec<(str, str)>) -> u64 {
+    let n: u64 = 0
+    for i in 0..takes.len() { if !takes[i].1.starts_with("Option<") { n = i + 1 } }
+    n
+}
+
+priv fn rust_answer(does: str, danger: bool) -> str { "(&&&&w((&&&&w(${if danger { "unsafe { $does }" } else { does.clone() }})).open()?)).gave()" }
+
+/// Every line for a call of `f`, each with all ways to write it. `path` leads to it, `around` is what's known already.
+priv fn rust_calls(f: RustFn, path: str, around: Vec<RustOpen>) -> Vec<Vec<str>> {
+    let all: Vec<Vec<str>> = []
+    let loose: bool = !rust_split(f.open, 44).is_empty()
+    let many: u64 = 1
+    for t in f.takes {
+        if !t.1.contains("impl ") && !t.1.contains("dyn ") { continue }
+        loose = true
+        if (std.text.find(t.1, "impl ") ?? 9) < 6 { many = std.num.max(many, rust_wants(t.1[(std.text.find(t.1, "impl ") ?? 0) + 5..t.1.len()].clone(), around, 0).many) }
+    }
+    for o in rust_opens(f.open, f.needs, around, 0) { if !one_of(o.how, ["own", "from", "trait"]) { many = std.num.max(many, o.many) } }
+    let most: u64 = if loose { 4 } else { 1 }
+    for pin in 0..std.num.min(many, 6) {
+        let out: Vec<str> = []
+        for way in 0..most {
+            let turn: u64 = pin * 10 + way
+            let open: Vec<RustOpen> = rust_opens(f.open, f.needs, around, turn)
+            // One that's only ever written on is given as it is.
+            for o in mut open { for t in f.takes { if t.1.replace(" ", "") == "&mut${o.name}" && !o.with.is_empty() { if o.with[0].starts_with("&'static mut ") { o.with = [o.with[0].replace("&'static mut ", "")] } } } }
+            let args: Vec<str> = []
+            for i in 0..f.takes.len() { args.push(rust_arg(f.takes[i].1, i, open, turn)) }
+            add_once(mut out, "$path${rust_turbo(f.open, open, turn)}(${std.text.join(args, ", ")})")
+        }
+        all.push(out)
+    }
+    all
+}
+
+/// The type's own part of the list: `type O3 = …`, what it can do, and how it's made.
+priv struct RustOwn {
+    at: str,
+    path: str,
+    /// Its line, when it's open.
+    of: Option<u64>,
+    name: str,
+    around: Vec<RustOpen>,
+    /// Its fields, when all of them can be seen: then those make one.
+    fields: Vec<(str, str)>,
+    /// Variants that hold something.
+    holds: Vec<(str, Vec<str>)>,
+}
+
+priv fn rust_offers(s: Stock, y: Yard, sets: Vec<RustSet>, picked: Vec<Part>, mut plan: RustPlan, mut k: Kit) {
+    let base: str = part_folder(s.repo)
+    for o in sets {
+        let root: str = y.files[o.root].path.clone()
+        // Everything that can be seen in the files of this crate, with the way to it.
+        let fns: Vec<(u64, RustFn)> = []
+        let owns: Vec<(u64, RustOwn)> = []
+        let forms: Vec<(u64, str, Vec<RustType>)> = []
+        let meets: Vec<(str, str)> = []
+        // Every type gets a short name of its own; what's known about them is part of what an open type can be.
+        let known: Vec<RustOpen> = []
+        let n: u64 = plan.types.len()
+        for x in o.files {
+            let text: str = text_of(s, x)
+            let (f, t, m): (Vec<RustFn>, Vec<RustType>, Vec<(str, str)>) = rust_forms(if y.files[x].lang == .Rust { text } else { without_proofs(text) })
+            let to: str = o.name.clone()
+            for b in rust_bits(root, y.files[x].path) { to.push("::$b") }
+            for one in f { fns.push((x, one.clone())) }
+            for one in m { meets.push(one.clone()) }
+            for one in t {
+                known.push(RustOpen { name: one.name.clone(), with: ["O$n"], how: "own", path: "$to::${one.name}" })
+                n += 2
+            }
+            forms.push((x, to, t))
+        }
+        rust_meetings(meets, mut known)
+        for f in forms { for t in f.2 {
+            let used: bool = false
+            for one in fns { if one.1.owner == t.name && !one.1.me.is_empty() { used = true } }
+            owns.push((f.0, rust_type_lines(t, "${f.1}::${t.name}", used, known, mut plan)))
+        } }
+        for p in picked {
+            if p.repo != s.repo { continue }
+            for g in p.gives {
+                if g.kind == "type" || g.slot.is_empty() { continue }
+                let x: u64 = home_file(s, p, g) ?? continue
+                if !o.files.contains(x) { continue }
+                let home: str = "${o.name}f$x"
+                k.homes.push(("${p.id}|${g.slot}", "$base/${y.files[x].path}", home.clone()))
+                let to: str = ""
+                for f in forms { if f.0 == x { to = f.1.clone() } }
+                let shut: str = rust_shut(s, y, root, y.files[x].path)
+                if !shut.is_empty() {
+                    plan.calls.push(RustLine { tries: ["r.shut(${rl.jstr(home)}, ${rl.jstr(g.slot)}, ${rl.jstr(shut)});"] })
+                    continue
+                }
+                if g.kind == "function" {
+                    for f in fns { if f.0 == x && f.1.owner.is_empty() && f.1.name == g.name && f.1.line == g.line {
+                        for ways in rust_calls(f.1, "$to::${g.name}", known) {
+                            let tries: Vec<str> = []
+                            for one in ways { tries.push("r.call(${rl.jstr(home)}, ${rl.jstr(g.slot)}, ${rust_least(f.1.takes)}, |a| ${rust_answer(one, f.1.danger)});") }
+                            plan.calls.push(RustLine { tries })
+                        }
+                    } }
+                } else if g.kind == "value" {
+                    plan.calls.push(RustLine { tries: ["r.call(${rl.jstr(home)}, ${rl.jstr(g.slot)}, 0, |a| ${rust_answer("side::given_out(&$to::${g.name})", false)});"] })
+                } else if g.kind == "class" {
+                    for w in owns { if w.0 == x && w.1.name == g.name { rust_class_lines(g, home, w.1, x, fns, mut plan) } }
+                }
+            }
+        }
+    }
+}
+
+/// Why nothing in this file is there: `#[cfg(feature = "wide")] mod wide;` with that switch off. "" when it is there.
+priv fn rust_shut(s: Stock, y: Yard, root: str, path: str) -> str {
+    let on: Vec<str> = rust_about(y.parts_list, root).1
+    let bits: Vec<str> = rust_bits(root, path)
+    for n in 0..bits.len() {
+        let above: u64 = if n == 0 { y.by_path.lookup(root) ?? return "" } else {
+            let w: (u64, u64) = rust_walk(y, folder_of(root), bits.slice(0, n)) ?? return ""
+            w.0
+        }
+        let c: Code = lex(text_of(s, above), .Rust)
+        for i in 0..c.toks.len() {
+            if !c.word(i, "mod") || !c.word(i + 1, bits[n]) { continue }
+            let from: u64 = i
+            while from > 0 && !c.toks[from].first { from -= 1 }
+            let said: str = c.slice(first_of_item(c, from), i).replace(" ", "")
+            if (try std.text.find(said, "#[cfg(feature=\"")) is .Ok(a) {
+                let rest: str = said[a + 15..said.len()].clone()
+                let name: str = rest[0..rest.find("\"") ?? rest.len()].clone()
+                if !on.contains(name) { return "only there when its project switches on $name" }
+            } else if said.contains("#[cfg(test)]") || said.contains("#[cfg(fuzzing)]") || said.contains("#[cfg(doctest)]") { return "only there while its project is tested" }
+        }
+    }
+    ""
+}
+
+/// Who can do what, and what can be made from what, out of `impl … for …`.
+priv fn rust_meetings(meets: Vec<(str, str)>, mut known: Vec<RustOpen>) {
+    let more: Vec<RustOpen> = []
+    for m in meets {
+        let at: str = ""
+        for k in known { if k.how == "own" && k.name == rust_head(m.1.replace("&", "")) { at = k.with[0].clone() } }
+        let trait_: str = rust_head(m.0)
+        let from: str = rust_inside(m.0, "From")
+        if trait_ == "From" && !from.is_empty() && !at.is_empty() {
+            // Only plain things: those come over from the rest of the build.
+            let ty: str = if from.contains("str") && from.starts_with("&") { "&'static str" } else { from.clone() }
+            if !one_of(ty, ["&'static str", "String", "usize", "u64", "u32", "i64", "i32", "u8", "u16", "f64", "f32", "bool", "char", "Vec<u8>"]) { continue }
+            rust_add(mut more, rust_head(m.1), "from", ty)
+            continue
+        }
+        // Rust's own traits say nothing about this project.
+        if one_of(trait_, ["Debug", "Display", "Clone", "Copy", "Default", "Drop", "Iterator", "IntoIterator", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash", "Deref", "DerefMut", "AsRef", "AsMut", "Borrow", "Error", "FromStr", "Send", "Sync", "Read", "Write", "BufRead", "Seek", "Add", "Sub", "Mul", "Div", "Neg", "Index", "IndexMut", "From", "TryFrom", "Into", "Extend", "FromIterator"]) { continue }
+        if !at.is_empty() { rust_add(mut more, trait_, "trait", at) } else if one_of(m.1, ["f64", "f32", "u32", "i32", "u64", "i64", "usize", "u8", "String", "bool", "char"]) { rust_add(mut more, trait_, "trait", m.1) } else if m.1 == "str" || m.1.replace(" ", "").ends_with("str") { rust_add(mut more, trait_, "trait", "&'static str") }
+    }
+    for m in more { known.push(m.clone()) }
+}
+
+priv fn rust_add(mut to: Vec<RustOpen>, name: str, how: str, with: str) {
+    for o in mut to { if o.name == name && o.how == how {
+        add_once(mut o.with, with)
+        return
+    } }
+    to.push(RustOpen { name: name.clone(), with: [with.clone()], how: how.clone() })
+}
+
+/// What the list says about a type.
+priv fn rust_type_lines(t: RustType, path: str, used: bool, known: Vec<RustOpen>, mut plan: RustPlan) -> RustOwn {
+    let n: u64 = plan.types.len()
+    let at: str = "O$n"
+    let names: Vec<str> = []
+    let holds: bool = false
+    for p in rust_split(t.open, 44) { 
+        if p.starts_with("'") { holds = true }
+        names.push(p.clone())
+    }
+    let tries: Vec<str> = []
+    let first: Vec<RustOpen> = rust_opens(t.open, t.needs, known, 0)
+    let most: u64 = if first.len() == known.len() { 1 } else { 4 }
+    for turn in 0..most {
+        let open: Vec<RustOpen> = rust_opens(t.open, t.needs, known, turn)
+        let row: Vec<str> = []
+        for p in names {
+            if p.starts_with("'") {
+                row.push("'static")
+                continue
+            }
+            let one: str = "()"
+            let name: str = if p.starts_with("const ") { p[6..p.find(":") ?? p.len()].trim().clone() } else { p[0..p.find(":") ?? p.find("=") ?? p.len()].trim().clone() }
+            for o in open { if o.name == name && !o.with.is_empty() { one = o.now(turn) } }
+            row.push(one)
+        }
+        add_once(mut tries, "type $at = $path${if row.is_empty() { "" } else { "<${std.text.join(row, ", ")}>" }};")
+    }
+    let many: bool = tries.len() > 1
+    plan.types.push(RustLine { tries })
+    let seen: Vec<str> = []
+    let made: Vec<str> = []
+    for f in t.fields {
+        seen.push("(${rl.jstr(f.0)}, (&&&Look(&self.${f.0})).look())")
+        made.push("${f.0}: side::field(v, ${rl.jstr(f.0)})?")
+    }
+    let show: str = "side::see(vec![${std.text.join(seen, ", ")}], (&&&Look(self)).reads(), o)"
+    let thing: str = "impl side::Thing for $at { const NAME: &'static str = ${rl.jstr(t.name)}; ${if holds { "const HOLDS: bool = true; " } else { "" }}fn copy(&self) -> Option<Self> { (&&Dup(self)).dup() } fn fresh() -> Option<Self> { (&&New::<Self>(std::marker::PhantomData)).fresh() } fn shown(&self, o: &mut String) { $show }"
+    let ways: Vec<str> = []
+    if !t.names.is_empty() && t.open.is_empty() {
+        let from: Vec<str> = []
+        let to: Vec<str> = []
+        for x in t.names {
+            from.push("${rl.jstr(x)} => Ok($path::$x),")
+            to.push("$path::$x => ${rl.jstr(x)},")
+        }
+        let read: str = "match <String as side::Own>::own(v)?.as_str() { ${std.text.join(from, " ")} x => Err(format!(\"{x:?} is none of {}\", ${rl.jstr(std.text.join(t.names, ", "))})) }"
+        if used || !t.plain { ways.push("$thing fn table(v: &side::Json) -> Option<side::Res<Self>> { Some((|| $read)()) } }") } else {
+            ways.push("impl side::Own for $at { fn own(v: &side::Json) -> side::Res<Self> { if let side::Json::Made = v { return Ok($path::${t.names[0]}) } $read } fn show(&self, o: &mut String) { side::Own::show(&match self { ${std.text.join(to, " ")} #[allow(unreachable_patterns)] _ => \"?\" }, o) } }")
+        }
+    } else if t.clear {
+        let read: str = "Ok($path { ${std.text.join(made, ", ")} })"
+        if used || t.bare || !t.open.is_empty() { ways.push("$thing fn table(v: &side::Json) -> Option<side::Res<Self>> { Some((|| $read)()) } }") } else { ways.push("impl side::Own for $at { fn own(v: &side::Json) -> side::Res<Self> { $read } fn show(&self, o: &mut String) { side::see(vec![${std.text.join(seen, ", ")}], None, o) } }") }
+    }
+    ways.push("$thing }")
+    plan.types.push(RustLine { tries: ways, of: if many { .Some(n) } else { .None } })
+    let around: Vec<RustOpen> = []
+    for o in first { around.push(o.clone()) }
+    RustOwn { at, path: path.clone(), of: if many { .Some(n) } else { .None }, name: t.name.clone(), around, fields: if t.clear { t.fields.clone() } else { [] }, holds: t.holds.clone() }
+}
+
+/// Making one, and everything one can do.
+priv fn rust_class_lines(g: Give, home: str, own: RustOwn, x: u64, fns: Vec<(u64, RustFn)>, mut plan: RustPlan) {
+    let key: str = "${rl.jstr(home)}, ${rl.jstr(g.slot)}"
+    let (bare, made): (bool, bool) = (false, false)
+    // The one that says what the brick takes comes first.
+    for first in [true, false] { for f in fns {
+        if f.1.owner != own.name || !f.1.me.is_empty() || f.0 != x { continue }
+        let maker: bool = f.1.name == "new" || f.1.gives.contains("Self") || head_of(f.1.gives) == own.name || f.1.gives.contains(own.name)
+        if !maker || (f.1.takes.len() == g.takes.len()) != first { continue }
+        bare = bare || f.1.takes.is_empty()
+        made = true
+        for ways in rust_calls(f.1, "<${own.at}>::${f.1.name}", own.around) {
+            let tries: Vec<str> = []
+            for one in ways { tries.push("r.call($key, ${rust_least(f.1.takes)}, |a| ${rust_answer(one, f.1.danger)});") }
+            plan.calls.push(RustLine { tries, of: own.of })
+        }
+    } }
+    if !made && !own.fields.is_empty() && own.fields.len() == g.takes.len() {
+        let tries: Vec<str> = []
+        for turn in 0..4 {
+            let row: Vec<str> = []
+            for n in 0..own.fields.len() { row.push("${own.fields[n].0}: ${rust_arg(own.fields[n].1, n, own.around, turn)}") }
+            add_once(mut tries, "r.call($key, ${rust_least(own.fields)}, |a| ${rust_answer("${own.path} { ${std.text.join(row, ", ")} }", false)});")
+        }
+        plan.calls.push(RustLine { tries, of: own.of })
+    }
+    // Some are made from one plain thing.
+    if !made { for o in own.around { if o.how == "from" && o.name == own.name { for ty in o.with {
+        if ty != "&'static str" && ty != "String" { plan.calls.push(RustLine { tries: ["r.call($key, 1, |a| ${rust_answer("<${own.at}>::from(a.arg::<$ty, _>(0)?)", false)});"], of: own.of }) }
+    } } } }
+    // Some are read from text.
+    if !made { plan.calls.push(RustLine { tries: ["r.call($key, 1, |a| ${rust_answer("a.arg::<&'static str, _>(0)?.parse::<${own.at}>()", false)});", "r.call($key, 1, |a| ${rust_answer("<${own.at}>::from(a.arg::<&'static str, _>(0)?)", false)});", "r.call($key, 1, |a| ${rust_answer("<${own.at}>::from(a.arg::<String, _>(0)?)", false)});"], of: own.of }) }
+    if !bare { plan.calls.push(RustLine { tries: ["r.call($key, 0, |a| ${rust_answer("<${own.at} as Default>::default()", false)});"], of: own.of }) }
+    plan.calls.push(RustLine { tries: ["r.call($key, 1, |a| ${rust_answer("a.arg::<${own.at}, _>(0)?", false)});"], of: own.of })
+    for w in g.ways {
+        let name: str = "${rl.jstr(home)}, ${rl.jstr("${g.slot}.${w.name}")}"
+        // `Shape::Circle(2.0)`.
+        for h in own.holds { if h.0 == w.name && w.direct {
+            let row: Vec<str> = []
+            for n in 0..h.1.len() { row.push("a.arg($n)?") }
+            plan.calls.push(RustLine { tries: ["r.call($name, ${h.1.len()}, |a| ${rust_answer("${own.at}::${h.0}(${std.text.join(row, ", ")})", false)});"], of: own.of })
+        } }
+        for f in fns {
+            if f.1.owner != own.name || f.1.name != w.name || f.1.me == "?" || f.1.me.is_empty() != w.direct || f.0 != x { continue }
+            let n: u64 = rust_least(f.1.takes)
+            let does: str = if w.direct { "<${own.at}>::${f.1.name}" } else { "${if f.1.me == "self" { "side::given(it)?" } else { "it" }}.${f.1.name}" }
+            for ways in rust_calls(f.1, does, own.around) {
+                let tries: Vec<str> = []
+                for one in ways { tries.push(if w.direct { "r.call($name, $n, |a| ${rust_answer(one, f.1.danger)});" } else { "r.way::<${own.at}>(${rl.jstr(w.name)}, $n, ${f.1.me != "&"}, |it, a| ${rust_answer(one, f.1.danger)});" }) }
+                plan.calls.push(RustLine { tries, of: own.of })
+            }
+            break
+        }
+    }
+}
+
+/// `Circle(f64)` of an enum as something to call.
+priv fn rust_variants(c: Code, i: u64, name: str) -> Vec<Way> {
+    let out: Vec<Way> = []
+    for h in rust_type_at(c, i).holds {
+        let takes: Vec<Port> = []
+        for n in 0..h.1.len() { takes.push(Port.of(if h.1.len() == 1 { "value" } else { "value$n" }, h.1[n])) }
+        out.push(Way { name: h.0.clone(), takes, gives: Port.of("", name), direct: true })
+    }
+    out
+}
+
+/// The fields of the struct at `i` as what it takes, when all of them can be seen. An enum takes the name of a variant.
+priv fn rust_fields(c: Code, i: u64) -> Vec<Port> {
+    let t: RustType = rust_type_at(c, i)
+    let out: Vec<Port> = []
+    // One of a few names.
+    if !t.names.is_empty() {
+        let row: Vec<str> = []
+        for n in t.names { row.push(rl.jstr(n)) }
+        out.push(Port.of("name", std.text.join(row, " | ")))
+        return out
+    }
+    if !t.clear || t.fields.len() > 8 { return out }
+    for f in t.fields { out.push(Port { name: if !t.bare { f.0.clone() } else if t.fields.len() == 1 { "value" } else { "value${f.0}" }, ty: f.1.clone(), shape: .Unknown, guess: false }) }
+    out
+}

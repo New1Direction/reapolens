@@ -98,11 +98,11 @@ function request(seed) {
   const r = rng(seed ^ 0x5eed);
   const repo = r.next() < 0.06 ? r.pick(['nonsense', undefined, '', 'https://example.com/a']) : r.pick([`o/${ascii(r)}`, `o/${ascii(r)}`, 'https://github.com/o/r', 'npm:left-pad', 'npm:@scope/pkg', 'pypi:requests', 'gitlab:g/s', 'gitlab:g/s/t']);
   const tool = r.pick(['scan_repo', 'scan_repo', 'blueprint_scene', 'deep_dive', 'compare_repos', 'evaluate_for_goal', 'analyze_product']);
-  const args = tool === 'compare_repos' ? { repos: r.next() < 0.15 ? r.pick([['o/r0'], [], undefined, 'o/r', ['o/r0', 'nope']]) : r.pick([['o/r0', 'o/r1'], ['o/r0', 'o/r1', 'o/r2'], ['github:o/r1', ' o/r0 ']]), useCase: r.pick([undefined, str(r), 'speed']) }
-    : tool === 'evaluate_for_goal' ? { repo, goal: r.pick(['ship it', 'ship it', str(r)]), constraints: r.pick([undefined, strs(r), 'x']) }
+  const args = tool === 'compare_repos' ? { repos: r.next() < 0.15 ? r.pick([['o/r0'], [], undefined, ['o/r'], ['o/r0', 'nope']]) : r.pick([['o/r0', 'o/r1'], ['o/r0', 'o/r1', 'o/r2'], ['github:o/r1', ' o/r0 ']]), useCase: r.pick([undefined, str(r), 'speed']) }
+    : tool === 'evaluate_for_goal' ? { repo, goal: r.pick(['ship it', 'ship it', str(r)]), constraints: r.pick([undefined, strs(r), ['x']]) }
     : tool === 'analyze_product' ? { url: r.next() < 0.6 ? r.pick(['https://shop.example/start', 'http://shop.example', 'https://shop.example/a?b=c#d']) : r.pick(['https://shop.example/start', 'http://shop.example/start', 'https://shop.example', 'http://10.0.0.1/', 'http://localhost/', 'https://u:p@shop.example/', 'ftp://shop.example/', 'junk', undefined, 'https://in.private.test/', 'http://[::1]/', 'http://169.254.169.254/latest', 'http://2130706433/', 'https://shop.example/start?q=a b']), goal: r.pick([undefined, 'trust it?']) }
     : { repo };
-  const provider = r.pick([{ ANTHROPIC_API_KEY: 'k1' }, { ANTHROPIC_API_KEY: 'k1' }, { OPENAI_API_KEY: 'k2' }, { OPENROUTER_API_KEY: 'k3', OPENROUTER_MODEL: 'm/x' }, { GOOGLE_API_KEY: 'k4' }, { ANTHROPIC_API_KEY: 'k1', ANTHROPIC_MODEL: 'm' }, { OPENAI_API_KEY: 'k2' }, { REPOLENS_MCP_PROVIDER: ' Google ', ANTHROPIC_API_KEY: 'k1', GOOGLE_API_KEY: 'k4' }, r.pick([{}, { REPOLENS_MCP_PROVIDER: 'openai', ANTHROPIC_API_KEY: 'k1' }, { REPOLENS_MCP_PROVIDER: 'hal' }])]);
+  const provider = r.pick([{ ANTHROPIC_API_KEY: 'k1' }, { ANTHROPIC_API_KEY: 'k1' }, { OPENAI_API_KEY: 'k2' }, { OPENROUTER_API_KEY: 'k3', OPENROUTER_MODEL: 'm/x' }, { GOOGLE_API_KEY: 'k4' }, { ANTHROPIC_API_KEY: 'k1', ANTHROPIC_MODEL: 'm' }, { OPENAI_API_KEY: 'k2' }, { REPOLENS_MCP_PROVIDER: ' Google ', ANTHROPIC_API_KEY: 'k1', GOOGLE_API_KEY: 'k4' }, r.pick([{ REPOLENS_MCP_PROVIDER: 'openai', ANTHROPIC_API_KEY: 'k1' }, { REPOLENS_MCP_PROVIDER: 'hal', ANTHROPIC_API_KEY: 'k1' }])]);
   return { tool, args: { ...args, report: r.next() < 0.5, openReport: false }, provider };
 }
 
@@ -132,7 +132,7 @@ const page = (h) => whole(h).replace(/MCP local report · [^<]*/, '').replace(/<
 async function play(which, { tool, args, provider }, seed) {
   const net = await relay(world(seed, tool));
   const dir = mkdtempSync(join(tmpdir(), 'rl-wire-'));
-  const env = { PATH: process.env.PATH, HOME: process.env.HOME, RELAY_URL: net.url, REPOLENS_MCP_OPEN_REPORT: '0', REPOLENS_MCP_REPORT_DIR: dir, ...provider };
+  const env = { PATH: process.env.PATH, HOME: process.env.HOME, RELAY_URL: net.url, REPOLENS_MCP_OPEN_REPORT: '0', REPOLEN_NO_JEV: '1', REPOLENS_MCP_REPORT_DIR: dir, ...provider };
   const c = which === 'port' ? client(SERVER, ['mcp'], env) : client(process.execPath, ['--import', PRELOAD, join(ORACLE, 'server.js')], env);
   try {
     await c.hello();
@@ -151,8 +151,12 @@ async function play(which, { tool, args, provider }, seed) {
   }
 }
 
-/** The original's messages for broken input quote V8's JSON parser and undici; compare their kind. */
-const kindOf = (s) => (/(JSON|token|property name|Expected|Unterminated|Bad control|Bad escaped|end of data|after)/.test(s) && / failed: /.test(s) ? `${s.split(' failed: ')[0]} failed: <bad JSON>` : s.replace(/ \(GitHub's hourly limit[^)]*\)/, ''));
+/**
+ * The original's messages for broken input quote V8's JSON parser and undici; compare their kind. A single word instead of a
+ * repo gets another answer on purpose: it may be a package. Without any key the servers aren't alike at all, also on purpose
+ * (server.test.js), so every request here has one.
+ */
+const kindOf = (s) => /Could not parse repo "[^"/ :]+"|could be a package or a project/.test(s) ? `${s.split(' failed: ')[0]} failed: <no repo>` : (/(JSON|token|property name|Expected|Unterminated|Bad control|Bad escaped|end of data|after)/.test(s) && / failed: /.test(s) ? `${s.split(' failed: ')[0]} failed: <bad JSON>` : s.replace(/ \(GitHub's hourly limit[^)]*\)/, ''));
 
 let bad = 0, errors = 0;
 const tally = {};

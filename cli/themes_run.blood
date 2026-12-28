@@ -1,0 +1,89 @@
+namespace repolen
+
+// What people started building lately: reads about two thousand repos from GitHub's search, a thousand young ones and a
+// thousand that were young three months ago, and counts what they say about themselves.
+
+pub struct Themes {
+    pub all: Vec<workshop.Theme> = [],
+    /// How many new repos were read, and how many fakes were left out.
+    pub read: u64 = 0,
+    pub fakes: u64 = 0,
+    pub trouble: Vec<str> = [],
+}
+
+/// The older repos change slowly, so what they're about is counted once and kept this long.
+const OLDER_KEEP: u64 = 14 * 86400
+const THEMES_SHOWN: u64 = 12
+
+priv fn older_path(shelf: str) -> str { "${workshop.folder_of(shelf)}/themes.json" }
+
+priv fn pages_of(q: str, pages: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    // The most starred ones, and the ones somebody worked on just now: the first alone would only show what's famous.
+    for n in 1..pages + 1 { out.push(search_url(q, n, "stars")); out.push(search_url(q, n, "updated")) }
+    out
+}
+
+/// Everything in these answers, each repo once.
+priv fn termed_all(urls: Vec<str>, token: str, mut trouble: Vec<str>) -> (Vec<workshop.Termed>, u64) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    let out: Vec<workshop.Termed> = []
+    let fakes: u64 = 0
+    let had: Set<str> = Set.new()
+    for text in ask_searches(urls, token, 3, "what's new", mut trouble) {
+        let (more, bad): (Vec<workshop.Termed>, u64) = workshop.termed_in(rl.V.of(text))
+        fakes += bad
+        for t in more { if had.insert(t.repo.name.clone()) { out.push(t.clone()) } }
+    }
+    (out, fakes)
+}
+
+pub fn look_at_themes(dir: str, language: str, token: str) -> Themes needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { rl.Thrown } {
+    if token.is_empty() { fail thrown("Trends need a GitHub connection: they read two thousand repos, and GitHub allows that only to people it knows.") }
+    let now: u64 = now_secs()
+    let day: u64 = now / 86400
+    let lang: str = if language.is_empty() { "" } else { " language:$language" }
+    let r = Themes {}
+    std.sys.Stdio.eprintln("repolen: reading what new repos are about ...")
+    // Two forks: the ones whose stars come from a shop have none.
+    let (fresh, fakes) = termed_all(pages_of("created:>=${day_iso(day - 21)} stars:>12 forks:>=2$lang", 5), token, mut r.trouble)
+    r.read = fresh.len()
+    r.fakes = fakes
+    let kept = rl.V.of(rl.json_parse(std.sys.Fs.read_text(older_path(dir)) ?? "{}") ?? "{}")
+    let older = workshop.Counted {}
+    if kept.get("language").text() == language && whole_of(kept.get("at")) + OLDER_KEEP > now { older = workshop.counted_from(kept.get("older")) }
+    if older.of == 0 {
+        std.sys.Stdio.eprintln("repolen: comparing with repos from three months ago ...")
+        let (past, _) = termed_all(pages_of("created:${day_iso(day - 140)}..${day_iso(day - 70)} stars:>60 forks:>=4$lang", 5), token, mut r.trouble)
+        older = workshop.counted_in(past)
+        let o = rl.Obj.new()
+        o.int("at", now)
+        o.text("language", language)
+        o.raw("older", workshop.counted_json(older))
+        // Half an answer would make everything look new for two weeks.
+        if r.trouble.is_empty() { try { write_whole(older_path(dir), o.done())? } catch { rl.Thrown { .. } => {} } }
+    }
+    r.all = workshop.themes(fresh, older, THEMES_SHOWN)
+    r
+}
+
+/// Puts what was found next to the rising repos, where the app looks for both.
+pub fn keep_themes(dir: str, f: Feed) needs { std.sys.Fs } { try { write_whole(feed_path(dir), feed_json(f))? } catch { rl.Thrown { .. } => {} } }
+
+/// `repolen trends`: what people started building lately.
+pub fn trends_command(args: Vec<str>, dir: str, token: str) -> str needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { rl.Thrown } {
+    let language: str = language_in(args)?
+    let r: Themes = look_at_themes(dir, language, token)?
+    // The app shows them next to the rising repos of the same language.
+    let f: Feed = feed_from(std.sys.Fs.read_text(feed_path(dir)) ?? "{}")
+    if f.at > 0 && f.language == language { f.themes = r.all.clone(); f.read = r.read; f.fakes = r.fakes; keep_themes(dir, f) }
+    let o: str = "\n"
+    for t in r.all {
+        o.push("  ${t.label()}\n    ${t.told()}\n")
+        for i in 0..std.num.min(t.repos.len(), 3) { o.push("      ${t.repos[i].name}  ${workshop.brief(t.repos[i].about, 90)}\n") }
+        o.push("\n")
+    }
+    if r.all.is_empty() { o.push("  Nothing that's clearly new.\n\n") }
+    o.push("  Read ${workshop.count(r.read, "new repo")}${if r.fakes == 0 { "" } else { ", left out ${workshop.count(r.fakes, "fake")}" }}. New is what far more of them are about than three months ago.\n\n")
+    for t in r.trouble { o.push("  $t\n\n") }
+    o
+}

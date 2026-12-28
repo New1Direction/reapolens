@@ -1,0 +1,597 @@
+namespace workshop
+
+// Rust parts in a build. Rust compiles crate by crate, so the crate a part is from is laid out once more below `rust/`,
+// whole, as its author wrote it. When that doesn't compile here, mostly because some other corner of it needs packages from
+// elsewhere, there's a second one with only the files the part needs, and what holds them together cut down to that. The
+// originals below `parts/` stay untouched. It all becomes one WebAssembly file, which can't reach anything by itself. What
+// the parts offer stands in rust_lines.blood, the other half is `side.rs`.
+
+/// One crate, as it's compiled.
+pub struct RustCrate {
+    /// What it's called here: `rk0`.
+    pub name: str,
+    /// Its first file, below the build's folder.
+    pub root: str,
+    pub edition: str,
+    pub features: Vec<str> = [],
+    /// The name and the version it has at home, "json-kit 1.2.0". Some print them.
+    pub known: str = "",
+    /// Other crates of the same project: the name it uses for them, and the one here.
+    pub uses: Vec<(str, str)> = [],
+    /// Crates from elsewhere that its files name.
+    pub away: Vec<str> = [],
+    /// Every file that was laid out for it.
+    pub files: Vec<str> = [],
+}
+
+/// One line for the compiler. The first way to write it that Rust takes counts.
+pub struct RustLine {
+    pub tries: Vec<str>,
+    /// The line that says what its type is filled with, when that can be more than one thing: `type O3 = …`.
+    pub of: Option<u64> = .None,
+}
+
+pub struct RustPlan {
+    /// The whole crates, in the order they're compiled; none when they're too big for that.
+    pub crates: Vec<RustCrate> = [],
+    /// The same with only what the parts need.
+    pub slim: Vec<RustCrate> = [],
+    /// Types, and what's known about them.
+    pub types: Vec<RustLine> = [],
+    /// Everything that can be called.
+    pub calls: Vec<RustLine> = [],
+}
+
+priv fn rust_rows(lines: Vec<RustLine>) -> str {
+    let out: Vec<str> = []
+    for l in lines {
+        let o = rl.Obj.new()
+        o.raw("tries", rl.json_list(l.tries))
+        if l.of is .Some(n) { o.raw("of", "$n") }
+        out.push(o.done())
+    }
+    rl.json_arr(out)
+}
+
+priv fn rust_crates_json(crates: Vec<RustCrate>) -> str {
+    let rows: Vec<str> = []
+    for c in crates {
+        let o = rl.Obj.new()
+        o.text("name", c.name)
+        o.text("root", c.root)
+        o.text("edition", c.edition)
+        o.raw("features", rl.json_list(c.features))
+        o.text("known", c.known)
+        let uses: Vec<str> = []
+        for u in c.uses { uses.push("${u.0}=${u.1}") }
+        o.raw("uses", rl.json_list(uses))
+        o.raw("away", rl.json_list(c.away))
+        o.raw("files", rl.json_list(c.files))
+        rows.push(o.done())
+    }
+    rl.json_arr(rows)
+}
+
+pub fn RustPlan.json(p: RustPlan) -> str {
+    let o = rl.Obj.new()
+    o.raw("crates", rust_crates_json(p.crates))
+    o.raw("slim", rust_crates_json(p.slim))
+    o.raw("types", rust_rows(p.types))
+    o.raw("calls", rust_rows(p.calls))
+    o.done()
+}
+
+priv fn rust_rows_from(v: rl.V) -> Vec<RustLine> {
+    let out: Vec<RustLine> = []
+    for u in v.list() {
+        let of: Option<u64> = if u.get("of").num() is .Some(n) { .Some(n.to_u64()) } else { .None }
+        out.push(RustLine { tries: u.get("tries").strs(), of })
+    }
+    out
+}
+
+priv fn rust_crates_from(v: rl.V) -> Vec<RustCrate> {
+    let out: Vec<RustCrate> = []
+    for u in v.list() {
+        let uses: Vec<(str, str)> = []
+        for m in u.get("uses").strs() {
+            let at: u64 = m.find("=") ?? continue
+            uses.push((m[0..at].clone(), m[at + 1..m.len()].clone()))
+        }
+        out.push(RustCrate { name: u.get("name").text(), root: u.get("root").text(), edition: u.get("edition").text(), features: u.get("features").strs(), known: u.get("known").text(), uses, away: u.get("away").strs(), files: u.get("files").strs() })
+    }
+    out
+}
+
+pub fn rust_plan_from(v: rl.V) -> RustPlan { RustPlan { crates: rust_crates_from(v.get("crates")), slim: rust_crates_from(v.get("slim")), types: rust_rows_from(v.get("types")), calls: rust_rows_from(v.get("calls")) } }
+
+// ---- Where a file stands ----
+
+/// The first file of the crate that `path` is in.
+priv fn rust_root(y: Yard, path: str) -> Option<u64> {
+    let up: str = folder_of(path)
+    loop {
+        for n in ["lib.rs", "main.rs", "lib.rt", "main.rt"] {
+            if y.by_path.lookup(if up.is_empty() { n.clone() } else { "$up/$n" }) is .Some(i) { return .Some(i) }
+        }
+        if up.is_empty() { return .None }
+        up = folder_of(up)
+    }
+}
+
+/// `src/a/b.rs` below `src` is `a::b`, and so is `src/a/b/mod.rs`. The first file itself is nothing.
+priv fn rust_bits(root: str, path: str) -> Vec<str> {
+    if path == root { return [] }
+    let home: str = folder_of(root)
+    let rest: str = stem_of(if home.is_empty() { path.clone() } else { path[home.len() + 1..path.len()].clone() })
+    let bits: Vec<str> = rest.split("/")
+    if bits.len() > 1 && bits[bits.len() - 1] == "mod" { bits.truncate(bits.len() - 1) }
+    let out: Vec<str> = []
+    for b in bits { out.push(b.clone()) }
+    out
+}
+
+/// Rattle's files are written out as Rust.
+priv fn rust_name(path: str) -> str { if path.ends_with(".rt") { "${path[0..path.len() - 3]}.rs" } else { path.clone() } }
+
+// ---- Cutting down what holds the files together ----
+
+/// One name out of a `use`: `a::b as c`, or `a::b::*`.
+priv struct RustLeaf { path: str, called: str, star: bool }
+
+/// Everything `use a::{b, c::d as e, f::*}` brings in, one by one. Returns the token after it.
+priv fn rust_leaves(c: Code, i: u64, prefix: str, mut out: Vec<RustLeaf>) -> u64 {
+    let l = RustLeaf { path: prefix.clone(), called: "", star: false }
+    let j: u64 = i
+    while j < c.toks.len() {
+        if c.word(j, "as") {
+            l.called = c.text(j + 1)
+            j += 2
+        } else if c.is_word(j) {
+            if !l.path.is_empty() && !l.path.ends_with("::") { l.path.push("::") }
+            l.path.push(c.text(j))
+            j += 1
+        } else if c.sym(j, 58) {
+            j += 1
+        } else if c.sym(j, 42) {
+            l.star = true
+            j += 1
+        } else if c.sym(j, 123) {
+            let e: u64 = c.past(j)
+            let k: u64 = j + 1
+            while k + 1 < e {
+                let was: u64 = k
+                k = rust_leaves(c, k, l.path, mut out)
+                if c.sym(k, 44) || k == was { k += 1 }
+            }
+            return if c.sym(e, 59) { e + 1 } else { e }
+        } else { break }
+    }
+    if l.star || (!l.path.is_empty() && l.path != prefix) { out.push(l.clone()) }
+    if c.sym(j, 59) { j + 1 } else { j }
+}
+
+/// Where something that starts at `i` ends: behind its `;` or its last bracket.
+priv fn rust_past(c: Code, i: u64) -> u64 {
+    let flat: bool = false
+    // Its first word says what it is: `&'static str` and `<const N: usize>` come later.
+    let known: bool = false
+    let j: u64 = i
+    while j < c.toks.len() {
+        if !known && c.any(j, ["fn", "struct", "enum", "union", "trait", "impl", "mod", "macro_rules"]) { known = true }
+        if !known && c.any(j, ["const", "static", "type", "use"]) && !c.any(j + 1, ["fn", "unsafe", "async", "extern"]) {
+            flat = true
+            known = true
+        }
+        if c.sym(j, 59) { return j + 1 }
+        if c.sym(j, 123) && !flat { return c.past(j) }
+        let e: u64 = if c.sym(j, 40) || c.sym(j, 91) || c.sym(j, 123) { c.past(j) } else { j + 1 }
+        j = std.num.max(e, j + 1)
+    }
+    j
+}
+
+/// What a file is cut down with: which of its modules came along, and which of the things it names.
+priv struct RustKeep {
+    /// Nothing is cut: the whole crate is there. Modules are only opened.
+    all: bool = false,
+    /// Whether the rest of the file stays as well.
+    rest: bool,
+    mods: Vec<str>,
+    /// Paths that lead to something that isn't there.
+    lost: Vec<str>,
+    /// Paths that lead to something that is.
+    here: Vec<str>,
+}
+
+/// The file with everything taken out that would lead nowhere. Every line stays where it was. Modules become open to
+/// everybody: the list of what the parts offer has to reach them. Also says which modules it still has.
+priv fn rust_cut(text: str, k: RustKeep) -> (str, Vec<str>) {
+    let c: Code = lex(text, .Rust)
+    let has: Vec<str> = []
+    // From, to, and what stands there instead.
+    let edits: Vec<(u64, u64, str)> = []
+    let i: u64 = 0
+    let n: u64 = c.toks.len()
+    while i < n {
+        // `#![…]` belongs to the whole crate, `#[…]` to what comes next.
+        if c.sym(i, 35) {
+            let whole: bool = c.sym(i + 1, 33)
+            let e: u64 = std.num.max(c.past(if whole { i + 2 } else { i + 1 }), i + 1)
+            let said: str = c.slice(i, e)
+            if said.contains("include_str") || (whole && has_any(said, ["no_main", "crate_name", "crate_type"])) { edits.push((c.toks[i].a, c.toks[e - 1].b, "")) }
+            i = e
+            continue
+        }
+        let head: u64 = first_of_item(c, i)
+        // What's said about something goes with it: a comment for nothing is an error.
+        let from: u64 = if head > 0 { c.toks[head - 1].b } else { 0 }
+        let j: u64 = if c.word(i, "pub") { if c.sym(i + 1, 40) { c.past(i + 1) } else { i + 1 } } else { i }
+        if c.word(j, "mod") && c.sym(j + 2, 59) {
+            let name: str = c.text(j + 1)
+            if k.mods.contains(name) {
+                has.push(name)
+                edits.push((c.toks[i].a, c.toks[j].b, "pub mod"))
+            } else if !k.all { edits.push((from, c.toks[j + 2].b, "")) }
+            i = j + 3
+            continue
+        }
+        if c.word(j, "use") && !k.all {
+            let leaves: Vec<RustLeaf> = []
+            let e: u64 = rust_leaves(c, j + 1, "", mut leaves)
+            let left: Vec<str> = []
+            for l in leaves {
+                let first: str = l.path.split("::")[0].clone()
+                let own: bool = one_of(first, ["std", "core", "alloc"])
+                if k.lost.contains(l.path) || (!k.rest && !own && !k.here.contains(l.path)) { continue }
+                let path: str = if l.path.ends_with("::self") { l.path[0..l.path.len() - 6].clone() } else { l.path.clone() }
+                // `use ::std::fmt` starts from outside.
+                let out: str = if c.sym(j + 1, 58) { "::" } else { "" }
+                left.push("$out$path${if l.star { "::*" } else if l.called.is_empty() { "" } else { " as ${l.called}" }}")
+            }
+            if left.len() < leaves.len() {
+                let marks: str = if head < i { "${c.slice(head, i)} " } else { "" }
+                let row: str = ""
+                for l in left { row.push("$marks${c.slice(i, j)} use $l; ") }
+                edits.push((from, c.toks[std.num.max(e, i + 1) - 1].b, row))
+            }
+            i = std.num.max(e, i + 1)
+            continue
+        }
+        let e: u64 = std.num.max(rust_past(c, i), i + 1)
+        if !k.rest && !k.all && !c.word(i, "macro_rules") && !(c.word(j, "extern") && c.word(j + 1, "crate")) { edits.push((from, c.toks[e - 1].b, "")) }
+        i = e
+    }
+    let out: str = ""
+    let at: u64 = 0
+    for x in edits {
+        if x.0 < at { continue }
+        out.push(text[at..x.0])
+        out.push(x.2)
+        for b in x.0..x.1 { if text.byte(b) == 10 { out.push("\n") } }
+        at = x.1
+    }
+    out.push(text[at..text.len()])
+    (out, has)
+}
+
+// ---- Laying it out ----
+
+/// What Cargo.toml says about the crate in this folder.
+priv fn rust_about(m: Manifests, root: str) -> (str, Vec<str>, str) {
+    let home: str = folder_of(root)
+    loop {
+        if m.versions.lookup("cargo edition $home") is .Some(age) {
+            let on: Vec<str> = []
+            for f in (m.versions.lookup("cargo features $home") ?? "").split(" ") { if !f.is_empty() { on.push(f.clone()) } }
+            // `edition.workspace = true`: the folder above says it.
+            let up: str = home.clone()
+            while age == "above" {
+                if up.is_empty() {
+                    age = m.versions.lookup("cargo shared-edition ") ?? "2021"
+                    break
+                }
+                up = folder_of(up)
+                if m.versions.lookup("cargo shared-edition $up") is .Some(a) { age = a.clone() }
+            }
+            return (age, on, m.versions.lookup("cargo known $home") ?? "")
+        }
+        if home.is_empty() { return ("2021", [], "") }
+        home = folder_of(home)
+    }
+}
+
+/// Whether the crate is a tool for Rust's compiler instead of something to call.
+priv fn rust_for_compiler(m: Manifests, root: str) -> bool { m.versions.contains("cargo macro ${folder_of(folder_of(root))}") }
+
+/// The files of one repo that came along, crate by crate.
+priv struct RustSet {
+    /// The crate's first file, and its files that came along.
+    root: u64,
+    files: Vec<u64>,
+    name: str,
+}
+
+const RUST_FILES: u64 = 500
+const RUST_LINES: u64 = 120000
+
+/// Every file of the crates that `sets` are from, and of the ones of the same project they need. None when that's too much.
+priv fn rust_whole(y: Yard, sets: Vec<RustSet>, mut count: u64) -> Vec<RustSet> {
+    let out: Vec<RustSet> = []
+    for o in sets { out.push(RustSet { root: o.root, files: [], name: o.name.clone() }) }
+    let (files, lines): (u64, u64) = (0, 0)
+    let i: u64 = 0
+    while i < out.len() {
+        let home: str = folder_of(y.files[out[i].root].path)
+        let own: Vec<u64> = []
+        for x in 0..y.files.len() {
+            let path: str = y.files[x].path.clone()
+            if !y.files[x].lang.is_rust() || !(home.is_empty() || path.starts_with("$home/")) { continue }
+            let rest: str = if home.is_empty() { path.clone() } else { path[home.len() + 1..path.len()].clone() }
+            let aside: bool = false
+            for w in ["tests/", "benches/", "examples/", "fuzz/", "target/", "bin/"] { aside = aside || rest.starts_with(w) }
+            if aside || rust_root(y, path) != .Some(out[i].root) { continue }
+            own.push(x)
+            files += 1
+            lines += y.files[x].lines
+            if files > RUST_FILES || lines > RUST_LINES { return [] }
+        }
+        // A file without a crate around it.
+        if own.is_empty() { own.push(out[i].root) }
+        for x in own { for n in 0..y.hits[x].len() { for h in y.hits[x][n] {
+            let .Some(root) = rust_root(y, y.files[h.1].path) else { continue }
+            let new: bool = true
+            for o in out { if o.root == root { new = false } }
+            if new {
+                out.push(RustSet { root, files: [], name: "rk$count" })
+                count += 1
+            }
+        } } }
+        out[i].files = own
+        i += 1
+    }
+    out
+}
+
+/// What a crate needs has to be compiled before it.
+priv fn rust_order(move crates: Vec<RustCrate>) -> Vec<RustCrate> {
+    let out: Vec<RustCrate> = []
+    while !crates.is_empty() {
+        let next: u64 = 0
+        for j in 0..crates.len() {
+            let free: bool = true
+            for u in crates[j].uses { for o in crates { if o.name == u.1 && o.name != crates[j].name { free = false } } }
+            if free {
+                next = j
+                break
+            }
+        }
+        out.push(crates.remove(next) ?? break)
+    }
+    out
+}
+
+/// Copies Rust parts into a build, with a plan for the compiler and a list of what they offer.
+pub fn rust_kit(picked: Vec<Part>, stocks: Vec<Stock>) -> (Project, Kit) fails { rl.Thrown } {
+    let got: Brought = bring(picked, stocks, "rust")?
+    let k = Kit { side: "rust", license: lay_bench(picked, [], true).license }
+    let plan = RustPlan {}
+    let count: u64 = 0
+    let small: bool = true
+    for si in 0..stocks.len() {
+        let s: view Stock = stocks[si]
+        let y: view Yard = s.yard
+        let files: Vec<u64> = haul(s, picked)?.files
+        let sets: Vec<RustSet> = []
+        for x in files {
+            if !y.files[x].lang.is_rust() { continue }
+            // A file without a crate around it is one of its own.
+            let root: u64 = rust_root(y, y.files[x].path) ?? x
+            let had: bool = false
+            for o in mut sets { if o.root == root {
+                o.files.push(x)
+                had = true
+            } }
+            if had { continue }
+            sets.push(RustSet { root, files: [x], name: "rk$count" })
+            count += 1
+        }
+        if sets.is_empty() { continue }
+        let whole: Vec<RustSet> = rust_whole(y, sets, mut count)
+        small = small && !whole.is_empty()
+        for all in [true, false] {
+            let from: Vec<RustSet> = if all { whole.clone() } else { sets.clone() }
+            let base: str = if all { "rust" } else { "rust/slim" }
+            for o in from {
+                let c: RustCrate = rust_lay(s, y, o, from, base, all, mut got)
+                // Files next to the code that it takes in while it's compiled.
+                for x in o.files { for a in y.assets[x] {
+                    let to: str = "$base/${o.name}/$a"
+                    if !safe_path(a) || c.files.contains(to) { continue }
+                    got.assets.push((si, a.clone(), to.clone()))
+                    c.files.push(to)
+                } }
+                if all { plan.crates.push(c) } else { plan.slim.push(c) }
+            }
+        }
+        rust_offers(s, y, sets, picked, mut plan, mut k)
+    }
+    plan.crates = if small { rust_order(plan.crates.clone()) } else { [] }
+    plan.slim = rust_order(plan.slim.clone())
+    got.files.push(Source { path: "rust/plan.json", text: plan.json() })
+    (Project { files: got.files.clone(), assets: got.assets.clone(), kind: "rust", copied: got.copied }, k)
+}
+
+/// Writes one crate below `rust/`.
+priv fn rust_lay(s: Stock, y: Yard, o: RustSet, sets: Vec<RustSet>, base: str, all: bool, mut got: Brought) -> RustCrate {
+    let root: str = y.files[o.root].path.clone()
+    let (edition, features, known): (str, Vec<str>, str) = rust_about(y.parts_list, root)
+    let c = RustCrate { name: o.name.clone(), root: "$base/${o.name}/${rust_name(root)}", edition, features, known }
+    if rust_for_compiler(y.parts_list, root) { c.away.push("!macro") }
+    if all {
+        // Nothing is missing, so all of it stays as it is. Only modules are opened.
+        for x in o.files {
+            if !safe_path(y.files[x].path) { continue }
+            let mods: Vec<str> = []
+            for m in y.files[x].imports { if m.spec.starts_with("mod::") { mods.push(m.spec[5..m.spec.len()].clone()) } }
+            let text: str = text_of(s, x)
+            let path: str = "$base/${o.name}/${rust_name(y.files[x].path)}"
+            got.files.push(Source { path: path.clone(), text: rust_cut(if y.files[x].lang == .Rust { text } else { without_proofs(text) }, RustKeep { all: true, rest: true, mods, lost: [], here: [] }).0 })
+            c.files.push(path)
+        }
+        rust_needs(y, o, sets, mut c)
+        return c
+    }
+    // Every module that has to be there, with the ones in it.
+    let above: Vec<(str, Vec<str>)> = [("", [])]
+    for x in o.files {
+        let bits: Vec<str> = rust_bits(root, y.files[x].path)
+        for n in 0..bits.len() {
+            let at: str = std.text.join(bits.slice(0, n), "/")
+            let had: bool = false
+            for a in mut above { if a.0 == at {
+                had = true
+                add_once(mut a.1, bits[n])
+            } }
+            if !had { above.push((at, [bits[n].clone()])) }
+        }
+    }
+    let done: Set<u64> = Set.new()
+    let own: str = ""
+    for a in above {
+        // The file of this module, when it has one.
+        let at: Option<u64> = if a.0.is_empty() { .Some(o.root) } else {
+            let bits: Vec<str> = []
+            for b in a.0.split("/") { bits.push(b.clone()) }
+            if rust_walk(y, folder_of(root), bits) is .Some(w) { if w.1 == bits.len() { .Some(w.0) } else { .None } } else { .None }
+        }
+        let (text, has): (str, Vec<str>) = if at is .Some(x) { rust_file(s, y, x, o.files, a.1, files_of(sets)) } else { ("", []) }
+        let more: str = ""
+        for m in a.1 { if !has.contains(m) { more.push("pub mod $m;\n") } }
+        if at is .Some(x) {
+            let _ = done.insert(x)
+            if x == o.root { for f in o.files { for m in y.files[f].imports {
+                let first: str = m.spec.split("::")[0].clone()
+                if y.parts_list.crate_home(first) is .Some(home) { if folder_of(folder_of(root)) == home && first != "crate" { own = first.clone() } }
+            } } }
+        }
+        if a.0.is_empty() && !own.is_empty() { more.push("extern crate self as $own;\n") }
+        let path: str = if at is .Some(x) { rust_name(y.files[x].path) } else { "${if folder_of(root).is_empty() { "" } else { "${folder_of(root)}/" }}${a.0}/mod.rs" }
+        if !safe_path(path) { continue }
+        c.files.push("$base/${o.name}/$path")
+        got.files.push(Source { path: "$base/${o.name}/$path", text: if more.is_empty() { text } else { "$text\n$more" } })
+    }
+    for x in o.files {
+        if done.contains(x) || !safe_path(y.files[x].path) { continue }
+        c.files.push("$base/${o.name}/${rust_name(y.files[x].path)}")
+        got.files.push(Source { path: "$base/${o.name}/${rust_name(y.files[x].path)}", text: rust_file(s, y, x, o.files, [], files_of(sets)).0 })
+    }
+    rust_needs(y, o, sets, mut c)
+    c
+}
+
+/// Sister crates, and what comes from elsewhere.
+priv fn rust_needs(y: Yard, o: RustSet, sets: Vec<RustSet>, mut c: RustCrate) {
+    for x in o.files {
+        for n in 0..y.files[x].imports.len() {
+            let first: str = y.files[x].imports[n].spec.split("::")[0].clone()
+            for h in y.hits[x][n] { for other in sets { if other.root != o.root && other.files.contains(h.1) {
+                let new: bool = true
+                for u in c.uses { if u.0 == first { new = false } }
+                if new { c.uses.push((first.clone(), other.name.clone())) }
+            } } }
+        }
+        for p in y.packs[x] { add_once(mut c.away, p) }
+    }
+}
+
+priv fn files_of(sets: Vec<RustSet>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for o in sets { for x in o.files { out.push(x) } }
+    out
+}
+
+/// One file as it's compiled. `mine` came along of its crate, `all` of the whole repo; `mods` have to be in it.
+priv fn rust_file(s: Stock, y: Yard, x: u64, mine: Vec<u64>, mods: Vec<str>, all: Vec<u64>) -> (str, Vec<str>) {
+    let k = RustKeep { rest: mine.contains(x), mods: mods.clone(), lost: [], here: [] }
+    for n in 0..y.files[x].imports.len() {
+        let spec: str = y.files[x].imports[n].spec.clone()
+        if y.hits[x][n].is_empty() { continue }
+        let some: bool = false
+        for h in y.hits[x][n] { some = some || all.contains(h.1) }
+        // A module that only holds others has no code of its own, but its name leads on.
+        if some { k.here.push(spec) } else if y.hits[x][n][0].1 != x { k.lost.push(spec) }
+    }
+    let text: str = text_of(s, x)
+    rust_cut(if y.files[x].lang == .Rust { text } else { without_proofs(text) }, k)
+}
+
+// ---- What the compiler said ----
+
+pub const RUST_HEAD: str = "#[path = \"side.rs\"] mod side;\nuse side::via::*;\nuse side::w;\n#[no_mangle] pub extern/**/\"C\" fn start() { side::ready(lines) }\n"
+
+/// The list as Rust. `at` says for every line which way of writing it counts; one past the last leaves it out.
+pub fn RustPlan.list(p: RustPlan, types: Vec<u64>, calls: Vec<u64>) -> str {
+    let o: str = RUST_HEAD.clone()
+    for i in 0..p.types.len() { o.push("${if types[i] < p.types[i].tries.len() { p.types[i].tries[types[i]].clone() } else { "" }}\n") }
+    o.push("fn lines(r: &mut side::Reg) {\n")
+    for i in 0..p.calls.len() { o.push("${if calls[i] < p.calls[i].tries.len() { p.calls[i].tries[calls[i]].clone() } else { "" }}\n") }
+    o.push("}\n")
+    o
+}
+
+/// Moves every line that Rust didn't take on to its next way. False when none of them moved.
+pub fn RustPlan.moved(p: RustPlan, said: str, mut types: Vec<u64>, mut calls: Vec<u64>) -> bool {
+    let bad: Vec<u64> = []
+    for l in said.split("\n") {
+        if !l.starts_with("rust/main.rs:") || !l.contains(": error") { continue }
+        let rest: str = l[13..l.len()].clone()
+        let n: u64 = std.num.parse_u64(rest[0..rest.find(":") ?? 0]) ?? continue
+        if !bad.contains(n) { bad.push(n) }
+    }
+    let head: u64 = RUST_HEAD.split("\n").len()
+    let any: bool = false
+    // A type that doesn't work out takes everything with it that's said about it, so those wait for the next round.
+    let wait: Vec<u64> = []
+    for n in bad {
+        if n < head || n - head >= p.types.len() { continue }
+        let i: u64 = n - head
+        any = true
+        if p.types[i].of is .Some(t) {
+            if t < types.len() && types[t] + 1 < p.types[t].tries.len() {
+                if !wait.contains(t) { types[t] = types[t] + 1 }
+                wait.push(t)
+                continue
+            }
+            wait.push(t)
+        }
+        types[i] = types[i] + 1
+    }
+    let from: u64 = head + p.types.len() + 1
+    for n in bad {
+        if n < from || n - from >= p.calls.len() { continue }
+        if p.calls[n - from].of is .Some(t) { if wait.contains(t) { continue } }
+        any = true
+        calls[n - from] = calls[n - from] + 1
+    }
+    any
+}
+
+/// Why a crate doesn't compile here, in words for somebody who only wants to know whether the part runs.
+pub fn rust_trouble(said: str, c: RustCrate) -> str {
+    if c.away.contains("!macro") { return "it's a tool for Rust's own compiler, so there's nothing in it to call" }
+    let first: str = ""
+    for l in said.split("\n") {
+        let at: u64 = std.text.find(l, ": error") ?? continue
+        let what: str = l[at + 2..l.len()].clone()
+        for a in c.away {
+            if what.contains("`$a`") && (what.contains("E0432") || what.contains("E0433") || what.contains("E0463") || what.contains("unresolved") || what.contains("undeclared")) { return "needs the package $a; ReapoLens can't get packages for Rust yet" }
+        }
+        if !first.is_empty() { continue }
+        let file: str = file_name(l[0..std.text.find(l, ":") ?? l.len()].clone())
+        first = "$file doesn't compile outside its project: ${what[(what.find(": ") ?? 0) + 2..what.len()]}"
+    }
+    // A macro from elsewhere is only missed by its own name, which says little.
+    if !first.is_empty() && !c.away.is_empty() && (first.contains("cannot find") || first.contains("unresolved") || first.contains("use of")) { return "needs the package ${c.away[0]}; ReapoLens can't get packages for Rust yet" }
+    if first.is_empty() { "Rust's compiler stopped: ${rl.one_line(said, 200)}" } else { rl.one_line(first, 240) }
+}

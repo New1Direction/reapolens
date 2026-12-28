@@ -1,0 +1,92 @@
+namespace repolen
+
+// `copy_parts`: parts from the shelf into a project that's already there. Everything is worked out before anything is
+// written, and a file that ReapoLens didn't write, or that somebody has changed since, is never touched.
+
+/// What `copy_parts` did.
+/// `kept`: files that somebody changed after they were copied, and that stay that way.
+pub struct TakenHome { pub folder: str, pub goods: workshop.Goods, pub wrote: Vec<str>, pub same: u64, pub kept: Vec<str>, pub ids: Vec<str> }
+
+priv fn sum_of_bytes(b: [u8]) -> str { let h = std.hash.Blake3.new(); h.update(b); std.enc.hex_32(h.finish())[0..24].clone() }
+
+/// The folder parts go into. It has to be inside a project: not the whole disk, and not the user's home folder itself.
+priv fn home_for(typed: str, home: str) -> str needs { std.sys.Fs } fails { rl.Thrown } {
+    let at: str = at_home(typed.trim().clone(), home)
+    while at.len() > 1 && at.ends_with("/") { at = at[0..at.len() - 1].clone() }
+    if !at.starts_with("/") { fail thrown("folder has to be a full path inside your project, such as /Users/you/project/vendor") }
+    if "$at/".contains("/../") || "$at/".contains("/./") || at.contains("//") { fail thrown("folder has to be a plain path, without .. in it") }
+    let real: str = std.sys.Fs.resolve(at) ?? at.clone()
+    if workshop.folder_of(real).is_empty() || workshop.folder_of(real) == "/" || real == home { fail thrown("$at isn't a folder inside a project. Give the full path of one in the project you're working on, such as /path/to/project/vendor") }
+    if (try std.sys.Fs.stat(at)) is .Ok(s) && s.kind != .Dir { fail thrown("$at is a file. Give a folder, such as ${workshop.folder_of(at)}/vendor") }
+    real
+}
+
+/// What a part needs, worked out from its repo but not written anywhere.
+pub fn goods_for(shelf: Vec<Shelved>, picked: Vec<workshop.Part>, token: str) -> (workshop.Goods, Vec<workshop.Stock>, Vec<Vec<(str, Vec<u8>)>>) needs { http.Client, std.sys.Fs } fails { rl.Thrown } {
+    let (stocks, extras) = open_stocks(shelf, picked, token)?
+    (workshop.goods_of(picked, stocks)?, stocks, extras)
+}
+
+pub fn take_home(shelf: Vec<Shelved>, move picked: Vec<workshop.Part>, typed: str, home: str, token: str) -> TakenHome needs { http.Client, std.sys.Fs } fails { rl.Thrown } {
+    let folder: str = home_for(typed, home)?
+    let ids: Vec<str> = []
+    for p in picked { ids.push(p.id.clone()) }
+    // What's there already is worked out again together with the new parts: two parts of one file share that file.
+    let before: workshop.HomeList = workshop.home_list_from(std.sys.Fs.read_text("$folder/${workshop.HOME_LIST}") ?? "{}")
+    let all: Vec<workshop.Part> = all_parts(shelf)
+    for id in before.parts {
+        if ids.contains(id) { continue }
+        let there: bool = false
+        for p in all { if p.id == id { picked.push(p.clone()); there = true; break } }
+        if !there { fail thrown("$id was copied into $folder before, but it isn't on the shelf any more. Call take_apart on ${id[0..std.text.find(id, "#") ?? id.len()]} first, or give another folder") }
+    }
+    let (goods, stocks, extras) = goods_for(shelf, picked, token)?
+    let plan: Vec<(str, Vec<u8>)> = []
+    for f in goods.files { plan.push((f.path.clone(), std.bytes.of_str(f.text))) }
+    for a in goods.assets { for e in extras[a.0] { if e.0 == a.1 { plan.push((a.2.clone(), e.1.clone())) } } }
+    let (clash, kept): (Vec<str>, Vec<str>) = ([], [])
+    let write: Vec<u64> = []
+    let sums: Vec<(str, str)> = []
+    let checked: Set<str> = Set.new()
+    for i in 0..plan.len() {
+        let path: str = plan[i].0.clone()
+        let sum: str = sum_of_bytes(plan[i].1)
+        sums.push((path.clone(), sum.clone()))
+        // A link in the way could lead out of the project.
+        let up: str = workshop.folder_of(path)
+        if !up.is_empty() && checked.insert(up.clone()) && (std.sys.Fs.exists("$folder/$up") ?? false) && (std.sys.Fs.resolve("$folder/$up") ?? "") != "$folder/$up" { fail thrown("$folder/$up is a link to somewhere else. Give another folder") }
+        if !(std.sys.Fs.exists("$folder/$path") ?? true) { write.push(i); continue }
+        let there: str = sum_of_bytes(std.sys.Fs.read("$folder/$path") ?? [])
+        if there == sum { continue }
+        let was: str = before.sums.lookup(path) ?? ""
+        // Fitting copied code to a project is what one does with it. As long as this file is the same for the new parts,
+        // it stays as it is.
+        if was == there { write.push(i) } else if was == sum { kept.push(path.clone()) } else { clash.push(path.clone()) }
+    }
+    if !clash.is_empty() {
+        let few: Vec<str> = clash.slice(0, std.num.min(clash.len(), 5))
+        fail thrown("nothing was written: ${std.text.join(few, ", ")}${if clash.len() > few.len() { " and ${clash.len() - few.len()} more" } else { "" }} in $folder ${if clash.len() == 1 { "was" } else { "were" }} changed or made by somebody else. Give another folder, and join them yourself")
+    }
+    let full: str = make_folder(folder)?
+    let wrote: Vec<str> = []
+    for i in write { write_below(full, plan[i].0, plan[i].1)?; wrote.push(plan[i].0.clone()) }
+    write_below(full, workshop.HOME_LIST, std.bytes.of_str(workshop.home_list_json(picked, stocks, sums)))?
+    TakenHome { folder: full, goods, same: plan.len() - wrote.len() - kept.len(), wrote, kept, ids }
+}
+
+/// How the files copied into a folder are today: still there, changed since, or gone.
+pub fn home_now(folder: str) -> str needs { std.sys.Fs } {
+    let before: workshop.HomeList = workshop.home_list_from(std.sys.Fs.read_text("$folder/${workshop.HOME_LIST}") ?? "{}")
+    if before.sums.len() == 0 { return "gone" }
+    let (gone, changed): (u64, Vec<str>) = (0, [])
+    for k in before.sums.keys() {
+        if !(std.sys.Fs.exists("$folder/$k") ?? false) { gone += 1; continue }
+        if before.sums.lookup(k) != .Some(sum_of_bytes(std.sys.Fs.read("$folder/$k") ?? [])) { changed.push(k.clone()) }
+    }
+    if gone == before.sums.len() { return "gone" }
+    if gone == 0 && changed.is_empty() { return "all there, as copied" }
+    let o: str = ""
+    if !changed.is_empty() { o.push("changed since: ${std.text.join(changed.slice(0, std.num.min(changed.len(), 3)), ", ")}${if changed.len() > 3 { " and ${changed.len() - 3} more" } else { "" }}") }
+    if gone > 0 { o.push("${if o.is_empty() { "" } else { "; " }}${workshop.count(gone, "file")} gone") }
+    o
+}

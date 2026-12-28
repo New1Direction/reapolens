@@ -1,0 +1,61 @@
+namespace repolen
+
+// The work notes on disk: a file for each project in `~/.repolen/work`, one line for each step. They stay on this Mac. Delete a
+// file and its notes are gone; `REPOLEN_NO_NOTES=1` keeps ReapoLens from writing any.
+
+const MOST_STEPS: u64 = 600
+
+fn work_dir(shelf: str) -> str { "${workshop.folder_of(shelf)}/work" }
+
+fn work_file(shelf: str, place: str) -> str { "${work_dir(shelf)}/${short_hash(place)[0..16]}.jsonl" }
+
+/// The project an agent works on: the folder it was started in, or the repo around that. "" when it's no project, such as
+/// the whole disk. `said` is what Claude Code calls it, `here` this program's own folder.
+pub fn work_place(said: str, here: str, home: str) -> str needs { std.sys.Fs } {
+    let at: str = if said.starts_with("/") { said.clone() } else { here.clone() }
+    at = std.sys.Fs.resolve(at) ?? at.clone()
+    if !at.starts_with("/") || at == "/" { return "" }
+    let up: str = at.clone()
+    while up.len() > 1 && up != home {
+        if std.sys.Fs.exists("$up/.git") ?? false { return up }
+        up = workshop.folder_of(up)
+    }
+    at
+}
+
+/// What was done in `place`, the oldest first. Steps from elsewhere that copied something into it count, too: agents are
+/// often started in one folder and work in another.
+pub fn read_steps(shelf: str, place: str) -> Vec<workshop.Step> needs { std.sys.Fs } {
+    let out: Vec<workshop.Step> = workshop.steps_from(std.sys.Fs.read_text(work_file(shelf, place)) ?? "")
+    let own: str = workshop.file_name(work_file(shelf, place))
+    for e in std.sys.Fs.list(work_dir(shelf)) ?? [] {
+        if e.name == own || !e.name.ends_with(".jsonl") { continue }
+        for s in workshop.steps_from(std.sys.Fs.read_text("${work_dir(shelf)}/${e.name}") ?? "") {
+            if s.folder == place || s.folder.starts_with("$place/") { out.push(s.clone()) }
+        }
+    }
+    out.sort_by { a, b => a.at.cmp(b.at) }
+    out
+}
+
+/// Writes one step down. Never in the way: a step that can't be written is only not remembered.
+pub fn note_step(set: Settings, place: str, move s: workshop.Step) needs { std.sys.Fs } {
+    if !set.notes || set.shelf.is_empty() || place.is_empty() { return }
+    let path: str = work_file(set.shelf, place)
+    let _ = try {
+        std.sys.Fs.make_dir_all(work_dir(set.shelf))?
+        // Only the user can read them: they name projects and what was looked for.
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 384)?
+        let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str("${workshop.step_json(s)}\n"))
+        std.sys.Fs.close(move fd)?
+        wrote?
+    }
+    let all: str = std.sys.Fs.read_text(path) ?? return
+    let lines: Vec<str> = []
+    for l in all.lines() { lines.push(l.clone()) }
+    if lines.len() > MOST_STEPS {
+        let _ = try write_whole(path, "${std.text.join(lines.slice(lines.len() - MOST_STEPS / 2, lines.len()), "\n")}\n")
+    }
+}
+
+pub fn now_s() -> u64 needs { std.sys.Clock } { (std.time.wall_ns() / 1000000000).to_u64() }

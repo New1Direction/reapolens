@@ -5,31 +5,66 @@ over standard input and output, and is part of the `repolen` command:
 
     repolen mcp
 
-It is a Blood port of the RepoLens MCP server: same six tools, same inputs and answers, same HTML reports, no
-Node and no npm packages. It adds a verdict based on evidence instead of a model's opinion, and five tools for the
-[workshop](../docs/WORKSHOP.md), which let an agent take projects apart and build new ones from the parts.
+It is made for the agent's situation: the agent does the thinking, so it gets evidence and not a second opinion. It pays for
+every word it reads, so an answer holds what the next step needs. It forgets, so the work is written down. And every answer,
+also a failure, names the call that comes next.
 
 ## Tools
 
-| Tool | What it answers | AI key |
-| --- | --- | --- |
-| `check_dependency` | Should I depend on this? Use, caution, avoid or unknown, with the evidence, the risk behind each of five hazards and what to check first. | no |
-| `scan_repo` | What is this, how healthy is it, what are the pros, cons and red flags? | yes |
-| `compare_repos` | Which of these two to five fits my use case? | yes |
-| `evaluate_for_goal` | Does it fit this goal and these constraints? Adopt, trial, hold or reject, with a trial plan. | yes |
-| `deep_dive` | How does it work inside, and what is weak? | yes |
-| `blueprint_scene` | A map of its parts and how they connect. | yes |
-| `analyze_product` | What does this public web page claim, and what would prove it? | yes |
+In the order an agent needs them. None of these needs an AI key.
 
-| `take_apart` | What parts is this project made of, and what goes in and out of each? Puts them on your shelf. | no |
-| `find_parts` | Which parts on my shelf do this? | no |
-| `fit_parts` | How do these parts plug together, and where is a piece missing? | no |
-| `spark_ideas` | What could I build from my shelf? Nine thinking strategies, with rules for working an idea out. | no |
-| `build_project` | Copies parts and what they need into a new or empty folder, with their licenses and a first draft. | no |
+| Tool | What it answers |
+| --- | --- |
+| `check_dependency` | Should I depend on this? Use, caution, avoid or unknown, with the evidence, the risk behind each of five hazards and what to check first. |
+| `find_parts` | Is there working code on the shelf for these pieces? Up to twelve in one call, each with what does it, or with what comes nearest, for the agent to judge. With `examples` it runs the shelf's parts and gives back those that did exactly that. With `further` it looks on GitHub for what the shelf doesn't have. |
+| `read_part` | What's the code? Exactly what `copy_parts` would write, main file first, with its import line, packages and license. |
+| `copy_parts` | Puts parts into the project you're working on, with everything they need and their licenses. |
+| `take_apart` | What's in this project? Puts its parts on your shelf. With `want` you only get the ones for that. |
+| `pick_up` | Where did the work in this project stop? With `note` it leaves word for whoever goes on. |
+| `scan_repo` | What is this, how risky is it, and how does its README begin? |
+| `compare_repos` | The same facts and verdict for two to five projects, side by side. |
+| `deep_dive` | How does it work inside, worked out from its code? |
+| `fit_parts` | How do these parts plug together, and where is a piece missing? |
+| `build_project` | Starts a new project from parts, in a new or empty folder, with a first draft. |
+| `spark_ideas`, `challenge_assumptions`, `research_problem`, `consult_memory`, `check_spec`, `verify_quote` | The [workshop](../docs/WORKSHOP.md): finding a problem worth solving, and checking what's claimed about it. |
 
-`scan_repo`, `compare_repos` and `evaluate_for_goal` also carry the evidence verdict, as `evidence_verdict`. It
-comes from the same engine as `repolen` on the command line. The model never writes it: a reply that contains
-that field has it replaced.
+**With an AI key** `scan_repo`, `compare_repos` and `deep_dive` ask that AI and answer the way the RepoLens MCP server did, and
+three more are offered: `evaluate_for_goal` (adopt, trial, hold or reject, with a trial plan), `blueprint_scene` (a map of the
+parts) and `analyze_product` (what a public web page claims, and what would prove it). `scan_repo`, `compare_repos` and
+`evaluate_for_goal` then also carry the evidence verdict, as `evidence_verdict`. It comes from the same engine as `repolen` on
+the command line. The model never writes it: a reply that contains that field has it replaced.
+
+### Jev, the judge
+
+Words can't tell a part that does something from one that only talks about it. With a [TypeSafe](https://console.typesafe.ai/keys)
+key, `find_parts` and `take_apart` ask [Jev](https://docs.typesafe.ai), a small model that doesn't write but says how likely "yes"
+is. Each part then has a `fit`, in percent, and the best ones come first. Set `TYPESAFE_API_KEY`, or give the key to ReapoLens once,
+in the app's Settings or with `pbpaste | repolen jev key`. `repolen jev` says whether it's on. `REPOLEN_NO_JEV=1` keeps it off.
+
+- **How good is it?** On 120 questions in four wordings the right part came first 91 times instead of 34, and was among the first
+  five 97 times instead of 56 (2026-12-28, a shelf of 15 projects). It sees at most 50 parts per wish, and the right one was among
+  those 98 times. Of 22 things agents really asked for, on a shelf of 191 projects, it put the right part first 21 times.
+- **`further: true`** looks on GitHub when nothing on the shelf is likely: Jev picks up to six projects out of those that GitHub finds,
+  ReapoLens takes them apart, and Jev judges their parts. Only a project that has a likely part goes on the shelf. Of twelve things
+  the shelf didn't have, it found something for eight, in 4 to 36 seconds each, and said for the other four that nothing looked
+  likely. Say the `language`, too, or you may get a part you can't use.
+- **What `fit` doesn't say:** anything about the code itself, which Jev never sees, or about risk. A low `fit` isn't proof that the
+  shelf has nothing. A stranger's description can make a part look better than it is, so read a part before you use it.
+- **What goes out:** the wish and its other wordings, and for each part its name, project, language, description and up to four
+  signatures. Only for projects that GitHub says are public. Parts from folders on your Mac and private repos are shown without a
+  `fit`. A wish with a private project's name, a key or a path of your Mac in it isn't sent, and then only words are compared.
+- When Jev is down, slow or out of credit, `find_parts` answers by words and says so.
+
+### Going on
+
+What an agent found, copied, checked and took apart is kept for each project in `~/.repolen/work`, one line for each step. The
+next session is told that there is something, and `pick_up` says where things stand: what was copied and whether it was changed
+since, what was found but not used, what the shelf had no clear answer to, and the notes. Only you can read these files, they never
+leave your computer, and deleting one forgets it. `REPOLEN_NO_NOTES=1` keeps ReapoLens from writing any.
+
+`copy_parts` keeps a `parts.json` next to what it copied: which part from which commit, under which license, and how each file
+looked. With it more parts can go into the same folder later. A file you changed stays the way you made it. If a file is in the
+way that ReapoLens didn't write, nothing is written at all.
 
 Risk scores are a ranking aid built from hand-set weights. They are not measured probabilities.
 
@@ -41,10 +76,10 @@ Risk scores are a ranking aid built from hand-set weights. They are not measured
 address of one of those pages. `check_dependency` also takes `profile`, `production` (the default) or
 `prototype`. It reads GitHub, npm and PyPI; for GitLab it says it can't tell.
 
-`compare_repos` takes `repos` and `useCase`, `evaluate_for_goal` takes `repo`, `goal` and `constraints`, and
-`analyze_product` takes `url` and `goal`.
+An argument that doesn't exist is refused, with the names that do. What an agent plainly meant is put right: one text where a
+list belongs, or a list written down as text.
 
-Every tool but `check_dependency` writes an HTML report and opens it. `"openReport": false` only writes it,
+With an AI key, the tools that use it write an HTML report and open it. `"openReport": false` only writes it,
 `"report": false` skips it.
 
 ## Setup
@@ -70,9 +105,12 @@ Build the command once with `./dev.sh build`, then point your agent at it. For C
 | `ANTHROPIC_MODEL`, `OPENAI_MODEL`, `OPENROUTER_MODEL`, `GOOGLE_MODEL` | Use another model. The defaults are `claude-sonnet-5-6`, `gpt-6-luna`, `anthropic/claude-sonnet-5.6` and `gemini-helium`. |
 | `REPOLENS_MCP_PROVIDER` | Force `anthropic`, `openai`, `openrouter` or `google` |
 | `REPOLENS_MCP_TIMEOUT_MS` | How long to wait for the model (default: 180000, 3 minutes) |
-| `GITHUB_TOKEN` | Lifts GitHub's limit from 60 to 5,000 requests an hour. One check makes several. |
+| `GITHUB_TOKEN` | Lifts GitHub's limit from 60 to 5,000 requests an hour. One check makes several. Without it, the login of GitHub's `gh` command is used if there is one. |
 | `REPOLENS_MCP_REPORT_DIR` | Where reports go |
 | `REPOLENS_MCP_OPEN_REPORT=0` | Never open reports |
+| `TYPESAFE_API_KEY` | Has Jev judge which parts fit |
+| `REPOLEN_NO_JEV=1` | Never ask Jev, even when there's a key |
+| `REPOLEN_NO_NOTES=1` | Don't write down what was done for a project |
 
 ## Safety
 
@@ -82,10 +120,11 @@ Build the command once with `./dev.sh build`, then point your agent at it. For C
 - When the evidence says anything but "use", the answer opens with that, before the model's words. A model can't
   name a winner you didn't ask about, and nothing it claims is passed on as verified.
 - Reports can only be read by you: files are `0600`, and the default folder is `0700`.
-- It never runs or installs the code it looks at. `take_apart` unpacks a project in memory only. `build_project` is
-  the one tool that writes code from a project to disk: into a folder you name, which has to be new or empty.
-  Running it is up to you, and `repolen build --prove` does it in a sandbox.
-- Each key goes only to its own service. Requests that carry an AI key don't follow redirects.
+- It installs nothing, and it runs a part only for `find_parts` with `examples`, in a sandbox without network. `take_apart`
+  unpacks a project in memory only. Two tools write code from a project to disk: `build_project` into a new or empty folder, and
+  `copy_parts` into a folder in your project, where it never writes over a file it didn't write, or through a link to somewhere
+  else. Running that code is up to you, and `repolen build --prove` does it in a sandbox.
+- Each key goes only to its own service. Requests that carry an AI key or the TypeSafe key don't follow redirects.
 - `analyze_product` refuses private and local addresses, also after a redirect or a name lookup.
 - Blood is pre-alpha and its TLS code has had no security audit. Don't rely on this where a forged reply from
   GitHub or a leaked key would do real harm.

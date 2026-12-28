@@ -5,7 +5,7 @@ run, with the command that gives them. Machine: MacBook Air, Apple M3, 16 GB (th
 
 ## Rules that were fixed before anything was changed (2026-12-26)
 
-- **Eligible part**: a part in JavaScript, TypeScript, Python, C, C++, Java or Go that needs no outside package, no web page,
+- **Eligible part**: a part in JavaScript, TypeScript, Python, C, C++, Java, Go or Rust that needs no outside package, no web page,
   no Android or other platform library, and none of whose needed inputs is a type only its own project can make.
   Results are always given for all parts and for eligible parts, side by side.
 - **Held-out sets** are written by somebody who hasn't read the search or the engine, on repos nothing was tuned on. They're
@@ -30,7 +30,7 @@ run, with the command that gives them. Machine: MacBook Air, Apple M3, 16 GB (th
 
 Found while measuring:
 
-- The list of bricks the inventor gets shows only JavaScript and Python. Bricks in C, C++, Java and Go take up its room and
+- The list of bricks the inventor gets shows only JavaScript and Python. Bricks in C, C++, Java, Go and Rust take up its room and
   are then left out.
 - `seen_ideas` deletes all but the last 30 ideas.
 

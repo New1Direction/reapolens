@@ -1,0 +1,634 @@
+namespace workshop
+
+// Finding parts by what they do. Somebody gives an example, what goes in and what should come out, and everything on the
+// shelf that takes such a thing is run with it. What's left did it: no name, no comment and no guess is needed for that.
+
+/// One example: what goes in, each as JSON, and what should come out.
+pub struct Sample { pub puts: Vec<str>, pub out: str }
+
+/// More of them say nothing new, and each is one more run of everything.
+pub const MOST_SAMPLES: u64 = 6
+
+/// `{"in":["a-b"],"out":"aB"}`. One thing that isn't in a list counts as the only one.
+pub fn sample_from(v: rl.V) -> Option<Sample> {
+    let puts: Vec<str> = []
+    let goes: rl.V = v.get("in")
+    if goes.undef() || v.get("out").undef() { return .None }
+    if goes.is_list() { for x in goes.list() { puts.push(x.json()) } } else { puts.push(goes.json()) }
+    if puts.len() > 6 { return .None }
+    .Some(Sample { puts, out: v.get("out").json() })
+}
+
+/// An example as it's typed into a search box: `a-b -> aB`. What isn't JSON is text.
+pub fn typed_example(text: str) -> Option<Sample> {
+    for mark in [" -> ", " \u{2192} ", " => "] {
+        let k: u64 = std.text.find(text, mark) ?? continue
+        let (put, out): (str, str) = (text[0..k].trim().clone(), text[k + mark.len()..text.len()].trim().clone())
+        if put.is_empty() || out.is_empty() { return .None }
+        return .Some(Sample { puts: [rl.json_parse(put) ?? rl.jstr(put)], out: rl.json_parse(out) ?? rl.jstr(out) })
+    }
+    .None
+}
+
+/// What kind of thing a value is, going by how its JSON starts.
+pub fn shape_of_json(json: str) -> Shape {
+    if json.is_empty() { return .Nothing }
+    match json.byte(0) {
+        34 => .Text,
+        91 => .List,
+        123 => .Table,
+        116 | 102 => .Flag,
+        110 => .Nothing,
+        _ => .Number,
+    }
+}
+
+/// Whether something that says it takes `p` could take this. A shape that only comes from a name is no reason to say no.
+priv fn could_take(p: Port, is: Shape, lang: Lang) -> bool {
+    if p.shape == .Function || p.shape == .Element || p.shape == .Web || p.shape == .Drawing { return false }
+    if p.guess || p.shape == .Unknown { return true }
+    match is {
+        .Text => one_shape(p.shape, [.Text, .Bytes, .Time, .Address, .Stream]),
+        .Number => one_shape(p.shape, [.Number, .Time]),
+        .Flag => p.shape == .Flag,
+        .List => one_shape(p.shape, [.List, .Stream]),
+        // `Point { x, y }` is only a table where nobody checks it.
+        .Table => one_shape(p.shape, [.Table, .Settings]) || (p.shape == .Own && lang == .Js),
+        _ => p.free,
+    }
+}
+
+/// The same for what comes out. Something of the project's own can have it inside.
+priv fn could_give(p: Port, want: Shape) -> bool {
+    if p.guess || one_shape(p.shape, [.Unknown, .Own, .Nothing, .Settings]) { return true }
+    match want {
+        .Text => one_shape(p.shape, [.Text, .Bytes, .Address, .Time, .Stream, .List, .Table]),
+        .Number => one_shape(p.shape, [.Number, .Time, .Table]),
+        .Flag => one_shape(p.shape, [.Flag, .Table]),
+        .List => one_shape(p.shape, [.List, .Stream, .Bytes, .Table]),
+        .Table => p.shape == .Table,
+        _ => true,
+    }
+}
+
+priv fn one_shape(s: Shape, all: Vec<Shape>) -> bool {
+    for x in all { if x == s { return true } }
+    false
+}
+
+/// One way to call something with the values of an example.
+@derive(std.Eq)
+pub struct Deed {
+    pub part: str,
+    pub slot: str,
+    pub kind: str,
+    /// The method or the field, "" for the thing itself.
+    pub way: str = "",
+    pub field: bool = false,
+    pub direct: bool = false,
+    /// How many of the values the thing is made with. The others go into its method.
+    pub makes: u64 = 0,
+    /// The two values go in the other way round.
+    pub turned: bool = false,
+    pub path: str,
+    pub module: str,
+    /// What each value has to be turned into first: "bytes", "time", "address", "path", or "".
+    pub like: Vec<str>,
+}
+
+/// What a value has to become before it goes in, for what isn't plain.
+priv fn made_like(p: Port, is: Shape) -> str {
+    if is != .Text || p.guess { return "" }
+    if p.shape == .Bytes { "bytes" } else if p.shape == .Time { "time" } else if p.shape == .Address && p.ty.contains("URL") { "address" } else if p.ty.contains("Path") { "path" } else { "" }
+}
+
+/// Whether a call can go without it. JavaScript without types never says so; trying shows it.
+priv fn may_lack(p: Port, lang: Lang) -> bool { p.free || (lang == .Js && (p.guess || p.worked || p.ty.is_empty())) }
+
+/// Which of these values fit into what's taken; none when they don't.
+priv fn fitting(takes: Vec<Port>, puts: Vec<Shape>, lang: Lang) -> Option<Vec<str>> {
+    let like: Vec<str> = []
+    let i: u64 = 0
+    for p in takes {
+        if p.named { if p.free { continue } else { return .None } }
+        if p.rest {
+            while i < puts.len() { like.push(""); i += 1 }
+            break
+        }
+        if i >= puts.len() {
+            if may_lack(p, lang) { continue }
+            return .None
+        }
+        if !could_take(p, puts[i], lang) { return .None }
+        like.push(made_like(p, puts[i]))
+        i += 1
+    }
+    if i < puts.len() { .None } else { .Some(like) }
+}
+
+priv fn least_taken(takes: Vec<Port>, lang: Lang) -> u64 {
+    let n: u64 = 0
+    for p in takes { if !p.rest && !may_lack(p, lang) { n += 1 } }
+    n
+}
+
+/// Every way to call what a part offers with values like these.
+pub fn deeds(p: Part, k: Kit, puts: Vec<Shape>, want: Shape) -> Vec<Deed> {
+    let out: Vec<Deed> = []
+    let seen: Part = if p.lang.is_c() { native_view(p) } else { p.clone() }
+    let turned: Vec<Shape> = if puts.len() == 2 { [puts[1], puts[0]] } else { [] }
+    for x in tried_gives(seen, k) {
+        let g: view Give = x.0
+        let base = Deed { part: p.id.clone(), slot: g.slot.clone(), kind: g.kind.clone(), path: x.1.clone(), module: x.2.clone(), like: [] }
+        if g.kind == "function" {
+            add_deeds(base, g.takes, g.gives, puts, turned, want, p.lang, mut out)
+            continue
+        }
+        if g.kind != "class" { continue }
+        let least: u64 = least_taken(g.takes, p.lang)
+        for w in g.ways {
+            let one: Deed = base.clone()
+            one.way = w.name.clone()
+            one.field = w.field
+            one.direct = w.direct
+            if w.direct {
+                if !w.field { add_deeds(one, w.takes, w.gives, puts, turned, want, p.lang, mut out) }
+                continue
+            }
+            if !could_give(w.gives, want) { continue }
+            // Made with some, and the rest goes into the method: `new Slugger().slug(text)`, or `Parser(text).parse()`.
+            let splits: Vec<u64> = if w.field { [puts.len()] } else if least == 0 && !g.takes.is_empty() { [0, puts.len()] } else { [least] }
+            for n in splits {
+                if n > puts.len() || (n == 0 && w.field) { continue }
+                let made: Vec<str> = fitting(g.takes, puts.slice(0, n), p.lang) ?? continue
+                let rest: Vec<str> = if w.field { [] } else { fitting(w.takes, puts.slice(n, puts.len()), p.lang) ?? continue }
+                let d: Deed = one.clone()
+                d.makes = n
+                d.like = made
+                for r in rest { d.like.push(r.clone()) }
+                out.push(d)
+            }
+        }
+    }
+    out
+}
+
+priv fn add_deeds(base: Deed, takes: Vec<Port>, gives: Port, puts: Vec<Shape>, turned: Vec<Shape>, want: Shape, lang: Lang, mut out: Vec<Deed>) {
+    if !could_give(gives, want) { return }
+    if fitting(takes, puts, lang) is .Some(like) {
+        let d: Deed = base.clone()
+        d.like = like.clone()
+        out.push(d)
+    }
+    if turned.is_empty() { return }
+    if fitting(takes, turned, lang) is .Some(like) {
+        let d: Deed = base.clone()
+        d.like = like.clone()
+        d.turned = true
+        out.push(d)
+    }
+}
+
+/// The shapes of what goes into an example.
+pub fn put_shapes(s: Sample) -> Vec<Shape> {
+    let out: Vec<Shape> = []
+    for x in s.puts { out.push(shape_of_json(x)) }
+    out
+}
+
+pub fn want_shape(s: Sample) -> Shape { shape_of_json(s.out) }
+
+/// What the program that runs them has to know. `room` is how long an answer may be to be worth handing back.
+///
+/// `look` is how much is asked for: "" stops at the first example it can't take, "twice" goes on and calls everything again
+/// to see whether it stays the same, "only" goes on and tells only what came out as wanted.
+pub fn do_json(all: Vec<Deed>, samples: Vec<Sample>, room: u64, look: str = "") -> str {
+    let rows: Vec<str> = []
+    for d in all {
+        let o = rl.Obj.new()
+        o.text("path", d.path)
+        o.text("module", d.module)
+        o.text("slot", d.slot)
+        o.text("kind", d.kind)
+        o.text("way", d.way)
+        o.bool("field", d.field)
+        o.bool("direct", d.direct)
+        o.int("makes", d.makes)
+        o.bool("turned", d.turned)
+        o.raw("like", rl.json_list(d.like))
+        rows.push(o.done())
+    }
+    let puts: Vec<str> = []
+    let outs: Vec<str> = []
+    for s in samples { puts.push(rl.json_arr(s.puts)); if look == "only" { outs.push(s.out.clone()) } }
+    "{\"room\":$room,\"look\":${rl.jstr(look)},\"outs\":${rl.json_arr(outs)},\"deeds\":${rl.json_arr(rows)},\"puts\":${rl.json_arr(puts)}}"
+}
+
+/// The same for a compiled part, which is asked line by line: one or two lines for each example.
+pub fn do_lines(d: Deed, s: Sample) -> Vec<str> {
+    let puts: Vec<str> = if d.turned { [s.puts[1].clone(), s.puts[0].clone()] } else { s.puts.clone() }
+    let made: str = rl.json_arr(puts.slice(0, d.makes))
+    let rest: str = rl.json_arr(puts.slice(d.makes, puts.len()))
+    if d.kind == "function" { return [call_line(d.module, d.slot, rest)] }
+    if d.direct { return [call_line(d.module, "${d.slot}.${d.way}", rest)] }
+    [call_line(d.module, d.slot, made), "{\"on\":{\"$$\":\"thing\",\"v\":0},\"way\":${rl.jstr(d.way)},\"args\":$rest}"]
+}
+
+/// Whether two values are the same. Numbers may differ by what's lost in calculating.
+priv fn same_value(a: rl.V, b: rl.V) -> bool {
+    if a.is_str() {
+        if b.is_str() { return a.text().trim_end() == b.text().trim_end() }
+        // Bytes that spell it.
+        if b.get("$$").is("bytes") {
+            let raw: Vec<u8> = std.enc.base64_decode_vec_with(std.bytes.of_str(b.get("v").text()), .Standard, .Lenient) ?? return false
+            return std.text.from_utf8_lossy(raw).trim_end() == a.text().trim_end()
+        }
+        return b.get("$$").is("time") && b.get("v").text().starts_with(a.text())
+    }
+    if a.is_list() {
+        if !b.is_list() || a.len() != b.len() { return false }
+        for i in 0..a.len() { if !same_value(a.at(i), b.at(i)) { return false } }
+        return true
+    }
+    if a.is_obj() {
+        if !b.is_obj() || !b.get("$$").undef() { return false }
+        let mine: Vec<str> = a.keys()
+        if mine.len() != b.keys().len() { return false }
+        for x in mine { if !same_value(a.get(x), b.get(x)) { return false } }
+        return true
+    }
+    if a.nullish() { return b.nullish() }
+    if b.is_str() || b.is_list() || b.is_obj() { return false }
+    let (x, y): (str, str) = (a.json(), b.json())
+    if x == y { return true }
+    if one_of(x, ["true", "false"]) || one_of(y, ["true", "false"]) || b.nullish() { return false }
+    let far: f64 = a.num0() - b.num0()
+    let size: f64 = if a.num0() < 0.0 { 0.0 - a.num0() } else { a.num0() }
+    (if far < 0.0 { 0.0 - far } else { far }) <= 0.000000001 * (if size > 1.0 { size } else { 1.0 })
+}
+
+/// Where in an answer the wanted thing is: "" for the answer itself, ".text" or "[0]" for one step inside. None when it
+/// isn't there.
+pub fn spot_of(want: str, got: str) -> Option<str> {
+    let a = rl.V.of(want)
+    let b = rl.V.of(got)
+    if same_value(a, b) { return .Some("") }
+    // A plain yes or a zero is in many things by chance.
+    if a.nullish() || one_of(want, ["true", "false", "0", "1", "\"\"", "[]", "{}"]) { return .None }
+    let inside = rl.V.of(if b.get("$$").is("thing") { b.get("show").json() } else { got.clone() })
+    if same_value(a, inside) { return .Some("") }
+    if inside.is_list() && inside.len() == 1 && same_value(a, inside.at(0)) { return .Some("[0]") }
+    if inside.is_obj() && inside.get("$$").undef() { for x in inside.keys() { if same_value(a, inside.get(x)) { return .Some(".$x") } } }
+    .None
+}
+
+/// Something that did what the examples say.
+pub struct Doer {
+    pub deed: Deed,
+    /// Where in the answer it is, see `spot_of`.
+    pub at: str = "",
+    /// How many of the examples it got right.
+    pub held: u64 = 0,
+}
+
+/// How it's called, for people: `new Slugger().slug("Hello there")`.
+pub fn Doer.call(d: Doer, p: Part, s: Sample) -> str {
+    let puts: Vec<str> = if d.deed.turned { [s.puts[1].clone(), s.puts[0].clone()] } else { s.puts.clone() }
+    let name: str = d.deed.slot.clone()
+    for g in p.gives { if g.slot == d.deed.slot { name = g.name.clone() } }
+    let short: Vec<str> = []
+    for x in puts { short.push(rl.one_line(x, 60)) }
+    let made: str = std.text.join(short.slice(0, d.deed.makes), ", ")
+    let rest: str = std.text.join(short.slice(d.deed.makes, short.len()), ", ")
+    let dot: str = if p.lang.is_rust() || p.lang.is_c() { "::" } else { "." }
+    let o: str = if d.deed.kind == "function" { "$name($rest)" } else if d.deed.direct { "$name$dot${d.deed.way}($rest)" } else { "${if p.lang == .Js || p.lang.is_java() { "new " } else { "" }}$name($made).${d.deed.way}${if d.deed.field { "" } else { "($rest)" }}" }
+    "$o${d.at}"
+}
+
+/// The best first: every example right, the answer itself and not something in it, tried before, and little code.
+pub fn best_doers(all: Vec<Doer>, parts: Vec<Part>) -> Vec<Doer> {
+    let at: Map<str, u64> = Map.new()
+    for i in 0..parts.len() { at.insert(parts[i].id.clone(), i) }
+    let rows: Vec<(u64, u64)> = []
+    for i in 0..all.len() {
+        let p: view Part = parts[at.lookup(all[i].deed.part) ?? continue]
+        let cost: u64 = (MOST_SAMPLES - std.num.min(all[i].held, MOST_SAMPLES)) * 1000000 + (if all[i].at.is_empty() { 0 } else { 200000 }) + (if all[i].deed.turned { 20000 } else { 0 }) + (if p.fared == .Some(.Works) { 0 } else { 50000 }) + std.num.min(size_of(p), 40000)
+        rows.push((cost, i))
+    }
+    rows.sort()
+    // One way to call each part is enough.
+    let out: Vec<Doer> = []
+    for r in rows {
+        let had: bool = false
+        for o in out { had = had || o.deed.part == all[r.1].deed.part }
+        if !had { out.push(all[r.1].clone()) }
+    }
+    out
+}
+
+pub fn do_script(k: Kit) -> str { if k.py { py_script(PY_DO.trim_start().clone(), k.roots) } else { js_script(JS_DO.trim_start().clone(), k.types, k.alias) } }
+
+const JS_DO: str = r#"
+// Calls what parts offer with the values of an example, and says what came out.
+import { existsSync, readFileSync, statSync, writeSync } from 'node:fs';
+import * as nodeModule from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { Worker } from 'node:worker_threads';
+
+const from = Number(process.argv.find((x) => x.startsWith('--from='))?.slice(7) ?? 0);
+@LOADER@
+
+@TROUBLE@
+
+@KIND@
+
+const { deeds, puts, outs, look, room } = JSON.parse(readFileSync(root + 'do.json', 'utf8'));
+const quit = process.kill.bind(process, process.pid, 'SIGKILL');
+process.exit = process.abort = process.reallyExit = () => {
+  throw new Error('it tried to end the program');
+};
+process.stdout.write = process.stderr.write = () => true;
+process.on('uncaughtException', () => {});
+process.on('unhandledRejection', () => {});
+
+const AS = { bytes: (x) => new Uint8Array(Buffer.from(x)), time: (x) => new Date(x), address: (x) => new URL(x) };
+const settled = async (v) => {
+  if (!v || typeof v.then !== 'function') return v;
+  let timer;
+  const late = new Promise((_, no) => { timer = setTimeout(() => no(new Error('it waits for something that never comes')), 400); });
+  try { return await Promise.race([v, late]); } finally { clearTimeout(timer); }
+};
+// Plain data, as the other languages hand it over.
+const plain = async (v, deep = 0) => {
+  if (v === undefined || v === null) return null;
+  if (typeof v === 'string' || typeof v === 'boolean') return v;
+  if (typeof v === 'number') return Number.isFinite(v) ? v : { $: 'number', v: String(v) };
+  if (typeof v === 'bigint') return Number.isSafeInteger(Number(v)) ? Number(v) : { $: 'number', v: String(v) };
+  if (typeof v === 'function') return { $: 'call' };
+  if (typeof v !== 'object') return String(v);
+  if (deep > 12) throw new Error('goes too deep');
+  if (v instanceof Date) return { $: 'time', v: Number.isNaN(v.getTime()) ? '' : v.toISOString() };
+  if (v instanceof URL || v instanceof RegExp) return String(v);
+  if (v instanceof ArrayBuffer || v instanceof Uint8Array || v instanceof DataView) return { $: 'bytes', v: Buffer.from(v.buffer ?? v, v.byteOffset ?? 0, v.byteLength).toString('base64') };
+  const out = [];
+  if (!(v instanceof Map) && (typeof v[Symbol.iterator] === 'function' || typeof v[Symbol.asyncIterator] === 'function')) {
+    for await (const one of v) if (out.push(await plain(one, deep + 1)) > 5000) throw new Error('goes on and on');
+    return out;
+  }
+  if (typeof v.toJSON === 'function') return plain(v.toJSON(), deep + 1);
+  const rows = v instanceof Map ? [...v] : Object.entries(v);
+  const table = {};
+  for (const [k, one] of rows) if (one !== undefined && typeof one !== 'function') table[String(k)] = await plain(one, deep + 1);
+  return table;
+};
+
+const alike = (a, b) => a === b || (!!a && !!b && typeof a === 'object' && typeof b === 'object' && Array.isArray(a) === Array.isArray(b)
+  && Object.keys(a).length === Object.keys(b).length && Object.keys(a).every((k) => alike(a[k], b[k])));
+const go = async (thing, d, put) => {
+  const args = JSON.parse(JSON.stringify(put));
+  if (d.turned) args.reverse();
+  const real = args.map((x, i) => (d.like[i] in AS ? AS[d.like[i]](x) : x));
+  const before = JSON.stringify(real[0]);
+  const [first, rest] = [real.slice(0, d.makes), real.slice(d.makes)];
+  const on = d.kind === 'class' && !d.direct ? new thing(...first) : thing;
+  let got = await settled(d.kind !== 'class' ? thing(...rest) : d.field ? on[d.way] : on[d.way](...rest));
+  // What it did to the thing it was given is an answer, too.
+  if (got === undefined && real[0] && typeof real[0] === 'object' && JSON.stringify(real[0]) !== before) got = real[0];
+  return plain(got);
+};
+
+for (let n = from; n < deeds.length; n += 1) {
+  const d = deeds[n];
+  tell({ now: n });
+  let thing;
+  try {
+    allow(10);
+    const all = await import(at(d.path));
+    thing = all[d.slot] ?? all.default?.[d.slot];
+    if (typeof thing !== 'function') throw new Error("isn't there");
+  } catch (e) {
+    tell({ n, s: 0, why: trouble(e, false)[1], load: true });
+    continue;
+  }
+  for (let s = 0; s < puts.length; s += 1) {
+    allow(look ? 1 : 3);
+    try {
+      const got = await go(thing, d, puts[s]);
+      if (look === 'only' && !alike(got, outs[s])) continue;
+      const said = JSON.stringify(got);
+      const x = said.length > room ? { n, s, long: said.length } : { n, s, ok: said };
+      if (look === 'twice') {
+        x.new = JSON.stringify(await go(thing, d, puts[s])) !== said;
+        try { x.once = JSON.stringify(await go(thing, d, [got])) === said; } catch { x.once = false; }
+      }
+      tell(x);
+    } catch (e) {
+      if (look === 'only') continue;
+      tell({ n, s, why: String(e?.message ?? e).slice(0, 200) });
+      if (!look) break;
+    }
+  }
+}
+tell({ done: true });
+quit();
+"#
+
+const PY_DO: str = r#"
+"""Calls what parts offer with the values of an example, and says what came out."""
+import asyncio
+import base64
+import collections.abc
+import copy
+import dataclasses
+import datetime
+import decimal
+import enum
+import importlib
+import inspect
+import json
+import os
+import pathlib
+import re
+import signal
+import sys
+import threading
+import time
+import traceback
+import types
+
+FROM = next((int(a[7:]) for a in sys.argv if a.startswith("--from=")), 0)
+@LOADER@
+
+roots = @ROOTS@
+ours = set()
+waiting = set()
+@TROUBLE@
+
+for folder in ["packs", *roots]:
+    sys.path.insert(0, str(HERE / folder))
+
+
+@KIND@
+
+ASKED = json.loads((HERE / "do.json").read_text())
+ROOM = ASKED["room"]
+AS = {"bytes": lambda x: x.encode(), "time": lambda x: datetime.datetime.fromisoformat(x.replace("Z", "+00:00")), "path": pathlib.Path}
+
+
+class Late(BaseException):
+    pass
+
+
+def late(*_):
+    raise Late()
+
+
+signal.signal(signal.SIGALRM, late)
+
+
+async def gather(v):
+    return [x async for x in v]
+
+
+def settled(v):
+    if inspect.isawaitable(v):
+        async def wait():
+            return await asyncio.wait_for(v, 0.4)
+        return asyncio.run(wait())
+    return asyncio.run(gather(v)) if hasattr(v, "__aiter__") else v
+
+
+def plain(v, deep=0):
+    if v is None or isinstance(v, bool) or type(v) is str:
+        return v
+    if deep > 12:
+        raise ValueError("goes too deep")
+    if isinstance(v, enum.Enum):
+        return plain(v.value, deep + 1)
+    if isinstance(v, int):
+        return int(v) if abs(v) < 2**53 else {"$": "number", "v": str(v)}
+    if isinstance(v, (float, decimal.Decimal)):
+        f = float(v)
+        return f if f == f and abs(f) != float("inf") else {"$": "number", "v": str(f)}
+    if isinstance(v, (bytes, bytearray)):
+        return {"$": "bytes", "v": base64.b64encode(v).decode()}
+    if isinstance(v, (datetime.date, datetime.time)):
+        return {"$": "time", "v": v.isoformat()}
+    if isinstance(v, (str, pathlib.PurePath)):
+        return str(v)
+    if isinstance(v, collections.abc.Mapping):
+        return {str(k): plain(x, deep + 1) for k, x in v.items()}
+    if isinstance(v, (set, frozenset)):
+        return sorted((plain(x, deep + 1) for x in v), key=str)
+    if hasattr(v, "tolist"):
+        return plain(v.tolist(), deep + 1)
+    if isinstance(v, collections.abc.Iterable):
+        out = []
+        for x in v:
+            out.append(plain(x, deep + 1))
+            if len(out) > 5000:
+                raise ValueError("goes on and on")
+        return out
+    if callable(v):
+        return {"$": "call"}
+    if dataclasses.is_dataclass(v):
+        return {f.name: plain(getattr(v, f.name), deep + 1) for f in dataclasses.fields(v) if not f.name.startswith("_")}
+    return {k: plain(x, deep + 1) for k, x in vars(v).items() if not k.startswith("_") and not callable(x)} if hasattr(v, "__dict__") else str(v)
+
+
+def go(thing, d, put):
+    args = copy.deepcopy(put)
+    if d["turned"]:
+        args.reverse()
+    real = [AS[like](x) if like in AS else x for x, like in zip(args, d["like"])]
+    before = json.dumps(real[0], default=str) if real else ""
+    first, rest = real[:d["makes"]], real[d["makes"]:]
+    on = thing(*first) if d["kind"] == "class" and not d["direct"] else thing
+    got = settled(thing(*rest) if d["kind"] != "class" else getattr(on, d["way"]) if d["field"] else getattr(on, d["way"])(*rest))
+    # What it did to the thing it was given is an answer, too.
+    if got is None and real and isinstance(real[0], (list, dict)) and json.dumps(real[0], default=str) != before:
+        got = real[0]
+    return plain(got)
+
+
+LOOK = ASKED["look"]
+sys.stdout = sys.stderr = open(os.devnull, "w")
+for n, d in enumerate(ASKED["deeds"]):
+    if n < FROM:
+        continue
+    tell({"now": n})
+    signal.alarm(10)
+    try:
+        thing = getattr(importlib.import_module(d["module"]), d["slot"])
+    except (Exception, SystemExit, Late) as e:
+        tell({"n": n, "s": 0, "why": trouble(e, False)[1] if isinstance(e, Exception) else "it never finishes loading", "load": True})
+        continue
+    finally:
+        signal.alarm(0)
+    for s, puts in enumerate(ASKED["puts"]):
+        signal.setitimer(signal.ITIMER_REAL, 0.4 if LOOK else 3)
+        try:
+            got = go(thing, d, puts)
+            if LOOK == "only" and got != ASKED["outs"][s]:
+                continue
+            said = json.dumps(got)
+            x = {"n": n, "s": s, "long": len(said)} if len(said) > ROOM else {"n": n, "s": s, "ok": said}
+            if LOOK == "twice":
+                x["new"] = json.dumps(go(thing, d, puts)) != said
+                try:
+                    x["once"] = json.dumps(go(thing, d, [got])) == said
+                except (Exception, SystemExit):
+                    x["once"] = False
+            tell(x)
+        except (Exception, SystemExit, Late) as e:
+            # One that hangs would do so with the next value, too.
+            if LOOK == "only" and not isinstance(e, Late):
+                continue
+            tell({"n": n, "s": s, "why": "it takes too long" if isinstance(e, Late) else str(e)[:200]})
+            if not LOOK or isinstance(e, Late):
+                break
+        finally:
+            signal.alarm(0)
+tell({"done": True})
+os._exit(0)
+"#
+
+/// What one call came to: the `s`th example with the `n`th thing.
+pub struct CallSaid {
+    pub n: u64,
+    pub s: u64,
+    /// The answer, as JSON.
+    pub out: str,
+    /// Called again with the same, it gave something else.
+    pub changes: bool = false,
+    /// Called with its own answer, it gives that back.
+    pub once: bool = false,
+}
+
+/// What the program said: for each way to call something, its answers to the examples in order, as JSON.
+pub struct Done {
+    pub answers: Vec<CallSaid>,
+    /// What didn't even load, and why.
+    pub lost: Vec<(u64, str)>,
+    pub now: u64 = 0,
+    pub started: bool = false,
+    pub done: bool = false,
+}
+
+pub fn hear_done(out: str, mark: str) -> Done {
+    let h = Done { answers: [], lost: [] }
+    for line in out.split("\n") {
+        if mark.is_empty() || !line.starts_with(mark) { continue }
+        let v = rl.V.of(line[mark.len()..line.len()].clone())
+        if v.get("done").truthy() { h.done = true; break }
+        if !v.get("now").undef() {
+            h.now = whole(v.get("now"))
+            h.started = true
+            continue
+        }
+        if v.get("n").undef() { continue }
+        if v.get("load").truthy() { h.lost.push((whole(v.get("n")), rl.one_line(v.get("why").text(), 200))) }
+        if v.get("ok").is_str() { h.answers.push(CallSaid { n: whole(v.get("n")), s: whole(v.get("s")), out: v.get("ok").text(), changes: v.get("new").truthy(), once: v.get("once").truthy() }) }
+    }
+    h
+}

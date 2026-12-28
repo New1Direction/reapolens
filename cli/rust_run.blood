@@ -1,0 +1,180 @@
+namespace repolen
+
+// Compiles the Rust parts of a build with the Rust that's on this Mac, into one WebAssembly file. Cargo isn't asked: it would
+// run programs that come with a project. The parts go straight to the compiler, in a sandbox like the build's, in which it may
+// write to the build's folder and nowhere else.
+
+pub const NO_RUST: str = "Rust isn't on this Mac, and Rust parts need it to run"
+pub const NO_RUST_WEB: str = "Rust on this Mac can't make WebAssembly yet. This gets it: rustup target add wasm32-unknown-unknown"
+
+priv const WEB: str = "wasm32-unknown-unknown"
+
+/// `1.100.1-aarch64-apple-darwin` -> 1100, and `stable-…` counts as the newest.
+priv fn rust_age(name: str) -> u64 {
+    if name.starts_with("stable-") { return 900000 }
+    let bits: Vec<str> = name.split("-")[0].split(".")
+    if bits.len() < 2 { return 0 }
+    (std.num.parse_u64(bits[0]) ?? 0) * 1000 + (std.num.parse_u64(bits[1]) ?? 0)
+}
+
+/// The folder of the newest Rust on this Mac, and whether it can make WebAssembly.
+pub fn find_rust(by: Ways) -> Option<(str, bool)> needs { std.sys.Fs } {
+    let places: Vec<(str, u64)> = [("/opt/homebrew/opt/rust", 1), ("/usr/local/opt/rust", 1)]
+    if by.home.starts_with("/") { for e in std.sys.Fs.list("${by.home}/.rustup/toolchains") ?? [] { places.push(("${by.home}/.rustup/toolchains/${e.name}", rust_age(e.name))) } }
+    let best: Option<(str, bool)> = .None
+    let most: u64 = 0
+    for p in places {
+        if !(std.sys.Fs.exists("${p.0}/bin/rustc") ?? false) { continue }
+        let web: bool = std.sys.Fs.exists("${p.0}/lib/rustlib/$WEB/lib") ?? false
+        let worth: u64 = p.1 + (if web { 1000000 } else { 0 })
+        if best.is_some() && worth <= most { continue }
+        most = worth
+        best = .Some((std.sys.Fs.resolve(p.0) ?? p.0.clone(), web))
+    }
+    best
+}
+
+/// Why Rust parts can't run here; "" when they can.
+pub fn no_rust(by: Ways) -> str needs { std.sys.Fs } {
+    let .Some(r) = find_rust(by) else { return NO_RUST }
+    if !r.1 { return NO_RUST_WEB }
+    if find_program("node", by).is_none() { "Node isn't installed on this Mac, and Rust parts need it to run" } else { "" }
+}
+
+/// Rust's compiler in the sandbox: gives back what it complained about. Only its own linker may be started, and only when
+/// something is linked.
+priv fn rust_tool(root: str, dir: str, by: Ways, store: str, env: Vec<str>, args: Vec<str>, links: bool) -> str needs { std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    let rules: str = "${cage(dir, root, by.home)?}(allow file-read-data (subpath ${quoted(store)?}))(allow file-write* (subpath ${quoted(dir)?}) (subpath ${quoted(store)?}))(deny process-exec*)(allow process-exec* (subpath ${quoted(root)?}))${if links { "(allow process-fork)" } else { "" }}"
+    let all: Vec<str> = ["-i", "PATH=/usr/bin:/bin", "HOME=/var/empty", "TMPDIR=$dir/rust/out"]
+    for e in env { all.push(e.clone()) }
+    for x in ["/usr/bin/sandbox-exec", "-p", rules, "$root/bin/rustc", "--target", WEB, "--cap-lints", "allow", "--error-format", "short", "-C", "opt-level=1", "-C", "overflow-checks=on"] { all.push(x.clone()) }
+    for a in args { all.push(a.clone()) }
+    let r: Ran = run_short("/usr/bin/env", all, dir, 75)?
+    if r.late { fail thrown("compiling took too long") }
+    "${r.out}${r.err}".replace("$dir/", "")
+}
+
+/// Compiles crates one after the other, and says in which folder each one is, or why one of them doesn't work. All parts of a
+/// project are from the same crate, so one that's in the store already is taken from there.
+priv fn rust_libs(crates: Vec<workshop.RustCrate>, root: str, dir: str, by: Ways, store: str) -> (Vec<str>, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    let out: Vec<str> = []
+    for c in crates {
+        let args: Vec<str> = ["--crate-type", "rlib", "--crate-name", c.name.clone(), "--edition", if workshop.one_of(c.edition, ["2015", "2018", "2021", "2024"]) { c.edition.clone() } else { "2021" }]
+        for f in c.features { for x in ["--cfg", "feature=${rl.jstr(f)}"] { args.push(x.clone()) } }
+        for u in c.uses { for i in 0..out.len() { if crates[i].name == u.1 { for x in ["--extern", "${u.0}=${out[i]}/lib${u.1}.rlib"] { args.push(x.clone()) } } } }
+        for o in out { for x in ["-L", "dependency=$o"] { args.push(x.clone()) } }
+        let bits: Vec<str> = c.known.split(" ")
+        let env: Vec<str> = if bits.len() == 2 { ["CARGO_PKG_NAME=${bits[0]}", "CARGO_PKG_VERSION=${bits[1]}"] } else { [] }
+        // Some use what Rust only has on trial.
+        if (std.sys.Fs.read_text("$dir/${c.root}") ?? "").contains("#![feature(") { env.push("RUSTC_BOOTSTRAP=1") }
+        let h = std.hash.Blake3.new()
+        for a in args { h.update(std.bytes.of_str("$a\n")) }
+        for e in env { h.update(std.bytes.of_str("$e\n")) }
+        for f in c.files {
+            h.update(std.bytes.of_str("$f\n"))
+            h.update(std.sys.Fs.read("$dir/$f") ?? [])
+        }
+        let at: str = "$store/${std.enc.hex_32(h.finish())[0..24]}"
+        // What went wrong with it before goes wrong again.
+        let before: str = std.sys.Fs.read_text("$at/why.txt") ?? ""
+        if !before.is_empty() { return (out, before) }
+        if !(std.sys.Fs.exists("$at/lib${c.name}.rlib") ?? false) {
+            make_folder(at)?
+            for x in ["-o", "$at/lib${c.name}.rlib", c.root.clone()] { args.push(x.clone()) }
+            let said: str = rust_tool(root, dir, by, store, env, args, false)?
+            if !(std.sys.Fs.exists("$at/lib${c.name}.rlib") ?? false) {
+                let why: str = workshop.rust_trouble(said, c)
+                write_below(at, "why.txt", std.bytes.of_str(why))?
+                return (out, why)
+            }
+        }
+        out.push(at)
+    }
+    (out, "")
+}
+
+/// Makes `rust/side.wasm` when it isn't there yet. Gives back why the parts can't be compiled, when they can't. `ready` is
+/// where the compiler keeps what it already worked out about ReapoLens's own half.
+pub fn make_rust(dir: str, by: Ways, ready: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    if std.sys.Fs.exists("$dir/rust/side.wasm") ?? false { return .None }
+    let no: str = no_rust(by)
+    if !no.is_empty() { fail thrown(no) }
+    let (root, _): (str, bool) = find_rust(by) ?? fail thrown(NO_RUST)
+    let text: str = std.sys.Fs.read_text("$dir/rust/plan.json") ?? fail thrown("the plan for Rust's compiler is missing")
+    let plan: workshop.RustPlan = workshop.rust_plan_from(rl.V.of(rl.json_parse(text)?))
+    make_folder("$dir/rust/out")?
+    let store: str = make_folder(if ready.is_empty() { "$dir/rust/out/known" } else { "$ready-rust" })?
+    // The whole crates first. When those want something that isn't here, only what the parts need.
+    let crates: Vec<workshop.RustCrate> = plan.crates.clone()
+    let (libs, no2): (Vec<str>, str) = if crates.is_empty() { ([], "x") } else { rust_libs(crates, root, dir, by, store)? }
+    if !no2.is_empty() {
+        crates = plan.slim.clone()
+        let (few, why): (Vec<str>, str) = rust_libs(crates, root, dir, by, store)?
+        if !why.is_empty() { return .Some(why) }
+        libs = few
+    }
+    write_below(dir, "rust/side.rs", std.bytes.of_str(SIDE_RUST.trim_start()))?
+    write_below(dir, "rust/side.mjs", std.bytes.of_str(SIDE_WEB.trim_start()))?
+    let args: Vec<str> = ["--crate-type", "cdylib", "--crate-name", "side", "--edition", "2021", "-C", "strip=debuginfo", "-C", "link-arg=--export=__stack_pointer", "-C", "link-arg=--max-memory=1073741824", "-C", "incremental=$store"]
+    for i in 0..crates.len() { for x in ["--extern", "${crates[i].name}=${libs[i]}/lib${crates[i].name}.rlib", "-L", "dependency=${libs[i]}"] { args.push(x.clone()) } }
+    args.push("rust/main.rs")
+    // Which way of writing each line Rust takes: only looked at, which is quick, until nothing is wrong any more.
+    let types: Vec<u64> = []
+    let calls: Vec<u64> = []
+    for _ in plan.types { types.push(0) }
+    for _ in plan.calls { calls.push(0) }
+    let said: str = ""
+    for _ in 0..24 {
+        write_below(dir, "rust/main.rs", std.bytes.of_str(plan.list(types, calls)))?
+        let look: Vec<str> = args.clone()
+        for x in ["--emit=metadata", "-o", "rust/out/side.rmeta"] { look.push(x.clone()) }
+        said = rust_tool(root, dir, by, store, [], look, false)?
+        if !said.contains(": error") { break }
+        if !plan.moved(said, mut types, mut calls) { return .Some("ReapoLens couldn't write the list of what it offers: ${rl.one_line(said, 200)}") }
+    }
+    let make: Vec<str> = args.clone()
+    for x in ["-o", "rust/side.wasm"] { make.push(x.clone()) }
+    said = rust_tool(root, dir, by, store, [], make, true)?
+    if !(std.sys.Fs.exists("$dir/rust/side.wasm") ?? false) { return .Some("Rust's compiler stopped: ${rl.one_line(said, 200)}") }
+    let _ = try std.sys.Fs.remove_tree("$dir/rust/out")
+    .None
+}
+
+/// How that program is started: Node holds it.
+pub fn rust_side(dir: str, by: Ways) -> SideTool needs { std.sys.Fs } fails { rl.Thrown } {
+    let node: str = find_program("node", by) ?? fail thrown("Node isn't installed on this Mac, and Rust parts need it to run")
+    SideTool { home: workshop.folder_of(workshop.folder_of(node)), words: [node, "--no-warnings", "$dir/rust/side.mjs", "$dir/rust/side.wasm"] }
+}
+
+/// Parts of a tryout that were compiled together, and where.
+pub struct RustRoom { parts: Vec<str>, kit: workshop.Kit, dir: str }
+
+const ROOM_FOR: u64 = 16
+
+/// All Rust parts of a project are from the same crates, so many of them are compiled at once. The ones that don't work out
+/// together aren't in here, and are compiled one by one.
+priv fn rust_rooms(parts: Vec<workshop.Part>, stocks: Vec<workshop.Stock>, extras: Vec<Vec<(str, Vec<u8>)>>, place: str, by: Ways) -> Vec<RustRoom> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let all: Vec<workshop.Part> = []
+    for p in parts { if p.lang.is_rust() && workshop.not_here(p).is_empty() { all.push(p.clone()) } }
+    let out: Vec<RustRoom> = []
+    if all.len() < 2 || !no_rust(by).is_empty() { return out }
+    let from: u64 = 0
+    while from < all.len() {
+        let some: Vec<workshop.Part> = all.slice(from, std.num.min(from + ROOM_FOR, all.len()))
+        let room: Option<RustRoom> = try { rust_room(some, stocks, extras, "$place-side-$from", "$place-side", by)? } catch { _ => .None }
+        if room is .Some(r) { out.push(r.clone()) } else if from == 0 { break }
+        from += ROOM_FOR
+    }
+    out
+}
+
+priv fn rust_room(parts: Vec<workshop.Part>, stocks: Vec<workshop.Stock>, extras: Vec<Vec<(str, Vec<u8>)>>, dir: str, ready: str, by: Ways) -> Option<RustRoom> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+    let (plan, kit) = workshop.side_kit("rust", parts, stocks)?
+    make_folder(dir)?
+    let full: str = std.sys.Fs.resolve(dir) ?? dir
+    let _ = write_plan(full, plan, extras)?
+    if make_rust(full, by, "${workshop.folder_of(full)}/${workshop.file_name(ready)}")?.is_some() { return .None }
+    let ids: Vec<str> = []
+    for p in parts { ids.push(p.id.clone()) }
+    .Some(RustRoom { parts: ids, kit, dir: full })
+}

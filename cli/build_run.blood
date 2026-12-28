@@ -25,7 +25,8 @@ priv fn free_place(out: str) needs { std.sys.Fs } fails { rl.Thrown } {
 }
 
 /// The repos of the picked parts, opened again at the commit they were taken from, with their pictures and the like.
-priv fn open_stocks(shelf: Vec<Shelved>, picked: Vec<workshop.Part>, token: str, box: str = "") -> (Vec<workshop.Stock>, Vec<Vec<(str, Vec<u8>)>>) needs { http.Client, std.sys.Fs } fails { rl.Thrown } {
+/// `within_ms`: how long one repo may take to come, when somebody is waiting for it; 0 when it may take what it takes.
+priv fn open_stocks(shelf: Vec<Shelved>, picked: Vec<workshop.Part>, token: str, box: str = "", within_ms: u64 = 0) -> (Vec<workshop.Stock>, Vec<Vec<(str, Vec<u8>)>>) needs { http.Client, std.sys.Fs } fails { rl.Thrown } {
     let stocks: Vec<workshop.Stock> = []
     let extras: Vec<Vec<(str, Vec<u8>)>> = []
     for s in shelf {
@@ -37,17 +38,19 @@ priv fn open_stocks(shelf: Vec<Shelved>, picked: Vec<workshop.Part>, token: str,
                 for a in p.assets {
                     assets.push(a.clone())
                 }
+                // Rust compiles the whole crate, with what its other parts take in.
+                if p.lang.is_rust() { for q in s.teardown.parts { if q.lang.is_rust() { for a in q.assets { workshop.add_once(mut assets, a) } } } }
             }
         }
         if !needed {
             continue
         }
-        if s.source.is_empty() && !in_box(s.teardown.repo, s.teardown.commit, box) && few_stock(s.teardown, picked, assets, token) is .Some(few) {
+        if s.source.is_empty() && !in_box(s.teardown.repo, s.teardown.commit, box) && few_stock(s.teardown, picked, assets, token, within_ms) is .Some(few) {
             extras.push(few.1.clone())
             stocks.push(few.0.clone())
             continue
         }
-        let o: Opened = if s.source.is_empty() { open_boxed(s.teardown.repo, s.teardown.commit, token, assets, box)? } else { open_place(.Folder { path: s.source.clone() }, s.teardown.commit, token, assets)? }
+        let o: Opened = if s.source.is_empty() && within_ms > 0 { open_archive(s.teardown.repo, s.teardown.commit, token, assets, MAX_ARCHIVE, within_ms)? } else if s.source.is_empty() { open_boxed(s.teardown.repo, s.teardown.commit, token, assets, box)? } else { open_place(.Folder { path: s.source.clone() }, s.teardown.commit, token, assets)? }
         extras.push(o.extra.clone())
         stocks.push(stock_from(o, s.teardown.repo))
     }
@@ -60,14 +63,16 @@ priv fn stock_from(o: Opened, repo: str) -> workshop.Stock {
 
 /// The picked parts of a repo from nothing but their own files. The shelf knows what each part is made of, so it shows
 /// whether they came out the same as when the whole repo was there; if not, there's none.
-priv fn few_stock(t: workshop.Teardown, picked: Vec<workshop.Part>, assets: Vec<str>, token: str) -> Option<(workshop.Stock, Vec<(str, Vec<u8>)>)> needs { http.Client } {
+priv fn few_stock(t: workshop.Teardown, picked: Vec<workshop.Part>, assets: Vec<str>, token: str, within_ms: u64 = 0) -> Option<(workshop.Stock, Vec<(str, Vec<u8>)>)> needs { http.Client } {
     let files: Vec<str> = []
     for p in picked {
         if p.repo != t.repo { continue }
+        // Rust compiles whole crates, and what a part needs of its own isn't all named by it.
+        if p.lang.is_rust() { return .None }
         for f in p.files { workshop.add_once(mut files, f.path) }
         for f in p.carries { workshop.add_once(mut files, f.path) }
     }
-    let .Some(o) = open_few(t.repo, t.commit, t.license, token, files, assets) else { return .None }
+    let .Some(o) = open_few(t.repo, t.commit, t.license, token, files, assets, if within_ms == 0 { DOWNLOAD_MS } else { within_ms }) else { return .None }
     let s: workshop.Stock = stock_from(o, t.repo)
     for p in picked { if p.repo == t.repo && !workshop.same_part(workshop.refreshed(s, p), p) { return .None } }
     .Some((s, o.extra.clone()))
@@ -205,13 +210,15 @@ pub fn prove_project(dir: str, kind: str, by: Ways) -> Proof needs { std.sys.Fs,
 priv struct Ran { out: str, err: str, loud: bool, late: bool = false }
 
 /// Runs a program that mustn't take long or print much, and gives back what it said.
-priv fn run_short(program: str, args: Vec<str>, dir: str, seconds: u64) -> Ran needs { std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+fn run_short(program: str, args: Vec<str>, dir: str, seconds: u64, silent: u64 = 0) -> Ran needs { std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
     let child = on_leash(program, args, dir) catch { e => fail thrown("could not start the check: ${e.kind.message()}") }
     let since: u64 = (std.time.wall_ns() / 1000000000).to_u64()
     let out = std.bytes.Bytes.new()
     let errs = std.bytes.Bytes.new()
     let loud: bool = false
     let late: bool = false
+    // When it last said something: with `silent`, one that says nothing for so many seconds is cut off.
+    let (had, last): (u64, i64) = (0, std.time.wall_ns())
     loop {
         let _ = try child.read_stderr_within(mut errs, 1000000)
         match try child.read_stdout_within(mut out, 100000000) {
@@ -220,6 +227,8 @@ priv fn run_short(program: str, args: Vec<str>, dir: str, seconds: u64) -> Ran n
         }
         loud = out.len() > LOUDEST || errs.len() > LOUDEST
         late = (std.time.wall_ns() / 1000000000).to_u64() > since + seconds
+        if out.len() != had { had = out.len(); last = std.time.wall_ns() }
+        if silent > 0 && std.time.wall_ns() - last > silent.to_i64() * 1000000000 { late = true }
         if loud || late {
             break
         }

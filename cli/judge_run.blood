@@ -1,0 +1,351 @@
+namespace repolen
+
+// Asking Jev, the model that says how likely a part does what was asked (see core/workshop/judge.blood). Only with the
+// user's own TypeSafe key. What goes out is the wish, and names, descriptions and signatures of parts from projects that
+// are known to be public: never code, and nothing from a folder on this Mac or a private repo. Whatever goes wrong, the
+// search still answers, by its words alone, and says so.
+
+/// Jev takes a fifth of a second. Somebody who waits longer than this is better off without.
+const JEV_MS: u64 = 6000
+/// So many wishes are judged at a time.
+const JEV_AT_ONCE: u64 = 4
+/// Its name in the Keychain.
+pub const JEV: str = "jev"
+pub const JEV_KEYS: str = "https://console.typesafe.ai/keys"
+
+/// The user's TypeSafe key, or "": `TYPESAFE_API_KEY`, or else the one they gave to ReapoLens. `REPOLEN_NO_JEV=1` says no.
+pub fn jev_key() -> str needs { std.sys.Env, std.sys.Process } {
+    if (std.sys.Env.var("REPOLEN_NO_JEV") ?? "") == "1" { return "" }
+    let own: str = (std.sys.Env.var("TYPESAFE_API_KEY") ?? "").trim().clone()
+    if own.is_empty() { kept_key(JEV) } else { own }
+}
+
+pub fn with_jev(move s: Settings) -> Settings needs { std.sys.Env, std.sys.Process } {
+    s.jev = jev_key()
+    s
+}
+
+/// Whether this can be a TypeSafe key. Theirs have no known beginning, so this only keeps sentences, addresses and the
+/// keys of others from being sent there.
+pub fn like_a_jev_key(text: str) -> bool {
+    if text.len() < 40 || text.len() > 300 { return false }
+    for other in ["sk-", "ghp_", "gho_", "github_pat_", "AIza", "xox", "AKIA", "eyJ"] { if text.starts_with(other) { return false } }
+    for i in 0..text.len() { let b: u8 = text.byte(i); if !(std.text.is_ascii_alnum(b) || b == 45 || b == 95 || b == 46) { return false } }
+    true
+}
+
+/// How likely each of `many` things does what was asked, in percent.
+fn ask_jev(body: str, many: u64, key: str) -> Vec<u64> needs { http.Client } fails { rl.Thrown } {
+    let limits = http.ClientTimeout { connect_ms: 3000, headers_ms: JEV_MS, total_ms: JEV_MS, idle_ms: JEV_MS }
+    let req: http.ClientRequest = try { http.ClientRequest.post(workshop.JEV_URL).with_json_body(body).with_timeout(limits).with_bearer(key)? } catch { _ => fail thrown("the TypeSafe key has characters a request can't carry") }
+    // No redirects: following one could hand the key to somebody else.
+    let resp: http.ClientResponse = http.Client.execute(req) catch { e => fail thrown(if timed_out(e) { "Jev didn't answer in time" } else { "Jev couldn't be reached" }) }
+    match resp.status {
+        200 => workshop.fits_in(std.text.from_utf8_lossy(resp.bytes()), many) ?? fail thrown("Jev's answer had holes in it"),
+        401 | 403 => fail thrown("Jev doesn't take the TypeSafe key"),
+        402 => fail thrown("the TypeSafe account has no credit left"),
+        429 => fail thrown("Jev gets too many questions right now"),
+        _ => fail thrown("Jev answered HTTP ${resp.status}"),
+    }
+}
+
+/// "" when the key works, else what's wrong. Costs next to nothing.
+pub fn why_not_jev(key: str) -> str needs { http.Client } {
+    let body: str = "{\"model\":${rl.jstr(workshop.JEV_MODEL)},\"state\":{\"word\":\"yes\"},\"questions\":{\"p0\":{\"type\":\"noul\",\"instructions\":\"Is `word` the word yes?\"}}}"
+    try { let _ = ask_jev(body, 1, key)?; "" } catch { rl.Thrown { msg } => msg }
+}
+
+// ---- What may be sent ----
+
+/// The projects on the shelf, by the names of their files.
+fn shelf_repos(shelf: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for f in shelf_files(shelf) { let at: u64 = std.text.find(f, "__") ?? continue; out.push("${f[0..at]}/${f[at + 2..f.len() - 5]}") }
+    out
+}
+
+/// Finds out which of these projects are public, for those where nobody asked yet, many at a time. It's asked once for
+/// each: the answer is kept. What stays unknown counts as private.
+fn settle_quick(shelf: str, repos: Vec<str>, token: str) needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let known: Set<str> = Set.new()
+    for x in read_sightings(shelf) { if x.sight != .Unknown { known.insert(x.repo.clone()) } }
+    let new: Vec<str> = []
+    // Without a login GitHub answers sixty questions an hour, and those are needed for other things, too.
+    let most: u64 = if token.is_empty() { 10 } else { 60 }
+    for r in repos {
+        let k: str = std.text.ascii_lower_str(r)
+        if new.len() >= most || workshop.is_mine(k) || known.contains(k) { continue }
+        known.insert(k.clone())
+        new.push(move k)
+    }
+    if new.is_empty() { return }
+    let said: Vec<workshop.Sight> = std.tasks.par_map(new, |r| sight_of(r, token))
+    let sure: Vec<(str, workshop.Sight)> = []
+    for i in 0..new.len() { if said[i] != .Unknown { sure.push((new[i].clone(), said[i])) } }
+    note_sights(shelf, sure, now_s())
+}
+
+/// What no wish may have in it. When a wish has the name of a project that nobody asked about yet, that's found out first:
+/// most of them are public, and called after what they do.
+fn wish_guard(asked: Vec<Vec<str>>, set: Settings) -> workshop.Guard needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let open: workshop.Openly = read_openly(set.shelf)
+    let new: Vec<str> = []
+    for r in shelf_repos(set.shelf) {
+        if open.has(r) || open.is_shut(r) { continue }
+        let g: workshop.Guard = workshop.guard_for([r.clone()], open, [])
+        if asked.any(|ways| ways.any(|w| g.names_one(w))) { new.push(r.clone()) }
+    }
+    settle_quick(set.shelf, new, set.github_token)
+    own_guard(set.shelf, set.me)
+}
+
+// ---- Judging ----
+
+/// What Jev made of the parts for one wish.
+pub struct Judgement {
+    /// The likeliest first.
+    pub fits: Vec<workshop.Judged> = [],
+    /// Those it wasn't asked about, because their project isn't known to be public.
+    pub apart: Vec<workshop.Part> = [],
+    /// Why it wasn't asked at all, or "".
+    pub why: str = "",
+}
+
+/// Has the parts for each wish judged. `asked[i][0]` is a wish, the rest other words for it; `parts[i]` are its parts, of
+/// which the first fifty count.
+pub fn judge(asked: Vec<Vec<str>>, parts: Vec<Vec<workshop.Part>>, set: Settings) -> Vec<Judgement> needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let out: Vec<Judgement> = []
+    if set.jev.is_empty() { for _ in asked { out.push(Judgement { why: "there's no TypeSafe key" }) }; return out }
+    let repos: Vec<str> = []
+    for l in parts { for p in l { if !repos.contains(p.repo) { repos.push(p.repo.clone()) } } }
+    settle_quick(set.shelf, repos, set.github_token)
+    let g: workshop.Guard = wish_guard(asked, set)
+    let open: workshop.Openly = read_openly(set.shelf)
+    let bodies: Vec<(u64, str, u64)> = []
+    let shown: Vec<Vec<workshop.Part>> = []
+    for i in 0..asked.len() {
+        let j = Judgement {}
+        let mine: Vec<workshop.Part> = []
+        for p in parts[i].slice(0, std.num.min(parts[i].len(), workshop.MOST_JUDGED)) { if open.has(p.repo) { mine.push(p.clone()) } else { j.apart.push(p.clone()) } }
+        let wish: Vec<str> = []
+        for w in asked[i] { if !g.stops(w) { wish.push(w.clone()) } }
+        if asked[i].is_empty() || g.stops(asked[i][0]) {
+            j.why = "the wish has the name of a private project, a key or a path of this Mac in it, and that stays here"
+        } else if !mine.is_empty() { bodies.push((i, workshop.ask_about_parts(wish, mine), mine.len())) }
+        shown.push(mine)
+        out.push(j)
+    }
+    let at: u64 = 0
+    while at < bodies.len() {
+        let next: Vec<(u64, str, u64)> = bodies.slice(at, std.num.min(at + JEV_AT_ONCE, bodies.len()))
+        at += next.len()
+        let said: Vec<Result<Vec<u64>, rl.Thrown>> = std.tasks.par_map(next, |x| try ask_jev(x.1, x.2, set.jev))
+        for n in 0..next.len() {
+            let i: u64 = next[n].0
+            match said[n] { .Ok(fits) => out[i].fits = workshop.best_fits(shown[i], fits), .Err(e) => out[i].why = e.msg.clone() }
+        }
+    }
+    out
+}
+
+/// What there is to choose from for a wish.
+struct Choice {
+    /// What the words are sure of, and what only comes near, best first.
+    yes: Vec<workshop.Part>,
+    near: Vec<workshop.Part>,
+    /// What they didn't find at all. Only a judge can make something of it.
+    rest: Vec<workshop.Part> = [],
+}
+
+fn Choice.all(c: Choice) -> Vec<workshop.Part> {
+    let out: Vec<workshop.Part> = c.yes.clone()
+    for p in c.near { out.push(p.clone()) }
+    for p in c.rest { out.push(p.clone()) }
+    out
+}
+
+/// The choice among `every`: with a judge that's everything, as long as it isn't more than fits into one question.
+fn choice_of(found: (Vec<workshop.Part>, Vec<workshop.Part>), every: Vec<workshop.Part>) -> Choice {
+    let c = Choice { yes: found.0.clone(), near: found.1.clone() }
+    if every.len() > workshop.MOST_JUDGED { return c }
+    let had: Set<str> = Set.new()
+    for p in c.all() { had.insert(p.id.clone()) }
+    for p in every { if !had.contains(p.id) { c.rest.push(p.clone()) } }
+    c
+}
+
+/// What the shelf has to choose from for each wish, and how many parts were searched. `most`: how many the words may find.
+fn choices(asked: Vec<Vec<str>>, most: u64, set: Settings) -> (Vec<Choice>, u64) needs { std.sys.Fs } {
+    let (found, many) = find_pieces(set.shelf, asked, most, if set.jev.is_empty() { workshop.MOST_NEAR } else { most })
+    let every: Vec<workshop.Part> = []
+    let bad: Vec<str> = []
+    if !set.jev.is_empty() && many <= workshop.MOST_JUDGED { every = all_parts(read_shelf(set.shelf, mut bad)) }
+    let out: Vec<Choice> = []
+    for f in found { out.push(choice_of(f, every)) }
+    (out, many)
+}
+
+/// What the shelf has for a wish, for a person or the chat.
+pub struct ShelfAnswer {
+    /// Best first.
+    pub parts: Vec<workshop.Part> = [],
+    /// How likely each of them does it, in percent; empty when only words were compared.
+    pub fits: Vec<u64> = [],
+    /// They answer to it; else they only come closest.
+    pub sure: bool = false,
+    /// How many parts were searched, and which files couldn't be read.
+    pub of: u64 = 0,
+    pub bad: Vec<str> = [],
+    /// Why Jev wasn't asked although there's a key for it, or "".
+    pub why: str = "",
+}
+
+/// Searches the shelf, with Jev when there's a key for it.
+pub fn ask_shelf(asked: Vec<str>, most: u64, set: Settings) -> ShelfAnswer needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let a = ShelfAnswer {}
+    if !set.jev.is_empty() && !asked.is_empty() {
+        let (found, _) = choices([asked.clone()], workshop.MOST_JUDGED, set)
+        let j: Judgement = judge([asked.clone()], [found[0].all()], set)[0].clone()
+        a.why = j.why.clone()
+        a.sure = !j.fits.is_empty() && j.fits[0].fit >= workshop.LIKELY
+        // The likely ones. When there are none, the next best few, so that it can be seen what there is.
+        for f in j.fits { if a.parts.len() < (if a.sure { most } else { 5 }) && (!a.sure || f.fit >= workshop.LIKELY) { a.parts.push(f.part.clone()); a.fits.push(f.fit) } }
+        // Nothing to go by when what the words found is all from projects that Jev isn't shown.
+        if !a.parts.is_empty() && j.apart.is_empty() { return a }
+    }
+    let w: OnShelf = find_on_shelf(set.shelf, asked, most)
+    if a.parts.is_empty() { return ShelfAnswer { parts: w.parts.clone(), sure: w.fits, of: w.of, bad: w.bad.clone(), why: a.why } }
+    // Nobody judged these, so they stand behind.
+    for p in w.parts { if w.fits && a.parts.len() < most && !a.parts.any(|x| x.id == p.id) { a.parts.push(p.clone()) } }
+    a.of = w.of
+    a.bad = w.bad.clone()
+    a
+}
+
+// ---- Looking on GitHub ----
+
+/// How long a hunt may take, and how many projects it opens for one wish.
+pub const HUNT_SECONDS: u64 = 60
+const HUNT_REPOS: u64 = 6
+const HUNT_AT_ONCE: u64 = 3
+/// A part that's this likely ends the hunt.
+const SURE_ENOUGH: u64 = 80
+/// So many parts of one project are offered, or a single one could fill the list with nearly the same thing.
+const MOST_FROM_ONE: u64 = 2
+/// Projects that are less likely than this aren't worth opening.
+const WORTH_OPENING: u64 = 20
+
+pub struct Hunted {
+    /// Parts that are likely to do it. Their projects are on the shelf now.
+    pub fits: Vec<workshop.Judged> = [],
+    pub opened: Vec<str> = [],
+    /// Why the hunt broke off, or "".
+    pub why: str = "",
+}
+
+/// Looks on GitHub for what the shelf doesn't have. The words of the wish find projects, Jev says which of them to open,
+/// and then which of their parts does it. `until`: when it has to be over, in seconds since 1970.
+pub fn hunt(wish: Vec<str>, language: str, set: Settings, until: u64) -> Hunted needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { rl.Thrown } {
+    let g: workshop.Guard = wish_guard([wish.clone()], set)
+    for w in wish { may_search(w, g)? }
+    let known: Set<str> = Set.new()
+    for r in shelf_repos(set.shelf) { known.insert(std.text.ascii_lower_str(r)) }
+    let said: Vec<Result<Found, rl.Thrown>> = std.tasks.par_map(wish, |w| try search_github("$w is:public", .Best, language, 1, set.github_token))
+    let h = Hunted {}
+    let lists: Vec<Vec<workshop.Repo>> = []
+    for l in said { match l { .Ok(f) => lists.push(f.repos.clone()), .Err(e) => h.why = e.msg.clone() } }
+    let repos: Vec<workshop.Repo> = []
+    // From each list in turn, so that one wording can't take all the room.
+    for n in 0..30 { for l in lists {
+        if n >= l.len() || repos.len() >= workshop.MOST_JUDGED || known.contains(std.text.ascii_lower_str(l[n].name)) { continue }
+        known.insert(std.text.ascii_lower_str(l[n].name))
+        repos.push(l[n].clone())
+    } }
+    if repos.is_empty() { return h }
+    h.why = ""
+    let likely: Vec<u64> = ask_jev(workshop.ask_about_repos(wish, repos), repos.len(), set.jev)?
+    let order: Vec<u64> = []
+    for i in 0..repos.len() { if likely[i] >= WORTH_OPENING { order.push(i) } }
+    order.sort_by { a, b => if likely[a] == likely[b] { a.cmp(b) } else { likely[b].cmp(likely[a]) } }
+    let picks: Vec<str> = []
+    for i in order { if picks.len() < HUNT_REPOS { picks.push(repos[i].name.clone()) } }
+    while h.opened.len() < picks.len() && (h.fits.is_empty() || h.fits[0].fit < SURE_ENOUGH) {
+        if now_s() >= until { h.why = "time ran out"; break }
+        let next: Vec<str> = picks.slice(h.opened.len(), std.num.min(h.opened.len() + HUNT_AT_ONCE, picks.len()))
+        let got: Vec<Result<Option<(Shelved, Vec<workshop.Judged>)>, rl.Thrown>> = std.tasks.par_map(next, |slug| try hunt_in(slug, wish, language, set))
+        for i in 0..next.len() {
+            h.opened.push(next[i].clone())
+            match got[i] {
+                .Ok(x) => {
+                    let .Some((s, fits)) = x else { continue }
+                    if fits.is_empty() || fits[0].fit < workshop.LIKELY { continue }
+                    put_on_shelf(set.shelf, s.teardown, "")?
+                    note_sights(set.shelf, [(s.teardown.repo.clone(), .Public)], now_s())
+                    for f in fits.slice(0, std.num.min(fits.len(), MOST_FROM_ONE)) { if f.fit >= workshop.LIKELY { h.fits.push(f.clone()) } }
+                },
+                .Err(e) => h.why = e.msg.clone(),
+            }
+        }
+        h.fits.sort_by { a, b => b.fit.cmp(a.fit) }
+    }
+    h
+}
+
+/// Opens one project and has its parts judged.
+priv fn hunt_in(slug: str, wish: Vec<str>, language: str, set: Settings) -> Option<(Shelved, Vec<workshop.Judged>)> needs { http.Client, std.sys.Fs } fails { rl.Thrown } {
+    let .Some(s) = fetch_apart(slug, set.github_token) else { return .None }
+    let some: Vec<workshop.Part> = candidates(s.teardown.parts, wish, language)
+    if some.is_empty() { return .None }
+    let fits: Vec<u64> = ask_jev(workshop.ask_about_parts(wish, some), some.len(), set.jev)?
+    .Some((s.clone(), workshop.best_fits(some, fits)))
+}
+
+/// The parts of one project to be judged: all of them when they aren't many, whatever their words say.
+fn candidates(parts: Vec<workshop.Part>, wish: Vec<str>, language: str) -> Vec<workshop.Part> {
+    let mine: Vec<workshop.Part> = []
+    for p in parts { if speaks(p, std.text.ascii_lower_str(language.trim())) { mine.push(p.clone()) } }
+    if mine.len() <= workshop.MOST_JUDGED { return mine }
+    let (yes, near) = pieces_among(mine, wish, workshop.MOST_JUDGED, workshop.MOST_JUDGED)
+    for p in near { if yes.len() < workshop.MOST_JUDGED { yes.push(p.clone()) } }
+    yes
+}
+
+// ---- The key ----
+
+/// Puts the user's TypeSafe key into the Keychain. Jev judges searches from then on.
+pub fn keep_jev(key: str) needs { std.sys.Env, std.sys.Process } fails { rl.Thrown } {
+    if !like_a_jev_key(key) { fail thrown("that doesn't look like a TypeSafe key") }
+    put_key(JEV, "Jev", key)?
+}
+
+pub fn drop_jev() needs { std.sys.Env, std.sys.Process } { forget_key(JEV) }
+
+/// `repolen jev`: whether Jev helps with searching. `repolen jev key` takes a key from what's piped in, `repolen jev off`
+/// throws it away.
+pub fn jev_command(words: Vec<str>) -> str needs { http.Client, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { rl.Thrown } {
+    let what: str = if words.is_empty() { "" } else { words[0].clone() }
+    match what {
+        "" => {
+            let key: str = jev_key()
+            if (std.sys.Env.var("REPOLEN_NO_JEV") ?? "") == "1" { return "\n  Jev is off, because REPOLEN_NO_JEV is set.\n" }
+            if key.is_empty() { return "\n  Jev is off, so searches of your shelf go by words alone.\n  With a TypeSafe key it says which parts really do what you asked. Get one at $JEV_KEYS, copy it, then:\n\n    pbpaste | repolen jev key\n\n  A search costs about 0.03 cents. TypeSafe gets what you search for, and names, descriptions and signatures of\n  parts from public projects. It never gets code, or anything from your own folders and private repos.\n" }
+            let why: str = why_not_jev(key)
+            if why.is_empty() { "\n  Jev is on, with your key that ends in ${key_end(key)}. `repolen jev off` throws the key away.\n" } else { "\n  There's a key that ends in ${key_end(key)}, but $why.\n" }
+        },
+        "key" => {
+            let buf = std.bytes.Bytes.new()
+            while buf.len() < 2000 && !std.text.from_utf8_lossy(buf.view_of()).contains("\n") { if (std.sys.Stdio.read_in(mut buf) ?? 0) == 0 { break } }
+            let key: str = std.text.from_utf8_lossy(buf.view_of()).trim().clone()
+            if !like_a_jev_key(key) { fail thrown("that isn't a TypeSafe key. Copy yours from $JEV_KEYS, then: pbpaste | repolen jev key") }
+            let why: str = why_not_jev(key)
+            if !why.is_empty() { fail thrown("$why, so it wasn't kept") }
+            keep_jev(key)?
+            "\n  Jev is on. The key is in your Mac's Keychain and nowhere else. Copy something else now, so it isn't on your clipboard any more.\n"
+        },
+        "off" => {
+            drop_jev()
+            if jev_key().is_empty() { "\n  Jev is off, and the key is gone from the Keychain.\n" } else { "\n  The key is gone from the Keychain, but TYPESAFE_API_KEY still has one.\n" }
+        },
+        _ => fail thrown("try `repolen jev`, `repolen jev key` or `repolen jev off`"),
+    }
+}

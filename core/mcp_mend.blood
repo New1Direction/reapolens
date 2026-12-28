@@ -1,0 +1,55 @@
+namespace rl
+
+// What an agent sends, made to fit what the tool asked for. Agents write a list as one text, or as a text with JSON in it,
+// and they misremember names. Where there's only one way to mean it, it's put right. Where there isn't, they're told the
+// names that do exist: an argument that's quietly ignored gets them the answer to another question.
+
+priv fn fitted(v: V, want: V) -> Option<str> {
+    let t: str = want.get("type").text()
+    let raw: str = v.json()
+    // `"[\\"a\\"]"`, `"true"`, `"3"`: JSON that was written down as text.
+    let inner: V = if v.is_str() { V.of(json_canon(v.text().trim()) ?? "null") } else { V.of(raw) }
+    match t {
+        "array" => {
+            if v.is_list() { return .Some(raw) }
+            if inner.is_list() { return .Some(inner.json()) }
+            if v.is_str() && want.get("items").get("type").is("string") && !v.text().trim().is_empty() { return .Some("[${jstr(v.text())}]") }
+            if v.is_obj() && want.get("items").get("type").is("object") { return .Some("[$raw]") }
+            .None
+        },
+        "string" => if v.is_str() { .Some(raw) } else if v.is_list() && v.len() == 1 && v.list()[0].is_str() { .Some(v.list()[0].json()) } else { .None },
+        "boolean" => if raw == "true" || raw == "false" { .Some(raw) } else if inner.json() == "true" || inner.json() == "false" { .Some(inner.json()) } else { .None },
+        "number" => {
+            let n: V = if v.is_str() { inner } else { v }
+            let j: str = n.json()
+            if n.num().is_some() && !n.nullish() && !n.is_str() && !n.is_list() && !n.is_obj() && j != "true" && j != "false" { .Some(j) } else { .None }
+        },
+        "object" => if v.is_obj() { .Some(raw) } else if inner.is_obj() { .Some(inner.json()) } else { .None },
+        _ => .Some(raw),
+    }
+}
+
+priv fn kind_word(t: str) -> str {
+    match t { "array" => "a list", "string" => "text", "boolean" => "true or false", "number" => "a number", "object" => "an object", _ => "something else" }
+}
+
+/// `args` for `tool`, which is its entry in the tool list.
+pub fn mend_args(tool: V, args: V) -> str fails { Thrown } {
+    let props: V = tool.get("inputSchema").get("properties")
+    let known: Vec<str> = props.keys()
+    let out = Obj.new()
+    for k in args.keys() {
+        if !known.contains(k) {
+            fail Thrown { msg: "it has no argument called ${one_line(k, 60)}. It takes ${std.text.join(known, ", ")}" }
+        }
+        let v: V = args.get(k)
+        if v.nullish() { continue }
+        let want: V = props.get(k)
+        let .Some(j) = fitted(v, want) else { fail Thrown { msg: "$k must be ${kind_word(want.get("type").text())}" } }
+        if want.get("enum").is_list() && !want.get("enum").strs().contains(V.of(j).text()) {
+            fail Thrown { msg: "$k must be one of ${std.text.join(want.get("enum").strs(), ", ")}" }
+        }
+        out.raw(k, j)
+    }
+    out.done()
+}

@@ -3,6 +3,8 @@
 import { createServer } from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const SERVER = fileURLToPath(new URL('.build/server', import.meta.url));
@@ -46,7 +48,9 @@ export async function relay(answer) {
   };
 }
 
-const environment = (extra) => ({ ...process.env, REPOLENS_MCP_OPEN_REPORT: '0', ...extra });
+// Never the shelf, the notes or the TypeSafe key of whoever runs the tests.
+const NOBODYS = { REPOLEN_HOME: join(tmpdir(), `repolens-tests-${process.pid}`), REPOLEN_NO_NOTES: '1', CLAUDE_PROJECT_DIR: '', TYPESAFE_API_KEY: '', REPOLEN_NO_JEV: '1' };
+const environment = (extra) => ({ ...process.env, REPOLENS_MCP_OPEN_REPORT: '0', ...NOBODYS, ...extra });
 
 /** Runs one of the test server's commands and returns its parsed answer. */
 export async function run(command, input, answer) {

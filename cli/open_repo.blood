@@ -17,6 +17,8 @@ const MOST_PATIENT: u64 = 6000
 
 /// Files asked for at once.
 const SIDE_BY_SIDE: u64 = 32
+/// How many files are fetched one by one while somebody waits.
+const MOST_HURRIED: u64 = 200
 
 /// The archive unpacked, all files together.
 const MAX_UNPACKED: u64 = 2147483648
@@ -225,9 +227,9 @@ pub const TOO_BIG: str = "is bigger than"
 
 /// Opens `owner/name` at `commit`, or as it is now when `commit` is "". `also` names files to bring along as they are.
 /// A big repo is asked for its list of files first, so models and videos stay where they are.
-pub fn open_github(slug: str, commit: str, token: str, also: Vec<str>, most: u64 = MAX_ARCHIVE) -> Opened needs { http.Client } fails { rl.Thrown } {
+pub fn open_github(slug: str, commit: str, token: str, also: Vec<str>, most: u64 = MAX_ARCHIVE, within_ms: u64 = DOWNLOAD_MS) -> Opened needs { http.Client } fails { rl.Thrown } {
     if most < MAX_ARCHIVE {
-        return open_archive(slug, commit, token, also, most)?
+        return open_archive(slug, commit, token, also, most, within_ms)?
     }
     match try open_archive(slug, commit, token, also, FIRST_LOOK) {
         .Ok(o) => return o,
@@ -334,7 +336,7 @@ const LICENSE_NAMES: [str; 18] = ["LICENSE", "LICENSE.md", "LICENSE.txt", "licen
 /// Only the files some parts are made of, with what stands around them: the package files of the folders they're in and
 /// the license. Seconds instead of minutes when the repo is big. None when one of them doesn't come, or when it should
 /// have a license and that can't be found; then the whole repo has to be opened.
-pub fn open_few(slug: str, commit: str, license: str, token: str, files: Vec<str>, also: Vec<str>) -> Option<Opened> needs { http.Client } {
+pub fn open_few(slug: str, commit: str, license: str, token: str, files: Vec<str>, also: Vec<str>, within_ms: u64 = DOWNLOAD_MS) -> Option<Opened> needs { http.Client } {
     if !is_commit(commit) || files.is_empty() || files.len() > MOST_FETCHED { return .None }
     let must: Vec<str> = []
     for f in files { if !workshop.safe_path(f) { return .None }; if !must.contains(f) { must.push(f.clone()) } }
@@ -363,10 +365,12 @@ pub fn open_few(slug: str, commit: str, license: str, token: str, files: Vec<str
     if (try github_says("https://api.github.com/repos/$slug/git/trees/$commit", token)) is .Ok(said) { for f in listing_in(said).files { if is_license(f.0) { top.push(f.0.clone()) } } }
     if top.is_empty() { for n in LICENSE_NAMES { top.push(n.clone()) } }
     for n in top { workshop.add_once(mut paths, n) }
+    // The limit is for each file. With this many of them, one archive is there sooner.
+    if within_ms < DOWNLOAD_MS && paths.len() > MOST_HURRIED { return .None }
     let o: Opened = Opened.empty(slug)
     o.commit = commit.clone()
     let reqs: Vec<http.ClientRequest> = []
-    for x in paths { reqs.push((github_get("https://raw.githubusercontent.com/$slug/$commit/${path_uri(x)}", token, "*/*") catch { _ => return .None }).with_max_response_bytes(MAX_ASSET)) }
+    for x in paths { reqs.push((github_get("https://raw.githubusercontent.com/$slug/$commit/${path_uri(x)}", token, "*/*") catch { _ => return .None }).with_timeout(http.ClientTimeout { connect_ms: 10000, headers_ms: std.num.min<u64>(60000, within_ms), total_ms: within_ms, idle_ms: 30000 }).with_max_response_bytes(MAX_ASSET)) }
     let i: u64 = 0
     for r in http.Client.execute_all(reqs, SIDE_BY_SIDE) {
         let path: str = paths[i].clone()
@@ -469,7 +473,7 @@ priv fn fetch_picks(slug: str, list: Listing, picks: Vec<str>, token: str, also:
 }
 
 /// Downloads a repo as one archive.
-pub fn open_archive(slug: str, commit: str, token: str, also: Vec<str>, most: u64) -> Opened needs { http.Client } fails { rl.Thrown } {
+pub fn open_archive(slug: str, commit: str, token: str, also: Vec<str>, most: u64, within_ms: u64 = DOWNLOAD_MS) -> Opened needs { http.Client } fails { rl.Thrown } {
     let at: str = if commit.is_empty() { "HEAD" } else { commit.clone() }
     // Private repos need the API; public ones don't, and then no rate limit applies.
     let url: str = if token.is_empty() { "https://codeload.github.com/$slug/tar.gz/$at" } else { "https://api.github.com/repos/$slug/tarball/$at" }
@@ -478,13 +482,13 @@ pub fn open_archive(slug: str, commit: str, token: str, also: Vec<str>, most: u6
     } catch {
         _ => fail thrown("could not ask $url"),
     }
-    let limits = http.ClientTimeout { connect_ms: 10000, headers_ms: 60000, total_ms: DOWNLOAD_MS, idle_ms: 30000 }
+    let limits = http.ClientTimeout { connect_ms: 10000, headers_ms: std.num.min<u64>(60000, within_ms), total_ms: within_ms, idle_ms: 30000 }
     let ready: http.ClientRequest = req.with_timeout(limits).with_max_response_bytes(most)
     let resp: http.ClientResponse = http.execute_with_redirects(ready, http.RedirectConfig { strip_sensitive_cross_origin: true, allow_https_downgrade: false }) catch {
         e => {
             let said: str = e.describe()
             fail thrown(if timed_out(e) {
-                "downloading $slug took longer than ${DOWNLOAD_MS / 60000} minutes"
+                "downloading $slug took longer than ${if within_ms % 60000 == 0 { "${within_ms / 60000} minutes" } else { "${within_ms / 1000} seconds" }}"
             } else if said.contains(" bytes over ") {
                 "$slug $TOO_BIG ${most / 1048576} MB, the most ReapoLens downloads for this"
             } else {

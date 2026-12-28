@@ -141,11 +141,12 @@ pub fn try_repo(s: Shelved, shelf: Vec<Shelved>, had: Vec<workshop.TriedPart>, d
         let finder: workshop.OwnFinder = workshop.OwnFinder.new(stocks[0])
         for p in fresh { if !p.tests.is_empty() && workshop.not_here(p).is_empty() && !p.lang.compiled() { tests.insert(p.id.clone(), finder.tests(stocks[0], p)) } }
     }
+    let rooms: Vec<RustRoom> = if go { rust_rooms(fresh, stocks, extras, place, by) } else { [] }
     let n: u64 = 0
     while go && n < todo.len() {
         let next: Vec<(u64, workshop.Part)> = []
         for k in n..std.num.min(n + AT_ONCE, todo.len()) { next.push((k, fresh[k].clone())) }
-        let did: Vec<(workshop.TriedPart, Option<workshop.Part>)> = std.tasks.par_map(next, |x| try_one(x.1, stocks, extras, tests.lookup(x.1.id) ?? [], "$place-${x.0 + 1}", larder, by))
+        let did: Vec<(workshop.TriedPart, Option<workshop.Part>)> = std.tasks.par_map(next, |x| try_one(x.1, stocks, extras, tests.lookup(x.1.id) ?? [], "$place-${x.0 + 1}", larder, rooms, by))
         for k in 0..did.len() {
             t.parts.push(did[k].0.clone())
             if did[k].1 is .Some(whole) { down.parts[todo[n + k]] = whole.clone() }
@@ -162,8 +163,8 @@ pub fn try_repo(s: Shelved, shelf: Vec<Shelved>, had: Vec<workshop.TriedPart>, d
 }
 
 /// One part, and the part itself again when it only works with its files as they are.
-priv fn try_one(p: workshop.Part, stocks: Vec<workshop.Stock>, extras: Vec<Vec<(str, Vec<u8>)>>, tests: Vec<workshop.OwnTest>, dir: str, larder: Larder, by: Ways) -> (workshop.TriedPart, Option<workshop.Part>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let got: workshop.TriedPart = try { try_part(p, stocks, extras, tests, dir, larder, by)? } catch { e => workshop.TriedPart { id: p.id.clone(), fared: .Broken, why: e.msg.clone(), gives: [], lines: workshop.size_of(p) } }
+priv fn try_one(p: workshop.Part, stocks: Vec<workshop.Stock>, extras: Vec<Vec<(str, Vec<u8>)>>, tests: Vec<workshop.OwnTest>, dir: str, larder: Larder, rooms: Vec<RustRoom>, by: Ways) -> (workshop.TriedPart, Option<workshop.Part>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let got: workshop.TriedPart = try { try_part(p, stocks, extras, tests, dir, larder, rooms, by)? } catch { e => workshop.TriedPart { id: p.id.clone(), fared: .Broken, why: e.msg.clone(), gives: [], lines: workshop.size_of(p) } }
     let _ = try std.sys.Fs.remove_tree(dir)
     // Cutting it out may have left something behind. Then its files come along as they are.
     let wrong: u64 = if got.own is .Some(o) { o.missed } else { 0 }
@@ -171,7 +172,7 @@ priv fn try_one(p: workshop.Part, stocks: Vec<workshop.Stock>, extras: Vec<Vec<(
     let whole: workshop.Part = p.clone()
     whole.cut = false
     whole = workshop.refreshed(stocks[0], whole)
-    let again: Option<workshop.TriedPart> = try { .Some(try_part(whole, stocks, extras, tests, dir, larder, by)?) } catch { _ => .None }
+    let again: Option<workshop.TriedPart> = try { .Some(try_part(whole, stocks, extras, tests, dir, larder, rooms, by)?) } catch { _ => .None }
     let _ = try std.sys.Fs.remove_tree(dir)
     if again is .Some(x) && x.fared != .Broken && x.fared != .Packs {
         let left: u64 = if x.own is .Some(o) { o.missed } else { 0 }
@@ -180,10 +181,10 @@ priv fn try_one(p: workshop.Part, stocks: Vec<workshop.Stock>, extras: Vec<Vec<(
     (got, .None)
 }
 
-priv fn try_part(p: workshop.Part, stocks: Vec<workshop.Stock>, extras: Vec<Vec<(str, Vec<u8>)>>, tests: Vec<workshop.OwnTest>, dir: str, larder: Larder, by: Ways) -> workshop.TriedPart needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+priv fn try_part(p: workshop.Part, stocks: Vec<workshop.Stock>, extras: Vec<Vec<(str, Vec<u8>)>>, tests: Vec<workshop.OwnTest>, dir: str, larder: Larder, rooms: Vec<RustRoom>, by: Ways) -> workshop.TriedPart needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
     let away: str = workshop.not_here(p)
     if !away.is_empty() { return workshop.TriedPart { id: p.id.clone(), fared: .Place, why: away, gives: [], lines: workshop.size_of(p) } }
-    if p.lang.compiled() { return try_compiled(p, stocks, extras, dir, by)? }
+    if p.lang.compiled() { return try_compiled(p, stocks, extras, dir, rooms, by)? }
     let py: bool = p.lang == .Python
     let (plan, kit) = workshop.flow_kit([p.clone()], stocks, py)?
     make_folder(dir)?
@@ -253,15 +254,27 @@ priv fn try_part(p: workshop.Part, stocks: Vec<workshop.Stock>, extras: Vec<Vec<
     did.with_own(heard)
 }
 
+const NO_END: str = "{\"how\":\"x\",\"why\":\"never ends, or ends the whole program\"}"
+
+fn same_ask(a: workshop.SideAsk, b: workshop.SideAsk) -> bool { a.slot == b.slot && a.way == b.way }
+
 /// The same for what has to be compiled: that comes first, and then it's asked one thing after the other.
-priv fn try_compiled(p: workshop.Part, stocks: Vec<workshop.Stock>, extras: Vec<Vec<(str, Vec<u8>)>>, dir: str, by: Ways) -> workshop.TriedPart needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
+priv fn try_compiled(p: workshop.Part, stocks: Vec<workshop.Stock>, extras: Vec<Vec<(str, Vec<u8>)>>, dir: str, rooms: Vec<RustRoom>, by: Ways) -> workshop.TriedPart needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rl.Thrown } {
     let side: str = workshop.side_name(p.lang)
     let no: str = no_tool(side, by)
     if !no.is_empty() { return workshop.TriedPart { id: p.id.clone(), fared: .Place, why: no, gives: [], lines: workshop.size_of(p) } }
-    let (plan, kit) = workshop.side_kit(side, [p.clone()], stocks)?
     make_folder(dir)?
-    let _ = write_plan(dir, plan, extras)?
     let full: str = std.sys.Fs.resolve(dir) ?? dir
+    let there: Option<workshop.Kit> = .None
+    for r in rooms { if r.parts.contains(p.id) {
+        there = .Some(r.kit.clone())
+        for f in ["side.mjs", "side.wasm"] { write_below(full, "rust/$f", std.sys.Fs.read("${r.dir}/rust/$f") catch { _ => fail thrown("what was compiled for it is gone") })? }
+    } }
+    let kit: workshop.Kit = if there is .Some(k) { k.clone() } else {
+        let (plan, own) = workshop.side_kit(side, [p.clone()], stocks)?
+        let _ = write_plan(full, plan, extras)?
+        own
+    }
     // The place is `…/1234-7`, and all parts of one tryout share the first half.
     if make_ready(side, full, by, "${full[0..std.text.rfind(full, "-") ?? full.len()]}-side")? is .Some(why) { return workshop.TriedPart { id: p.id.clone(), fared: if why.starts_with("only runs on") { .Place } else if why.starts_with("needs the package") { .Packs } else { .Broken }, why, gives: [], lines: workshop.size_of(p) } }
     let tool: SideTool = side_tool(side, full, by)?
@@ -296,7 +309,12 @@ priv fn try_compiled(p: workshop.Part, stocks: Vec<workshop.Stock>, extras: Vec<
             answers.push(l.clone())
         }
         if answers.len() == had && !r.late && !r.err.trim().is_empty() { fail thrown(rl.one_line(r.err.replace("$full/", ""), 300)) }
-        if answers.len() < asks.len() && (r.late || answers.len() == had) { answers.push("{\"how\":\"x\",\"why\":\"never ends, or ends the whole program\"}") }
+        if answers.len() < asks.len() && (r.late || answers.len() == had) {
+            let n: u64 = answers.len()
+            answers.push(NO_END.clone())
+            // Twice is enough to know it: the rest would wait just as long.
+            if r.late && n > 0 && same_ask(asks[n - 1], asks[n]) && answers[n - 1] == NO_END { while answers.len() < asks.len() && same_ask(asks[answers.len()], asks[n]) { answers.push(NO_END.clone()) } }
+        }
     }
     workshop.judged(p, workshop.side_heard(asks, answers))
 }

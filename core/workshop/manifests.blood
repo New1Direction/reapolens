@@ -186,8 +186,23 @@ priv fn fits(door: str, spec: str) -> Option<str> {
 
 priv fn Manifests.cargo(mut m: Manifests, home: str, text: str) {
     let part: str = ""
+    let (name, version, edition): (str, str, str) = ("", "", "")
+    // Switches of the crate with what each turns on, and packages that only come when a switch asks for them.
+    let switches: Vec<(str, str)> = []
+    let maybe: Vec<str> = []
+    let open: str = ""
     for l in text.lines() {
         let s: str = l.trim()
+        if !open.is_empty() {
+            // A list over more lines.
+            if !s.starts_with("#") { open.push(" $s") }
+            if s.contains("]") {
+                let at: u64 = open.find("=") ?? 0
+                switches.push((open[0..at].trim().replace("\"", "").clone(), open[at..open.len()].clone()))
+                open = ""
+            }
+            continue
+        }
         if s.starts_with("[") {
             part = s.replace("[", "").replace("]", "").clone()
             continue
@@ -196,11 +211,48 @@ priv fn Manifests.cargo(mut m: Manifests, home: str, text: str) {
         let key: str = s[0..eq].trim()
         let val: str = s[eq + 1..s.len()].trim()
         if part == "package" && key == "name" {
-            m.crates.insert(val.replace("\"", "").replace("-", "_"), home.clone())
+            name = val.replace("\"", "").clone()
+            m.crates.insert(name.replace("-", "_"), home.clone())
+        } else if part == "package" && key == "version" {
+            version = val.replace("\"", "").clone()
+        } else if one_of(part, ["package", "workspace.package"]) && key.starts_with("edition") {
+            let age: str = if key == "edition" && val.contains("20") { val.replace("\"", "").split("#")[0].trim().clone() } else { "above" }
+            if part == "package" { edition = age } else { m.versions.insert("cargo shared-edition $home", age) }
+        } else if part == "lib" && key.starts_with("proc") && val.starts_with("true") {
+            m.versions.insert("cargo macro $home", "yes")
+        } else if part == "features" {
+            if val.contains("[") && !val.contains("]") { open = s.clone() } else { switches.push((key.replace("\"", "").clone(), val.clone())) }
         } else if part.ends_with("dependencies") && !key.contains(".") && !val.contains("path =") && !val.contains("workspace") {
             m.add("rust ${key.replace("-", "_")}", "$key = $val")
         }
+        if part.ends_with("dependencies") && val.contains("optional = true") { maybe.push(key.clone()) }
+        if part.contains("dependencies.") && key == "optional" && val.starts_with("true") { maybe.push(file_name(part.replace(".", "/"))) }
     }
+    if name.is_empty() { return }
+    m.versions.insert("cargo edition $home", if edition.is_empty() { "2015" } else { edition })
+    m.versions.insert("cargo known $home", "$name $version")
+    m.versions.insert("cargo features $home", std.text.join(cargo_on(switches, maybe), " "))
+}
+
+/// The switches that are on when nobody says anything. Not the ones that bring in packages from elsewhere: those aren't here.
+priv fn cargo_on(switches: Vec<(str, str)>, maybe: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = ["default"]
+    let i: u64 = 0
+    while i < out.len() {
+        for s in switches {
+            if s.0 != out[i] { continue }
+            for w in s.1.replace("'", "\"").split("\"") {
+                let f: str = w.trim().clone()
+                if f.is_empty() || out.contains(f) || maybe.contains(f) || f.contains("/") || f.contains(":") || f.contains("[") || f.contains("]") || f.contains(",") || f.contains("=") { continue }
+                let brings: bool = false
+                for o in switches { if o.0 == f { brings = o.1.contains("dep:") } }
+                for x in maybe { for o in switches { if o.0 == f && o.1.contains("\"$x\"") { brings = true } } }
+                if !brings { out.push(f) }
+            }
+        }
+        i += 1
+    }
+    out.slice(1, out.len())
 }
 
 priv fn Manifests.go_mod(mut m: Manifests, home: str, text: str) {

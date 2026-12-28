@@ -1,0 +1,119 @@
+namespace workshop
+
+// Whether a part does what was asked, judged by a model that writes nothing and only says how likely "yes" is: Jev, by
+// TypeSafe. Words can't tell a part that wraps text from one that only talks about it. On 120 questions (2026-12-28) the
+// right part came first 34 times in the order of the words and 92 times in Jev's. It sees what a part is called, what it
+// says it does and its signatures, never its code. It can be talked into things by what a stranger wrote there, so it
+// only puts parts in order: it says nothing about risk, and whoever uses a part still reads it.
+
+/// This very one was measured. A newer one may be sure of other things.
+pub const JEV_MODEL: str = "jev-1.16.0"
+pub const JEV_URL: str = "https://api.typesafe.ai/v1/systemone"
+/// So many are judged for one wish. The words had the right part among their first fifty 98 times, among all of them 100 times.
+pub const MOST_JUDGED: u64 = 50
+/// From here on a "yes" is likelier than a "no", in percent.
+pub const LIKELY: u64 = 50
+
+// These sentences were measured, too. Another wording is another judge.
+const PART_ASK: str = "A programmer needs code that does what `wanted` says. Does `part` do that job?"
+const PART_YES: str = "The part itself does the wanted thing, or the main part of it."
+const PART_NO: str = "The part is only about a similar topic, shares some words with it, or does something nearby."
+const REPO_ASK: str = "A programmer needs code that does what `wanted` says. Does `project` have code of its own that does that job?"
+const REPO_YES: str = "Doing the wanted thing is what the project is for, or clearly one of the things it does itself."
+const REPO_NO: str = "The project is only about a similar topic, leaves the job to something else, or is a list, a course, a template or a demo."
+
+/// A part as Jev sees it.
+fn part_card(p: Part) -> str {
+    let offers: Vec<str> = []
+    for g in p.gives {
+        if offers.len() >= 4 { break }
+        let doc: str = rl.slice16(g.doc, 140)
+        offers.push("${rl.slice16(g.sig, 160)}${if doc.is_empty() || doc == p.about { "" } else { " -- $doc" }}")
+    }
+    let o = rl.Obj.new()
+    o.text("name", p.name)
+    o.text("project", p.repo)
+    o.text("language", p.lang.label())
+    o.text("about", rl.slice16(p.about, 240))
+    o.raw("offers", rl.json_list(offers))
+    o.done()
+}
+
+/// A project on GitHub as Jev sees it.
+fn repo_card(r: Repo) -> str {
+    let o = rl.Obj.new()
+    o.text("name", r.name)
+    o.text("language", r.language)
+    o.text("about", rl.slice16(r.about, 240))
+    o.raw("topics", rl.json_list(r.topics.slice(0, std.num.min(r.topics.len(), 12))))
+    o.done()
+}
+
+priv fn jev_body(wish: Vec<str>, thing: str, cards: Vec<str>, ask: str, yes: str, no: str) -> str {
+    let state = rl.Obj.new()
+    state.text("wanted", rl.one_line(wish[0], 400))
+    let also: Vec<str> = []
+    for k in 1..wish.len() { if also.len() < 3 { also.push(rl.one_line(wish[k], 400)) } }
+    state.raw("other_wordings", rl.json_list(also))
+    let questions = rl.Obj.new()
+    for k in 0..cards.len() { questions.raw("p$k", "{\"type\":\"noul\",\"instructions\":{\"$thing\":${cards[k]},\"question\":${rl.jstr(ask)}},\"criteria\":{\"true\":${rl.jstr(yes)},\"false\":${rl.jstr(no)}}}") }
+    let o = rl.Obj.new()
+    o.text("model", JEV_MODEL)
+    o.raw("state", state.done())
+    o.raw("questions", questions.done())
+    o.done()
+}
+
+/// One question about each of these parts. `wish[0]` is the wish itself, the rest are other words for it.
+pub fn ask_about_parts(wish: Vec<str>, parts: Vec<Part>) -> str {
+    let cards: Vec<str> = []
+    for p in parts { cards.push(part_card(p)) }
+    jev_body(wish, "part", cards, PART_ASK, PART_YES, PART_NO)
+}
+
+pub fn ask_about_repos(wish: Vec<str>, repos: Vec<Repo>) -> str {
+    let cards: Vec<str> = []
+    for r in repos { cards.push(repo_card(r)) }
+    jev_body(wish, "project", cards, REPO_ASK, REPO_YES, REPO_NO)
+}
+
+/// What came back, in percent, one for each that was asked about. Nothing when a single one is missing: an order with
+/// holes in it would hide a part without a word.
+pub fn fits_in(reply: str, many: u64) -> Option<Vec<u64>> {
+    let answers = rl.V.of(rl.json_parse(reply) ?? return .None).get("answers")
+    let out: Vec<u64> = []
+    for k in 0..many {
+        let v = answers.get("p$k").get("noul")
+        let n: f64 = std.num.parse_f64(v.json().trim()) ?? return .None
+        if !(n >= 0.0 && n <= 1.0) { return .None }
+        out.push((n * 100.0 + 0.5).to_u64())
+    }
+    .Some(out)
+}
+
+/// A part with how likely it does what was asked.
+pub struct Judged { pub part: Part, pub fit: u64 }
+
+/// The likeliest first. Those that are as likely stay in the order they came in, which is that of the words.
+pub fn best_fits(parts: Vec<Part>, fits: Vec<u64>) -> Vec<Judged> {
+    let at: Vec<u64> = []
+    for i in 0..std.num.min(parts.len(), fits.len()) { at.push(i) }
+    at.sort_by { a, b => if fits[a] == fits[b] { a.cmp(b) } else { fits[b].cmp(fits[a]) } }
+    let out: Vec<Judged> = []
+    for i in at { out.push(Judged { part: parts[i].clone(), fit: fits[i] }) }
+    out
+}
+
+/// What's said about a part, and how likely it's the one.
+pub fn with_fit(json: str, fit: u64) -> str { "{\"fit\":$fit,${json[1..json.len()]}" }
+
+/// What an agent is shown of them: the likely ones with everything it takes to choose, the next ones by name. Both
+/// together are `most`, however sure or unsure Jev is, so it can't make a part disappear that comes next.
+pub fn fits_shown(all: Vec<Judged>, most: u64) -> (Vec<str>, Vec<str>) {
+    let (good, near): (Vec<str>, Vec<str>) = ([], [])
+    for f in all {
+        if good.len() + near.len() >= most { break }
+        if f.fit >= LIKELY { good.push(with_fit(offer_json(f.part), f.fit)) } else { near.push(with_fit(near_json(f.part), f.fit)) }
+    }
+    (good, near)
+}
