@@ -1,0 +1,83 @@
+namespace app
+
+priv fn dug_sheet(name: str, steps: u64) -> repolen.PieceSheet {
+    let s = repolen.PieceSheet { repo: "a/one", lines: 100, pieces: 9 }
+    if !name.is_empty() { s.this = .Some(repolen.PieceRow { at: 4, name: name.clone(), kind: "function", says: "", file: "a.ts", lines: 9, pieces: 2, loose: "comes out clean", clean: true, tangled: false }) }
+    for i in 0..steps { s.steps.push(repolen.StepRow { head: "line$i()", lines: 3, opens: true, uses: [] }) }
+    s
+}
+
+test "a repo is opened once, and the way down leads back up" {
+    let s: State = opened()
+    update(mut s, .Deeper(.Repo { repo: "" }))
+    assert s.page == .Pieces && s.down.repo == "a/one" && s.down.busy && sent(mut s) == ["open-piece"]
+    // An answer to an older question is let go.
+    hear(mut s, .Opened { n: s.down.n - 1, sheet: .None, why: "Old." })
+    assert s.down.busy && s.down.failed.is_empty()
+    hear(mut s, .Opened { n: s.down.n, sheet: .Some(dug_sheet("", 0)), why: "" })
+    assert !s.down.busy && s.down.sheet.is_some()
+    // Coming back to it asks nobody again.
+    update(mut s, .Go(.Shelf))
+    update(mut s, .Deeper(.Repo { repo: "" }))
+    assert s.page == .Pieces && sent(mut s).is_empty()
+
+    update(mut s, .Deeper(.Into { piece: 4, name: "read" }))
+    hear(mut s, .Opened { n: s.down.n, sheet: .Some(dug_sheet("read", 2)), why: "" })
+    update(mut s, .Deeper(.Step { at: 2 }))
+    assert s.down.trail.len() == 2 && s.down.trail[1].steps == [2] && s.down.trail[1].piece == .Some(4) && s.down.trail[1].name == "line1()"
+    update(mut s, .Deeper(.Up { to: 1 }))
+    assert s.down.trail.len() == 1 && s.down.trail[0].steps.is_empty()
+    update(mut s, .Deeper(.Up { to: 0 }))
+    assert s.down.trail.is_empty() && sent(mut s) == ["open-piece", "open-piece", "open-piece", "open-piece"]
+}
+
+test "taking a piece out waits for the answer, then fills the shelf again" {
+    let s: State = opened()
+    update(mut s, .Deeper(.Repo { repo: "a/one" }))
+    update(mut s, .Deeper(.Take))
+    assert !s.down.taking
+    hear(mut s, .Opened { n: s.down.n, sheet: .Some(dug_sheet("", 0)), why: "" })
+    update(mut s, .Deeper(.Into { piece: 4, name: "read" }))
+    hear(mut s, .Opened { n: s.down.n, sheet: .Some(dug_sheet("read", 2)), why: "" })
+    let _ = sent(mut s)
+    update(mut s, .Deeper(.Take))
+    // Nothing moves until it's done.
+    update(mut s, .Deeper(.Up { to: 0 }))
+    assert s.down.taking && s.down.trail.len() == 1 && sent(mut s) == ["take-piece"]
+    hear(mut s, .TookPiece { n: s.down.n, id: "a/one#read", why: "" })
+    assert !s.down.taking && s.down.took == "a/one#read" && sent(mut s) == ["load"]
+    update(mut s, .Deeper(.Take))
+    hear(mut s, .TookPiece { n: s.down.n, id: "", why: "It couldn't be written." })
+    assert !s.down.taking && s.down.failed == "It couldn't be written."
+}
+
+test "looking for something starts at the top" {
+    let s: State = opened()
+    update(mut s, .Deeper(.Repo { repo: "a/one" }))
+    update(mut s, .Deeper(.Into { piece: 4, name: "read" }))
+    update(mut s, .Deeper(.Type { text: " color picker " }))
+    assert s.down.found.is_empty() && s.down.trail.len() == 1
+    update(mut s, .Deeper(.Find))
+    assert s.down.found == "color picker" && s.down.trail.is_empty()
+    // Another repo starts afresh.
+    update(mut s, .Deeper(.Repo { repo: "B/two" }))
+    assert s.down.repo == "B/two" && s.down.found.is_empty() && s.down.asked.is_empty()
+}
+
+test "everything on the Pieces page can be reached with the mouse" {
+    let sizes: Vec<(f32, f32)> = [(980.0, 620.0), (1240.0, 800.0)]
+    for size in sizes {
+        let s: State = opened()
+        update(mut s, .Deeper(.Repo { repo: "a/one" }))
+        update(mut s, .Deeper(.Into { piece: 4, name: "read" }))
+        let x: repolen.PieceSheet = dug_sheet("read", 2)
+        x.rows = [repolen.PieceRow { at: 7, name: "inner", kind: "function", says: "Reads one.", file: "a.ts", lines: 5, pieces: 1, loose: "comes out clean", clean: true, tangled: false }]
+        x.of = 1
+        hear(mut s, .Opened { n: s.down.n, sheet: .Some(x), why: "" })
+        let seen: Vec<str> = []
+        for m in click_all(s, size.0, size.1) {
+            match m { .Deeper(.Into { .. }) => seen.push("into"), .Deeper(.Step { .. }) => seen.push("step"), .Deeper(.Up { .. }) => seen.push("up"), .Deeper(.Take) => seen.push("take"), .Deeper(.Find) => seen.push("find"), .Deeper(.Repo { .. }) => seen.push("repo"), _ => {} }
+        }
+        for y in ["into", "step", "up", "take", "find", "repo"] { assert seen.contains(y) }
+    }
+}

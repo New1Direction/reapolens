@@ -359,11 +359,13 @@ pub struct Slice {
     pub files: Vec<u64>,
     kept: Set<u64>,
     order: Vec<u64>,
+    /// What it was started from. Whoever takes it wants to use that, also when its author kept it to the file.
+    asked: Vec<u64> = [],
 }
 
 /// Everything `from` can't do without. With `types`, also the types that are mentioned. Stops at `most` nodes.
 pub fn Cuts.reach(c: Cuts, y: Yard, from: Vec<u64>, types: bool, most: u64) -> Slice {
-    let s = Slice { files: [], kept: Set.new(), order: [] }
+    let s = Slice { files: [], kept: Set.new(), order: [], asked: from.clone() }
     let seen: Set<u64> = Set.new()
     for x in from { if s.kept.insert(x) { s.order.push(x) } }
     let i: u64 = 0
@@ -409,17 +411,57 @@ pub fn Cuts.take(c: Cuts, y: Yard, from: Vec<u64>) -> Slice {
 /// The nodes behind what a file offers as `slot`.
 pub fn Cuts.offer(c: Cuts, y: Yard, file: u64, slot: str) -> Vec<u64> {
     let out: Vec<u64> = []
-    c.lead(y, file, slot, mut out)
+    if !c.seek(y, file, slot, mut out) { out = c.kept_in(file, slot) }
+    if out.is_empty() { put(mut out, c.base[file], NONE) }
     out
+}
+
+/// The statement that a file calls `name` without letting others have it. Nobody finds it through an import, only by
+/// asking for it here.
+pub fn Cuts.kept_in(c: Cuts, file: u64, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in c.here[file].lookup(name) ?? [] { if c.nodes[n].entry == NONE { put(mut out, n, NONE) } }
+    out
+}
+
+/// Whether others can ask this file for the statement.
+priv fn Cuts.handed_out(c: Cuts, y: Yard, n: u64) -> bool {
+    let at: Node = c.nodes[n]
+    if y.files[at.file].lang != .Js || at.bit == NONE || !y.files[at.file].bits[at.bit].outs.is_empty() { return true }
+    for ns in c.outs[at.file].values() { for x in ns { if x == n || (c.nodes[x].entry != NONE && c.need[x].contains(n)) { return true } } }
+    false
 }
 
 /// The statements behind what a file offers as `slot`; none when there are no such.
 pub fn Cuts.offer_behind(c: Cuts, y: Yard, file: u64, slot: str, mut out: Vec<u64>) {
     let ns: Vec<u64> = []
-    if c.seek(y, file, slot, mut ns) { for n in ns { c.behind(n, mut out) } }
+    if !c.seek(y, file, slot, mut ns) { ns = c.kept_in(file, slot) }
+    for n in ns { c.behind(n, mut out) }
 }
 
 pub fn Cuts.need_of(c: Cuts, n: u64) -> Vec<u64> { c.need[n].clone() }
+
+/// The statements that `n` uses in the end, types included.
+pub fn Cuts.leads_to(c: Cuts, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for t in c.need[n] { c.behind(t, mut out) }
+    for t in c.want[n] { c.behind(t, mut out) }
+    out
+}
+
+/// The whole files that `n` uses: those that can't be cut.
+pub fn Cuts.files_behind(c: Cuts, n: u64) -> Vec<u64> {
+    let (out, been, todo): (Vec<u64>, Set<u64>, Vec<u64>) = ([], Set.new(), [n])
+    let i: u64 = 0
+    while i < todo.len() {
+        let x: u64 = todo[i]
+        i += 1
+        if !been.insert(x) { continue }
+        if x != n && c.nodes[x].bit == NONE { put(mut out, c.nodes[x].file, NONE); continue }
+        if x == n || c.nodes[x].entry != NONE { for t in c.need[x] { todo.push(t) } }
+    }
+    out
+}
 
 /// Whether `a` mentions the type `b`.
 pub fn Cuts.mentions(c: Cuts, a: u64, b: u64) -> bool { c.want[a].contains(b) }
@@ -482,6 +524,17 @@ pub fn is_legal(note: str) -> bool {
 
 /// A file with only the statements that come along. Its license note always does.
 pub fn Cuts.text(c: Cuts, y: Yard, s: Slice, file: u64, src: str, repo: str) -> str {
+    let out: str = c.text_kept(y, s, file, src, repo)
+    let names: Vec<str> = []
+    for n in s.asked {
+        if c.nodes[n].file != file || c.nodes[n].entry != NONE || c.handed_out(y, n) { continue }
+        for x in y.files[file].bits[c.nodes[n].bit].names { if x != NAMELESS && !names.contains(x) { names.push(x.clone()) } }
+    }
+    if names.is_empty() { return out }
+    "${out.trim_end()}\n\n// Added by ReapoLens: its author kept this to the file.\nexport { ${std.text.join(names, ", ")} };\n"
+}
+
+priv fn Cuts.text_kept(c: Cuts, y: Yard, s: Slice, file: u64, src: str, repo: str) -> str {
     if c.whole(y, s, file) { return src.clone() }
     let f: view FileFacts = y.files[file]
     // Nothing to leave out: it stays as its author wrote it.

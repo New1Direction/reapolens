@@ -41,6 +41,10 @@ pub enum Job {
     Devs { language: str, since: str },
     /// What a repo does well.
     Habits { repo: str },
+    /// Open a repo all the way: its features, a piece of it, or a step of that. `wish`: what's looked for in it.
+    OpenPiece { n: u64, repo: str, piece: Option<u64>, steps: Vec<u64>, wish: str },
+    /// Put a piece on the shelf as a part.
+    TakePiece { n: u64, repo: str, piece: u64 },
     Search { n: u64, words: str, sift: workshop.Sift, language: str, page: u64 },
     /// A README, and with `bare` also what GitHub knows about the repo, for when only its name is known.
     /// `language` is its main one, when that's known.
@@ -234,6 +238,9 @@ pub enum News {
     /// What Claude is doing while it writes a part again, and the end of it: the brick, or why there's none.
     Bricking { heard: Heard },
     BrickOver { id: str, made: Option<workshop.Rewrite>, why: str },
+    /// A level of an opened repo, or why there's none.
+    Opened { n: u64, sheet: Option<repolen.PieceSheet>, why: str },
+    TookPiece { n: u64, id: str, why: str },
 }
 
 /// Says the engine's progress lines to the window instead of the terminal.
@@ -264,7 +271,7 @@ pub fn tidy_line(s: str) -> str {
 }
 
 /// Works through jobs until one says stop. `env` is a copy of the environment, taken before the workers started.
-pub fn work(jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>, env: std.sys.EnvMap) needs { http.Client, http.HostLookup, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+pub fn work(jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>, env: std.sys.EnvMap) needs { std.tasks.Tasks, http.Client, http.HostLookup, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     provide { Telling(news), std.sys.Env.Fixed(env.clone()) } {
         let desk = Desk { all: [], parts: [] }
         loop {
@@ -278,7 +285,7 @@ pub fn work(jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>, env: std.
 }
 
 /// What this worker has in front of it.
-pub struct Desk { all: Vec<repolen.Shelved>, parts: Vec<workshop.Part> }
+pub struct Desk { all: Vec<repolen.Shelved>, parts: Vec<workshop.Part>, open: Option<repolen.OpenedUp> = .None }
 
 priv fn tell(news: std.sync.Channel<News>, move n: News) { let _ = news.send(move n) }
 
@@ -294,7 +301,7 @@ priv fn fill_desk(mut d: Desk) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
 
 priv fn token() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } { repolen.resolve_github_token() }
 
-pub fn do_job(job: Job, mut d: Desk, news: std.sync.Channel<News>) needs { http.Client, http.HostLookup, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+pub fn do_job(job: Job, mut d: Desk, news: std.sync.Channel<News>) needs { std.tasks.Tasks, http.Client, http.HostLookup, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     match job {
         .Stop | .Talk { .. } | .Hush | .RunBuild { .. } | .StopRun | .StartLive { .. } | .StopLive { .. } | .GetPacks { .. } | .TryParts { .. } | .StopTry | .FindBonds | .LikeThis { .. } | .Make { .. } | .Problems { .. } | .BuildIdea { .. } | .LookUp { .. } | .Rewrite { .. } | .TestHard { .. } | .StopMake | .Workshop { .. } | .ForgeSpec { .. } => {},
         .Judge { id, kind } => judge_job(id, kind, d.parts, news),
@@ -353,6 +360,8 @@ pub fn do_job(job: Job, mut d: Desk, news: std.sync.Channel<News>) needs { http.
             let key: str = trend_key(language, since)
             try { tell(news, .DevsCame { key: key.clone(), devs: repolen.look_at_devs(language, since)?, why: "" }) } catch { rl.Thrown { msg } => tell(news, .DevsCame { key: key.clone(), devs: repolen.Devs {}, why: sentence(msg) }) }
         },
+        .OpenPiece { n, repo, piece, steps, wish } => dig_job(n, repo, piece, steps, wish, mut d, news),
+        .TakePiece { n, repo, piece } => take_piece_job(n, repo, piece, mut d, news),
         .Habits { repo } => try {
             tell(news, .HabitsCame { repo: repo.clone(), list: repolen.habits_of(repo, repolen.read_settings_cli())?, why: "" })
         } catch {

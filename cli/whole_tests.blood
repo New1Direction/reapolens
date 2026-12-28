@@ -1,0 +1,42 @@
+namespace repolen
+
+test "a folder is opened all the way, and a piece taken out of it stays when the folder is cut again" {
+    provide { std.sys.Host, http.DnsLookup, http.Client.Live, std.tasks.PoolTasks } {
+        let home: str = "${std.sys.Fs.resolve("/tmp") ?? ""}/repolen-whole-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        std.sys.Fs.make_dir_all("$home/tools/src")?
+        std.sys.write_text("$home/tools/package.json", "{\"name\":\"tools\",\"license\":\"MIT\"}")?
+        let code: str = "/** Says hello to someone. */\nexport function greet(name: string): string {\n  const said = 'Hi ' + tidy(name);\n  return said.trim();\n}\n\n/** Takes out double spaces. */\nfunction tidy(name: string): string {\n  const one = name.replace(/ +/g, ' ');\n  return one;\n}\n"
+        std.sys.write_text("$home/tools/src/greet.ts", code)?
+        let dir: str = "$home/shelf"
+        let first: Shelved = shelve("$home/tools", dir, "", false)?
+        assert !first.teardown.parts.any(|p| p.name == "tidy")
+
+        let u: OpenedUp = open_up("$home/tools", dir, "")?
+        let g: u64 = u.piece("tidy")?
+        assert (try { u.piece("nobody")? }).is_err()
+        let top: PieceSheet = u.top_sheet("double spaces", 9, read_settings())
+        assert top.this.is_none() && top.rows.len() == 1 && top.rows[0].name == "tidy" && !top.partly
+        let one: PieceSheet = u.piece_sheet(g, [], 9)
+        assert one.steps.len() == 2 && one.code.contains("function tidy") && one.this is .Some(row) && row.clean
+        let step: PieceSheet = u.piece_sheet(g, [2], 9)
+        assert step.code.trim() == "return one;" && step.from == step.to && step.rows.is_empty()
+
+        let id: str = take_piece(u, g, dir, "")?
+        let bad: Vec<str> = []
+        assert read_shelf(dir, mut bad)[0].teardown.parts.any(|p| p.id == id && p.asked)
+        // Taking it again changes nothing.
+        assert take_piece(open_up("$home/tools", dir, "")?, g, dir, "")? == id
+        let n: u64 = read_shelf(dir, mut bad)[0].teardown.parts.len()
+        assert n == first.teardown.parts.len() + 1
+
+        let _ = shelve("$home/tools", dir, "", false)?
+        let _ = recut_command("", dir, "")?
+        let now: Vec<Shelved> = read_shelf(dir, mut bad)
+        assert now[0].teardown.parts.len() == n && now[0].teardown.parts.any(|p| p.id == id && p.asked)
+        // It goes when it isn't in the project any more.
+        std.sys.write_text("$home/tools/src/greet.ts", "/** Says hello to someone. */\nexport function greet(name: string): string {\n  const said = 'Hi ' + name;\n  return said.trim();\n}\n")?
+        let _ = recut_command("", dir, "")?
+        assert !read_shelf(dir, mut bad)[0].teardown.parts.any(|p| p.id == id)
+    }
+}

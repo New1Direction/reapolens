@@ -46,6 +46,8 @@ pub struct Part {
     pub why: Vec<str>,
     /// Only the statements it needs are taken out of its files. Parts from an older ReapoLens take whole files.
     pub cut: bool = false,
+    /// Somebody took it out by its name. It stays on the shelf when the project is cut again.
+    pub asked: bool = false,
     /// What ReapoLens's verdict says about the project it comes from; "" when nobody asked.
     pub verdict: str = "",
     /// How it did when it was tried, and why it didn't work; none when nobody tried it. Kept next to the shelf, not on it.
@@ -720,17 +722,22 @@ priv fn cut_bill(y: Yard, file: u64, gives: Vec<Give>) -> (Bill, u64) {
 
 /// A part that is one job of a file, with only what that needs.
 priv fn cut_part(y: Yard, words: Words, about: About, field: str, s: Seed, total: u64) -> Part {
-    let f: view FileFacts = y.files[s.file]
-    let stem: str = name_from(f.path)
     let gives: Vec<Give> = []
-    for g in s.gives { gives.push(shaped(y, f.gives[g])) }
+    for g in s.gives { gives.push(shaped(y, y.files[s.file].gives[g])) }
+    cut_from(y, words, about, field, s.file, gives, total)
+}
+
+/// The same for anything somebody asks for, whether or not its author offers it.
+priv fn cut_from(y: Yard, words: Words, about: About, field: str, file: u64, gives: Vec<Give>, total: u64) -> Part {
+    let f: view FileFacts = y.files[file]
+    let stem: str = name_from(f.path)
     let main: Give = gives[0].clone()
     let place: str = place_name(f.path, about.repo)
     let name: str = if main.slot == "default" && same_name(main.name, "default") { stem.clone() } else { main.name.clone() }
     name = called_part(name, stem, place)
     if one_of(name, ["src", "lib", "source", "index", "main", "mod"]) { name = "${file_name(about.repo)} $name" }
     let at: Vec<u64> = []
-    y.cuts.offer_behind(y, s.file, main.slot, mut at)
+    y.cuts.offer_behind(y, file, main.slot, mut at)
     let titles: Vec<str> = []
     let users: u64 = 0
     for x in at {
@@ -756,17 +763,44 @@ priv fn cut_part(y: Yard, words: Words, about: About, field: str, s: Seed, total
         if !about.text.is_empty() { text = about.text.clone() }
     }
     text = sentence(text)
-    let (b, mine) = cut_bill(y, s.file, gives)
+    let (b, mine) = cut_bill(y, file, gives)
     let v = Votes.new()
     v.hear(words.job_table(), name, 5)
     v.hear(words.job_table(), folder_of(f.path), 1)
     v.hear(words.job_table(), text, 2)
     let part = Part {
         id: slug_in(name, f.lang), repo: about.repo.clone(), name, lang: f.lang, about: text, does: v.top(3, 3), field: field.clone(), license: about.license.clone(),
-        gives, files: [PartFile { path: f.path.clone(), lines: mine }], carries: b.carries.clone(), packs: b.packs.clone(), touches: b.touches.clone(), assets: b.assets.clone(), tests: b.tests.clone(), used_by: users, removal: "", why: [], cut: true,
+        gives: gives.clone(), files: [PartFile { path: f.path.clone(), lines: mine }], carries: b.carries.clone(), packs: b.packs.clone(), touches: b.touches.clone(), assets: b.assets.clone(), tests: b.tests.clone(), used_by: users, removal: "", why: [], cut: true,
     }
     if part.id.is_empty() { part.id = "part" }
     rate(mut part, 1, total)
+    part
+}
+
+/// One grain of the whole repo as a part: with everything it can't do without, ready to be read, tried and copied. In
+/// languages that aren't cut that's its whole file, with what the file needs. `text`: the grain as it's written.
+pub fn grain_part(y: Yard, about: About, w: Whole, g: u64, text: str) -> Part {
+    let words = Words.new()
+    let x: view Grain = w.grains[g]
+    let f: view FileFacts = y.files[x.file]
+    let field: str = field_of(y, words, about)
+    if !y.splits(x.file) {
+        let whole: Part = make_part(y, words, about, field, y.pairs([x.file])[0], 1, x.users, w.lines)
+        // The one that was asked for comes first.
+        whole.asked = true
+        whole.gives.sort_by { a, b => (if a.name == x.name { 0u64 } else { 1 }).cmp(if b.name == x.name { 0 } else { 1 }) }
+        return whole
+    }
+    let gives: Vec<Give> = []
+    for t in f.gives { if t.line == x.line || t.name == x.name { gives.push(shaped(y, t)); break } }
+    if gives.is_empty() {
+        // Read as if it were offered, to find out what goes in and comes out.
+        let alone: FileFacts = read_file(f.path, if f.lang == .Js { "export $text" } else { text.clone() }, f.lang, y.tables)
+        for t in alone.gives { if t.name == x.name { let one: Give = shaped(y, t); one.line = x.line; one.slot = x.name.clone(); gives.push(move one); break } }
+    }
+    if gives.is_empty() { gives.push(Give { name: x.name.clone(), slot: x.name.clone(), kind: if x.kind == "function" || x.kind == "class" || x.kind == "type" { x.kind.clone() } else { "value" }, sig: x.head.clone(), line: x.line, doc: x.says.clone(), takes: [], gives: Port.of("", ""), ways: [] }) }
+    let part: Part = cut_from(y, words, about, field, x.file, gives, w.lines)
+    part.asked = true
     part
 }
 

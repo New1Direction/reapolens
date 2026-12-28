@@ -1,0 +1,130 @@
+namespace workshop
+
+const PAINT: [(str, str); 3] = [
+    ("src/paint.ts", """
+import { mix, clamp } from './color'
+import type { Dot } from './color'
+
+const STEPS = 4
+
+/** Smooths a line. */
+function smooth(dots: Dot[]): Dot[] {
+  const out = []
+  for (const d of dots) {
+    if (d.x > STEPS) {
+      out.push(clamp(d))
+    }
+  }
+  return out
+}
+
+/** Picks a colour for the brush. */
+export function brush(dots: Dot[]) {
+  const line = smooth(dots)
+  return line.map((d) => mix(d, d))
+}
+
+export const label = (d: Dot) => String(clamp(d).x)
+"""),
+    ("src/color.ts", "export type Dot = { x: number }\nexport function clamp(d: Dot): Dot { return { x: Math.min(d.x, 9) } }\nexport function mix(a: Dot, b: Dot): Dot {\n  return half({ x: a.x + b.x })\n}\nfunction half(d: Dot): Dot { return { x: d.x / 2 } }\n"),
+    ("src/lone.ts", "export const lone = 1\n"),
+]
+
+priv fn paint() -> (Yard, Whole) {
+    let all: Vec<Source> = []
+    for f in PAINT { all.push(Source { path: f.0.clone(), text: f.1.clone() }) }
+    let y: Yard = Yard.open(all.clone(), [], ["src/paint.ts", "src/color.ts", "src/lone.ts"])
+    let w: Whole = Whole.of(y, all, About { repo: "me/paint", commit: "", license: "MIT", text: "" })
+    (y, w)
+}
+
+priv fn grain(w: Whole, name: str) -> u64 {
+    for g in 0..w.grains.len() { if w.grains[g].name == name { return g } }
+    assert name == "a grain that is there"
+    0
+}
+
+priv fn names(w: Whole, some: Vec<u64>) -> str {
+    let out: Vec<str> = []
+    for g in some { out.push(w.grains[g].name.clone()) }
+    out.sort_by { a, b => a.cmp(b) }
+    std.text.join(out, " ")
+}
+
+test "every line of a repo is in one of its pieces, and none is in two" {
+    let (_, w) = paint()
+    let (n, code): (u64, u64) = (w.ties, 0)
+    for g in w.grains { n += g.lines }
+    for f in PAINT { for l in f.1.lines() { if !l.trim().is_empty() && !l.trim().starts_with("/**") { code += 1 } } }
+    assert n == w.lines && w.lines == code
+    let own: Vec<u64> = []
+    for g in 0..w.grains.len() { own.push(g) }
+    assert names(w, own) == "Dot STEPS brush clamp half label lone mix smooth"
+}
+
+test "a piece belongs to the one everything goes through, and what several share stands beside them" {
+    let (_, w) = paint()
+    let brush: u64 = grain(w, "brush")
+    assert names(w, w.under(.Some(brush))) == "mix smooth" && w.grains[brush].below == 4
+    assert w.grains[grain(w, "half")].up == .Some(grain(w, "mix")) && w.grains[grain(w, "STEPS")].up == .Some(grain(w, "smooth"))
+    // The label needs `clamp`, too.
+    assert w.grains[grain(w, "clamp")].up.is_none()
+    assert names(w, w.reach(brush)) == "Dot STEPS brush clamp half mix smooth"
+    let (all, more) = w.loose(brush)
+    assert all == w.lines_of(w.reach(brush)) && more == all - w.grains[brush].all && more > 0
+}
+
+test "a piece opens into its steps, and these open further until there's only code" {
+    let (_, w) = paint()
+    let g: u64 = grain(w, "smooth")
+    let src: str = PAINT[0].1.clone()
+    let (steps, from, to) = w.steps(g, src, .Js, [])
+    let heads: Vec<str> = []
+    for s in steps { heads.push(s.head.clone()) }
+    assert heads == ["const out = []", "for (const d of dots)", "return out"]
+    assert steps[1].opens && !steps[0].opens && names(w, steps[1].uses) == "STEPS clamp"
+    assert lines_between(src, from, to) == w.text_of(g, src)
+    let (deep, a, b) = w.steps(g, src, .Js, [2, 1])
+    assert deep.len() == 1 && deep[0].head == "out.push(clamp(d))" && b == a + 2
+    assert w.steps(g, src, .Js, [9]).0.is_empty() && w.steps(g, src, .Js, [0]).0.is_empty()
+}
+
+test "a piece is found by its name, by its place, and by words that mean the same" {
+    let (_, w) = paint()
+    assert names(w, w.meant("brush")) == "brush" && names(w, w.meant("src/color.ts:mix")) == "mix" && w.meant("nobody").is_empty()
+    assert w.meant(w.id_of(grain(w, "half"))) == [grain(w, "half")]
+    assert w.about("color brush", 5)[0] == grain(w, "brush")
+    assert w.about("smooth a line", 5)[0] == grain(w, "smooth")
+    assert w.about("decode a jpeg", 5).is_empty() && w.about("", 5).is_empty()
+    // With only one word of three it's no answer, unless somebody wants near ones, too.
+    assert w.about("smooth audio spectrum", 5).is_empty() && !w.about("smooth audio spectrum", 5, true).is_empty()
+}
+
+test "steps are found in languages without brackets, too" {
+    let c: Code = lex("@cached\ndef load(path, *,\n         deep=False):\n    \"\"\"Loads it.\"\"\"\n    with open(path) as f:\n        text = f.read()\n        return text\n    x = [1,\n         2]\n", .Python)
+    let all: Vec<Chunk> = file_chunks(c)
+    assert all.len() == 1 && all[0].line == 1 && all[0].last == 9
+    let (a, b) = inside_of(c, all[0])
+    let heads: Vec<str> = []
+    for k in chunks_in(c, a, b) { heads.push(head_line(c, k)) }
+    assert heads.len() >= 2 && heads[heads.len() - 2].starts_with("with open(path) as f") && heads[heads.len() - 1].starts_with("x = [1,")
+}
+
+test "what its author kept to the file can be taken out, and is handed out then" {
+    let (y, w) = paint()
+    let g: u64 = grain(w, "smooth")
+    let about = About { repo: "me/paint", commit: "", license: "MIT", text: "" }
+    let p: Part = grain_part(y, about, w, g, w.text_of(g, PAINT[0].1))
+    assert p.asked && p.name == "paint smooth" && p.gives[0].name == "smooth" && p.files[0].path == "src/paint.ts"
+    let s: Slice = y.cuts.take(y, y.cuts.offer(y, 0, "smooth"))
+    let text: str = y.cuts.text(y, s, 0, PAINT[0].1, "me/paint")
+    assert text.contains("export { smooth }") && text.contains("Added by ReapoLens") && !text.contains("function brush")
+    // One that's offered anyway stays as its author wrote it.
+    let t: Slice = y.cuts.take(y, y.cuts.offer(y, 0, "brush"))
+    assert !y.cuts.text(y, t, 0, PAINT[0].1, "me/paint").contains("Added by ReapoLens")
+    // And the shelf remembers that somebody wanted it.
+    let shelf: Teardown = tear_down(y, about, 9)
+    shelf.parts.push(p.clone())
+    let back: Teardown = teardown_from(rl.V.of(teardown_json(shelf, "")))
+    assert back.parts[back.parts.len() - 1].asked && !back.parts[0].asked
+}

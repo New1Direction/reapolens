@@ -20,6 +20,7 @@ In the order an agent needs them. None of these needs an AI key.
 | `read_part` | What's the code? Exactly what `copy_parts` would write, main file first, with its import line, packages and license. |
 | `copy_parts` | Puts parts into the project you're working on, with everything they need and their licenses. |
 | `take_apart` | What's in this project? Puts its parts on your shelf. With `want` you only get the ones for that. |
+| `open_up` | What's all of it made of? Its features, the pieces of one, and their steps down to the code. With `take` any piece becomes a part, also one the author didn't export. |
 | `pick_up` | Where did the work in this project stop? With `note` it leaves word for whoever goes on. |
 | `scan_repo` | What is this, how risky is it, and how does its README begin? |
 | `compare_repos` | The same facts and verdict for two to five projects, side by side. |
@@ -37,7 +38,7 @@ the command line. The model never writes it: a reply that contains that field ha
 ### Jev, the judge
 
 Words can't tell a part that does something from one that only talks about it. With a [TypeSafe](https://console.typesafe.ai/keys)
-key, `find_parts` and `take_apart` ask [Jev](https://docs.typesafe.ai), a small model that doesn't write but says how likely "yes"
+key, `find_parts`, `take_apart` and `open_up` ask [Jev](https://docs.typesafe.ai), a small model that doesn't write but says how likely "yes"
 is. Each part then has a `fit`, in percent, and the best ones come first. Set `TYPESAFE_API_KEY`, or give the key to ReapoLens once,
 in the app's Settings or with `pbpaste | repolen jev key`. `repolen jev` says whether it's on. `REPOLEN_NO_JEV=1` keeps it off.
 

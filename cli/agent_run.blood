@@ -10,12 +10,13 @@ const MOST_LISTED: u64 = 40
 const FEW_PARTS: u64 = 4
 
 pub fn agent_tool(name: str, args: rl.V, set: Settings, place: str) -> str needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { rl.Thrown } {
-    if set.shelf.is_empty() && workshop.one_of(name, ["find_parts", "read_part", "copy_parts", "take_apart", "pick_up"]) { fail thrown("don't know where to keep the shelf; set REPOLEN_HOME") }
+    if set.shelf.is_empty() && workshop.one_of(name, ["find_parts", "read_part", "copy_parts", "take_apart", "open_up", "pick_up"]) { fail thrown("don't know where to keep the shelf; set REPOLEN_HOME") }
     match name {
         "find_parts" => agent_find(args, set)?,
         "read_part" => agent_read(args, set)?,
         "copy_parts" => agent_copy(args, set)?,
         "take_apart" => agent_take_apart(args, set)?,
+        "open_up" => agent_open(args, set, place)?,
         "pick_up" => agent_pick_up(args, set, place)?,
         "research_problem" => {
             let whole: str = run_tool(name, args, set)?
@@ -311,6 +312,75 @@ fn agent_take_apart(args: rl.V, set: Settings) -> str needs { http.Client, std.s
     of_project(known, workshop.piece_ways(args.get("want").text()), set)
 }
 
+/// How many pieces one answer lists.
+const MOST_OPENED: u64 = 15
+
+/// A project opened as far as the agent wants to go.
+fn agent_open(args: rl.V, set: Settings, place: str) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { rl.Thrown } {
+    let typed: str = at_home(args.get("repo").text().trim().clone(), set.ways.home)
+    if typed.is_empty() { fail thrown("repo has to be owner/name, a GitHub URL, or the full path of a folder") }
+    if typed.starts_with(".") { fail thrown("repo must be owner/name, a GitHub URL, or an absolute folder path") }
+    let (piece, about): (str, str) = (args.get("piece").text().trim().clone(), args.get("about").text().trim().clone())
+    let u: OpenedUp = open_up(typed, set.shelf, set.github_token)?
+    let w: view workshop.Whole = u.whole
+    if piece.is_empty() {
+        if args.get("take").truthy() { fail thrown("say which `piece` to take") }
+        let o: str = "${w.repo}: ${workshop.count(w.lines, "line")} in ${workshop.count(w.grains.len(), "piece")}, ${if w.license.is_empty() { "no license found" } else { w.license }}.\n"
+        if !about.is_empty() {
+            let (some, fits, partly) = u.pieces_for(workshop.piece_ways(about), MOST_OPENED, set)
+            if some.is_empty() { return "${o}Nothing in it says it's about \"${rl.one_line(about, 80)}\". Names in code are often different: try other words, or call open_up without `about` for its features.\n" }
+            let rows: str = ""
+            for i in 0..some.len() { rows.push(if fits.is_empty() { u.row(some[i]) } else { "${fits[i]}% ${u.row(some[i])}" }) }
+            let how: str = if fits.is_empty() { if partly { "Only some of the words fit these.\n" } else { "" } } else if fits[0] < workshop.LIKELY { "None looks likely to be it; these come nearest, with how likely each is.\n" } else { "In front: how likely each is what you asked for, judged by its name, signature and description.\n" }
+            return "$o$how${rl.fenced(rows)}\nNext: open_up with the `piece` that could be it.\n"
+        }
+        let some: Vec<(u64, u64)> = w.takeable()
+        let rows: str = ""
+        for x in some.slice(0, std.num.min(some.len(), MOST_OPENED)) { rows.push(u.row(x.0)) }
+        return "$o${workshop.count(some.len(), "feature")}${if some.len() > MOST_OPENED { ", the $MOST_OPENED that come out best" } else { "" }}:\n${rl.fenced(rows)}\nNext: open_up with a `piece`, or with `about` for something that isn't here.\n"
+    }
+    let g: u64 = u.piece(piece)?
+    if args.get("take").truthy() {
+        let id: str = take_piece(u, g, set.shelf, set.github_token)?
+        note_step(set, place, workshop.Step { at: now_s(), kind: "found", what: "${w.grains[g].name} of ${w.repo}", gave: [id.clone()] })
+        return "Took it out: $id (${loose_words(w, g, w.loose(g).0)}).\nNext: read_part with part: ${rl.jstr(id)} to see all of it, or copy_parts to put it into the project.\n"
+    }
+    let at: Vec<u64> = []
+    for s in args.get("steps").list() { at.push(std.num.clamp(s.num0(), 0.0, 100000.0).to_u64()) }
+    let text: str = u.piece_text(g, at, MOST_OPENED, "")
+    "${rl.fenced(cut_to(text, READ_ROOM))}\nNext: `steps` opens one of its steps, another `piece` goes on from here, and take: true cuts this one out (${w.id_of(g)}).\n"
+}
+
+/// The pieces for a wish, best first, and how likely each of them is it: that's empty when only words were compared.
+/// Also whether only some of the words fit.
+pub fn OpenedUp.pieces_for(u: OpenedUp, wish: Vec<str>, most: u64, set: Settings) -> (Vec<u64>, Vec<u64>, bool) needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let (seen, some): (Set<u64>, Vec<u64>) = (Set.new(), [])
+    let judged: bool = !set.jev.is_empty()
+    for w in wish { for g in u.whole.about(w, if judged { workshop.MOST_JUDGED / std.num.max(wish.len(), 1) } else { most }, judged) { if seen.insert(g) { some.push(g) } } }
+    if judged && !some.is_empty() {
+        let cards: Vec<workshop.Part> = []
+        for g in some { cards.push(u.whole.card(g, u.lang(g))) }
+        let j: Judgement = judge([wish.clone()], [cards.clone()], set)[0].clone()
+        let (out, fits): (Vec<u64>, Vec<u64>) = ([], [])
+        for f in j.fits {
+            if out.len() >= most || (!out.is_empty() && f.fit < workshop.LIKELY && out.len() >= 5) { break }
+            for i in 0..cards.len() { if cards[i].id == f.part.id { out.push(some[i]); fits.push(f.fit); break } }
+        }
+        if !out.is_empty() { return (out, fits, false) }
+        some = []
+        for w in wish { for g in u.whole.about(w, most) { if !some.contains(g) { some.push(g) } } }
+    }
+    let partly: bool = some.is_empty()
+    if partly { some = u.whole.about(wish[0], 6, true) }
+    (some.slice(0, std.num.min(most, some.len())), [], partly)
+}
+
+/// A piece in one line for an agent, with the id it's asked for by.
+priv fn OpenedUp.row(u: OpenedUp, g: u64) -> str {
+    let x: view workshop.Grain = u.whole.grains[g]
+    "${u.whole.id_of(g)} (${x.kind}, ${workshop.count(x.all, "line")}, ${loose_words(u.whole, g, u.whole.loose(g).0)})${if x.says.is_empty() { "" } else { ": ${rl.one_line(x.says, 110)}" }}\n"
+}
+
 /// The part somebody named, and the shelf it's from.
 priv fn named_part(id: str, set: Settings) -> (Vec<Shelved>, workshop.Part) needs { std.sys.Fs } fails { rl.Thrown } {
     let bad: Vec<str> = []
@@ -333,7 +403,7 @@ fn agent_read(args: rl.V, set: Settings) -> str needs { http.Client, std.sys.Fs 
     let id: str = args.get("part").text().trim().clone()
     if id.is_empty() { fail thrown("part has to be the id of a part, such as owner/name#part") }
     let (shelf, p) = named_part(id, set)?
-    let (g, _, _) = goods_for(shelf, [p.clone()], set.github_token)?
+    let (g, _, _) = goods_for(shelf, [p.clone()], set.github_token, kept_repos(set.shelf))?
     let base: str = workshop.part_folder(p.repo)
     let home: str = base[6..base.len()].clone()
     let main: str = "$home/${p.files[0].path}"
@@ -369,7 +439,7 @@ fn agent_copy(args: rl.V, set: Settings) -> str needs { http.Client, std.sys.Fs 
     if parts.is_empty() { fail thrown(EMPTY) }
     let picked: Vec<workshop.Part> = chosen(parts, args)?
     let asked: u64 = picked.len()
-    let t: TakenHome = take_home(shelf, move picked, args.get("folder").text(), set.ways.home, set.github_token)?
+    let t: TakenHome = take_home(shelf, move picked, args.get("folder").text(), set.ways.home, set.github_token, kept_repos(set.shelf))?
     let o = rl.Obj.new()
     o.text("folder", t.folder)
     o.raw("parts", rl.json_list(t.ids))

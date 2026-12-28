@@ -114,7 +114,7 @@ describe('protocol', () => {
   it('offers valid schemas, and its answers fit them', async () => {
     await serve({}, KEY);
     const { tools } = (await c.ask('tools/list')).result;
-    expect(tools.map((t) => t.name)).toEqual(['check_dependency', 'find_parts', 'read_part', 'copy_parts', 'take_apart', 'pick_up', 'scan_repo', 'blueprint_scene', 'deep_dive', 'compare_repos', 'evaluate_for_goal', 'analyze_product', 'fit_parts', 'spark_ideas', 'build_project', 'verify_quote', 'challenge_assumptions', 'check_spec', 'consult_memory', 'research_problem']);
+    expect(tools.map((t) => t.name)).toEqual(['check_dependency', 'find_parts', 'read_part', 'copy_parts', 'take_apart', 'open_up', 'pick_up', 'scan_repo', 'blueprint_scene', 'deep_dive', 'compare_repos', 'evaluate_for_goal', 'analyze_product', 'fit_parts', 'spark_ideas', 'build_project', 'verify_quote', 'challenge_assumptions', 'check_spec', 'consult_memory', 'research_problem']);
     const ajv = new Ajv({ allErrors: true });
     const calls = { scan_repo: { repo: 'acme/tool' }, check_dependency: { repo: 'npm:tool' }, compare_repos: { repos: ['acme/tool', 'acme/other'] }, evaluate_for_goal: { repo: 'acme/tool', goal: 'g' } };
     for (const t of tools) {
@@ -476,6 +476,27 @@ describe('workshop', () => {
     expect(await say({ parts: ['local/pen#pen'], folder: join(home, 'linked') })).toMatch(/is a link to somewhere else/);
     expect(existsSync(join(home, 'beat/pen.js'))).toBe(false);
     for (const folder of ['/', 'vendor', `${home}/app/../x`]) expect(await say({ parts: ['local/pen#pen'], folder })).toMatch(/folder/);
+    expect(c.seen).toEqual([]);
+  });
+
+  it('opens a project all the way down, and takes out a piece nobody offered', async () => {
+    await open();
+    twoProjects();
+    put('pen/ink.js', "import { round } from './round.js';\n/** Draws dots. */\nexport function dots(points) {\n  const all = wet(points);\n  return all.join('.');\n}\n/** Thins the ink. */\nfunction wet(points) {\n  const half = (x) => round(x / 2);\n  return points.map(half);\n}\n");
+    const repo = join(home, 'pen');
+    const look = async (args) => { const r = await c.call('open_up', { repo, ...args }); expect(r.isError, r.content[0].text).toBeFalsy(); return r.content[0].text; };
+    expect(await look({ about: 'thins the ink' })).toMatch(/wet/);
+    const one = await look({ piece: 'dots' });
+    expect(one).toMatch(/wet/);
+    expect(one).toMatch(/return all\.join/);
+    expect(await look({ piece: 'wet', steps: [2] })).toMatch(/points\.map\(half\)/);
+    const took = await look({ piece: 'wet', take: true });
+    const id = took.match(/local\/pen#[\w.-]+/)[0];
+    mkdirSync(join(home, 'app'));
+    const got = await ask('copy_parts', { parts: [id], folder: join(home, 'app/vendor') });
+    writeFileSync(join(home, 'app/vendor/use.mjs'), `${got.use[0]};\nconsole.log(wet([4, 7]).join(' '));\n`);
+    expect(execFileSync(process.execPath, ['--no-warnings', join(home, 'app/vendor/use.mjs')], { encoding: 'utf8' })).toBe('2 4\n');
+    expect((await c.call('open_up', { repo, piece: 'nothing' })).isError).toBe(true);
     expect(c.seen).toEqual([]);
   });
 

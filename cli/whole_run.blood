@@ -1,0 +1,350 @@
+namespace repolen
+
+// All of a repo as one tree, from its features down to the steps of a single function: `repolen pieces`, and `open_up` for
+// agents. Any piece can be taken out. It then goes on the shelf as a part, and everything that works on parts works on it.
+
+/// Repos opened lately, so that going one step further in doesn't mean another download.
+const MOST_KEPT: u64 = 6
+const MOST_KEPT_BYTES: u64 = 419430400
+
+pub struct OpenedUp {
+    pub opened: Opened,
+    pub yard: workshop.Yard,
+    pub whole: workshop.Whole,
+    /// The project on the shelf, when it's there.
+    pub shelved: Option<Shelved>,
+    /// Where it is on this Mac; "" when it's from GitHub.
+    pub folder: str = "",
+}
+
+pub fn kept_repos(dir: str) -> str { "${workshop.folder_of(dir)}/cache/open/box" }
+
+/// Lets go of the repos that have been there longest.
+priv fn tidy_kept(box: str) needs { std.sys.Fs } {
+    let there: Vec<(i64, u64, str)> = []
+    let list: Vec<std.sys.DirEntry> = std.sys.Fs.list(box) catch { _ => return }
+    for e in list { if e.name.ends_with(".txt") { if (try std.sys.Fs.stat("$box/${e.name}")) is .Ok(s) { there.push((s.modified.ns, s.len, e.name.clone())) } } }
+    there.sort_by { a, b => b.0.cmp(a.0) }
+    let bytes: u64 = 0
+    for i in 0..there.len() {
+        bytes += there[i].1
+        if i >= MOST_KEPT || (i > 0 && bytes > MOST_KEPT_BYTES) { let _ = try std.sys.Fs.remove("$box/${there[i].2}") }
+    }
+}
+
+/// Keeps a repo that was just fetched, for the next step into it.
+priv fn keep_open(dir: str, o: Opened) needs { std.sys.Fs } {
+    let box: str = kept_repos(dir)
+    keep_boxed(box, o)
+    tidy_kept(box)
+}
+
+/// Pieces somebody took out by name, cut out of `o` again so that a new cut of the project doesn't lose them. One that
+/// isn't in it any more goes.
+pub fn keep_asked(mut t: workshop.Teardown, o: Opened, y: workshop.Yard, dir: str) needs { std.sys.Fs } {
+    let .Some(old) = read_one(dir, t.repo) else { return }
+    let asked: Vec<workshop.Part> = []
+    for p in old.teardown.parts { if p.asked && !p.gives.is_empty() && !t.parts.any(|q| q.id == p.id) { asked.push(p.clone()) } }
+    if asked.is_empty() { return }
+    let w: workshop.Whole = workshop.Whole.of(y, o.sources, about_of(o))
+    for p in asked {
+        for g in 0..w.grains.len() {
+            if w.grains[g].name != p.gives[0].name || w.files[w.grains[g].file] != p.files[0].path { continue }
+            for s in o.sources { if s.path == p.files[0].path {
+                let now: workshop.Part = workshop.grain_part(y, about_of(o), w, g, w.text_of(g, s.text))
+                now.id = p.id.clone()
+                if now.about.is_empty() { now.about = p.about.clone() }
+                t.parts.push(move now)
+            } }
+            break
+        }
+    }
+}
+
+/// Opens a repo or a folder all the way. What's on the shelf is opened at the version it has there.
+pub fn open_up(typed: str, dir: str, token: str) -> OpenedUp needs { http.Client, std.sys.Fs } fails { rl.Thrown } {
+    let known: Option<Shelved> = if typed.contains("/") && !typed.starts_with("/") && !typed.starts_with(".") { read_one(dir, typed) } else { .None }
+    let folder: str = ""
+    let o: Opened = if known is .Some(s) && s.source.is_empty() {
+        let box: str = kept_repos(dir)
+        let got: Opened = open_boxed(s.teardown.repo, s.teardown.commit, token, [], box)?
+        tidy_kept(box)
+        got
+    } else if known is .Some(s) {
+        folder = s.source.clone()
+        open_place(.Folder { path: folder.clone() }, "", token, [])?
+    } else {
+        let place: Place = place_of(typed)?
+        let got: Opened = open_place(place, "", token, [])?
+        if place is .Folder { path } {
+            folder = std.sys.Fs.resolve(path) ?? path.clone()
+            if read_one(dir, got.repo) is .Some(s) && s.source == folder { known = .Some(s.clone()) }
+        } else { keep_open(dir, got) }
+        got
+    }
+    let y: workshop.Yard = lay_out(o)
+    let w: workshop.Whole = workshop.Whole.of(y, o.sources, about_of(o))
+    if w.grains.is_empty() { fail thrown("found no code to open in ${o.repo}") }
+    OpenedUp { opened: o, yard: y, whole: w, shelved: known, folder }
+}
+
+priv fn about_of(o: Opened) -> workshop.About { workshop.About { repo: o.repo.clone(), commit: o.commit.clone(), license: o.license.clone(), text: o.about.clone() } }
+
+priv fn OpenedUp.source(u: OpenedUp, g: u64) -> str {
+    let path: view str = u.whole.files[u.whole.grains[g].file]
+    for s in u.opened.sources { if s.path == path { return s.text.clone() } }
+    ""
+}
+
+pub fn OpenedUp.lang(u: OpenedUp, g: u64) -> workshop.Lang { u.yard.files[u.whole.grains[g].file].lang }
+
+/// The one piece somebody means. Of several with the same name it's the biggest, unless that's a guess between equals.
+pub fn OpenedUp.piece(u: OpenedUp, typed: str) -> u64 fails { rl.Thrown } {
+    let at: Vec<u64> = u.whole.meant(typed)
+    if at.is_empty() {
+        let near: Vec<str> = []
+        for g in u.whole.about(typed.replace(":", " "), 5) { near.push(u.whole.id_of(g)) }
+        fail thrown("nothing in ${u.whole.repo} is called $typed.${if near.is_empty() { "" } else { " Closest: ${std.text.join(near, ", ")}" }}")
+    }
+    if at.len() > 1 && u.whole.grains[at[0]].all < u.whole.grains[at[1]].all * 2 {
+        let some: Vec<str> = []
+        for g in at.slice(0, std.num.min(at.len(), 6)) { some.push(u.whole.id_of(g)) }
+        fail thrown("${at.len()} pieces of ${u.whole.repo} are called $typed: ${std.text.join(some, ", ")}. Say which one")
+    }
+    at[0]
+}
+
+/// Puts one piece on the shelf as a part, next to those that are there. Gives back the part's id.
+pub fn take_piece(u: OpenedUp, g: u64, dir: str, token: str) -> str needs { http.Client, std.sys.Fs, std.sys.Clock } fails { rl.Thrown } {
+    let x: view workshop.Grain = u.whole.grains[g]
+    let part: workshop.Part = workshop.grain_part(u.yard, about_of(u.opened), u.whole, g, u.whole.text_of(g, u.source(g)))
+    let s: Shelved = match u.shelved {
+        .Some(had) => had.clone(),
+        .None => {
+            let t: workshop.Teardown = take_apart(u.opened, u.yard, MOST_PARTS)?
+            Shelved { teardown: t, source: u.folder.clone() }
+        },
+    }
+    let ids: Set<str> = Set.new()
+    for p in s.teardown.parts {
+        // It may be there already, as one of those that were picked.
+        if !p.gives.is_empty() && !part.gives.is_empty() && p.files[0].path == part.files[0].path && p.gives[0].name == part.gives[0].name { return p.id.clone() }
+        let _ = ids.insert(p.id.clone())
+    }
+    let id: str = "${u.whole.repo}#${part.id}"
+    let k: u64 = 2
+    while ids.contains(id) { id = "${u.whole.repo}#${part.id}-$k"; k += 1 }
+    part.id = id.clone()
+    if part.about.is_empty() { part.about = x.says.clone() }
+    s.teardown.parts.push(move part)
+    put_on_shelf(dir, s.teardown, s.source)?
+    if s.source.is_empty() { note_open(dir, s.teardown.repo, token) }
+    id
+}
+
+// ---- In words ----
+
+priv fn sized(n: u64) -> str { workshop.count(n, "line") }
+
+/// What comes along has to be this much before a piece counts as tangled.
+const TANGLED: u64 = 1500
+
+/// "comes out clean", or what it drags along.
+pub fn loose_words(w: workshop.Whole, g: u64, all: u64) -> str {
+    let own: u64 = w.grains[g].all
+    let more: u64 = all - std.num.min(all, own)
+    if more * 5 <= own || more < 40 { "comes out clean" } else if more <= std.num.max(own * 2, TANGLED) { "brings ${workshop.grouped(more)} shared lines" } else { "tangled: brings ${workshop.grouped(more)} lines" }
+}
+
+priv fn piece_line(w: workshop.Whole, g: u64, all: Option<u64>) -> str {
+    let x: view workshop.Grain = w.grains[g]
+    let o: str = "  ${rl.clip(x.name, 44)}  ${if x.below > 0 { "${sized(x.all)} in ${x.below + 1} pieces" } else { sized(x.lines) }}"
+    if all is .Some(n) { o.push(", ${loose_words(w, g, n)}") }
+    o.push("\n      ${w.files[x.file]}:${x.line}${if x.says.is_empty() { "" } else { "  ${rl.one_line(x.says, 100)}" }}\n")
+    o
+}
+
+pub fn pieces_command(args: Vec<str>, words: Vec<str>, dir: str, token: str) -> str needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { rl.Thrown } {
+    let u: OpenedUp = open_up(words[0], dir, token)?
+    let w: view workshop.Whole = u.whole
+    if args.contains("--json") && words.len() < 2 { return "${whole_json(w)}\n" }
+    let most: u64 = if args.contains("--all") { 100000 } else { 20 }
+    if words.len() < 2 {
+        let some: Vec<(u64, u64)> = w.takeable()
+        let o: str = "${w.repo}: ${sized(w.lines)}, down to ${workshop.count(w.grains.len(), "piece")}. Nothing left out.\n\n${workshop.count(some.len(), "feature")}, the ones that come out best first:\n"
+        for x in some.slice(0, std.num.min(some.len(), most)) { o.push(piece_line(w, x.0, .Some(x.1))) }
+        if some.len() > most { o.push("  … and ${some.len() - most} more: --all\n") }
+        o.push("\nOpen one: repolen pieces ${words[0]} <name>    Take it out: add --take <folder>\n")
+        return o
+    }
+    let g: u64 = u.piece(words[1])?
+    let to: str = option(args, "--take")
+    if !to.is_empty() {
+        let id: str = take_piece(u, g, dir, token)?
+        let bad: Vec<str> = []
+        let shelf: Vec<Shelved> = read_shelf(dir, mut bad)
+        let all: Vec<workshop.Part> = all_parts(shelf)
+        let picked: Vec<workshop.Part> = []
+        for i in pick_parts(all, [id.clone()])? { picked.push(all[i].clone()) }
+        let home: str = std.sys.Env.var("HOME") ?? ""
+        let t: TakenHome = take_home(shelf, move picked, if to.starts_with("/") { to } else { "${std.sys.Fs.resolve(".") ?? "."}/$to" }, home, token, kept_repos(dir))?
+        let o: str = "$id\n${workshop.count(t.wrote.len(), "file")} written to ${t.folder}\n"
+        for l in t.goods.ways { if l.0 == id { o.push("Use it: ${l.1}\n") } }
+        if !t.goods.packs.is_empty() { o.push("Packages it needs: ${std.text.join(t.goods.packs, ", ")}\n") }
+        for m in t.goods.mind { o.push("Mind: $m\n") }
+        return "${o}License: ${t.goods.license}\n"
+    }
+    let at: Vec<u64> = []
+    for s in words.slice(2, words.len()) { at.push(std.num.parse_u64(s) ?? fail thrown("$s isn't the number of a step")) }
+    u.piece_text(g, at, most)
+}
+
+/// The whole tree for a program: one row for each piece, its place in the list being its number.
+pub fn whole_json(w: workshop.Whole) -> str {
+    let o = rl.Obj.new()
+    o.text("repo", w.repo)
+    o.text("commit", w.commit)
+    o.text("license", w.license)
+    o.int("lines", w.lines)
+    o.int("imports", w.ties)
+    let feats: Vec<str> = []
+    for x in w.takeable() { feats.push("[${x.0},${x.1}]") }
+    o.raw("features", rl.json_arr(feats))
+    let rows: Vec<str> = []
+    for g in 0..w.grains.len() {
+        let x: view workshop.Grain = w.grains[g]
+        let r = rl.Obj.new()
+        r.text("name", x.name)
+        r.text("kind", x.kind)
+        r.text("file", w.files[x.file])
+        r.int("line", x.line)
+        r.int("last", x.last)
+        r.int("lines", x.lines)
+        if !x.says.is_empty() { r.text("says", x.says) }
+        if x.up is .Some(u) { r.int("up", u) }
+        if x.below > 0 { r.int("below", x.below); r.int("all", x.all) }
+        let needs: Vec<str> = []
+        for t in x.needs { needs.push("$t") }
+        r.raw("needs", rl.json_arr(needs))
+        rows.push(r.done())
+    }
+    o.raw("pieces", rl.json_arr(rows))
+    o.done()
+}
+
+/// One piece opened: what it is, what it's made of and what it leans on.
+pub fn OpenedUp.piece_text(u: OpenedUp, g: u64, at: Vec<u64>, most: u64, more: str = ": --all") -> str {
+    let w: view workshop.Whole = u.whole
+    let x: view workshop.Grain = w.grains[g]
+    let src: str = u.source(g)
+    let (steps, from, to) = w.steps(g, src, u.lang(g), at)
+    let o: str = "${x.name}  (${x.kind}, ${w.files[x.file]}:$from-$to)\n"
+    if at.is_empty() {
+        if !x.says.is_empty() { o.push("  ${x.says}\n") }
+        o.push("  ${x.head}\n  ${if x.below > 0 { "${sized(x.all)} in ${x.below + 1} pieces, " } else { "${sized(x.lines)}, " }}${loose_words(w, g, w.loose(g).0)}\n")
+        if x.up is .Some(p) { o.push("  Part of ${w.grains[p].name}\n") }
+        let kids: Vec<u64> = w.under(.Some(g))
+        if !kids.is_empty() {
+            o.push("\nMade of:\n")
+            for k in kids.slice(0, std.num.min(kids.len(), most)) { o.push(piece_line(w, k, .None)) }
+            if kids.len() > most { o.push("  … and ${kids.len() - most} more$more\n") }
+        }
+        let shared: Vec<str> = []
+        for t in x.needs { if w.grains[t].up != .Some(g) { shared.push(w.grains[t].name.clone()) } }
+        if !shared.is_empty() { o.push("\nShares with others: ${std.text.join(shared.slice(0, std.num.min(shared.len(), 14)), ", ")}${if shared.len() > 14 { " and ${shared.len() - 14} more" } else { "" }}\n") }
+    }
+    if steps.len() > 1 {
+        o.push("\n${if x.kind == "class" && at.is_empty() { "Inside, one after the other" } else { "Step by step" }}:\n")
+        for i in 0..std.num.min(steps.len(), if at.is_empty() { most * 2 } else { 100000 }) {
+            let s: view workshop.Inner = steps[i]
+            let names: Vec<str> = []
+            for t in s.uses { names.push(w.grains[t].name.clone()) }
+            o.push("  ${i + 1}. ${s.head}${if s.opens { "  (${sized(s.lines)})" } else { "" }}${if names.is_empty() { "" } else { "  → ${std.text.join(names.slice(0, std.num.min(names.len(), 5)), ", ")}" }}\n")
+        }
+    } else {
+        o.push("\n${workshop.lines_between(src, from, to)}")
+    }
+    o
+}
+
+// ---- For the app ----
+
+/// A piece as a row of a list.
+pub struct PieceRow { pub at: u64, pub name: str, pub kind: str, pub says: str, pub file: str, pub lines: u64, pub pieces: u64, pub loose: str, pub clean: bool, pub tangled: bool, pub fit: Option<u64> = .None }
+
+/// A step as a row, with the pieces it uses.
+pub struct StepRow { pub head: str, pub lines: u64, pub opens: bool, pub uses: Vec<str> }
+
+/// A piece or a step with fewer lines shows its code right away.
+const SHORT: u64 = 60
+
+/// One level of a repo: its features, or one piece, or a step of that.
+pub struct PieceSheet {
+    pub repo: str,
+    /// The whole repo.
+    pub lines: u64,
+    pub pieces: u64,
+    /// The piece this is about; none for the repo itself.
+    pub this: Option<PieceRow> = .None,
+    pub from: u64 = 0,
+    pub to: u64 = 0,
+    /// Its features, what was found, or what the piece is made of. `of`: how many there are.
+    pub rows: Vec<PieceRow> = [],
+    pub of: u64 = 0,
+    /// Only some of the words fit.
+    pub partly: bool = false,
+    pub shares: Vec<(u64, str)> = [],
+    pub steps: Vec<StepRow> = [],
+    /// The code, when it can't be opened any further or is short.
+    pub code: str = "",
+}
+
+priv fn OpenedUp.shown(u: OpenedUp, g: u64) -> PieceRow {
+    let x: view workshop.Grain = u.whole.grains[g]
+    let words: str = loose_words(u.whole, g, u.whole.loose(g).0)
+    PieceRow { at: g, name: x.name.clone(), kind: x.kind.clone(), says: x.says.clone(), file: u.whole.files[x.file].clone(), lines: x.all, pieces: x.below + 1, clean: words.starts_with("comes out"), tangled: words.starts_with("tangled"), loose: words }
+}
+
+/// The repo by its features, or with a wish by what's about that. With a TypeSafe key Jev picks these.
+pub fn OpenedUp.top_sheet(u: OpenedUp, wish: str, most: u64, set: Settings) -> PieceSheet needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let o = PieceSheet { repo: u.whole.repo.clone(), lines: u.whole.lines, pieces: u.whole.grains.len() }
+    if wish.trim().is_empty() {
+        let some: Vec<(u64, u64)> = u.whole.takeable()
+        o.of = some.len()
+        for x in some.slice(0, std.num.min(most, some.len())) { o.rows.push(u.shown(x.0)) }
+        return o
+    }
+    let (some, fits, partly) = u.pieces_for([wish.trim().clone()], most, set)
+    o.partly = partly
+    o.of = some.len()
+    for i in 0..some.len() {
+        let row: PieceRow = u.shown(some[i])
+        if i < fits.len() { row.fit = .Some(fits[i]) }
+        o.rows.push(move row)
+    }
+    o
+}
+
+/// One piece, or with `at` a step of it.
+pub fn OpenedUp.piece_sheet(u: OpenedUp, g: u64, at: Vec<u64>, most: u64) -> PieceSheet {
+    let w: view workshop.Whole = u.whole
+    let src: str = u.source(g)
+    let (steps, from, to) = w.steps(g, src, u.lang(g), at)
+    let o = PieceSheet { repo: w.repo.clone(), lines: w.lines, pieces: w.grains.len(), this: .Some(u.shown(g)), from, to }
+    if at.is_empty() {
+        let kids: Vec<u64> = w.under(.Some(g))
+        o.of = kids.len()
+        for k in kids.slice(0, std.num.min(most, kids.len())) { o.rows.push(u.shown(k)) }
+        for t in w.grains[g].needs { if w.grains[t].up != .Some(g) { o.shares.push((t, w.grains[t].name.clone())) } }
+    }
+    if steps.len() > 1 {
+        for s in steps {
+            let names: Vec<str> = []
+            for t in s.uses { names.push(w.grains[t].name.clone()) }
+            o.steps.push(StepRow { head: s.head.clone(), lines: s.lines, opens: s.opens, uses: names })
+        }
+    }
+    // What's short is best seen whole.
+    if steps.len() < 2 || to < from + SHORT { o.code = workshop.lines_between(src, from, to) }
+    o
+}

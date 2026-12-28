@@ -1,0 +1,537 @@
+namespace workshop
+
+// All of a repo as one tree, down to its smallest pieces. Nothing is left out and nothing is picked: every function, class,
+// type and value is a grain, and each knows what it needs. A grain belongs to the one that everything has to go through to
+// reach it. So a grain with all that's below it is something you can take out whole: a feature, a tool, one helper. What
+// several of them share stands beside them.
+
+pub struct Grain {
+    pub name: str,
+    /// function, class, type, value, "setup" for what a file does as soon as it's loaded, "test" for checks in the same file, "file" for one that only comes whole.
+    pub kind: str,
+    pub file: u64,
+    /// From which line to which, its comment left out, and how many of them hold code.
+    pub line: u64,
+    pub last: u64,
+    pub lines: u64,
+    /// In its author's words; "" when there are none.
+    pub says: str = "",
+    pub head: str = "",
+    /// What it finishes, when that's declared elsewhere: `Ring` for `impl Ring` and `Ring.Push`.
+    pub onto: str = "",
+    pub needs: Vec<u64> = [],
+    pub users: u64 = 0,
+    /// The one it belongs to.
+    pub up: Option<u64> = .None,
+    /// How many grains are below it, and how many lines it has with them.
+    pub below: u64 = 0,
+    pub all: u64 = 0,
+}
+
+pub struct Whole {
+    pub repo: str,
+    pub commit: str,
+    pub license: str,
+    pub files: Vec<str>,
+    pub grains: Vec<Grain>,
+    /// Lines of code in all, and how many of them only bring names in from other files.
+    pub lines: u64,
+    pub ties: u64,
+}
+
+const GRAIN_KINDS: [(str, str); 40] = [
+    ("function", "function"), ("fn", "function"), ("func", "function"), ("def", "function"), ("fun", "function"), ("sub", "function"), ("proc", "function"), ("defn", "function"), ("defp", "function"), ("defun", "function"),
+    ("class", "class"), ("struct", "class"), ("trait", "type"), ("interface", "type"), ("protocol", "type"), ("type", "type"), ("typedef", "type"), ("enum", "type"), ("union", "type"), ("record", "class"),
+    ("object", "class"), ("actor", "class"), ("extension", "class"), ("impl", "class"), ("contract", "class"), ("library", "class"), ("data", "type"), ("newtype", "type"), ("instance", "class"), ("concept", "type"),
+    ("const", "value"), ("let", "value"), ("var", "value"), ("val", "value"), ("static", "value"), ("macro", "function"), ("mixin", "class"), ("module", "class"), ("defmodule", "class"), ("macro_rules", "function"),
+]
+
+/// Words that stand before a name and aren't it.
+const NO_NAMES: [str; 46] = [
+    "export", "default", "pub", "public", "private", "protected", "internal", "static", "final", "abstract", "async", "const", "let", "var", "val", "inline", "extern", "virtual", "override", "declare", "unsafe", "constexpr", "template",
+    "typename", "void", "int", "bool", "char", "float", "double", "auto", "unsigned", "signed", "long", "short", "crate", "open", "sealed", "local", "lazy", "mutating", "suspend", "case", "return", "partial", "readonly",
+]
+
+priv fn kind_in(c: Code, k: Chunk) -> (str, u64) {
+    for x in k.i..std.num.min(k.i + 9, k.e) {
+        if c.toks[x].kind != .Word { if c.sym(x, 40) || c.sym(x, 123) || c.sym(x, 61) { break }; continue }
+        let w: str = c.text(x)
+        for r in GRAIN_KINDS {
+            if r.0 != w { continue }
+            // `const f = (a) => …` and `const f = function`: what's behind the `=` says what it is.
+            if r.1 == "value" {
+                let j: u64 = x + 1
+                while j < k.e && !c.sym(j, 61) { j = if c.sym(j, 40) || c.sym(j, 123) || c.sym(j, 91) { c.past(j) } else { j + 1 } }
+                if c.word(j + 1, "async") { j += 1 }
+                if c.any(j + 1, ["function"]) { return ("function", x) }
+                let shut: u64 = if c.sym(j + 1, 40) { c.past(j + 1) } else { j + 2 }
+                for y in shut..std.num.min(shut + 30, k.e) { if c.arrow(y, 61) { return ("function", x) }; if c.sym(y, 123) || c.sym(y, 40) || c.sym(y, 59) { break } }
+                if c.is_word(x + 1) && one_of(c.text(x + 1), ["fn", "fun", "enum", "class", "struct"]) { continue }
+            }
+            return (r.1.clone(), x)
+        }
+    }
+    ("", k.i)
+}
+
+/// The same for C and C++, where a function starts with what it gives: `static size_t Ring::push(int x)`.
+priv fn named_in_c(c: Code, k: Chunk) -> (str, str, str) {
+    let box: str = ""
+    let (last, before): (str, str) = ("", "")
+    let x: u64 = k.i
+    while x < k.e {
+        // `template <class T>`, `std::span<const int>`.
+        if c.sym(x, 60) {
+            let depth: u64 = 0
+            while x < k.e { if c.sym(x, 60) { depth += 1 } else if c.sym(x, 62) { depth -= 1; if depth == 0 { break } } else if c.sym(x, 40) { x = c.past(x) - 1 }; x += 1 }
+            x += 1
+            continue
+        }
+        if c.sym(x, 91) && c.sym(x + 1, 91) { x = c.past(x); continue }
+        if c.is_word(x) {
+            let w: str = c.text(x)
+            if one_of(w, ["alignas", "__attribute__", "__declspec", "decltype"]) && c.sym(x + 1, 40) { x = c.past(x + 1); continue }
+            if last.is_empty() && box.is_empty() && one_of(w, ["class", "struct", "union", "enum", "typedef", "concept", "using"]) { box = w.clone() } else if !one_of(w, NO_NAMES) && !(w == "class" || w == "struct") {
+                before = if x > k.i + 1 && c.sym(x - 1, 58) && c.sym(x - 2, 58) { last.clone() } else { "" }
+                last = w.clone()
+            }
+            // `class Ring : public Base {`
+            if !box.is_empty() && box != "typedef" && !last.is_empty() && c.sym(x + 1, 58) && !c.sym(x + 2, 58) { break }
+            if w == "operator" { return (if before.is_empty() { "operator" } else { "$before::operator" }, before, "function") }
+            x += 1
+            continue
+        }
+        if c.sym(x, 40) && !last.is_empty() && box != "typedef" {
+            // `Ring::~Ring()`, `~Ring()`
+            return (if before.is_empty() { last.clone() } else { "$before::$last" }, before, "function")
+        }
+        if c.sym(x, 123) && box == "typedef" { x = c.past(x); continue }
+        if c.sym(x, 123) || c.sym(x, 61) || c.sym(x, 59) { break }
+        x += 1
+    }
+    let kind: str = if last.is_empty() { "setup" } else if box.is_empty() { "value" } else if one_of(box, ["class", "struct"]) { "class" } else { "type" }
+    (last.clone(), "", kind)
+}
+
+/// What a declaration is called, what it finishes when it belongs to something declared elsewhere, and what it is.
+priv fn named_chunk(c: Code, whole: Chunk) -> (str, str, str) {
+    let k: Chunk = whole
+    // Marks say something about it, but not what it is: `#[cfg(test)]`, `@Override`.
+    while k.i + 1 < k.e && (c.sym(k.i, 64) || (c.sym(k.i, 35) && c.sym(k.i + 1, 91))) { let to: u64 = c.past_mark(k.i); if to >= k.e || to <= k.i { break }; k.i = to }
+    if c.lang.is_c() { return named_in_c(c, k) }
+    let (kind, at) = kind_in(c, k)
+    let j: u64 = if kind.is_empty() { k.i } else { at + 1 }
+    let onto: str = ""
+    // Go: `func (r *Ring) Push(…)`.
+    if c.lang == .Go && c.word(at, "func") && c.sym(j, 40) {
+        let shut: u64 = c.past(j)
+        for x in j..shut { if c.is_word(x) { onto = c.text(x) } }
+        return ("$onto.${c.text(shut)}", onto, "function")
+    }
+    // `impl<T> Show for Ring`, `extension Ring`, `instance Show Ring`.
+    if c.any(at, ["impl", "extension"]) {
+        let e: u64 = j
+        let depth: u64 = 0
+        let last: str = ""
+        while e < k.e && !c.sym(e, 123) && !c.word(e, "where") {
+            if c.sym(e, 60) { depth += 1 } else if c.sym(e, 62) { depth -= std.num.min(depth, 1) } else if depth == 0 && c.is_word(e) && (last.is_empty() || c.word(e - 1, "for") || c.sym(e - 1, 58)) { last = c.text(e) }
+            e += 1
+        }
+        if c.lang != .Rust && c.is_word(j) { last = c.text(j) }
+        return (c.slice(at, std.num.min(e, at + 14)), last, "class")
+    }
+    let last: str = ""
+    let x: u64 = j
+    while x < k.e {
+        if c.toks[x].kind == .Str { x += 1; continue }
+        if c.is_word(x) {
+            let w: str = c.text(x)
+            if !one_of(w, NO_NAMES) {
+                last = w
+                if !kind.is_empty() { break }
+            }
+        } else if c.sym(x, 40) || c.sym(x, 123) || c.sym(x, 61) || c.sym(x, 59) { if !last.is_empty() { break } } 
+        x += 1
+    }
+    if kind.is_empty() { kind = if last.is_empty() { "setup" } else if c.sym(x, 40) { "function" } else { "value" } }
+    (last, "", kind)
+}
+
+/// `#[cfg(test)] mod tests { … }`: checks that live in the same file.
+priv fn is_test_mark(c: Code, k: Chunk) -> bool {
+    let to: u64 = std.num.min(c.past(k.i + 1), k.e)
+    for x in k.i..to { if c.word(x, "test") { return true } }
+    false
+}
+
+/// The line a byte is on, by where the lines start.
+priv fn line_at(starts: Vec<u64>, at: u64) -> u64 {
+    let (lo, hi): (u64, u64) = (0, starts.len())
+    while hi - lo > 1 {
+        let mid: u64 = (lo + hi) / 2
+        if starts[mid] <= at { lo = mid } else { hi = mid }
+    }
+    lo + 1
+}
+
+/// Whether only the page around it knows what the code in a file is.
+priv fn is_page_file(l: Lang) -> bool { if l is .Tongue(n) { let how = row_of(n).how; how == .Pages || how == .Notes } else { false } }
+
+pub fn Whole.of(y: Yard, sources: Vec<Source>, about: About) -> Whole {
+    let w = Whole { repo: about.repo.clone(), commit: about.commit.clone(), license: about.license.clone(), files: [], grains: [], lines: 0, ties: 0 }
+    let text_at: Map<str, u64> = Map.new()
+    for i in 0..sources.len() { text_at.insert(sources[i].path.clone(), i) }
+    // The grain of every statement that can be cut, and those of every file.
+    let of_node: Vec<u64> = fill(y.cuts.nodes.len(), NO_TOKEN)
+    let node_of: Vec<u64> = []
+    let in_file: Vec<Vec<u64>> = []
+    let by_name: Map<str, Vec<u64>> = Map.new()
+    let ontos: Vec<(u64, str)> = []
+    // (grain, the words it uses), where names are all there is to go by.
+    let heard: Vec<(u64, Vec<str>)> = []
+    let first_node: Vec<Vec<u64>> = []
+    for _ in y.files { first_node.push([]) }
+    for n in 0..y.cuts.nodes.len() { if y.cuts.nodes[n].entry == NONE && y.cuts.nodes[n].bit != NONE { first_node[y.cuts.nodes[n].file].push(n) } }
+    for f in 0..y.files.len() {
+        let x: view FileFacts = y.files[f]
+        w.files.push(x.path.clone())
+        w.lines += x.lines
+        in_file.push([])
+        let src: str = if text_at.lookup(x.path) is .Some(s) { sources[s].text.clone() } else { "" }
+        if y.splits(f) {
+            let starts: Vec<u64> = [0]
+            for k in 0..src.len() { if src.byte(k) == 10 { starts.push(k + 1) } }
+            for n in first_node[f] {
+                let b: view Bit = x.bits[y.cuts.nodes[n].bit]
+                if b.kind == .Import || b.kind == .Names { w.ties += b.lines; continue }
+                let g = Grain { name: if b.names.is_empty() { b.onto.clone() } else { b.names[0].clone() }, kind: "setup", file: f, line: b.line, last: line_at(starts, if b.b > b.a { b.b - 1 } else { b.a }), lines: b.lines }
+                if g.name == NAMELESS { g.name = name_from(x.path) }
+                let part: Code = lex(src[b.from..b.b].clone(), x.lang)
+                if part.toks.is_empty() { continue }
+                let one = Chunk { i: 0, e: part.toks.len(), line: 1, last: 1, lines: 1 }
+                if b.kind == .Type { g.kind = "type" } else if b.kind == .Decl { g.kind = kind_in(part, one).0; if g.kind.is_empty() { g.kind = "value" } }
+                g.head = head_line(part, one)
+                g.says = first_sentence(src[b.a..b.from].clone())
+                for t in x.gives { if t.line == b.line && t.kind != "" { g.kind = t.kind.clone(); if !t.doc.is_empty() { g.says = t.doc.clone() } } }
+                of_node[n] = w.grains.len()
+                in_file[f].push(w.grains.len())
+                node_of.push(n)
+                w.grains.push(move g)
+            }
+            continue
+        }
+        // A page, or a file nobody could make sense of, is one grain.
+        let c: Code = if is_page_file(x.lang) { Code { src: src.clone(), lang: x.lang, toks: [], notes: [], lines: 0 } } else { lex(src, x.lang) }
+        if c.toks.is_empty() {
+            if x.lines == 0 { continue }
+            in_file[f].push(w.grains.len())
+            node_of.push(NO_TOKEN)
+            w.grains.push(Grain { name: name_from(x.path), kind: "file", file: f, line: 1, last: std.num.max(x.lines, 1), lines: x.lines, says: x.doc.clone() })
+            continue
+        }
+        let held: u64 = 0
+        for k in file_chunks(c) {
+            if c.any(k.i, ["import", "use", "using", "package", "require", "include", "from", "open", "namespace"]) && k.last - k.line < 60 && inside_of(c, k).0 >= k.e { continue }
+            let (name, onto, kind) = named_chunk(c, k)
+            if c.lang == .Rust && c.sym(k.i, 35) && is_test_mark(c, k) { kind = "test" }
+            let g = Grain { name: if name.is_empty() { name_from(x.path) } else { name }, kind, file: f, line: k.line, last: k.last, lines: k.lines, head: head_line(c, k), says: first_sentence(c.doc(k.i)) }
+            for t in x.gives { if t.line >= k.line && t.line <= k.last && t.name == g.name { g.kind = t.kind.clone(); if !t.doc.is_empty() { g.says = t.doc.clone() } } }
+            held += g.lines
+            let me: u64 = w.grains.len()
+            if !onto.is_empty() { g.onto = onto.clone(); ontos.push((me, onto)) }
+            let words: Set<str> = Set.new()
+            let list: Vec<str> = []
+            for t in k.i..k.e { if c.is_word(t) && !(t > 0 && c.sym(t - 1, 46)) { let s: str = c.text(t); if s.len() > 1 && words.insert(s.clone()) { list.push(s) } } }
+            heard.push((me, list))
+            in_file[f].push(me)
+            node_of.push(NO_TOKEN)
+            w.grains.push(move g)
+        }
+        w.ties += x.lines - std.num.min(held, x.lines)
+    }
+    for g in 0..w.grains.len() {
+        if node_of[g] != NO_TOKEN || one_of(w.grains[g].kind, ["setup", "test"]) || !w.grains[g].onto.is_empty() { continue }
+        let had: Vec<u64> = by_name.lookup(w.grains[g].name) ?? []
+        had.push(g)
+        by_name.insert(w.grains[g].name.clone(), had)
+    }
+    // Who uses whom: what the cutting knows, and names where that knows nothing.
+    for g in 0..w.grains.len() {
+        if node_of[g] == NO_TOKEN { continue }
+        let to: Vec<u64> = []
+        for n in y.cuts.leads_to(node_of[g]) { if of_node[n] != NO_TOKEN { put(mut to, of_node[n], g) } }
+        for f in y.cuts.files_behind(node_of[g]) { for t in in_file[f] { put(mut to, t, g) } }
+        w.grains[g].needs = move to
+    }
+    let near: Vec<Set<u64>> = []
+    for f in 0..y.files.len() {
+        let s: Set<u64> = Set.new()
+        if !y.splits(f) {
+            let _ = s.insert(f)
+            for t in y.links[f] { let _ = s.insert(t) }
+            for t in y.soft[f] { let _ = s.insert(t) }
+            for t in y.direct[f] { let _ = s.insert(t) }
+            if f < y.finish.len() { for t in y.finish[f] { let _ = s.insert(t) } }
+            if f < y.also.len() { for t in y.also[f] { let _ = s.insert(t) } }
+            if f < y.mates.len() { for t in y.mates[f] { let _ = s.insert(t) } }
+        }
+        near.push(move s)
+    }
+    for h in heard {
+        let f: u64 = w.grains[h.0].file
+        let to: Vec<u64> = []
+        for s in h.1 { for t in by_name.lookup(s) ?? [] { if near[f].contains(w.grains[t].file) { put(mut to, t, h.0) } } }
+        w.grains[h.0].needs = move to
+    }
+    // A method written outside its class belongs to the class, which can't do without it.
+    for o in ontos { for t in by_name.lookup(o.1) ?? [] { if near[w.grains[o.0].file].contains(w.grains[t].file) || near[w.grains[t].file].contains(w.grains[o.0].file) { let had: Vec<u64> = w.grains[t].needs.clone(); put(mut had, o.0, t); w.grains[t].needs = had } } }
+    w.settle()
+    w
+}
+
+/// Works out who belongs to whom from what each one needs.
+pub fn Whole.settle(mut w: Whole) {
+    let links: Vec<Vec<u64>> = []
+    for g in w.grains { links.push(g.needs.clone()) }
+    for g in mut w.grains { g.users = 0 }
+    for l in links { for t in l { w.grains[t].users += 1 } }
+    let groups: Vec<Vec<u64>> = knots(links)
+    let home: Vec<u64> = fill(w.grains.len(), 0)
+    let head: Vec<u64> = []
+    for k in 0..groups.len() { for g in groups[k] { home[g] = k } }
+    let needs: Vec<Vec<u64>> = []
+    // Of several that all need each other, the one that others ask for speaks for them.
+    let asked: Vec<u64> = fill(w.grains.len(), 0)
+    for g in 0..links.len() { for t in links[g] { if home[t] != home[g] { asked[t] += 1 } } }
+    for k in 0..groups.len() {
+        let best: u64 = groups[k][0]
+        let out: Vec<u64> = []
+        let seen: Set<u64> = Set.new()
+        for g in groups[k] {
+            let (a, b): (bool, bool) = (w.grains[g].onto.is_empty(), w.grains[best].onto.is_empty())
+            if (a && !b) || (a == b && (asked[g], w.grains[g].lines) > (asked[best], w.grains[best].lines)) { best = g }
+            for t in links[g] { if home[t] != k && seen.insert(home[t]) { out.push(home[t]) } }
+        }
+        head.push(best)
+        needs.push(move out)
+    }
+    let gate: Vec<u64> = gates(needs)
+    for g in 0..w.grains.len() {
+        w.grains[g].up = if head[home[g]] != g { .Some(head[home[g]]) } else if gate[home[g]] != home[g] { .Some(head[gate[home[g]]]) } else { .None }
+        w.grains[g].below = 0
+        w.grains[g].all = w.grains[g].lines
+    }
+    // What's needed comes before what needs it, so everything is counted before it's added to the one above.
+    for k in 0..groups.len() {
+        for g in groups[k] { if g != head[k] { w.lift(g) } }
+        w.lift(head[k])
+    }
+}
+
+priv fn Whole.lift(mut w: Whole, g: u64) {
+    if w.grains[g].up is .Some(u) {
+        w.grains[u].below += w.grains[g].below + 1
+        w.grains[u].all += w.grains[g].all
+    }
+}
+
+/// What belongs to `g`, the biggest first; without `g`, everything that belongs to nobody.
+pub fn Whole.under(w: Whole, g: Option<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..w.grains.len() { if w.grains[i].up == g { out.push(i) } }
+    out.sort_by { a, b => if w.grains[a].all == w.grains[b].all { a.cmp(b) } else { w.grains[b].all.cmp(w.grains[a].all) } }
+    out
+}
+
+/// Everything `g` can't do without, itself included: what comes along when it's taken out.
+pub fn Whole.reach(w: Whole, g: u64) -> Vec<u64> {
+    let seen: Set<u64> = Set.new()
+    let out: Vec<u64> = [g]
+    let _ = seen.insert(g)
+    let i: u64 = 0
+    while i < out.len() {
+        for t in w.grains[out[i]].needs { if seen.insert(t) { out.push(t) } }
+        i += 1
+    }
+    out
+}
+
+pub fn Whole.lines_of(w: Whole, some: Vec<u64>) -> u64 { let n: u64 = 0; for g in some { n += w.grains[g].lines }; n }
+
+/// Bigger than this it isn't one thing any more.
+const ONE_THING: u64 = 1500
+
+/// The features: the biggest things in the repo that still are one thing. What's too big for that is opened, and what
+/// it's made of counts instead.
+pub fn Whole.features(w: Whole) -> Vec<u64> {
+    let kids: Vec<Vec<u64>> = []
+    let todo: Vec<u64> = []
+    for _ in w.grains { kids.push([]) }
+    for i in 0..w.grains.len() { if w.grains[i].up is .Some(u) { kids[u].push(i) } else { todo.push(i) } }
+    let most: u64 = std.num.max(ONE_THING, w.lines / 25)
+    let out: Vec<u64> = []
+    while !todo.is_empty() {
+        let g: u64 = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        let x: view Grain = w.grains[g]
+        // One long function can't be opened any further here.
+        if x.all > most && x.lines * 2 < x.all { for t in kids[g] { todo.push(t) }; continue }
+        // Bare types and what only runs on loading are no features, however much hangs on them. Go and Rust call their
+        // structs types, so there it takes one that has its functions with it.
+        if x.below >= 3 && x.all >= 60 && x.kind != "test" && x.kind != "setup" && !(x.kind == "type" && w.just_types(g, kids)) { out.push(g) }
+    }
+    out.sort_by { a, b => if w.grains[a].all == w.grains[b].all { a.cmp(b) } else { w.grains[b].all.cmp(w.grains[a].all) } }
+    out
+}
+
+/// Whether there's nothing but types right below a type.
+priv fn Whole.just_types(w: Whole, g: u64, kids: Vec<Vec<u64>>) -> bool {
+    for k in kids[g] { if one_of(w.grains[k].kind, ["function", "class"]) { return false } }
+    true
+}
+
+/// How a grain is asked for: `src/clock.ts:Clock`, with its line when that isn't enough.
+pub fn Whole.id_of(w: Whole, g: u64) -> str {
+    let x: view Grain = w.grains[g]
+    let n: u64 = 0
+    for t in w.grains { if t.file == x.file && t.name == x.name { n += 1 } }
+    if n > 1 { "${w.files[x.file]}:${x.name}:${x.line}" } else { "${w.files[x.file]}:${x.name}" }
+}
+
+/// The grains somebody means: by the id, the end of it, or the name in any spelling.
+pub fn Whole.meant(w: Whole, typed: str) -> Vec<u64> {
+    let (exact, loose): (Vec<u64>, Vec<u64>) = ([], [])
+    let asked: str = typed.trim().clone()
+    let line: u64 = 0
+    let colon: u64 = asked.rfind(":") ?? asked.len()
+    if colon + 1 < asked.len() {
+        let n: u64 = std.num.parse_u64(asked[colon + 1..asked.len()]) ?? 0
+        if n > 0 { line = n; asked = asked[0..colon].clone() }
+    }
+    for i in 0..w.grains.len() {
+        let x: view Grain = w.grains[i]
+        if line > 0 && x.line != line { continue }
+        if x.name == asked || (asked.contains(":") && "/${w.files[x.file]}:${x.name}".ends_with("/$asked")) { exact.push(i) } else if same_words(x.name, asked) { loose.push(i) }
+    }
+    let out: Vec<u64> = if exact.is_empty() { loose } else { exact }
+    out.sort_by { a, b => w.grains[b].all.cmp(w.grains[a].all) }
+    out
+}
+
+priv fn same_words(a: str, b: str) -> bool { let x: str = std.text.join(words_of(a), ""); !x.is_empty() && x == std.text.join(words_of(b), "") }
+
+/// One step of a function, or one method of a class: the smallest thing that still says something.
+pub struct Inner {
+    pub line: u64,
+    pub last: u64,
+    pub lines: u64,
+    pub head: str,
+    /// The pieces of the repo it uses.
+    pub uses: Vec<u64>,
+    /// Whether there's more inside.
+    pub opens: bool,
+}
+
+/// The lines of a grain, as they're written.
+pub fn Whole.text_of(w: Whole, g: u64, src: str) -> str { lines_between(src, w.grains[g].line, w.grains[g].last) }
+
+pub fn lines_between(src: str, from: u64, to: u64) -> str {
+    let (out, n): (str, u64) = ("", 0)
+    for l in src.lines() {
+        n += 1
+        if n > to { break }
+        if n >= from { out.push("$l\n") }
+    }
+    out
+}
+
+/// What a grain is made of, one step after the other. `at` goes further in: [2, 1] is the first step of its second one.
+/// Also from which line to which that is. Nothing when it can't be opened any further.
+pub fn Whole.steps(w: Whole, g: u64, src: str, lang: Lang, at: Vec<u64>) -> (Vec<Inner>, u64, u64) {
+    let x: view Grain = w.grains[g]
+    let c: Code = lex(w.text_of(g, src), lang)
+    let out: Vec<Inner> = []
+    if c.toks.is_empty() { return (out, x.line, x.last) }
+    let k = Chunk { i: 0, e: c.toks.len(), line: 1, last: x.last + 1 - x.line, lines: x.lines }
+    let (a, b) = inside_of(c, k)
+    for n in at {
+        let some: Vec<Chunk> = chunks_in(c, a, b)
+        if n == 0 || n > some.len() { return (out, x.line, x.last) }
+        k = some[n - 1]
+        let inner = inside_of(c, k)
+        a = inner.0
+        b = inner.1
+    }
+    if a < b { for s in chunks_in(c, a, b) {
+        let uses: Vec<u64> = []
+        for t in x.needs {
+            let name: view str = w.grains[t].name
+            for y in s.i..s.e { if c.word(y, name) { uses.push(t); break } }
+        }
+        let inner = inside_of(c, s)
+        out.push(Inner { line: x.line + s.line - 1, last: x.line + s.last - 1, lines: s.lines, head: head_line(c, s, 120), uses, opens: inner.0 < inner.1 && s.lines > 2 })
+    } }
+    (out, x.line + k.line - 1, x.line + k.last - 1)
+}
+
+/// How well a grain comes loose: what it brings along that isn't its own.
+pub fn Whole.loose(w: Whole, g: u64) -> (u64, u64) {
+    let all: u64 = w.lines_of(w.reach(g))
+    (all, all - std.num.min(all, w.grains[g].all))
+}
+
+/// The features again, those that come out clean first: big ones that bring little along.
+pub fn Whole.takeable(w: Whole) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for g in w.features() { out.push((g, w.loose(g).0)) }
+    // A feature of 800 lines that brings 200 counts for more than one of 5,000 that brings 100,000.
+    out.sort_by { a, b => (w.grains[b.0].all * w.grains[b.0].all / std.num.max(b.1, 1)).cmp(w.grains[a.0].all * w.grains[a.0].all / std.num.max(a.1, 1)) }
+    out
+}
+
+/// The grains that are about something, best first, by their name, what's said about them and their place. `loose`: also
+/// those where only some of the words fit, for somebody who sorts them out.
+pub fn Whole.about(w: Whole, wish: str, most: u64, loose: bool = false) -> Vec<u64> {
+    let m: Meanings = Meanings.read()
+    // Each word, and the others that mean the same: `colour` is `color` in most code.
+    let asked: Vec<(str, Vec<str>)> = []
+    for x in words_of(wish) {
+        if x.len() < 3 || is_empty_word(x) { continue }
+        let root: str = word_root(x)
+        let same: Vec<str> = []
+        for y in m.for_word(root) { if y != root { same.push(y.clone()) } }
+        asked.push((root, same))
+    }
+    let hits: Vec<(u64, u64)> = []
+    if asked.is_empty() { return [] }
+    for g in 0..w.grains.len() {
+        let x: view Grain = w.grains[g]
+        if x.kind == "setup" || x.kind == "test" { continue }
+        let (name, says, place): (Set<str>, Set<str>, Set<str>) = (roots_in(x.name), roots_in(x.says), roots_in(w.files[x.file]))
+        let (n, met): (u64, u64) = (0, 0)
+        for a in asked {
+            let one: u64 = if name.contains(a.0) { 12 } else if says.contains(a.0) { 8 } else if a.1.any(|y| name.contains(y)) { 7 } else if place.contains(a.0) { 4 } else if a.1.any(|y| says.contains(y) || place.contains(y)) { 3 } else { 0 }
+            n += one
+            if one > 0 { met += 1 }
+        }
+        if met == 0 || (!loose && met * 3 < asked.len() * 2) { continue }
+        // Of two that are called alike, the one with more behind it is what somebody means.
+        hits.push((n * 50 / asked.len() + std.num.min(x.all / 20, 60), g))
+    }
+    hits.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) } }
+    let out: Vec<u64> = []
+    for h in hits.slice(0, std.num.min(most, hits.len())) { out.push(h.1) }
+    out
+}
+
+/// A grain as a part that says what it is, without working out what it needs. Enough for whoever judges what it's for.
+pub fn Whole.card(w: Whole, g: u64, lang: Lang) -> Part {
+    let x: view Grain = w.grains[g]
+    Part {
+        id: w.id_of(g), repo: w.repo.clone(), name: x.name.clone(), lang, about: x.says.clone(), does: [], field: "", license: w.license.clone(),
+        gives: [Give { name: x.name.clone(), slot: x.name.clone(), kind: x.kind.clone(), sig: x.head.clone(), line: x.line, doc: x.says.clone(), takes: [], gives: Port.of("", ""), ways: [] }],
+        files: [PartFile { path: w.files[x.file].clone(), lines: x.lines }], carries: [], packs: [], touches: [], assets: [], tests: [], used_by: x.users, removal: "", why: [],
+    }
+}
+
+priv fn roots_in(s: str) -> Set<str> { let out: Set<str> = Set.new(); for x in words_of(s) { let _ = out.insert(word_root(x)) }; out }

@@ -1,0 +1,156 @@
+namespace workshop
+
+// Any stretch of code as the things it's made of, one after the other: the declarations of a file, the methods of a class,
+// the steps of a function, the steps inside a step. One rule does for every language: what starts a line as far to the left
+// as anything around it, and isn't the end or the other half of what came before, starts something new.
+
+/// Tokens `i..e`, which belong together.
+@derive(Copy)
+pub struct Chunk {
+    pub i: u64,
+    pub e: u64,
+    /// The first and the last line it's on, and how many of them hold code.
+    pub line: u64,
+    pub last: u64,
+    pub lines: u64,
+}
+
+const GOES_ON: [str; 13] = ["else", "elif", "elseif", "elsif", "catch", "except", "finally", "rescue", "ensure", "end", "then", "where", "until"]
+
+/// Boxes that only hold other things.
+const BOXES: [str; 5] = ["namespace", "extern", "mod", "module", "package"]
+
+priv fn opens_at(b: u8) -> bool { b == 40 || b == 91 || b == 123 }
+priv fn shuts_at(b: u8) -> bool { b == 41 || b == 93 || b == 125 }
+priv fn byte_of(c: Code, i: u64) -> u8 { if i < c.toks.len() && c.toks[i].kind == .Sym { c.src.byte(c.toks[i].a) } else { 0 } }
+
+/// Whether the line that starts with token `i` goes on with what came before.
+priv fn goes_on(c: Code, i: u64, from: u64) -> bool {
+    if i == from { return false }
+    if c.any(i, GOES_ON) { return true }
+    let b: u8 = byte_of(c, i)
+    // `.then(…)`, `&& more`, `| Other`, `? a`, `: b`, `= x`, `, y`, a lone bracket, and a body on a line of its own.
+    if shuts_at(b) || b == 123 || b == 46 || b == 38 || b == 124 || b == 63 || b == 58 || b == 61 || b == 44 || b == 60 || b == 62 || b == 43 || b == 59 { return true }
+    let p: u8 = byte_of(c, i - 1)
+    // After an operator the sentence isn't over, and what's marked belongs to its mark: `@cached`, `#[test]`.
+    if p == 61 || p == 44 || p == 38 || p == 124 || p == 63 || p == 46 { return true }
+    let line: u64 = i - 1
+    while line > from && !c.toks[line].first { line -= 1 }
+    let head: u8 = byte_of(c, line)
+    (head == 64 || (head == 35 && c.sym(line + 1, 91))) && line >= from && c.past_mark(line) >= i
+}
+
+/// Where a mark ends: `@app.route("/x")`, `#[derive(Copy)]`.
+fn Code.past_mark(c: Code, i: u64) -> u64 {
+    let j: u64 = i + 1
+    if c.sym(i, 35) { return c.past(j) }
+    while c.is_word(j) && c.sym(j + 1, 46) { j += 2 }
+    if c.is_word(j) && c.sym(j + 1, 40) { c.past(j + 1) } else { j + 1 }
+}
+
+priv fn chunk_of(c: Code, i: u64, e: u64) -> Chunk {
+    let (n, row): (u64, u64) = (0, 0)
+    for x in i..e {
+        if c.toks[x].line != row { n += 1 }
+        row = c.toks[x].line
+    }
+    // A text over several lines counts as all of them.
+    let last: u64 = c.toks[e - 1].line
+    for k in c.toks[e - 1].a..c.toks[e - 1].b { if c.src.byte(k) == 10 { last += 1; n += 1 } }
+    Chunk { i, e, line: c.toks[i].line, last, lines: n }
+}
+
+/// What tokens `i..e` are made of.
+pub fn chunks_in(c: Code, i: u64, e: u64) -> Vec<Chunk> {
+    let out: Vec<Chunk> = []
+    if i >= e { return out }
+    // How far to the left the things in here start.
+    let left: u64 = c.toks[i].col
+    let depth: u64 = 0
+    if c.toks[i].first == false { left = NO_TOKEN }
+    for x in i..e {
+        let b: u8 = byte_of(c, x)
+        if shuts_at(b) { depth -= std.num.min(depth, 1) }
+        if depth == 0 && c.toks[x].first && !shuts_at(b) { left = std.num.min(left, c.toks[x].col) }
+        if opens_at(b) { depth += 1 }
+    }
+    let from: u64 = i
+    depth = 0
+    for x in i..e {
+        let b: u8 = byte_of(c, x)
+        if shuts_at(b) { depth -= std.num.min(depth, 1) }
+        if x > from && depth == 0 && c.toks[x].first && c.toks[x].col <= left && !goes_on(c, x, from) {
+            out.push(chunk_of(c, from, x))
+            from = x
+        }
+        if opens_at(b) { depth += 1 }
+    }
+    out.push(chunk_of(c, from, e))
+    out
+}
+
+/// What stands inside a chunk: its body in brackets, or the lines that are further in. Empty when it has no inside.
+pub fn inside_of(c: Code, k: Chunk) -> (u64, u64) {
+    let (best, size): ((u64, u64), u64) = ((k.e, k.e), 0)
+    if c.lang != .Python {
+        let x: u64 = k.i
+        while x < k.e {
+            if byte_of(c, x) == 123 {
+                let to: u64 = std.num.min(c.past(x), k.e)
+                if to > x + 2 && to - x > size {
+                    size = to - x
+                    best = (x + 1, to - 1)
+                }
+                x = std.num.max(to, x + 1)
+                continue
+            }
+            x += 1
+        }
+        if size > 0 { return best }
+    }
+    // No brackets: what's further in than its first line, up to an `end`.
+    let col: u64 = c.toks[k.i].col
+    let head: u64 = k.i
+    let depth: u64 = 0
+    for x in k.i..k.e {
+        let b: u8 = byte_of(c, x)
+        if shuts_at(b) { depth -= std.num.min(depth, 1) }
+        if x > k.i && depth == 0 && c.toks[x].first && c.toks[x].col > col && !goes_on(c, x, k.i) { head = x; break }
+        if opens_at(b) { depth += 1 }
+    }
+    if head == k.i { return best }
+    let to: u64 = k.e
+    while to > head && c.toks[to - 1].first && c.word(to - 1, "end") { to -= 1 }
+    (head, to)
+}
+
+/// The things a whole file is made of. Boxes such as `namespace a { … }` are opened.
+pub fn file_chunks(c: Code) -> Vec<Chunk> {
+    let out: Vec<Chunk> = []
+    let todo: Vec<(u64, u64, u64)> = [(0, c.toks.len(), 0)]
+    while !todo.is_empty() {
+        let (i, e, deep) = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        for k in chunks_in(c, i, e) {
+            let j: u64 = k.i
+            while j < k.e && c.sym(j, 35) && c.sym(j + 1, 91) && !(c.word(j + 2, "cfg") && c.word(j + 4, "test")) { j = c.past_mark(j) }
+            while c.any(j, ["pub", "inline", "export", "declare", "public"]) { j = if c.sym(j + 1, 40) { c.past(j + 1) } else { j + 1 } }
+            let (a, b) = inside_of(c, k)
+            if deep < 6 && a < b && c.any(j, BOXES) && !c.sym(j + 1, 40) { todo.push((a, b, deep + 1)) } else { out.push(k) }
+        }
+    }
+    out.sort_by { a, b => a.i.cmp(b.i) }
+    out
+}
+
+/// How it starts, up to its body, on one line.
+pub fn head_line(c: Code, k: Chunk, most: u64 = 160) -> str {
+    let (a, _) = inside_of(c, k)
+    let to: u64 = if a < k.e && c.sym(a - 1, 123) { a - 1 } else if a < k.e { a } else { k.e }
+    let line: u64 = c.toks[k.i].line
+    // A step has no name, so its first line says what it is.
+    if to == k.e { while to > k.i + 1 && c.toks[to - 1].line > line + 2 { to -= 1 } }
+    let s: str = c.slice(k.i, to)
+    for end in [" =", ";", " =>", ","] { if s.ends_with(end) { s = s[0..s.len() - end.len()].clone() } }
+    if s.len() <= most { s } else { "${s[0..s.floor_char_boundary(most)]}\u{2026}" }
+}

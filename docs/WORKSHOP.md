@@ -7,6 +7,7 @@ model.
     repolen teardown rough-stuff/rough        # a GitHub repo, or a folder on your computer
     repolen shelf "something that draws"
     repolen map rough-stuff/rough
+    repolen pieces excalidraw/excalidraw LaserPointer
     repolen bench timeline generator
     repolen try
     repolen run build.json
@@ -86,6 +87,25 @@ for parts. The scripts of an agent's skill are: a `scripts` folder next to a `SK
 
 In the Mac app it's a drawing, under **Shelf > Map**. Projects taken apart before there were maps have a **Draw its map**
 button.
+
+### The pieces
+
+A teardown picks the best parts. `repolen pieces <repo or folder>` leaves nothing out: every function, class, type and value
+is a piece, and each line of code is in exactly one of them.
+
+- **Features first.** A piece belongs to the one that everything has to go through to reach it. So a piece with all that's
+  below it is something you can take out whole. What several pieces share stands beside them. Features that bring little along
+  come first: "comes out clean", "brings 160 shared lines", or "tangled".
+- **All the way down.** `repolen pieces <repo> LaserPointer` shows what it's made of, what it shares with the rest and its steps.
+  Numbers go further in: `LaserPointer 10 5` is the fifth step of its tenth one.
+- **Taking one out.** `--take <folder>` copies it with everything it needs and the license. It's on your shelf from then on, too,
+  and stays there when the project is cut again. What its author kept to the file is handed out with one extra line that says so.
+
+In the Mac app it's **Shelf > Pieces**, and agents have `open_up`. With a TypeSafe key [Jev](../mcp/README.md#jev-the-judge) picks
+the pieces when you look for something.
+
+What it can't do: a tangled piece brings half the project, and one that reads settings its project puts in while building
+won't run without them. In languages ReapoLens can't cut yet, a piece comes with its whole file.
 
 ### The basics
 

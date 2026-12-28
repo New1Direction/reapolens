@@ -1,0 +1,153 @@
+namespace app
+
+// A repo opened all the way: its features, what each is made of, the steps inside, and at the end the code. Nothing is
+// left out, and any piece can be taken out from here. It's opened when the user asks for it, not before.
+
+/// One level of the way down.
+pub struct Level { pub name: str, pub piece: Option<u64> = .None, pub steps: Vec<u64> = [] }
+
+pub struct Digging {
+    pub repo: str = "",
+    /// Counts what was asked, so that a late answer to an old question is let go.
+    pub n: u64 = 0,
+    pub busy: bool = false,
+    pub failed: str = "",
+    pub sheet: Option<repolen.PieceSheet> = .None,
+    pub trail: Vec<Level> = [],
+    /// What's typed in the field, and what's being shown for it.
+    pub asked: str = "",
+    pub found: str = "",
+    pub taking: bool = false,
+    /// The part that came of taking a piece out.
+    pub took: str = "",
+}
+
+pub enum Deeper {
+    /// Open this repo, or go on where it was left.
+    Repo { repo: str },
+    Into { piece: u64, name: str },
+    Step { at: u64 },
+    /// Back to a level; 0 is the repo.
+    Up { to: u64 },
+    Type { text: str },
+    Find,
+    Take,
+}
+
+/// How many rows one level shows.
+pub const MOST_LISTED: u64 = 60
+
+pub fn State.dig_for(mut s: State, d: Deeper) {
+    match d {
+        .Repo { repo } => {
+            let which: str = if !repo.is_empty() { repo.clone() } else if s.map_project() is .Some(i) { s.all[i].teardown.repo.clone() } else { "" }
+            s.page = .Pieces
+            if which.is_empty() || (which == s.down.repo && s.down.failed.is_empty()) { return }
+            s.only = which.clone()
+            s.down = Digging { repo: which.clone(), n: s.down.n }
+            s.dig_now()
+        },
+        .Into { piece, name } => {
+            if s.down.taking { return }
+            s.down.trail.push(Level { name: name.clone(), piece: .Some(piece) })
+            s.dig_now()
+        },
+        .Step { at } => {
+            if s.down.trail.is_empty() || s.down.taking { return }
+            let last: Level = s.down.trail[s.down.trail.len() - 1].clone()
+            last.steps.push(at)
+            last.name = if s.down.sheet is .Some(x) && at > 0 && at <= x.steps.len() { rl.clip(x.steps[at - 1].head, 40) } else { "step $at" }
+            s.down.trail.push(last)
+            s.dig_now()
+        },
+        .Up { to } => {
+            if s.down.taking { return }
+            s.down.trail.truncate(std.num.min(to, s.down.trail.len()))
+            s.dig_now()
+        },
+        .Type { text } => s.down.asked = text.clone(),
+        .Find => {
+            if s.down.taking { return }
+            s.down.trail = []
+            s.down.found = s.down.asked.trim().clone()
+            s.dig_now()
+        },
+        .Take => {
+            if s.down.busy || s.down.taking || s.down.trail.is_empty() { return }
+            let .Some(g) = s.down.trail[s.down.trail.len() - 1].piece else { return }
+            s.down.taking = true
+            s.down.failed = ""
+            s.down.n += 1
+            s.send(.TakePiece { n: s.down.n, repo: s.down.repo.clone(), piece: g })
+        },
+    }
+}
+
+priv fn State.dig_now(mut s: State) {
+    s.down.n += 1
+    s.down.busy = true
+    s.down.failed = ""
+    s.down.took = ""
+    let (piece, steps): (Option<u64>, Vec<u64>) = if s.down.trail.is_empty() { (.None, []) } else { (s.down.trail[s.down.trail.len() - 1].piece, s.down.trail[s.down.trail.len() - 1].steps.clone()) }
+    s.send(.OpenPiece { n: s.down.n, repo: s.down.repo.clone(), piece, steps, wish: s.down.found.clone() })
+}
+
+pub fn State.dug_up(mut s: State, news: News) {
+    match news {
+        .Opened { n, sheet, why } => {
+            s.answered()
+            if n != s.down.n { return }
+            s.down.busy = false
+            s.down.failed = why.clone()
+            if sheet is .Some(x) { s.down.sheet = .Some(x.clone()) }
+        },
+        .TookPiece { n, id, why } => {
+            s.answered()
+            // It's on the shelf now, whatever the user looks at by this time.
+            if !id.is_empty() { s.send(.Load) }
+            if n != s.down.n { return }
+            s.down.taking = false
+            s.down.failed = why.clone()
+            s.down.took = id.clone()
+        },
+        _ => {},
+    }
+}
+
+// ---- Beside the window ----
+
+pub fn dig_job(n: u64, repo: str, piece: Option<u64>, steps: Vec<u64>, wish: str, mut d: Desk, news: std.sync.Channel<News>) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+    let got = try {
+        open_on_desk(repo, mut d)?
+        let .Some(u) = d.open else { fail rl.Thrown { msg: "it couldn't be opened" } }
+        if piece is .Some(g) { u.piece_sheet(g, steps, MOST_LISTED) } else { u.top_sheet(wish, MOST_LISTED, if wish.is_empty() { repolen.read_settings() } else { repolen.with_jev(repolen.read_settings()) }) }
+    }
+    let _ = match got {
+        .Ok(x) => news.send(.Opened { n, sheet: .Some(x), why: "" }),
+        .Err(e) => news.send(.Opened { n, sheet: .None, why: sentence(e.msg) }),
+    }
+}
+
+pub fn take_piece_job(n: u64, repo: str, piece: u64, mut d: Desk, news: std.sync.Channel<News>) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let got = try {
+        open_on_desk(repo, mut d)?
+        let .Some(u) = d.open else { fail rl.Thrown { msg: "it couldn't be opened" } }
+        repolen.take_piece(u, piece, repolen.shelf_dir()?, repolen.resolve_github_token())?
+    }
+    // What's on the shelf for it has changed.
+    d.open = .None
+    let _ = match got {
+        .Ok(id) => news.send(.TookPiece { n, id, why: "" }),
+        .Err(e) => news.send(.TookPiece { n, id: "", why: sentence(e.msg) }),
+    }
+}
+
+/// Opens a repo unless it's the one that's open already, in the version on the shelf. A folder can change any time.
+priv fn open_on_desk(repo: str, mut d: Desk) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Process } fails { rl.Thrown } {
+    let dir: str = repolen.shelf_dir()?
+    if d.open is .Some(u) && u.whole.repo == repo && u.folder.is_empty() {
+        if repolen.read_one(dir, repo) is .Some(s) && s.teardown.commit == u.whole.commit { return }
+    }
+    d.open = .None
+    d.open = .Some(repolen.open_up(repo, dir, repolen.resolve_github_token())?)
+}
