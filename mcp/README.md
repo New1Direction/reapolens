@@ -21,6 +21,7 @@ In the order an agent needs them. None of these needs an AI key.
 | `copy_parts` | Puts parts into the project you're working on, with everything they need and their licenses. |
 | `take_apart` | What's in this project? Puts its parts on your shelf. With `want` you only get the ones for that. |
 | `open_up` | What's all of it made of? Its features, the pieces of one, and their steps down to the code. With `take` any piece becomes a part, also one the author didn't export. |
+| `make_plugin` | Turns parts into a tool of the agent's own, there at once. Also changes one, goes back a version, or takes it away. |
 | `pick_up` | Where did the work in this project stop? With `note` it leaves word for whoever goes on. |
 | `scan_repo` | What is this, how risky is it, and how does its README begin? |
 | `compare_repos` | The same facts and verdict for two to five projects, side by side. |
@@ -55,6 +56,28 @@ in the app's Settings or with `pbpaste | repolen jev key`. `repolen jev` says wh
   signatures. Only for projects that GitHub says are public. Parts from folders on your Mac and private repos are shown without a
   `fit`. A wish with a private project's name, a key or a path of your Mac in it isn't sent, and then only words are compared.
 - When Jev is down, slow or out of credit, `find_parts` answers by words and says so.
+
+### Plugins: tools an agent makes itself
+
+A plugin is code from the shelf that says what it's given. `make_plugin` with a part, a function in it and an example is enough:
+
+```json
+{ "name": "smooth_stroke", "about": "Leaves out the points of a line that don't change its shape.",
+  "part": "owner/repo#simplify", "use": "simplify", "example": { "points": [[0, 0], [1, 0.1], [2, 0]], "tolerance": 0.5 } }
+```
+
+- **It's a tool right away.** The server tells the agent that its list of tools has changed. Later sessions have it, too, and in the
+  terminal it's `repolen plugin smooth_stroke tolerance=1 points="[[0,0],[1,1]]"`.
+- **It fits into others.** With `bricks` several run from top to bottom: parts, a few lines of the agent's own, and other plugins.
+- **It can change at any time.** Each is a readable file in `~/.repolen/plugins`, looked up again at every call, so a change counts
+  everywhere at once, also one you make by hand.
+- **What works stays.** A new version first runs with its example, and so does every plugin that uses it. If one of them breaks, nothing
+  is changed. `undo` goes back, up to 30 versions. A change by hand isn't checked first.
+- **It's kept in.** A plugin runs in the sandbox builds use, without network, and can't write files or read yours. So it can't fetch
+  a page or change a project: the agent hands it what it works on, up to 2 MB, and gets up to 60,000 characters back.
+
+The example only shows that it runs, not that it's right: look at the answer. There can be 60 plugins, since an agent reads the whole list.
+Packages from npm or PyPI are only fetched when the agent says that you agreed.
 
 ### Going on
 

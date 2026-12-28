@@ -38,12 +38,14 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 
 const once = process.argv.includes('--once');
+const called = process.argv.includes('--given');
 const port = Number(process.argv.find((x) => x.startsWith('--port='))?.slice(7) ?? 4811);
 @LOADER@
 
 @TROUBLE@
 
 const ROOM = 20000;
+const ANSWER = $MOST_ANSWER;
 @KIND@
 // Any value as plain data, not too deep and not too long.
 const tidy = (v, around = []) => {
@@ -82,6 +84,25 @@ const look = (v) => {
   return { kind: what, size, made: what === 'own type' ? v.constructor?.name ?? '' : '', text: text.slice(0, ROOM), cut: text.length > ROOM, short: (what === 'text' ? v.slice(0, 400) : JSON.stringify(tidy(v)) ?? '').replace(/\\s+/g, ' ').trim().slice(0, 200) };
 };
 
+// The whole result as JSON, for whoever called this build with something to work on.
+const answer = (v) => {
+  let all;
+  try {
+    all = JSON.stringify(v, function (k, x) {
+      const one = this[k];
+      if (one instanceof Map) return Object.fromEntries(one);
+      if (one instanceof Set) return [...one];
+      if (one instanceof ArrayBuffer) return [...new Uint8Array(one)];
+      if (ArrayBuffer.isView(one) && !(one instanceof DataView)) return Array.from(one, (n) => (typeof n === 'bigint' ? String(n) : n));
+      return typeof one === 'bigint' || one instanceof RegExp || one instanceof Error ? String(one) : x;
+    });
+  } catch {
+    all = JSON.stringify(tidy(v));
+  }
+  all ??= 'null';
+  return { answer: all.slice(0, ANSWER), more: Math.max(0, all.length - ANSWER) };
+};
+
 const STOPPED = Symbol('stopped');
 let broke = '';
 const step = async (at, work) => {
@@ -109,7 +130,9 @@ let code = 0;
 process.on('unhandledRejection', () => {});
 try {
   ({ settle } = await import(at('src/plain.js')));
-  const { default: flow, when } = await import(at('src/flow.js'));
+  const { default: flow, when, example } = await import(at('src/flow.js'));
+  // What it works on: handed over through standard input, or the example it was made with.
+  const given = called ? JSON.parse(readFileSync(0, 'utf8')) : example;
   if (when && !once) {
     // It stays on. A round that breaks says so, and the next one gets its chance.
     const { stay } = await import(at('src/live.js'));
@@ -126,7 +149,7 @@ try {
       tell({ round: rounds });
       if (!mark) console.log(`\\nRound $${rounds}`);
       try {
-        return { out: await flow(step) };
+        return { out: await flow(step, given) };
       } catch (e) {
         return { why: e === STOPPED ? broke : trouble(e, false)[1] };
       } finally {
@@ -142,8 +165,8 @@ try {
     await stay(when, { round, say, flat: (v) => tidy(v), port });
     await new Promise(() => {});
   }
-  const out = await flow(step);
-  tell({ done: true });
+  const out = await flow(step, given);
+  tell({ done: true, ...(called ? answer(out) : {}) });
   if (!mark) console.log(`\\n$${typeof out === 'string' ? out : JSON.stringify(tidy(out), null, 2)}`);
 } catch (e) {
   code = 1;
@@ -172,6 +195,7 @@ import time
 import traceback
 
 ONCE = "--once" in sys.argv
+CALLED = "--given" in sys.argv
 PORT = next((int(a[7:]) for a in sys.argv if a.startswith("--port=")), 4811)
 @LOADER@
 
@@ -183,6 +207,7 @@ waiting = set()
 for folder in ["packs", *roots]:
     sys.path.insert(0, str(HERE / folder))
 ROOM = 20000
+ANSWER = $MOST_ANSWER
 
 
 @KIND@
@@ -215,6 +240,25 @@ def look(v):
     size = len(v) if what in ("text", "list", "table", "bytes") else 0
     short = " ".join((v[:400] if what == "text" else json.dumps(tidy(v), ensure_ascii=False)).split())[:200]
     return {"kind": what, "size": size, "made": type(v).__name__ if what == "own type" else "", "text": text[:ROOM], "cut": len(text) > ROOM, "short": short}
+
+
+def flat(v):
+    if isinstance(v, (set, frozenset, tuple)):
+        return list(v)
+    if isinstance(v, (bytes, bytearray)):
+        return list(v)
+    if kind(v) == "own type" and getattr(v, "__dict__", None):
+        return {k: x for k, x in vars(v).items() if not k.startswith("_")}
+    return str(v)
+
+
+def answer(v):
+    # The whole result as JSON, for whoever called this build with something to work on.
+    try:
+        text = json.dumps(v, default=flat, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        text = json.dumps(tidy(v), ensure_ascii=False)
+    return {"answer": text[:ANSWER], "more": max(0, len(text) - ANSWER)}
 
 
 class Stopped(Exception):
@@ -278,8 +322,13 @@ try:
             stay(made.WHEN, one_round, say, tidy, PORT)
         except KeyboardInterrupt:
             os._exit(0)
-    out = flow(step)
-    tell({"done": True})
+    if CALLED:
+        # What it works on is handed over through standard input.
+        out = flow(step, json.loads(sys.stdin.buffer.read().decode("utf-8")))
+        tell({"done": True, **answer(out)})
+    else:
+        out = flow(step, made.EXAMPLE) if hasattr(made, "EXAMPLE") else flow(step)
+        tell({"done": True})
     if not MARK:
         print("\\n" + (out if isinstance(out, str) else json.dumps(tidy(out), indent=2, ensure_ascii=False)))
 except Stopped:
@@ -317,6 +366,9 @@ pub struct Told {
     /// There was more of the text than this.
     pub cut: bool = false,
     pub short: str = "",
+    /// With `done`, for a build that was called with something: all that came out, as JSON, and how many letters more it has.
+    pub answer: str = "",
+    pub more: u64 = 0,
 }
 
 /// Reads one line; none when it isn't the runner's.
@@ -330,7 +382,7 @@ pub fn hear_told(line: str, mark: str) -> Option<Told> {
     let kind: Shape = shape_named(v.get("kind").text())
     .Some(Told {
         at: whole(v.get("at")), how: v.get("how").text(), done: v.get("done").truthy(), why: rl.one_line(v.get("why").text().replace("then check again", "then try again"), 420), ms: whole(v.get("ms")),
-        kind, size: whole(v.get("size")), made: rl.one_line(v.get("made").text(), 60), text: v.get("text").text(), cut: v.get("cut").truthy(), short: rl.one_line(v.get("short").text(), 200),
+        kind, size: whole(v.get("size")), made: rl.one_line(v.get("made").text(), 60), text: v.get("text").text(), cut: v.get("cut").truthy(), short: rl.one_line(v.get("short").text(), 200), answer: v.get("answer").text(), more: whole(v.get("more")),
     })
 }
 

@@ -25,6 +25,8 @@ pub enum Incoming {
     /// `id` is the request id as JSON, `args` the tool's arguments as JSON.
     Call { id: str, name: str, args: str },
     Cancel { id: str },
+    /// The list of tools, which an agent's plugins are a part of.
+    List { id: str },
 }
 
 /// A tool call on its way to a worker.
@@ -61,7 +63,7 @@ pub fn read_message(line: str, kit: Kit = .Agents, me: Hello = Hello {}) -> Inco
             }
             .Reply { text: result_line(id, hello(params.get("protocolVersion").text(), kit, me)) }
         },
-        "tools/list" => .Reply { text: result_line(id, "{\"tools\":${if kit is .Agents { agent_tools(me.keyed) } else { tools_of(kit) }}}") },
+        "tools/list" => if kit is .Agents { .List { id } } else { .Reply { text: result_line(id, "{\"tools\":${tools_of(kit)}}") } },
         "tools/call" => {
             let args: rl.V = params.get("arguments")
             if odd_params || !params.get("name").is_str() || !(args.undef() || args.is_obj()) {
@@ -92,7 +94,7 @@ priv fn hello(asked: str, kit: Kit, me: Hello) -> str {
         }
     }
     let version: str = if known { asked.clone() } else { PROTOCOLS[0].clone() }
-    "{\"protocolVersion\":${rl.jstr(version)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"repolens\",\"version\":\"$SERVER_VERSION\"},\"instructions\":${rl.jstr(if kit is .Agents { "${AGENT_WORDS}${if me.before.is_empty() { "" } else { "\n${me.before}" }}" } else { "The tools of ReapoLens's workshop, working on the window the user has open." })}}"
+    "{\"protocolVersion\":${rl.jstr(version)},\"capabilities\":{\"tools\":${if kit is .Agents { "{\"listChanged\":true}" } else { "{}" }}},\"serverInfo\":{\"name\":\"repolens\",\"version\":\"$SERVER_VERSION\"},\"instructions\":${rl.jstr(if kit is .Agents { "${AGENT_WORDS}${if me.before.is_empty() { "" } else { "\n${me.before}" }}" } else { "The tools of ReapoLens's workshop, working on the window the user has open." })}}"
 }
 
 priv fn result_line(id: str, result: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}\n" }
@@ -140,6 +142,15 @@ priv fn warnings(d: rl.V) -> str {
 
 pub fn tool_error(text: str) -> str { "{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":${rl.jstr(text)}}]}" }
 
+/// What an agent has: ReapoLens's own tools, then the user's plugins as they are now.
+priv fn list_line(id: str, keyed: bool, shelf: str) -> str needs { std.sys.Fs } {
+    let own: str = agent_tools(keyed)
+    let mine: Vec<str> = plugin_tools(shelf)
+    result_line(id, "{\"tools\":${if mine.is_empty() { own } else { "${own[0..own.len() - 1]},${std.text.join(mine, ",")}]" }}}")
+}
+
+const NEW_TOOLS: str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n"
+
 /// Serves until stdin closes, then finishes the calls already under way.
 pub fn serve_mcp(set: Settings, kit: Kit = .Agents) -> u8 needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
     let jobs: std.sync.Channel<Job> = std.sync.Channel.new(0)
@@ -148,15 +159,18 @@ pub fn serve_mcp(set: Settings, kit: Kit = .Agents) -> u8 needs { http.Client, h
     // Half the pool at most: the tools fork too, and a full pool would leave them nobody to run on.
     let place: str = if kit is .Agents { work_place(set.place, ".", set.ways.home) } else { "" }
     let me = Hello { keyed: set.has_ai(), before: if place.is_empty() || !set.notes { "" } else { workshop.been_here(read_steps(set.shelf, place)) } }
+    // The plugins the agent was last told about.
+    let told: std.sync.Mutex<str> = std.sync.Mutex.new(if kit is .Agents { plugins_mark(set.shelf) } else { "" })
     let workers: u64 = std.num.max<u64>(1, std.num.min<u64>(MAX_WORKERS, std.tasks.Tasks.width() / 2))
     scope {
-        let crew = fork { std.tasks.parallel_for(workers, |_w| work(jobs, gate, set, kit, place)) }
-        read_all(jobs, gate, kit, me)
+        let crew = fork { std.tasks.parallel_for(workers, |_w| work(jobs, gate, told, set, kit, place)) }
+        read_all(jobs, gate, told, kit, me, set.shelf)
         jobs.close()
         std.tasks.Task.join_ok(move crew)
     }
     std.sync.Channel.release(move jobs)
     let _ = std.sync.Mutex.into_inner(move gate)
+    let _ = std.sync.Mutex.into_inner(move told)
     0
 }
 
@@ -202,7 +216,7 @@ priv fn Lines.next(mut l: Lines) -> Option<str> needs { std.sys.Stdio } {
     .None
 }
 
-priv fn read_all(jobs: std.sync.Channel<Job>, gate: std.sync.Mutex<Vec<str>>, kit: Kit, me: Hello) -> () needs { std.sys.Stdio } {
+priv fn read_all(jobs: std.sync.Channel<Job>, gate: std.sync.Mutex<Vec<str>>, told: std.sync.Mutex<str>, kit: Kit, me: Hello, shelf: str) -> () needs { std.sys.Fs, std.sys.Stdio } {
     let input = Lines { buf: std.bytes.Bytes.new(), seen: 0, skipping: false }
     while true {
         let .Some(line) = input.next() else { return }
@@ -213,6 +227,12 @@ priv fn read_all(jobs: std.sync.Channel<Job>, gate: std.sync.Mutex<Vec<str>>, ki
                 let _ = jobs.send(Job { id, name, args })
             },
             .Cancel { id } => gate.with { mut gone => gone.push(id.clone()) },
+            .List { id } => {
+                let now: str = plugins_mark(shelf)
+                told.with { mut last => last = now.clone() }
+                let line_: str = list_line(id, me.keyed, shelf)
+                gate.with { mut _gone => send_line(line_) }
+            },
         }
     }
 }
@@ -227,7 +247,7 @@ pub fn kit_answer(kit: Kit, name: str, args: str, set: Settings, place: str = ""
     }
 }
 
-priv fn work(jobs: std.sync.Channel<Job>, gate: std.sync.Mutex<Vec<str>>, set: Settings, kit: Kit, place: str) -> () needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+priv fn work(jobs: std.sync.Channel<Job>, gate: std.sync.Mutex<Vec<str>>, told: std.sync.Mutex<str>, set: Settings, kit: Kit, place: str) -> () needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
     while true {
         let job: Job = jobs.recv() catch { std.sync.ChannelClosed {} => return }
         if gate.with({ mut gone => gone.contains(job.id) }) {
@@ -238,6 +258,12 @@ priv fn work(jobs: std.sync.Channel<Job>, gate: std.sync.Mutex<Vec<str>>, set: S
             if !gone.contains(job.id) {
                 send_line(result_line(job.id, result))
             }
+        }
+        // A plugin that's new or was changed, by this agent, another one or by hand.
+        if kit is .Agents {
+            let now: str = plugins_mark(set.shelf)
+            let news: bool = told.with { mut last => { let other: bool = last != now; last = now.clone(); other } }
+            if news { gate.with { mut _gone => send_line(NEW_TOOLS) } }
         }
     }
 }

@@ -114,7 +114,7 @@ describe('protocol', () => {
   it('offers valid schemas, and its answers fit them', async () => {
     await serve({}, KEY);
     const { tools } = (await c.ask('tools/list')).result;
-    expect(tools.map((t) => t.name)).toEqual(['check_dependency', 'find_parts', 'read_part', 'copy_parts', 'take_apart', 'open_up', 'pick_up', 'scan_repo', 'blueprint_scene', 'deep_dive', 'compare_repos', 'evaluate_for_goal', 'analyze_product', 'fit_parts', 'spark_ideas', 'build_project', 'verify_quote', 'challenge_assumptions', 'check_spec', 'consult_memory', 'research_problem']);
+    expect(tools.map((t) => t.name)).toEqual(['check_dependency', 'find_parts', 'read_part', 'copy_parts', 'take_apart', 'open_up', 'make_plugin', 'pick_up', 'scan_repo', 'blueprint_scene', 'deep_dive', 'compare_repos', 'evaluate_for_goal', 'analyze_product', 'fit_parts', 'spark_ideas', 'build_project', 'verify_quote', 'challenge_assumptions', 'check_spec', 'consult_memory', 'research_problem']);
     const ajv = new Ajv({ allErrors: true });
     const calls = { scan_repo: { repo: 'acme/tool' }, check_dependency: { repo: 'npm:tool' }, compare_repos: { repos: ['acme/tool', 'acme/other'] }, evaluate_for_goal: { repo: 'acme/tool', goal: 'g' } };
     for (const t of tools) {
@@ -499,6 +499,70 @@ describe('workshop', () => {
     expect((await c.call('open_up', { repo, piece: 'nothing' })).isError).toBe(true);
     expect(c.seen).toEqual([]);
   });
+
+  it('makes tools out of parts, and only lets a change through that works', async () => {
+    await open();
+    twoProjects();
+    put('words/words.py', '"""Words."""\n\n\ndef words(text):\n    """Splits a text into its words."""\n    return text.split()\n');
+    put('pen/loud.js', '/** Says it loud. */\nexport function shout(text) {\n  return text.toUpperCase();\n}\n');
+    const names = async () => (await c.ask('tools/list')).result.tools.map((t) => t.name);
+    const own = (await names()).length;
+    const say = async (name, args) => { const r = await c.call(name, args); return `${r.isError ? 'ERROR ' : ''}${r.content[0].text}`; };
+    const make = async (args) => { const r = await say('make_plugin', args); expect(r).not.toMatch(/^ERROR/); return JSON.parse(r); };
+    const id = async (repo, piece) => (await say('open_up', { repo: join(home, repo), piece, take: true })).match(/local\/[\w-]+#[\w.-]*\w/)[0];
+    const news = () => c.lines.filter((m) => m.method === 'notifications/tools/list_changed').length;
+
+    // One function, by its name and an example.
+    const loud = await id('pen', 'shout');
+    expect(await make({ name: 'Loud!', about: 'Says a text loud.', part: loud, use: 'shout', example: { text: 'hi' } })).toMatchObject({ plugin: 'loud', answer: 'HI' });
+    expect(await names()).toHaveLength(own + 1);
+    expect(news()).toBe(1);
+    expect((await c.ask('tools/list')).result.tools.at(-1)).toMatchObject({ name: 'loud', inputSchema: { required: ['text'], additionalProperties: false } });
+    expect(await say('loud', { text: 'it works' })).toBe('IT WORKS');
+    expect(await say('loud', { words: 'x' })).toMatch(/^ERROR .*text/);
+
+    // A plugin in a plugin, once for each line.
+    const ends = "export default (lines, end) => lines.map((x) => x + end).join('\\n');";
+    expect((await make({
+      name: 'poster', about: 'Every line loud.', takes: 'lines:list,end:text?=!', example: { lines: ['a', 'b'] },
+      bricks: [{ id: 1, plugin: 'loud', in: { text: { given: 'lines', how: 'each' } } }, { id: 2, own: 'ends', takes: 'lines:list,end:text', gives: 'text', code: ends, in: { lines: { from: 1 }, end: { given: 'end' } } }],
+    })).answer).toBe('A!\nB!');
+    expect(await say('poster', { lines: ['one'], end: '?' })).toBe('ONE?');
+
+    // A change that breaks what uses it is turned away. One that works counts at once, everywhere.
+    const voice = (code, name = 'loud') => ({ name, takes: 'text:text', bricks: [{ id: 1, own: 'voice', takes: 'text:text', gives: 'text', code, in: { text: { given: 'text' } } }] });
+    expect(await say('make_plugin', voice("export default (text) => { if (text === 'b') throw new Error('not b'); return text; };"))).toMatch(/^ERROR .*poster uses it.*not b/);
+    expect(await say('make_plugin', voice('export default (text) => nothing;'))).toMatch(/^ERROR .*wasn't kept.*nothing is not defined/);
+    expect(await say('poster', { lines: ['b'] })).toBe('B!');
+    expect((await make(voice('export default (text) => `*${text}*`;'))).stillWork).toEqual(['poster']);
+    expect(await say('poster', { lines: ['b'] })).toBe('*b*!');
+    // So does a change by hand.
+    const file = join(home, 'lens/plugins/loud.json');
+    writeFileSync(file, readFileSync(file, 'utf8').replaceAll('*', '-'));
+    expect(await say('poster', { lines: ['b'] })).toBe('-b-!');
+    expect(await say('make_plugin', { name: 'loud', remove: true })).toMatch(/^ERROR .*poster uses it/);
+    expect((await make({ name: 'loud', undo: true })).answer).toBe('HI');
+    expect(await say('poster', { lines: ['b'] })).toBe('B!');
+
+    // It can't look around on the Mac.
+    const secret = put('secret.txt', 'psst');
+    const peek = await say('make_plugin', { ...voice(`import { readFileSync } from 'node:fs';\nexport default (text) => readFileSync(${JSON.stringify(secret)}, 'utf8');`, 'peek'), about: 'Looks.', example: { text: 'a' } });
+    expect(peek).toMatch(/^ERROR .*wasn't kept/);
+    expect(peek).not.toMatch(/psst/);
+
+    // Python, too.
+    const split = await id('words', 'words');
+    expect((await make({ name: 'split_words', about: 'The words of a text.', part: split, use: 'words', example: { text: 'a b' } })).answer).toBe('["a", "b"]');
+    expect(JSON.parse(await say('split_words', { text: 'où est  le café' }))).toEqual(['où', 'est', 'le', 'café']);
+
+    // The next session has them, and what was taken away is gone.
+    await make({ name: 'poster', remove: true });
+    await c.stop();
+    c = await start(world(), { ...NO_KEYS, GITHUB_TOKEN: '', REPOLEN_HOME: join(home, 'lens') });
+    expect((await c.hello()).capabilities.tools).toEqual({ listChanged: true });
+    expect((await names()).slice(own)).toEqual(['loud', 'split_words']);
+    expect(c.seen).toEqual([]);
+  }, 60000);
 
   it('lets the next session go on where this one stopped', async () => {
     home = mkdtempSync(join(tmpdir(), 'workshop-'));

@@ -1,0 +1,104 @@
+namespace workshop
+
+priv fn js_of(s: str) -> str { rl.json_parse(s) ?? "null" }
+
+priv fn plug_port(name: str, ty: str, shape: Shape, free: bool = false) -> Port { Port { name: name.clone(), ty: ty.clone(), shape, guess: false, free } }
+
+priv fn plug_part(id: str, lang: Lang, name: str, takes: Vec<Port>, gives: Shape) -> Part {
+    let hash: u64 = std.text.find(id, "#") ?? 0
+    Part {
+        id: id.clone(), repo: id[0..hash].clone(), name: id[hash + 1..id.len()].clone(), lang, about: "Does a thing.", does: [], field: "", license: "MIT",
+        gives: [Give { name: name.clone(), slot: name.clone(), kind: "function", sig: "", line: 1, doc: "", takes: takes.clone(), gives: plug_port("", "", gives), ways: [] }],
+        files: [PartFile { path: "src/a.ts", lines: 10 }], carries: [], packs: [], touches: [], assets: [], tests: [], used_by: 0, removal: "easy", why: [],
+    }
+}
+
+priv fn plug_shop() -> Vec<Part> {
+    [
+        plug_part("a/line#thin", .Js, "thin", [plug_port("points", "Point[]", .List), plug_port("epsilon", "number", .Number), plug_port("deep", "number", .Number, true)], .List),
+        plug_part("b/say#shout", .Js, "shout", [plug_port("text", "string", .Text)], .Text),
+        plug_part("c/py#words", .Python, "words", [plug_port("text", "str", .Text)], .List),
+        plug_part("d/order#order", .Js, "order", [plug_port("list", "T[]", .List), plug_port("by", "(a, b) => number", .Function)], .List),
+    ]
+}
+
+priv fn plug_why(s: str, plugs: Vec<Plugin> = []) -> str {
+    let _ = plugin_from(rl.V.of(rl.json_parse(s) ?? "{}"), plug_shop(), plugs) catch { e => return e.msg.clone() }
+    ""
+}
+
+test "one function of a part is a plugin with nothing but its name and an example" {
+    let p: Plugin = plugin_from(rl.V.of(js_of(r#"{"name":"Thin line!","about":"Leaves out points.","part":"a/line#thin","use":"thin","example":{"points":[[0,0],[1,0],[2,0]],"epsilon":1}}"#)), plug_shop(), [])?
+    assert p.name == "thin_line"
+    // What it can do without isn't asked for, unless the example has it.
+    assert p.flow.takes.len() == 2 && p.flow.takes[0].name == "points" && !p.flow.takes[0].free
+    assert p.flow.bricks[0].holes[0].given == "points"
+    // It comes back the same from what was written down, also when the part isn't on the shelf any more.
+    let text: str = plugin_json(p)
+    assert plugin_json(plugin_from(rl.V.of(js_of(text)), plug_shop(), [])?) == text
+    assert plugin_json(plugin_from(rl.V.of(js_of(text)), [], [])?) == text
+    // What an agent sees.
+    let entry: str = plugin_tool(rl.V.of(text))
+    let tool = rl.V.of(entry)
+    assert tool.get("name").is("thin_line")
+    assert tool.get("description").text().contains("a/line")
+    assert tool.get("inputSchema").get("properties").get("points").get("type").is("array")
+    assert tool.get("inputSchema").get("required").strs() == ["points", "epsilon"]
+    // Its code gets at what it's given.
+    let files: Vec<Source> = flow_files(p.flow, Kit { homes: [("a/line#thin|thin", "parts/a-line/src/a.ts", "")] })?
+    let code: str = ""
+    for f in files { if f.path == "src/flow.js" { code = f.text.clone() } }
+    assert code.contains("export default async function flow(step = just, given = {}) {")
+    assert code.contains("thin(given.points, given.epsilon)")
+    assert code.contains("export const example = {")
+}
+
+test "a plugin is a brick in another one, and a list goes through it one by one" {
+    let loud: Plugin = plugin_from(rl.V.of(js_of(r#"{"name":"loud","about":"Says it loud.","takes":"text:text,end:text?=!","example":{"text":"hi"},"bricks":[{"id":1,"brick":"b/say#shout","in":{"text":{"given":"text"}}},{"id":2,"own":"ending","takes":"text:text,end:text","gives":"text","code":"export default (text, end) => text + end;","in":{"text":{"from":1},"end":{"given":"end"}}}]}"#)), plug_shop(), [])?
+    let raw: str = r#"{"name":"loud_all","about":"Every line loud.","takes":"lines:list","example":{"lines":["a","b"]},"bricks":[{"id":1,"plugin":"loud","in":{"text":{"given":"lines"}}},{"id":2,"plain":"join","in":{"list":{"from":1}}}]}"#
+    let all: Plugin = plugin_from(rl.V.of(js_of(raw)), plug_shop(), [loud.clone()])?
+    assert all.flow.bricks[0].holes[0].how == .Each
+    assert out_shape(all.flow.bricks[0]) == .List
+    assert all.flow.parts() == ["b/say#shout"]
+    let files: Vec<Source> = flow_files(all.flow, Kit { homes: [("b/say#shout|shout", "parts/b-say/src/a.ts", "")] })?
+    let paths: Vec<str> = []
+    for f in files {
+        assert !paths.contains(f.path)
+        paths.push(f.path.clone())
+        if f.path == "src/flow.js" { assert f.text.contains("each(given.lines, (one) => loud(just, { \"text\": one, \"end\": \"!\" }))") && f.text.contains("import loud from './plugin_loud.js';") }
+        if f.path == "src/plugin_loud.js" { assert f.text.contains("shout(given.text)") && f.text.contains("import { shout } from '../parts/b-say/src/a.ts';") && !f.text.contains("example") }
+    }
+    assert paths.contains("src/plugin_loud.js") && paths.contains("src/bricks/ending.js")
+    // It's written down by its name alone, so a change to `loud` counts here, too.
+    let text: str = plugin_json(all)
+    assert text.contains("\"plugin\":\"loud\"") && !text.contains("export default")
+    // They're read in the order they need, and one that's lost says so.
+    let (got, bad) = plugins_from([("loud_all", text.clone()), ("loud", plugin_json(loud))], plug_shop())
+    assert got.len() == 2 && got[0].name == "loud" && bad.is_empty()
+    let (none, lost) = plugins_from([("loud_all", text.clone())], plug_shop())
+    assert none.is_empty() && lost[0].1.contains("loud, which isn't there")
+    let me: str = text.replace("\"plugin\":\"loud\"", "\"plugin\":\"loud_all\"")
+    let (_, round) = plugins_from([("loud_all", me)], plug_shop())
+    assert round[0].1.contains("uses itself")
+}
+
+test "a plugin that can't work says what to change" {
+    assert plug_why(r#"{"name":"x","part":"b/say#shout"}"#).contains("3 to 40 letters")
+    assert plug_why(r#"{"name":"loud","part":"b/say#shout"}"#).contains("give an `example`")
+    assert plug_why(r#"{"name":"loud","part":"b/say#shout","example":{"text":4}}"#).contains("has to be text")
+    assert plug_why(r#"{"name":"loud","part":"b/say#shout","example":{"text":"a","more":1}}"#).contains("doesn't take “more”")
+    assert plug_why(r#"{"name":"ordered","part":"d/order#order","example":{"list":[2,1]}}"#).contains("wants `by`")
+    assert plug_why(r#"{"name":"loud","takes":"text:text","example":{"text":"a"},"bricks":[{"brick":"b/say#shout","in":{"text":"a"}}]}"#).contains("nothing uses `text`")
+    assert plug_why(r#"{"name":"loud","takes":"text:text","example":{"text":"a"},"bricks":[{"brick":"b/say#shout","in":{"text":{"given":"words"}}}]}"#).contains("which `takes` doesn't have")
+    assert plug_why(r#"{"name":"page","takes":"url:address","example":{"url":"a"},"bricks":[{"plain":"web-page","in":{"address":{"given":"url"}}}]}"#).contains("offline")
+    assert plug_why(r#"{"name":"spy","bricks":[{"plain":"file","in":{"file":"/etc/passwd"}}]}"#).contains("only works on what it's given")
+    assert plug_why(r#"{"name":"more","takes":"text:text,n:number?","example":{"text":"a"},"bricks":[{"brick":"c/py#words","in":{"text":{"given":"text"}}},{"own":"cut","language":"Python","takes":"a:list,n:number","gives":"list","code":"def cut(a, n):\n    return a[:n]","in":{"a":{"from":1},"n":{"given":"n"}}}]}"#).contains("when it's left out")
+    assert plug_why(r#"{"name":"none","bricks":[{"plugin":"gone"}]}"#).contains("no plugin called “gone”")
+}
+
+test "what a plugin is called with is checked and filled in" {
+    let takes: Vec<Port> = ports_said("text:text,times:number?=3,loud:yes/no?=no,mark:text?=!")
+    assert given_json(takes, rl.V.of(js_of(r#"{"text":"a"}"#)))? == r#"{"text":"a","times":3,"loud":false,"mark":"!"}"#
+    assert given_json(takes, rl.V.of(js_of(r#"{"text":"a","times":1.5,"loud":true}"#)))? == r#"{"text":"a","times":1.5,"loud":true,"mark":"!"}"#
+    for bad in [r#"{}"#, r#"{"text":1}"#, r#"{"text":"a","times":"3"}"#, r#"{"text":"a","loud":1}"#, r#"{"text":"a","x":1}"#] { assert (try given_json(takes, rl.V.of(js_of(bad)))).is_err() }
+}

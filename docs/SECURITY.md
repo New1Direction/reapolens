@@ -52,6 +52,9 @@ Added after the two reviews, so nobody but its author has looked at it for secur
 - **Examples and links run your shelf's code.** `like`, `links`, their buttons in the app, and `find_parts` when an AI passes
   `examples`, call parts in the same sandbox `try` uses: no network, no writing outside its own folder, no home folder. An AI that
   is connected can start this by itself, the way it can start a build. Without `examples`, `find_parts` runs nothing.
+- Plugins (`make_plugin`, `repolen plugin`) are code from the shelf and code an agent wrote, and an agent can call them without asking
+  again. They always run in that sandbox, offline. What they're given goes in through standard input and is in no file. A plugin's
+  answer is made by a stranger's code, so an agent should read it as data.
 - `build --prove` loads the copied code, so it runs it. On macOS that happens in a sandbox without network, without
   writing, without starting programs, and without reading your home folder outside the new project. A part made to try
   all of that got nowhere (2026-12-24, by hand). On other systems `--prove` refuses.

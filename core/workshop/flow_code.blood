@@ -75,6 +75,10 @@ priv struct Writer {
 /// The value that goes into a plug, with `item` in the place of a list that's handed over one by one.
 priv fn Writer.value(w: Writer, f: Flow, h: Hole, item: str) -> str {
     if h.loose { return "pasted" }
+    if !h.given.is_empty() {
+        let name: str = given_name(h.given, w.py)
+        return match h.how { .Each => item.clone(), .Convert => if adapter(f.given_shape(h.given), h.port.shape) is .Some(a) { adapted(if w.py { a.py } else { a.js }, name) } else { name }, _ => name }
+    }
     if h.from == 0 { return literal(h.port, h.value, w.py) }
     let src: u64 = f.at(h.from) ?? return if w.py { "None" } else { "undefined" }
     let name: str = result_name(f, src)
@@ -84,6 +88,25 @@ priv fn Writer.value(w: Writer, f: Flow, h: Hole, item: str) -> str {
         .Itself => w.calls[src].clone(),
         .Convert => if adapter(out_shape(f.bricks[src]), h.port.shape) is .Some(a) { adapted(if w.py { a.py } else { a.js }, name) } else { name },
     }
+}
+
+/// How the code of a build gets at one of the things it's given.
+priv fn given_name(name: str, py: bool) -> str { if py { "given.get(${rl.jstr(name)})" } else if name == ident(name) { "given.$name" } else { "given[${rl.jstr(name)}]" } }
+
+priv fn Flow.given_shape(f: Flow, name: str) -> Shape {
+    for p in f.takes { if p.name == name { return p.shape } }
+    .Unknown
+}
+
+/// What another build is handed, by name. What it can do without is left to it, unless it says what that is then.
+priv fn Writer.hand_over(w: Writer, f: Flow, holes: Vec<Hole>, items: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for i in 0..holes.len() {
+        let h: view Hole = holes[i]
+        if h.open() && h.port.base.is_empty() { continue }
+        out.push("${rl.jstr(h.port.name)}: ${if h.open() { literal(h.port, h.port.base, w.py) } else { w.value(f, h, items[i]) }}")
+    }
+    "just, ${if w.py { "{" } else { "{ " }}${std.text.join(out, ", ")}${if w.py { "}" } else { " }" }}"
 }
 
 /// What goes between the brackets.
@@ -139,8 +162,8 @@ priv fn Writer.call(w: Writer, f: Flow, at: u64) -> str {
     let items: Vec<str> = []
     let lists: Vec<str> = []
     for h in b.holes {
-        let item: str = if h.from != 0 && h.how == .Each && lists.len() < 5 { ITEMS[lists.len()].clone() } else { "" }
-        if !item.is_empty() && f.at(h.from) is .Some(src) { lists.push(result_name(f, src)) }
+        let item: str = if h.fed() && h.how == .Each && lists.len() < 5 { ITEMS[lists.len()].clone() } else { "" }
+        if !item.is_empty() { if !h.given.is_empty() { lists.push(given_name(h.given, w.py)) } else if f.at(h.from) is .Some(src) { lists.push(result_name(f, src)) } }
         items.push(item)
     }
     let me: str = w.calls[at].clone()
@@ -162,7 +185,7 @@ priv fn Writer.call(w: Writer, f: Flow, at: u64) -> str {
             let given: str = if b.what == "field" { "" } else { w.fill(f, rest, names, side) }
             if far { "${b.what}($self_, '${b.way}'${if given.is_empty() { "" } else { ", $given" }})" } else if b.what == "field" { "$self_.${b.way}" } else { "$self_.${b.way}($given)" }
         },
-        _ => if b.kind == .Plain && b.ref == "text" { w.value(f, b.holes[0], items[0]) } else { "$me(${w.fill(f, b.holes, items, side)})" },
+        _ => if b.kind == .Plain && b.ref == "text" { w.value(f, b.holes[0], items[0]) } else if b.kind == .Plug { "$me(${w.hand_over(f, b.holes, items)})" } else { "$me(${w.fill(f, b.holes, items, side)})" },
     }
     if lists.is_empty() { return body }
     let args: Vec<str> = []
@@ -309,10 +332,67 @@ pub fn flow_files(f: Flow, k: Kit) -> Vec<Source> fails { rl.Thrown } {
     if !gaps.is_empty() { fail rl.Thrown { msg: gaps[0].2.clone() } }
     let py: bool = k.py
     let out: Vec<Source> = []
+    let plain: Vec<str> = []
+    row_files(f, k, "", mut out, mut plain)?
+    f.plug_files(k, mut out, mut plain, 0)?
+    let sides: Vec<str> = f.sides_of(if py { .Python } else { .Js })
+    let again: str = whens(f, py)
+    if py {
+        out.push(Source { path: "wiring/plain.py", text: plain_code(PY_PLAIN, plain, "# ") })
+        if !again.is_empty() { out.push(Source { path: "wiring/live.py", text: PY_LIVE.trim_start().clone() }) }
+        out.push(Source { path: "run.py", text: py_script(PY_RUN, k.roots).replace("LIMIT = 40", "LIMIT = 90").replace("ROOM = 20000", "ROOM = ${text_room(f)}") })
+        if !k.packs.is_empty() {
+            out.push(Source { path: "requirements.txt", text: pip_list(k.packs) })
+        }
+    } else {
+        out.push(Source { path: "src/plain.js", text: plain_code(JS_PLAIN, plain, "// ") })
+        if !again.is_empty() { out.push(Source { path: "src/live.js", text: JS_LIVE.trim_start().clone() }) }
+        out.push(Source { path: "run.mjs", text: js_script(JS_RUN, k.types, k.alias).replace("LIMIT = 40", "LIMIT = 90").replace("ROOM = 20000", "ROOM = ${text_room(f)}") })
+        out.push(Source { path: "package.json", text: flow_package(f.name, k.packs, sides.contains("python") && !k.beside("python").homes.is_empty()) })
+        if !sides.is_empty() { out.push(Source { path: "src/other.js", text: JS_OTHER.trim_start().clone() }) }
+    }
+    if sides.contains("python") {
+        let side: Kit = k.beside("python")
+        out.push(Source { path: "python_side.py", text: py_script(PY_SIDE.trim_start().clone(), side.roots) })
+        out.push(Source { path: "wiring/plain.py", text: plain_code(PY_PLAIN, ["just"], "# ") })
+        if !side.packs.is_empty() { out.push(Source { path: "requirements.txt", text: pip_list(side.packs) }) }
+    }
+    if again.contains("screen") { out.push(Source { path: "${flow_home(py)}/screen.html", text: SCREEN_PAGE.trim_start().clone() }) }
+    out.push(Source { path: "build.json", text: "${rl.json_pretty(flow_json(f))}\n" })
+    // The secret part of its address stays on this Mac.
+    if f.shared() { out.push(Source { path: ".gitignore", text: ".code\nnode_modules/\n__pycache__/\n" }) }
+    let papers: str = origin_papers(f)
+    if !papers.is_empty() { out.push(Source { path: "${flow_home(py)}/bricks/NOTICE.md", text: papers }) }
+    out.push(Source { path: "README.md", text: flow_readme(f, k, whole_license(k.license, f)) })
+    out
+}
+
+/// The file of a build that's used as a brick: `plugin_smooth.js`.
+priv fn plug_file(name: str, py: bool) -> str { "plugin_$name.${if py { "py" } else { "js" }}" }
+
+/// The files of the builds inside of this one, each once.
+priv fn Flow.plug_files(f: Flow, k: Kit, mut out: Vec<Source>, mut plain: Vec<str>, deep: u64) fails { rl.Thrown } {
+    if deep > MOST_DEEP { fail rl.Thrown { msg: "plugins can be in each other $MOST_DEEP deep, not more" } }
+    for b in f.bricks {
+        for x in b.inner {
+            if had_file(out, "${flow_home(k.py)}/${plug_file(b.ref, k.py)}") { continue }
+            row_files(x, k, b.ref, mut out, mut plain)?
+            x.plug_files(k, mut out, mut plain, deep + 1)?
+        }
+    }
+}
+
+/// How deep a plugin can be in others.
+pub const MOST_DEEP: u64 = 6
+
+/// One row of bricks as a file of code, with the files of the pieces written for it. `inner` is its name when it's a brick
+/// of another one. `plain` collects the everyday steps that any of them use.
+priv fn row_files(f: Flow, k: Kit, inner_: str, mut out: Vec<Source>, mut used: Vec<str>) fails { rl.Thrown } {
+    let py: bool = k.py
     // Names, each only once, and none that the code itself uses.
     let taken: Set<str> = Set.new()
-    for x in ["step", "flow", "just", "each", "settle", "run", "json", "datetime", "pathlib", "sys", "lambda", "pasted", "one", "two", "three", "four", "five", "when", "WHEN", "stay"] { let _ = taken.insert(x.clone()) }
-    let sides: Vec<str> = f.sides()
+    for x in ["given", "example", "step", "flow", "just", "each", "settle", "run", "json", "datetime", "pathlib", "sys", "lambda", "pasted", "one", "two", "three", "four", "five", "when", "WHEN", "stay"] { let _ = taken.insert(x.clone()) }
+    let sides: Vec<str> = f.sides_of(if py { .Python } else { .Js })
     if !sides.is_empty() { for x in ["other", "named", "value", "method", "field"] { let _ = taken.insert(x.clone()) } }
     for i in 0..f.bricks.len() { let _ = taken.insert(result_name(f, i)) }
     let w = Writer { py, calls: [] }
@@ -331,6 +411,14 @@ pub fn flow_files(f: Flow, k: Kit) -> Vec<Source> fails { rl.Thrown } {
         let key: str = if b.kind == .Own { "own|${b.ref}|${b.code}" } else { "${b.kind == .Plain}|${b.ref}|$inner" }
         if known.lookup(key) is .Some(had) {
             w.calls.push(had.clone())
+            continue
+        }
+        if b.kind == .Plug {
+            let n: str = b.ref.clone()
+            while !taken.insert(n.clone()) { n = "${n}_" }
+            known.insert(key, n.clone())
+            w.calls.push(n.clone())
+            imports.push(if py { "from wiring.plugin_${b.ref} import flow as $n" } else { "import $n from './${plug_file(b.ref, false)}';" })
             continue
         }
         if b.kind == .Plain {
@@ -399,24 +487,23 @@ pub fn flow_files(f: Flow, k: Kit) -> Vec<Source> fails { rl.Thrown } {
     }
     if f.loose() { plain.push("pasted") }
     if loops { plain.push("each") }
-    let again: str = whens(f, py)
+    let again: str = if inner_.is_empty() { whens(f, py) } else { "" }
     plain.push("just")
+    for x in plain { add_once(mut used, x) }
     let title: str = if f.name.is_empty() { "A build" } else { f.name.clone() }
+    let gets: Vec<str> = []
+    for p in f.takes { gets.push("${p.name} (${p.shape.label()}${if p.free { ", can be left out" } else { "" }})") }
+    let with_: str = if gets.is_empty() { "" } else { "`given` has ${rl.one_line(std.text.join(gets, ", "), 300)}." }
+    let sample: str = if f.example.is_empty() || !inner_.is_empty() { "" } else { data(f.example, py) ?? "" }
     if py {
-        let head: str = "\"\"\"${title.replace("\\", "").replace("\"", "'")}. Made with ReapoLens: one line for each brick.\n\n`step` runs a brick; whoever calls `flow` may pass their own to watch what comes out of each.\n\"\"\"\n"
+        let head: str = "\"\"\"${title.replace("\\", "").replace("\"", "'")}. Made with ReapoLens: one line for each brick.\n\n`step` runs a brick; whoever calls `flow` may pass their own to watch what comes out of each.\n${if with_.is_empty() { "" } else { "${with_.replace("\\", "").replace("\"", "'")}\n" }}\"\"\"\n"
         let all: str = std.text.join(lines, "\n")
         for m in ["datetime", "json", "pathlib"] { if all.contains("$m.") { head.push("import $m\n") } }
         for x in imports { head.push("$x\n") }
-        head.push("from wiring.plain import ${std.text.join(plain, ", ")}\n\n\ndef flow(step=just):\n$all\n    return ${if ends.len() == 1 { ends[0].clone() } else { py_ends(ends) }}\n${if again.is_empty() { "" } else { "\n\n# What sets it off, again and again.\nWHEN = $again\n" }}")
-        out.push(Source { path: "wiring/flow.py", text: head })
-        out.push(Source { path: "wiring/plain.py", text: plain_code(PY_PLAIN, plain, "# ") })
-        if !again.is_empty() { out.push(Source { path: "wiring/live.py", text: PY_LIVE.trim_start().clone() }) }
-        out.push(Source { path: "run.py", text: py_script(PY_RUN, k.roots).replace("LIMIT = 40", "LIMIT = 90").replace("ROOM = 20000", "ROOM = ${text_room(f)}") })
-        if !k.packs.is_empty() {
-            out.push(Source { path: "requirements.txt", text: pip_list(k.packs) })
-        }
+        head.push("from wiring.plain import ${std.text.join(plain, ", ")}\n${if sample.is_empty() { "" } else { "\nEXAMPLE = $sample\n" }}\n\ndef flow(step=just${if f.takes.is_empty() { "" } else { ", given={}" }}):\n$all\n    return ${if ends.len() == 1 { ends[0].clone() } else { py_ends(ends) }}\n${if again.is_empty() { "" } else { "\n\n# What sets it off, again and again.\nWHEN = $again\n" }}")
+        out.push(Source { path: if inner_.is_empty() { "wiring/flow.py" } else { "wiring/${plug_file(inner_, true)}" }, text: head })
     } else {
-        let head: str = "// ${rl.one_line(title, 100)}. Made with ReapoLens: one line for each brick.\n// `step` runs a brick; whoever calls `flow` may pass their own to watch what comes out of each.\n"
+        let head: str = "// ${rl.one_line(title, 100)}. Made with ReapoLens: one line for each brick.\n// `step` runs a brick; whoever calls `flow` may pass their own to watch what comes out of each.\n${if with_.is_empty() { "" } else { "// $with_\n" }}"
         for x in imports { head.push("$x\n") }
         let all: str = std.text.join(lines, "\n")
         if !afar.is_empty() {
@@ -425,28 +512,9 @@ pub fn flow_files(f: Flow, k: Kit) -> Vec<Source> fails { rl.Thrown } {
             head.push("import { ${std.text.join(uses, ", ")} } from './other.js';\n")
         }
         let far: str = if afar.is_empty() { "" } else { "\n// These run in a program of their own, next to this one.\n${std.text.join(afar, "\n")}\n" }
-        head.push("import { ${std.text.join(plain, ", ")} } from './plain.js';\n$far\nexport default async function flow(step = just) {\n${std.text.join(lines, "\n")}\n  return ${if ends.len() == 1 { ends[0].clone() } else { "{ ${std.text.join(ends, ", ")} }" }};\n}\n${if again.is_empty() { "" } else { "\n// What sets it off, again and again.\nexport const when = $again;\n" }}")
-        out.push(Source { path: "src/flow.js", text: head })
-        out.push(Source { path: "src/plain.js", text: plain_code(JS_PLAIN, plain, "// ") })
-        if !again.is_empty() { out.push(Source { path: "src/live.js", text: JS_LIVE.trim_start().clone() }) }
-        out.push(Source { path: "run.mjs", text: js_script(JS_RUN, k.types, k.alias).replace("LIMIT = 40", "LIMIT = 90").replace("ROOM = 20000", "ROOM = ${text_room(f)}") })
-        out.push(Source { path: "package.json", text: flow_package(f.name, k.packs, sides.contains("python") && !k.beside("python").homes.is_empty()) })
-        if !sides.is_empty() { out.push(Source { path: "src/other.js", text: JS_OTHER.trim_start().clone() }) }
+        head.push("import { ${std.text.join(plain, ", ")} } from './plain.js';\n$far${if sample.is_empty() { "" } else { "\nexport const example = $sample;\n" }}\nexport default async function flow(step = just${if f.takes.is_empty() { "" } else { ", given = {}" }}) {\n${std.text.join(lines, "\n")}\n  return ${if ends.len() == 1 { ends[0].clone() } else { "{ ${std.text.join(ends, ", ")} }" }};\n}\n${if again.is_empty() { "" } else { "\n// What sets it off, again and again.\nexport const when = $again;\n" }}")
+        out.push(Source { path: if inner_.is_empty() { "src/flow.js" } else { "src/${plug_file(inner_, false)}" }, text: head })
     }
-    if sides.contains("python") {
-        let side: Kit = k.beside("python")
-        out.push(Source { path: "python_side.py", text: py_script(PY_SIDE.trim_start().clone(), side.roots) })
-        out.push(Source { path: "wiring/plain.py", text: plain_code(PY_PLAIN, ["just"], "# ") })
-        if !side.packs.is_empty() { out.push(Source { path: "requirements.txt", text: pip_list(side.packs) }) }
-    }
-    if again.contains("screen") { out.push(Source { path: "${flow_home(py)}/screen.html", text: SCREEN_PAGE.trim_start().clone() }) }
-    out.push(Source { path: "build.json", text: "${rl.json_pretty(flow_json(f))}\n" })
-    // The secret part of its address stays on this Mac.
-    if f.shared() { out.push(Source { path: ".gitignore", text: ".code\nnode_modules/\n__pycache__/\n" }) }
-    let papers: str = origin_papers(f)
-    if !papers.is_empty() { out.push(Source { path: "${flow_home(py)}/bricks/NOTICE.md", text: papers }) }
-    out.push(Source { path: "README.md", text: flow_readme(f, k, whole_license(k.license, f)) })
-    out
 }
 
 /// How much text of a result the runner hands on. What was pasted is wanted back whole.

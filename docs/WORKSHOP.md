@@ -381,6 +381,20 @@ the next one takes it, and so on. Each connector has a shape, and only what fits
 One build has up to 40 bricks in JavaScript (with TypeScript), Python, Java, Go, Rust, Rattle, C and C++, also mixed. Bricks in a second language run in a program of their own next to the build, in a sandbox like its own. C and C++ need Apple's command line tools: ReapoLens compiles the part together with one line of C++ for everything it offers, in a sandbox that may only write to the build's folder, and offers what can be called: what gave something back in `try` comes first, and what only wanted better input than made-up numbers is there too. Memory errors end with a message instead of a wrong answer. A function that leans on code the part didn't bring says which code when it's called. A function that wants another C function as an argument can't be called, because a build has none to give. Java and Go are compiled the same way, with the JDK and the Go that are on this Mac. Go's generic functions work with any value, text, numbers and whole numbers; ReapoLens picks what fits. When a Java or Go function changes its input instead of giving something back, that's what comes out. **Rust becomes WebAssembly**, with the Rust that's on this Mac: a brick in it has no files, no network, no other programs and no clock to reach for, whatever its code says. A function that needs one of those says so when it's called. ReapoLens compiles the whole crate as it is, with the switches that are on by themselves, and writes a line for everything it offers; what Rust doesn't take is left out. Rattle runs the same way, without its proofs. A build with Java, Go, Rust, C or C++ in it can't be kept as a project yet. Plain data goes between them; a class or an open connection stays with the bricks of its language. Parts that need a web page,
 or that only run in Bun or Deno, can be laid out but not run.
 
+### Plugins: builds that others use
+
+A build that says what it's given is a plugin: a tool for your coding agent, a command for you, and a brick for other plugins.
+Agents make them with [`make_plugin`](../mcp/README.md#plugins-tools-an-agent-makes-itself), and you can, too:
+
+```sh
+repolen plugin loud.json              # make one: {"name", "about", "part", "use", "example"} or with "takes" and "bricks"
+repolen plugins                       # what's there
+repolen plugin loud text="it works"   # run it
+repolen plugin loud --show            # how it's made; also --undo and --remove
+```
+
+They only work on what they're handed. Bricks that start by themselves, read a file, show a page or go on the internet don't fit in one.
+
 ### Making a brick of a part builds can't run
 
 **Make it a brick**, next to a part on the Shelf that builds can't run, has your own Claude Code write that one piece again in

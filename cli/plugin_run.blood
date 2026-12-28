@@ -1,0 +1,375 @@
+namespace repolen
+
+// Plugins on disk and at work. Each is one readable file in `~/.repolen/plugins`, read again whenever it's needed, so
+// whoever changes it, an agent or the user by hand, sees the change at the next call. Nothing replaces a plugin that works
+// but one that works as well, for everything that uses it.
+
+const MOST_PLUGINS: u64 = 60
+const MOST_PLUGIN_BYTES: u64 = 400000
+/// What a plugin may be called with, in bytes.
+const MOST_GIVEN: u64 = 2000000
+
+pub fn plugins_dir(shelf: str) -> str { "${workshop.folder_of(shelf)}/plugins" }
+
+priv fn older_dir(shelf: str, name: str) -> str { "${plugins_dir(shelf)}/.old/$name" }
+
+/// All of them as they were written down, by name.
+pub fn written_plugins(shelf: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    if shelf.is_empty() { return out }
+    for e in std.sys.Fs.list(plugins_dir(shelf)) ?? [] {
+        if !e.name.ends_with(".json") { continue }
+        let name: str = e.name[0..e.name.len() - 5].clone()
+        let real: str = workshop.plugin_name(name) catch { _ => continue }
+        if real != name { continue }
+        let text: str = std.sys.Fs.read_text("${plugins_dir(shelf)}/${e.name}") ?? continue
+        if text.len() > MOST_PLUGIN_BYTES { continue }
+        let v: str = rl.json_canon(text) ?? continue
+        if rl.V.of(v).get("name").is(name) { out.push((name, v)) }
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+/// Changes when any of them does.
+pub fn plugins_mark(shelf: str) -> str needs { std.sys.Fs } {
+    let all: str = ""
+    for p in written_plugins(shelf) { all.push(workshop.plugin_tool(rl.V.of(p.1))) }
+    if all.is_empty() { "" } else { sum_of(all) }
+}
+
+/// The entries of the plugins in an agent's list of tools.
+pub fn plugin_tools(shelf: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for p in written_plugins(shelf) { if tool_entry(p.0).is_none() && out.len() < MOST_PLUGINS { out.push(workshop.plugin_tool(rl.V.of(p.1))) } }
+    out
+}
+
+/// This one and all it's made of, whatever the order.
+priv fn with_inner(all: Vec<(str, str)>, name: str) -> Vec<(str, str)> {
+    let names: Vec<str> = [name.clone()]
+    let i: u64 = 0
+    while i < names.len() {
+        for p in all { if p.0 == names[i] { for u in workshop.plugin_uses(rl.V.of(p.1)) { workshop.add_once(mut names, u) } } }
+        i += 1
+    }
+    let out: Vec<(str, str)> = []
+    for p in all { if names.contains(p.0) { out.push(p.clone()) } }
+    out
+}
+
+/// Every plugin that has this one inside, however deep.
+priv fn users_of(all: Vec<(str, str)>, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in all {
+        if p.0 == name { continue }
+        for x in with_inner(all, p.0) { if x.0 == name { workshop.add_once(mut out, p.0) } }
+    }
+    out
+}
+
+/// One plugin, read together with what it uses.
+priv fn plugin_of(all: Vec<(str, str)>, name: str, parts: Vec<workshop.Part>) -> workshop.Plugin fails { rl.Thrown } {
+    let (got, bad) = workshop.plugins_from(with_inner(all, name), parts)
+    for p in got { if p.name == name { return p.clone() } }
+    // What's wrong with something inside is the reason, not that this one can't be read without it.
+    let why: str = ""
+    for b in bad { if why.is_empty() || b.0 != name && !why.contains(": ") { why = if b.0 == name { b.1.clone() } else { "${b.0}: ${b.1}" } } }
+    fail thrown(if why.is_empty() { "there is no plugin called $name" } else { why })
+}
+
+/// The folder this version of it runs in. Every version has its own, so one that's at work isn't pulled away.
+priv fn plugin_room(shelf: str, all: Vec<(str, str)>, name: str) -> str {
+    let whole_: str = ""
+    for p in with_inner(all, name) { whole_.push("${p.1}\n") }
+    "${runs_dir(shelf)}/plugins/$name-${sum_of(whole_)}"
+}
+
+/// Old versions have folders, too. Only the newest few stay: going back to an older one lays it out anew.
+priv fn sweep_rooms(shelf: str, name: str) needs { std.sys.Fs } {
+    let top: str = "${runs_dir(shelf)}/plugins"
+    let rooms: Vec<(i64, str)> = []
+    for e in std.sys.Fs.list(top) ?? [] {
+        if e.kind != .Dir || !e.name.starts_with("$name-") { continue }
+        let s = std.sys.Fs.stat("$top/${e.name}/at") catch { _ => continue }
+        rooms.push((s.modified.ns, e.name.clone()))
+    }
+    rooms.sort_by { a, b => b.0.cmp(a.0) }
+    for i in 0..rooms.len() { if i >= 4 { let _ = try std.sys.Fs.remove_tree("$top/${rooms[i].1}") } }
+}
+
+/// What came of a call.
+pub struct PluginRun {
+    pub works: bool = true,
+    pub why: str = "",
+    /// JSON, and how many letters of it were left out.
+    pub answer: str = "",
+    pub more: u64 = 0,
+    pub license: str = "",
+    /// What each brick gave, in a few words.
+    pub steps: Vec<str> = [],
+}
+
+/// Gets its files in place. When this version ran before, that takes nothing from the shelf.
+priv fn ready_plugin(all: Vec<(str, str)>, name: str, packages: bool, set: Settings) -> (Ready, workshop.Flow) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { rl.Thrown } {
+    let room: str = plugin_room(set.shelf, all, name)
+    let at: str = (std.sys.Fs.read_text("$room/at") ?? "").trim().clone()
+    if at.starts_with("/") && (std.sys.Fs.exists("$at/kit.json") ?? false) {
+        let f: workshop.Flow = plugin_of(all, name, [])?.flow
+        return (Ready { dir: at, kit: workshop.kit_from(rl.V.of(rl.json_parse(std.sys.Fs.read_text("$at/kit.json") ?? "{}") ?? "{}")) }, f)
+    }
+    let bad: Vec<str> = []
+    let shelf: Vec<Shelved> = read_shelf(set.shelf, mut bad)
+    let f: workshop.Flow = plugin_of(all, name, all_parts(shelf))?.flow
+    let r: Ready = ready_flow(f, shelf, room, set.github_token, kept_repos(set.shelf))?
+    if !r.missing.is_empty() {
+        if !packages { fail thrown("its parts need ${workshop.count(r.missing.len(), "package")} from ${if r.kit.py { "PyPI" } else { "npm" }}: ${std.text.join(r.missing, ", ")}. If the user is fine with getting them, call it again with packages: true") }
+        fetch_packs(r, set.ways)?
+    }
+    try { std.sys.Fs.write_atomic("$room/at", std.bytes.of_str("${r.dir}\n"))? } catch { e => fail thrown("could not write in $room: ${e.kind.message()}") }
+    (r, f)
+}
+
+/// Runs a plugin out of `all`, which can have one in it that isn't kept yet.
+priv fn call_plugin(all: Vec<(str, str)>, name: str, args: rl.V, packages: bool, set: Settings) -> PluginRun needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { rl.Thrown } {
+    let (r, f) = ready_plugin(all, name, packages, set)?
+    let given: str = workshop.given_json(f.takes, args)?
+    if given.len() > MOST_GIVEN { fail thrown("that's too much at once: a plugin takes up to ${MOST_GIVEN / 1000000} MB") }
+    let run: Running = start_flow(r, f, How { given }, set.ways)?
+    let out = PluginRun { license: r.kit.license.clone() }
+    let on: bool = true
+    while on {
+        for t in run.more() {
+            if t.done {
+                on = false
+                if !t.how.is_empty() { out.works = false; out.why = t.why.clone() }
+                out.answer = t.answer.clone()
+                out.more = t.more
+            } else if t.at > 0 && t.at <= f.bricks.len() && !t.how.is_empty() {
+                let b: view workshop.Brick = f.bricks[t.at - 1]
+                if t.how == "+" { out.steps.push("${b.name} gave ${workshop.told_text(t)}") } else {
+                    out.works = false
+                    out.why = "brick ${b.id} (${b.name}): ${t.why}"
+                }
+            }
+        }
+    }
+    run.stop()
+    out
+}
+
+/// A plugin that an agent or the terminal calls by its name.
+pub fn use_plugin(name: str, args: rl.V, set: Settings) -> PluginRun needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { rl.Thrown } {
+    let r: PluginRun = call_plugin(written_plugins(set.shelf), name, args, false, set)?
+    if !r.works { fail thrown(r.why) }
+    r
+}
+
+/// Its answer the way somebody reads it: a text as it is, anything else as JSON.
+pub fn PluginRun.said(r: PluginRun) -> str {
+    let v = rl.V.of(r.answer)
+    let text: str = if r.more == 0 && v.is_str() { v.text() } else { r.answer.clone() }
+    if r.more == 0 { text } else { "$text\n[cut here: ${r.more} more characters]" }
+}
+
+/// Whether there's a plugin of this name, and how it was written down.
+pub fn written_plugin(shelf: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    for p in written_plugins(shelf) { if p.0 == name { return .Some(p.1.clone()) } }
+    .None
+}
+
+/// Puts what's new into what was there. The way it's made is one thing: new bricks replace all the old ones.
+priv fn mixed_in(old: str, new: rl.V) -> str {
+    let o = rl.Obj.new()
+    let was = rl.V.of(old)
+    let made: bool = new.get("part").is_str() || !new.get("bricks").list().is_empty()
+    for k in ["name", "about", "takes", "example", "bricks", "part", "use"] {
+        let v: rl.V = new.get(k)
+        if !v.nullish() { o.val(k, v) } else if !(made && one_way(k)) && !was.get(k).nullish() && !(k == "takes" && new.get("part").is_str()) { o.val(k, was.get(k)) }
+    }
+    o.done()
+}
+
+priv fn one_way(k: str) -> bool { workshop.one_of(k, ["bricks", "part", "use"]) }
+
+/// The next free number among the versions that were replaced.
+priv fn older_ones(shelf: str, name: str) -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = []
+    for e in std.sys.Fs.list(older_dir(shelf, name)) ?? [] {
+        if !e.name.ends_with(".json") { continue }
+        let n: f64 = std.num.parse_f64(e.name[0..e.name.len() - 5]) catch { _ => continue }
+        out.push(n.to_u64())
+    }
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+priv const MOST_OLDER: u64 = 30
+
+priv fn put_plugin(shelf: str, name: str, text: str) needs { std.sys.Fs } fails { rl.Thrown } {
+    try {
+        std.sys.Fs.make_dir_all(plugins_dir(shelf))?
+        std.sys.Fs.write_atomic("${plugins_dir(shelf)}/$name.json", std.bytes.of_str("${rl.json_pretty(text)}\n"))?
+    } catch { e => fail thrown("could not keep the plugin: ${e.kind.message()}") }
+}
+
+/// Lays the version that's there now with the older ones.
+priv fn put_by(shelf: str, name: str, old: str) needs { std.sys.Fs } fails { rl.Thrown } {
+    let had: Vec<u64> = older_ones(shelf, name)
+    let n: u64 = if had.is_empty() { 1 } else { had[had.len() - 1] + 1 }
+    try {
+        std.sys.Fs.make_dir_all(older_dir(shelf, name))?
+        std.sys.Fs.write_atomic("${older_dir(shelf, name)}/$n.json", std.bytes.of_str("${rl.json_pretty(old)}\n"))?
+    } catch { e => fail thrown("could not keep the older version, so nothing was changed: ${e.kind.message()}") }
+    if had.len() >= MOST_OLDER { let _ = try std.sys.Fs.remove("${older_dir(shelf, name)}/${had[0]}.json") }
+}
+
+/// `all` with this one in it, in the place of the one that had its name.
+priv fn with_new(all: Vec<(str, str)>, name: str, text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for p in all { if p.0 != name { out.push(p.clone()) } }
+    out.push((name.clone(), text.clone()))
+    out
+}
+
+/// Runs a new version with its example, and everything that uses it with theirs. Fails when one of them doesn't work.
+priv fn prove_plugin(all: Vec<(str, str)>, name: str, packages: bool, set: Settings) -> PluginRun needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { rl.Thrown } {
+    let mine: str = ""
+    for p in all { if p.0 == name { mine = p.1.clone() } }
+    let sample: str = rl.V.of(mine).get("example").json_or("{}")
+    let r: PluginRun = call_plugin(all, name, rl.V.of(sample), packages, set)?
+    if !r.works { fail thrown("it doesn't work with its example, so it wasn't kept. ${r.why}") }
+    for u in users_of(all, name) {
+        let theirs: str = ""
+        for p in all { if p.0 == u { theirs = p.1.clone() } }
+        let its: str = rl.V.of(theirs).get("example").json_or("{}")
+        let used = try call_plugin(all, u, rl.V.of(its), packages, set)
+        let why: str = match used { .Ok(x) => if x.works { "" } else { x.why.clone() }, .Err(e) => e.msg.clone() }
+        if !why.is_empty() { fail thrown("$u uses it and would stop working, so nothing was changed. $why") }
+    }
+    r
+}
+
+/// Makes a plugin, changes one, goes back to an older version, or takes one away: all that `make_plugin` can do.
+pub fn make_plugin(args: rl.V, set: Settings) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { rl.Thrown } {
+    let name: str = workshop.plugin_name(args.get("name").text())?
+    if tool_entry(name).is_some() { fail thrown("$name is one of ReapoLens's own tools. Take another name") }
+    let all: Vec<(str, str)> = written_plugins(set.shelf)
+    let old: Option<str> = .None
+    for p in all { if p.0 == name { old = .Some(p.1.clone()) } }
+    let o = rl.Obj.new()
+    o.text("plugin", name)
+    if args.get("remove").truthy() {
+        let was: str = old ?? fail thrown("there is no plugin called $name")
+        let users: Vec<str> = users_of(all, name)
+        if !users.is_empty() { fail thrown("${std.text.join(users, ", ")} ${if users.len() == 1 { "uses" } else { "use" }} it. Change ${if users.len() == 1 { "that" } else { "those" }} first") }
+        put_by(set.shelf, name, was)?
+        try { std.sys.Fs.remove("${plugins_dir(set.shelf)}/$name.json")? } catch { e => fail thrown("could not remove it: ${e.kind.message()}") }
+        o.text("next", "It's gone from the tools. make_plugin with undo: true brings it back.")
+        return o.done()
+    }
+    let changes: bool = false
+    for k in ["about", "takes", "bricks", "part", "use", "example"] { changes = changes || !args.get(k).nullish() }
+    if args.get("try").is_obj() && !changes {
+        if old.is_none() { fail thrown("there is no plugin called $name") }
+        let r: PluginRun = call_plugin(all, name, args.get("try"), false, set)?
+        if !r.works { fail thrown(r.why) }
+        o.raw("steps", rl.json_list(r.steps))
+        o.text("answer", r.said())
+        return o.done()
+    }
+    if !changes && !args.get("undo").truthy() {
+        let was: str = old ?? fail thrown("there is no plugin called $name. To make one, give about, example, and either part or bricks")
+        o.raw("made", was)
+        o.raw("usedBy", rl.json_list(users_of(all, name)))
+        o.int("olderVersions", older_ones(set.shelf, name).len())
+        o.text("next", "To change it, call make_plugin with its name and only what's new. `undo: true` goes back to the version before.")
+        return o.done()
+    }
+    let text: str = ""
+    let back: Option<u64> = .None
+    if args.get("undo").truthy() {
+        let had: Vec<u64> = older_ones(set.shelf, name)
+        if had.is_empty() { fail thrown("there is no older version of $name") }
+        back = .Some(had[had.len() - 1])
+        text = rl.json_parse(std.sys.Fs.read_text("${older_dir(set.shelf, name)}/${had[had.len() - 1]}.json") ?? "") catch { _ => fail thrown("the older version of $name can't be read") }
+    } else {
+        if old.is_none() && all.len() >= MOST_PLUGINS { fail thrown("there are $MOST_PLUGINS plugins already, and an agent reads the whole list. Remove some first") }
+        let bad: Vec<str> = []
+        let said: str = mixed_in(old ?? "{}", args)
+        let parts: Vec<workshop.Part> = all_parts(read_shelf(set.shelf, mut bad))
+        let (others, _) = workshop.plugins_from(all, parts)
+        let p: workshop.Plugin = workshop.plugin_from(rl.V.of(said), parts, others)?
+        if p.about.is_empty() { fail thrown("say in `about` what it does and when to use it: that's all an agent sees of it") }
+        text = workshop.plugin_json(p)
+    }
+    let new: Vec<(str, str)> = with_new(all, name, text)
+    let r: PluginRun = prove_plugin(new, name, args.get("packages").truthy(), set)?
+    match old {
+        .Some(was) => if was != text && back.is_none() { put_by(set.shelf, name, was)? },
+        .None => (),
+    }
+    put_plugin(set.shelf, name, text)?
+    sweep_rooms(set.shelf, name)
+    if back is .Some(n) { let _ = try std.sys.Fs.remove("${older_dir(set.shelf, name)}/$n.json") }
+    let users: Vec<str> = users_of(new, name)
+    o.raw("steps", rl.json_list(r.steps))
+    o.text("answer", rl.slice16(r.said(), 4000))
+    // Only when it says something: "your choice" would read like the license of the code in it.
+    if r.license != "your choice" { o.text("license", r.license) }
+    if !users.is_empty() { o.raw("stillWork", rl.json_list(users)) }
+    o.text("next", "It ran with its example, and `answer` is what it gave: check that this is right. ${if old.is_none() { "It's a tool now, called $name, and a brick in other plugins: {\"plugin\":\"$name\"}." } else { "The change counts from the next call on, also in what uses it." }} To try it with something else before you see it in your tools: make_plugin with name and `try`.")
+    o.done()
+}
+
+/// `repolen plugin …` and `repolen plugins`.
+pub fn plugin_command(args: Vec<str>, words: Vec<str>, set: Settings) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { rl.Thrown } {
+    if words.is_empty() {
+        let o: str = "\n"
+        for p in written_plugins(set.shelf) {
+            let v = rl.V.of(p.1)
+            let takes: Vec<str> = []
+            for t in workshop.said_ports(v.get("takes")) { takes.push("${t.name}${if t.free { "?" } else { "" }}") }
+            o.push("  ${p.0}(${std.text.join(takes, ", ")})\n      ${rl.one_line(v.get("about").text(), 110)}\n")
+        }
+        if o == "\n" { return "\n  No plugins yet. Ask your coding agent to make one from a piece you like, or write one down: repolen plugin new.json\n\n" }
+        return "$o\n  Run one: repolen plugin <name> text=\"…\"     how it's made: --show     go back: --undo     take it away: --remove\n  They're files you can change: ${plugins_dir(set.shelf)}\n\n"
+    }
+    if words[0].ends_with(".json") {
+        let text: str = std.sys.Fs.read_text(words[0]) catch { _ => fail thrown("could not read ${words[0]}") }
+        let json: str = rl.json_parse(text) catch { _ => fail thrown("${words[0]} has to be JSON") }
+        let more: str = if args.contains("--packages") { mixed_flag(json, "packages") } else { json }
+        let made: str = make_plugin(rl.V.of(more), set)?
+        let v = rl.V.of(made)
+        return "\n  ${v.get("plugin").text()} works and is kept. With its example it gave:\n\n${v.get("answer").text()}\n\n"
+    }
+    let name: str = workshop.plugin_name(words[0])?
+    for x in ["undo", "remove"] {
+        if args.contains("--$x") {
+            let _ = make_plugin(rl.V.of(mixed_flag("{\"name\":\"$name\"}", x)), set)?
+            return if x == "undo" { "\n  $name is back to the version before.\n\n" } else { "\n  $name is gone. repolen plugin $name --undo brings it back.\n\n" }
+        }
+    }
+    let was: str = written_plugin(set.shelf, name) ?? fail thrown("there is no plugin called $name. See them: repolen plugins")
+    if args.contains("--show") { return "${rl.json_pretty(was)}\n" }
+    let given = rl.Obj.new()
+    let takes: Vec<workshop.Port> = workshop.said_ports(rl.V.of(was).get("takes"))
+    for w in words.slice(1, words.len()) {
+        let e: u64 = std.text.find(w, "=") ?? fail thrown("what goes in is written as name=value, such as text=\"hello\"")
+        let (key, value) = (w[0..e].clone(), w[e + 1..w.len()].clone())
+        let shape: str = ""
+        for t in takes { if t.name == key { shape = t.shape.label().clone() } }
+        let json: str = if shape == "yes/no" { if workshop.one_of(value, ["yes", "true"]) { "true" } else { "false" } } else { rl.json_parse(value) ?? "" }
+        given.raw(key, if json.is_empty() || workshop.one_of(shape, ["text", "address", "time"]) { rl.jstr(value) } else { json })
+    }
+    let asked: str = given.done()
+    "${use_plugin(name, rl.V.of(asked), set)?.said()}\n"
+}
+
+priv fn mixed_flag(json: str, flag: str) -> str {
+    let o = rl.Obj.new()
+    let v = rl.V.of(json)
+    for k in v.keys() { o.val(k, v.get(k)) }
+    o.bool(flag, true)
+    o.done()
+}

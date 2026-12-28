@@ -1,0 +1,223 @@
+namespace workshop
+
+// A plugin is a build that works on something: it says what it's given, and whoever has it hands that over. An agent gets
+// it as a tool, the terminal as a command, and other plugins as a brick. All of them look it up when they need it, so a
+// change to one counts everywhere at once.
+
+pub struct Plugin {
+    /// Small letters, digits and `_`, because that's what a tool may be called.
+    pub name: str,
+    pub about: str = "",
+    pub flow: Flow,
+}
+
+/// The longest answer a plugin gives, in letters.
+pub const MOST_ANSWER: u64 = 60000
+
+/// `Smooth stroke!` as `smooth_stroke`.
+pub fn plugin_name(typed: str) -> str fails { rl.Thrown } {
+    let out: str = ""
+    for c in std.text.ascii_lower_str(typed.trim()).chars() {
+        if c >= 97 && c <= 122 || c >= 48 && c <= 57 { out.push_char(c) } else if !out.is_empty() && !out.ends_with("_") { out.push("_") }
+    }
+    while out.ends_with("_") { out = out[0..out.len() - 1].clone() }
+    if out.len() < 3 || out.len() > 40 || out.byte(0) < 97 { fail rl.Thrown { msg: "a plugin's name has 3 to 40 letters, digits or _, and starts with a letter, such as smooth_stroke" } }
+    out
+}
+
+/// A thing a plugin is given has a name that an agent can be told.
+priv fn input_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 40 { return false }
+    for i in 0..s.len() { let b: u8 = s.byte(i); if !(b >= 97 && b <= 122 || b >= 65 && b <= 90 || b == 95 || i > 0 && b >= 48 && b <= 57) { return false } }
+    true
+}
+
+/// What can be written down as JSON, and so be handed over.
+priv fn sendable(s: Shape) -> bool { one_of(s.label(), ["text", "number", "yes/no", "list", "table", "settings", "address", "time", "unknown"]) }
+
+/// The brick that another plugin is.
+pub fn plug_brick(plugs: Vec<Plugin>, name: str) -> Brick fails { rl.Thrown } {
+    for p in plugs {
+        if p.name != name.trim() { continue }
+        let holes: Vec<Hole> = []
+        for t in p.flow.takes { holes.push(Hole { port: t.clone() }) }
+        return Brick { kind: .Plug, ref: p.name.clone(), name: p.name.clone(), about: p.about.clone(), holes, gives: Port { name: "", ty: "", shape: p.flow.last_shape(), guess: false }, inner: [p.flow.clone()] }
+    }
+    fail rl.Thrown { msg: "there is no plugin called “${rl.one_line(name, 60)}”" }
+}
+
+/// What a build gives: the result nobody else takes. Several of them come as a table.
+pub fn Flow.last_shape(f: Flow) -> Shape {
+    let ends: Vec<Shape> = []
+    for b in f.bricks { if !f.taken(b.id) { ends.push(out_shape(b)) } }
+    if ends.len() == 1 { ends[0] } else { .Table }
+}
+
+/// Reads a plugin that was written down, by ReapoLens, by an agent or by hand. Fails with words that say what to change.
+/// `{"part": "a/b#c", "use": "name"}` in the place of the bricks makes one of a single function or class.
+pub fn plugin_from(v: rl.V, parts: Vec<Part>, plugs: Vec<Plugin>) -> Plugin fails { rl.Thrown } {
+    let name: str = plugin_name(v.get("name").text())?
+    let f: Flow = if v.get("bricks").list().is_empty() && v.get("part").is_str() { one_part(v, parts)? } else { flow_from(v, parts, plugs)? }
+    f.name = name.clone()
+    if f.bricks.is_empty() { fail rl.Thrown { msg: "a plugin needs at least one brick, or the `part` it's made of" } }
+    for p in f.takes {
+        if !input_name(p.name) { fail rl.Thrown { msg: "“${rl.one_line(p.name, 60)}” can't be the name of something it takes: use letters, digits and _" } }
+        if !sendable(p.shape) { fail rl.Thrown { msg: "`${p.name}` is ${a_shape(p.shape)}, which can't be handed over from outside. Take text, a number, yes/no, a list or a table, and make the rest of it in a small `own` brick" } }
+        let used: bool = false
+        for b in f.bricks { for h in b.holes { used = used || h.given == p.name } }
+        if !used { fail rl.Thrown { msg: "nothing uses `${p.name}`. Plug it in with {\"given\": \"${p.name}\"}" } }
+        if p.free && p.base.is_empty() && f.lang() == .Some(Lang.Python) { fail rl.Thrown { msg: "say what `${p.name}` is when it's left out, such as ${p.name}:number?=3" } }
+    }
+    for b in f.bricks {
+        if b.starts() || b.kind == .Plain && one_of(b.ref, ["screen", "file"]) { fail rl.Thrown { msg: "“${b.name}” is for builds that the user starts. A plugin only works on what it's given" } }
+        if b.online { fail rl.Thrown { msg: "“${b.name}” goes on the internet, and plugins work offline. Fetch it yourself and hand it over" } }
+        if b.lang is .Some(l) && l.compiled() && f.lang() == .Some(Lang.Python) { fail rl.Thrown { msg: "“${b.name}” can't be in a plugin with Python yet" } }
+    }
+    let gaps: Vec<(u64, u64, str)> = f.gaps()
+    if !gaps.is_empty() { fail rl.Thrown { msg: "brick ${gaps[0].0}: ${gaps[0].2}" } }
+    if f.example.is_empty() && !f.takes.is_empty() { fail rl.Thrown { msg: "give an `example` of what it takes (${port_names(f.takes)}): ReapoLens runs it with that before it keeps it" } }
+    if !f.takes.is_empty() { let _ = given_json(f.takes, rl.V.of(f.example)) catch { e => fail rl.Thrown { msg: "the example doesn't fit: ${e.msg}" } } }
+    Plugin { name, about: rl.one_line(v.get("about").text(), 400), flow: f }
+}
+
+/// A plugin of one brick. What it can't do without becomes what the plugin takes, and what else the example names.
+priv fn one_part(v: rl.V, parts: Vec<Part>) -> Flow fails { rl.Thrown } {
+    let one = rl.Obj.new()
+    one.text("brick", v.get("part").text())
+    if v.get("use").is_str() { one.text("use", v.get("use").text()) }
+    let row: str = one.done()
+    let b: Brick = one_brick(rl.V.of(row), parts, .None)?
+    b.id = 1
+    let example: rl.V = v.get("example")
+    let f = Flow { next: 2, example: if example.is_obj() { rl.json_canon(example.json()) ?? "" } else { "" } }
+    for i in 0..b.holes.len() {
+        let p: Port = b.holes[i].port.clone()
+        let named: bool = !example.get(p.name).undef()
+        // Left alone, a function it's told to use would be one that does nothing.
+        if !b.holes[i].needed() && !named && (p.shape != .Function || p.free) { continue }
+        let name: str = if input_name(p.name) { p.name.clone() } else { "input${i + 1}" }
+        if !sendable(p.shape) && !(p.shape == .Bytes) { fail rl.Thrown { msg: "${b.name} wants ${wanted(p)}, which can't be handed over from outside. Write the bricks out instead, with a small `own` one that makes it" } }
+        let shape: Shape = if p.shape == .Bytes { .Text } else { p.shape }
+        f.takes.push(Port { name: name.clone(), ty: "", shape, guess: false, free: p.free, base: p.base.clone() })
+        let ways: Vec<Bridge> = bridges(Brick { kind: .Plain, ref: "given", name: name.clone(), gives: f.takes[f.takes.len() - 1].clone() }, b.holes[i])
+        b.holes[i].given = name
+        // A list that's handed to something for one item is still what was asked for.
+        b.holes[i].how = if ways.is_empty() { .Straight } else { ways[0] }
+    }
+    f.bricks.push(b)
+    f
+}
+
+pub fn plugin_json(p: Plugin) -> str {
+    let o = rl.Obj.new()
+    let f: str = flow_json(p.flow)
+    let v = rl.V.of(f)
+    o.text("name", p.name)
+    o.text("about", p.about)
+    for k in v.keys() { if k != "name" { o.raw(k, v.get(k).json()) } }
+    o.done()
+}
+
+/// The plugins that a written one has inside.
+pub fn plugin_uses(v: rl.V) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in v.get("bricks").list() { if b.get("plugin").is_str() { add_once(mut out, b.get("plugin").text()) } }
+    out
+}
+
+/// Reads all of them, each after those it uses. What can't be read comes back with why.
+pub fn plugins_from(raws: Vec<(str, str)>, parts: Vec<Part>) -> (Vec<Plugin>, Vec<(str, str)>) {
+    let out: Vec<Plugin> = []
+    let bad: Vec<(str, str)> = []
+    let left: Vec<(str, str)> = raws.clone()
+    let moved: bool = true
+    while moved && !left.is_empty() {
+        moved = false
+        let later: Vec<(str, str)> = []
+        for r in left {
+            let v = rl.V.of(r.1)
+            let ready: bool = true
+            for u in plugin_uses(v) {
+                let had: bool = false
+                for p in out { had = had || p.name == u }
+                ready = ready && had
+            }
+            if !ready {
+                later.push(r.clone())
+                continue
+            }
+            moved = true
+            match try plugin_from(v, parts, out) { .Ok(p) => out.push(p), .Err(e) => bad.push((r.0.clone(), e.msg.clone())) }
+        }
+        left = later
+    }
+    for r in left {
+        let lost: Vec<str> = []
+        for u in plugin_uses(rl.V.of(r.1)) { let had: bool = false; for x in raws { had = had || x.0 == u }; if !had { lost.push(u.clone()) } }
+        bad.push((r.0.clone(), if lost.is_empty() { "it uses itself, or something in it that can't be read" } else { "it uses ${std.text.join(lost, ", ")}, which isn't there any more" }))
+    }
+    (out, bad)
+}
+
+/// What a plugin is called with, checked, with what was left out filled in. As JSON.
+pub fn given_json(takes: Vec<Port>, args: rl.V) -> str fails { rl.Thrown } {
+    let o = rl.Obj.new()
+    for k in args.keys() {
+        let known: bool = false
+        for p in takes { known = known || p.name == k }
+        if !known { fail rl.Thrown { msg: "it doesn't take “${rl.one_line(k, 60)}”. It takes ${port_names(takes)}" } }
+    }
+    for p in takes {
+        let v: rl.V = args.get(p.name)
+        if v.nullish() {
+            if !p.free { fail rl.Thrown { msg: "it needs `${p.name}`, ${a_shape(p.shape)}" } }
+            if p.base.is_empty() { continue }
+            let written: str = if one_of(p.shape.label(), ["text", "address", "time"]) { rl.jstr(p.base) } else { literal(p, p.base, false) }
+            o.raw(p.name, rl.json_parse(written) ?? rl.jstr(p.base))
+            continue
+        }
+        let j: str = v.json()
+        let fits: bool = match p.shape {
+            .Text | .Address | .Time => v.is_str(),
+            .Number => !v.is_str() && !v.is_obj() && !v.is_list() && v.num().is_some() && j != "true" && j != "false",
+            .Flag => j == "true" || j == "false",
+            .List => v.is_list(),
+            .Table | .Settings => v.is_obj() || v.is_list(),
+            _ => true,
+        }
+        if !fits { fail rl.Thrown { msg: "`${p.name}` has to be ${a_shape(p.shape)}" } }
+        o.raw(p.name, j)
+    }
+    o.done()
+}
+
+/// Its entry in the list of tools an agent gets. Read from what was written down, since an agent asks for the list often.
+pub fn plugin_tool(v: rl.V) -> str {
+    let takes: Vec<Port> = said_ports(v.get("takes"))
+    let props = rl.Obj.new()
+    let must: Vec<str> = []
+    for p in takes {
+        let o = rl.Obj.new()
+        let kind: str = match p.shape { .Text | .Address | .Time => "string", .Number => "number", .Flag => "boolean", .List => "array", .Table | .Settings => "object", _ => "" }
+        if !kind.is_empty() { o.text("type", kind) }
+        if kind == "array" { o.raw("items", "{}") }
+        let sample: rl.V = v.get("example").get(p.name)
+        let such: str = if sample.undef() { "" } else { "Such as ${rl.one_line(sample.json(), 160)}" }
+        o.text("description", "${if such.is_empty() { a_shape(p.shape) } else { such }}${if p.base.is_empty() { "" } else { ". When left out: ${rl.one_line(p.base, 60)}" }}")
+        props.raw(p.name, o.done())
+        if !p.free { must.push(p.name.clone()) }
+    }
+    let from: Vec<str> = []
+    for b in v.get("bricks").list() { if b.get("repo").is_str() && !b.get("repo").text().is_empty() { add_once(mut from, b.get("repo").text()) } }
+    let schema = rl.Obj.new()
+    schema.text("type", "object")
+    schema.raw("properties", props.done())
+    if !must.is_empty() { schema.raw("required", rl.json_list(must)) }
+    schema.bool("additionalProperties", false)
+    let o = rl.Obj.new()
+    o.text("name", v.get("name").text())
+    o.text("description", "${rl.one_line(v.get("about").text(), 400)} (One of the user's own plugins${if from.is_empty() { "" } else { ", made of code from ${rl.one_line(std.text.join(from, ", "), 200)}" }}. Runs offline in a sandbox. make_plugin changes it.)")
+    o.raw("inputSchema", schema.done())
+    o.raw("annotations", "{\"readOnlyHint\":true,\"openWorldHint\":false}")
+    o.done()
+}
