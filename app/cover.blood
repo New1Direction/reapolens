@@ -1,0 +1,101 @@
+namespace app
+
+// The picture on a card, from the repo's own README. It's read and made small here, away from the window.
+
+/// How many dots wide and high a picture is kept: twice what the card shows, for sharp screens.
+pub const PIC_DOTS_W: u32 = 880
+pub const PIC_DOTS_H: u32 = 496
+
+/// Bigger files and pictures than this aren't worth the wait.
+const PIC_BYTES: u64 = 6000000
+const PIC_PIXELS: u64 = 12000000
+
+/// So many pictures are tried before a card goes without.
+const TRIES: u64 = 3
+
+/// A README's first words and its first picture. A card is fine without either.
+pub fn cover_of(repo: str, token: str) -> Cover needs { http.Client } {
+    let bare: str = repolen.readme_as_is(repo, token) catch { rl.Thrown { .. } => "" }
+    let c = Cover { repo: repo.clone(), words: repolen.opening(bare, 3) }
+    let tried: u64 = 0
+    for url in repolen.pictures_in(bare, repo) {
+        if tried == TRIES { break }
+        tried += 1
+        if picture_at(url) is .Some(p) {
+            c.w = p.w
+            c.h = p.h
+            c.back = p.back
+            c.dots = p.dots.clone()
+            return c
+        }
+    }
+    c
+}
+
+/// Reads a picture from GitHub. No login goes along, and GitHub may only send us on to its own places.
+priv fn picture_at(url: str) -> Option<Cover> needs { http.Client } {
+    let at: str = url.clone()
+    for _ in 0..3u64 {
+        let resp: http.ClientResponse = http.Client.execute(http.ClientRequest.get(at).with_max_response_bytes(PIC_BYTES)) catch { _ => return .None }
+        if resp.status == 200 { return picture_from(resp.bytes()) }
+        if !http.is_redirect(resp.status) { return .None }
+        at = resp.header("location") ?? ""
+        if !is_githubs(at) { return .None }
+    }
+    .None
+}
+
+pub fn is_githubs(url: str) -> bool {
+    for own in ["https://raw.githubusercontent.com/", "https://user-images.githubusercontent.com/", "https://private-user-images.githubusercontent.com/", "https://media.githubusercontent.com/"] { if url.starts_with(own) { return true } }
+    // Where GitHub keeps what people drop into a README.
+    if !url.starts_with("https://github-production-user-asset-") { return false }
+    let host: str = url[8..url.len()].clone()
+    host = host[0..host.find("/") ?? host.len()].clone()
+    host.ends_with(".s3.amazonaws.com") && !host.contains("@")
+}
+
+/// Makes a picture fit a card: a screenshot fills it, everything else keeps its shape, and a logo gets something behind it
+/// that it can be seen on. `None` for icons, long strips and what isn't a picture.
+pub fn picture_from(bytes: [u8]) -> Option<Cover> {
+    let whole: image.Image = image.decode(bytes, image.Caps { max_pixels: PIC_PIXELS }) catch { _ => return .None }
+    let (w, h) = (whole.w, whole.h)
+    if w < 200 || h < 80 || w > h * 6 || h > w * 3 { return .None }
+    let clear: u64 = 0
+    let light: u64 = 0
+    let seen: u64 = 0
+    let i: u64 = 0
+    // Every hundredth dot or so says enough about all of them.
+    let step: u64 = std.num.max(w.to_u64() * h.to_u64() / 20000, 1) * 4
+    while i + 3 < whole.pixels.len() {
+        if whole.pixels[i + 3] < 128 {
+            clear += 1
+        } else {
+            seen += 1
+            light += (whole.pixels[i].to_u64() * 3 + whole.pixels[i + 1].to_u64() * 6 + whole.pixels[i + 2].to_u64()) / 10
+        }
+        i += step
+    }
+    if seen == 0 { return .None }
+    let through: bool = clear * 50 > seen + clear
+    let wide: f32 = w.to_f32() / h.to_f32()
+    let fits: bool = !through && wide > 1.5 && wide < 2.05
+    let scale: f32 = if fits { std.num.max(PIC_DOTS_W.to_f32() / w.to_f32(), PIC_DOTS_H.to_f32() / h.to_f32()) } else { std.num.min(std.num.min(PIC_DOTS_W.to_f32() / w.to_f32(), PIC_DOTS_H.to_f32() / h.to_f32()), 1.0) }
+    let nw: u32 = std.num.max((w.to_f32() * scale).round().to_u32(), 1)
+    let nh: u32 = std.num.max((h.to_f32() * scale).round().to_u32(), 1)
+    let small: image.Image = image.resize(whole, nw, nh) catch { _ => return .None }
+    let back: u32 = if through && light / seen < 120 { 0xf8f5f4 } else { 0x1b0d0f }
+    let (cw, ch) = if fits { (std.num.min(nw, PIC_DOTS_W), std.num.min(nh, PIC_DOTS_H)) } else { (nw, nh) }
+    // The middle of it sideways, and the top: that's where a screenshot begins.
+    let x0: u64 = ((nw - cw) / 2).to_u64()
+    let dots: Vec<u8> = Vec.with_capacity(cw.to_u64() * ch.to_u64() * 4)
+    let ground: [u64; 3] = [((back >> 16) & 255).to_u64(), ((back >> 8) & 255).to_u64(), (back & 255).to_u64()]
+    for y in 0..ch.to_u64() {
+        for x in 0..cw.to_u64() {
+            let k: u64 = (y * nw.to_u64() + x0 + x) * 4
+            let a: u64 = small.pixels[k + 3].to_u64()
+            for j in 0..3u64 { dots.push(((small.pixels[k + j].to_u64() * a + ground[j] * (255 - a)) / 255).to_u8()) }
+            dots.push(255)
+        }
+    }
+    .Some(Cover { repo: "", w: cw.to_u64(), h: ch.to_u64(), dots, back })
+}

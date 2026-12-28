@@ -1,0 +1,274 @@
+namespace app
+
+fn some_repos(names: Vec<str>, language: str) -> Vec<workshop.Repo> {
+    let out: Vec<workshop.Repo> = []
+    for n in names { out.push(workshop.Repo { name: n.clone(), about: "About $n", language: language.clone(), stars: 10, gained: 2 }) }
+    out
+}
+
+fn list_of(since: str, names: Vec<str>) -> repolen.Trend { repolen.Trend { at: 1000000, language: "", since: since.clone(), repos: some_repos(names, "Rust") } }
+
+/// Somebody on the page of cards, with today's list here.
+fn swiping(names: Vec<str>) -> State {
+    let s = State { now: 1000000, tick: 5_000_000_000, loaded: true, links: .Some(repolen.Links {}) }
+    s.trends = [list_of("daily", names)]
+    update(mut s, .Tab(.Swipe))
+    s
+}
+
+fn deck_names(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in s.deck.cards { out.push(r.name.clone()) }
+    out
+}
+
+fn later(mut s: State, ms_on: u64) { s.tick += ms(ms_on) }
+
+/// What was sent out since the last look, the stars and the kept lists only.
+fn sent_out(mut s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for j in s.outbox {
+        match j {
+            .Star { repo, on } => out.push("star $repo $on"),
+            .KeepKept { kept } => out.push("kept ${kept.repos.len()} passed ${kept.passed.len()}"),
+            _ => {},
+        }
+    }
+    s.outbox = []
+    out
+}
+
+fn pull(mut s: State, dx: f32, dy: f32) {
+    update(mut s, .Swipe(.Grab(300.0, 300.0)))
+    update(mut s, .Swipe(.Drag(300.0 + dx, 300.0 + dy)))
+    update(mut s, .Swipe(.LetGo))
+}
+
+fn roll(mut s: State, dx: f32, dy: f32) { later(mut s, 16); update(mut s, .Swipe(.Roll { dx, dy, precise: true })) }
+
+fn climb(n: str, l: str) -> workshop.Climber { workshop.Climber { repo: n.clone(), about: "x", language: l.clone(), stars: 5, born: 1, posted: false, points: 0, gained: 1, since: 0, pace: workshop.Pace {}, rush: workshop.Rush {} } }
+
+const SEVEN: [str; 7] = ["a/1", "a/2", "a/3", "a/4", "a/5", "a/6", "a/7"]
+
+fn seven() -> State { swiping(SEVEN.to_vec()) }
+
+test "to the right is kept, to the left never comes back, down is only the next one" {
+    let s: State = seven()
+    let _ = sent_out(mut s)
+    assert s.deck.top() is .Some(r) && r.name == "a/1"
+    update(mut s, .Swipe(.Go(.Keep)))
+    assert sent_out(mut s) == ["kept 1 passed 0"]
+    update(mut s, .Swipe(.Go(.Skip)))
+    assert sent_out(mut s) == ["kept 1 passed 1"]
+    update(mut s, .Swipe(.Go(.Next)))
+    assert sent_out(mut s) == [] && s.deck.at == 3
+    assert s.deck.kept.has("a/1") && s.deck.kept.passed == ["a/2"]
+    // Back shows them again, and what was decided stays until it's decided anew.
+    for _ in 0..5u64 { update(mut s, .Swipe(.Go(.Back))) }
+    assert s.deck.at == 0 && s.deck.kept.has("a/1")
+    update(mut s, .Swipe(.Go(.Skip)))
+    assert !s.deck.kept.has("a/1") && s.deck.kept.passed.contains("a/1")
+    // The next time, those two aren't dealt again.
+    s.shuffle()
+    assert deck_names(s) == ["a/3", "a/4", "a/5", "a/6", "a/7"]
+}
+
+test "a card goes when it's pulled far enough, goes back when not, and opens on a click" {
+    let s: State = seven()
+    pull(mut s, 90.0, 0.0)
+    assert s.deck.at == 0 && s.deck.dx == 0.0 && s.peek.is_none()
+    pull(mut s, 2.0, 1.0)
+    assert s.deck.at == 0 && s.peek is .Some(p) && p.repo.name == "a/1"
+    pull(mut s, 1.0, 0.0)
+    assert s.peek.is_none()
+    pull(mut s, 160.0, 40.0)
+    assert s.deck.at == 1 && s.deck.kept.has("a/1")
+    pull(mut s, -160.0, 0.0)
+    assert s.deck.at == 2 && s.deck.kept.passed == ["a/2"]
+    pull(mut s, 20.0, -150.0)
+    assert s.deck.at == 3 && s.deck.kept.passed.len() == 1
+    pull(mut s, 0.0, 150.0)
+    assert s.deck.at == 2
+    update(mut s, .Swipe(.Grab(0.0, 0.0)))
+    update(mut s, .Swipe(.Drag(400.0, 0.0)))
+    update(mut s, .Swipe(.Drop))
+    assert s.deck.at == 2 && s.deck.dx == 0.0
+}
+
+test "one push of two fingers turns one card, however long it rolls on" {
+    let s: State = seven()
+    for i in 0..40u64 { roll(mut s, 0.0, 30.0 - i.to_f32() * 0.7) }
+    assert s.deck.at == 1
+    // A second push while the first still rolls.
+    roll(mut s, 0.0, 40.0)
+    assert s.deck.at == 2
+    later(mut s, 400)
+    roll(mut s, 0.0, -40.0)
+    assert s.deck.at == 1
+    // Sideways the card comes along, and goes back when the fingers leave too early.
+    later(mut s, 400)
+    for _ in 0..4u64 { roll(mut s, -20.0, 0.0) }
+    assert s.deck.at == 1 && s.deck.dx == 80.0 && s.deck.ends > s.tick
+    update(mut s, .Swipe(.Rest))
+    assert s.deck.dx == 0.0 && s.deck.ends == 0
+    later(mut s, 400)
+    for _ in 0..30u64 { roll(mut s, -20.0, 0.0) }
+    assert s.deck.at == 2 && s.deck.kept.has("a/2") && s.deck.kept.repos.len() == 1
+    later(mut s, 400)
+    for _ in 0..30u64 { roll(mut s, 20.0, 0.0) }
+    assert s.deck.at == 3 && s.deck.kept.passed == ["a/3"]
+    // One notch of a mouse wheel.
+    later(mut s, 400)
+    update(mut s, .Swipe(.Roll { dx: 0.0, dy: 3.0, precise: false }))
+    assert s.deck.at == 4
+}
+
+test "nothing is starred unless the user said so" {
+    let s: State = seven()
+    let _ = sent_out(mut s)
+    // Without a login the star opens GitHub, where they can do it.
+    update(mut s, .Swipe(.Star("a/1")))
+    assert s.outbox.len() == 1 && s.outbox[0] is .Open { url } && url == "https://github.com/a/1"
+    s.outbox = []
+    s.links = .Some(repolen.Links { gh_in: true })
+    update(mut s, .Swipe(.Go(.Keep)))
+    assert sent_out(mut s) == ["kept 1 passed 0"]
+    update(mut s, .Swipe(.Stars))
+    update(mut s, .Swipe(.Go(.Keep)))
+    assert sent_out(mut s) == ["kept 2 passed 0", "star a/2 true"]
+    update(mut s, .Swipe(.Go(.Skip)))
+    update(mut s, .Swipe(.Go(.Next)))
+    assert sent_out(mut s) == ["kept 2 passed 1"]
+    // Whoever doesn't let ReapoLens use their login gives no stars with it.
+    s.prefs.github = false
+    update(mut s, .Swipe(.Go(.Keep)))
+    assert sent_out(mut s) == ["kept 3 passed 1"]
+}
+
+test "a star shows once GitHub has it, and can be taken back" {
+    let s: State = seven()
+    s.links = .Some(repolen.Links { gh_in: true })
+    let _ = sent_out(mut s)
+    update(mut s, .Swipe(.Star("a/1")))
+    update(mut s, .Swipe(.Star("a/1")))
+    assert sent_out(mut s) == ["star a/1 true"] && s.deck.stars.is_empty()
+    hear(mut s, .Starred { repo: "a/1", on: true, why: "" })
+    assert s.deck.stars == ["a/1"] && s.deck.starring.is_empty()
+    update(mut s, .Swipe(.Star("a/1")))
+    assert sent_out(mut s) == ["star a/1 false"]
+    hear(mut s, .Starred { repo: "a/1", on: false, why: "GitHub answered HTTP 500." })
+    assert s.deck.stars == ["a/1"] && s.deck.star_failed.contains("500")
+}
+
+test "more lists are read one at a time, and only when the cards run low" {
+    let s: State = seven()
+    assert s.trend_asked == []
+    for _ in 0..3u64 { update(mut s, .Swipe(.Go(.Next))) }
+    assert s.trend_asked == ["|weekly"]
+    hear(mut s, .Trended { trend: list_of("weekly", ["a/7", "a/8", "a/9", "b/1", "b/2"]) })
+    assert deck_names(s).len() == 11 && s.trend_asked == []
+    for _ in 0..8u64 { update(mut s, .Swipe(.Go(.Next))) }
+    assert s.deck.top().is_none() && s.trend_asked == ["|monthly"] && s.dealing()
+    hear(mut s, .TrendFailed { key: "|monthly", why: "GitHub could not be reached." })
+    assert !s.dealing() && s.deck.failed.contains("reached")
+    // It isn't asked again by itself, only when the user tries.
+    assert s.trend_asked == []
+    update(mut s, .Swipe(.Go(.Next)))
+    assert s.trend_asked == ["|monthly"]
+    hear(mut s, .Trended { trend: list_of("monthly", ["a/1"]) })
+    assert !s.dealing() && s.deck.top().is_none()
+    update(mut s, .Swipe(.Afresh))
+    assert s.deck.top() is .Some(r) && r.name == "a/1"
+}
+
+test "another language is another deck, and rising repos come in between" {
+    let s: State = seven()
+    s.feed = repolen.Feed { at: 1, small: [climb("r/1", "Go"), climb("r/2", "Rust"), climb("a/2", "Go")] }
+    s.shuffle()
+    assert deck_names(s) == ["a/1", "a/2", "r/1", "a/3", "a/4", "r/2", "a/5", "a/6", "a/7"]
+    s.trends.push(repolen.Trend { at: 1000000, language: "Go", since: "daily", repos: some_repos(["g/1", "g/2", "g/3", "g/4", "g/5", "g/6"], "Go") })
+    update(mut s, .Tongue("Go"))
+    assert s.deck.at == 0 && deck_names(s) == ["g/1", "g/2", "r/1", "g/3", "g/4", "a/2", "g/5", "g/6"]
+}
+
+test "pictures far behind make room, and come again" {
+    let s: State = seven()
+    assert s.deck.cover_asked == ["a/1", "a/2", "a/3"]
+    hear(mut s, .Covered { cover: Cover { repo: "a/1", words: ["Hello there."] } })
+    s.deck.pics.insert("a/1", ui.ImageId.none())
+    for _ in 0..4u64 { update(mut s, .Swipe(.Go(.Next))) }
+    assert s.deck.stale() == []
+    update(mut s, .Swipe(.Go(.Next)))
+    assert s.deck.stale() == ["a/1"]
+    let _ = s.deck.pics.remove("a/1")
+    s.deck.forget("a/1")
+    assert s.deck.cover("a/1").is_none() && !s.deck.cover_asked.contains("a/1")
+}
+
+test "every button by the cards does what it says, at every size, with and without the drawer" {
+    for size in [(1240.0f32, 800.0f32), (980.0f32, 620.0f32), (1440.0f32, 900.0f32)] {
+        for open in [false, true] {
+            let s: State = seven()
+            s.links = .Some(repolen.Links { gh_in: true })
+            s.ai = .Some(.Claude)
+            if open { s.peek_at(s.deck.cards[0].clone()) }
+            let seen: Vec<str> = []
+            for m in click_all(s, size.0, size.1) {
+                let w: str = match m {
+                    .Swipe(x) => match x { .Go(.Keep) => "keep", .Go(.Skip) => "skip", .Star(_) => "star", .Stars => "stars", .List => "list", .Grab(_, _) => "grab", _ => "" },
+                    .AskOne(_, i) => if i == TEACH { "teach" } else { "" },
+                    .Take(_) => "take",
+                    _ => "",
+                }
+                if !w.is_empty() && !seen.contains(w) { seen.push(w) }
+            }
+            // The smallest window has only room for the drawer.
+            if open && size.0 < 1000.0 { continue }
+            for w in ["keep", "skip", "star", "stars", "list", "grab", "teach", "take"] { assert seen.contains(w) }
+        }
+    }
+}
+
+/// Moves, presses and turns for real, on the window as it's drawn, and lets every message count.
+fn hand_on(mut p: Hand, mut scene: ui.Scene<Msg>, inputs: Vec<ui.Input>) {
+    for i in 0..inputs.len() {
+        p.s.tick += ms(16)
+        scene.input_with(mut p, inputs[i].clone(), |p, mut v| { provide { Skin.Is(p.s.light()) } { draw(p.s, mut v) } }, |mut p, move m, move c| {
+            update(mut p.s, m)
+            c
+        })
+    }
+}
+
+test "a real mouse pulls the card, two fingers and the arrow keys turn it" {
+    let p = Hand { s: seven() }
+    let scene = ui.Scene.open<Msg>(4096, 1240.0, 800.0)
+    let shell = ui.FakeShell {}
+    for _ in 0..3 { let _ = scene.step_outline_with(p, mut shell, ui.OutlineText {}, |p, mut v| { provide { Skin.Is(p.s.light()) } { draw(p.s, mut v) } }) }
+    hand_on(mut p, mut scene, [ui.Input.Move { x: 700.0, y: 300.0 }, ui.Input.Down { x: 700.0, y: 300.0 }, ui.Input.Move { x: 760.0, y: 302.0 }])
+    assert p.s.deck.dx > 55.0 && p.s.deck.at == 0
+    // Far outside of the card it's still in the hand.
+    hand_on(mut p, mut scene, [ui.Input.Move { x: 1200.0, y: 320.0 }, ui.Input.Up { x: 1200.0, y: 320.0 }])
+    assert p.s.deck.at == 1 && p.s.deck.kept.has("a/1") && p.s.deck.grab.is_none()
+    hand_on(mut p, mut scene, [ui.Input.Down { x: 700.0, y: 500.0 }, ui.Input.Move { x: 300.0, y: 480.0 }, ui.Input.Up { x: 300.0, y: 480.0 }])
+    assert p.s.deck.at == 2 && p.s.deck.kept.passed == ["a/2"]
+    // Beside the card there's nothing to pull.
+    hand_on(mut p, mut scene, [ui.Input.Down { x: 300.0, y: 700.0 }, ui.Input.Move { x: 900.0, y: 700.0 }, ui.Input.Up { x: 900.0, y: 700.0 }])
+    assert p.s.deck.at == 2
+    hand_on(mut p, mut scene, [ui.Input.Key { key: .Right }, ui.Input.Key { key: .Down }, ui.Input.Key { key: .Up }, ui.Input.Key { key: .Left }])
+    assert p.s.deck.at == 4 && p.s.deck.kept.has("a/3") && p.s.deck.kept.passed == ["a/2", "a/4"]
+    hand_on(mut p, mut scene, [ui.Input.Wheel { x: 700.0, y: 300.0, dy: 40.0, precise: true }])
+    assert p.s.deck.at == 5
+}
+
+test "the README's words aren't said twice" {
+    assert same_words("A fast web server for Go, with everything.", "A fast web server for Go")
+    assert same_words("**Thing** is a tiny parser.", "Thing: is a tiny parser")
+    assert !same_words("It keeps your notes on your own computer.", "A note app")
+    assert !same_words("", "A") && !same_words("A", "")
+}
+
+test "GitHub may only send us on to its own places" {
+    assert is_githubs("https://github-production-user-asset-6210df.s3.amazonaws.com/1/2.png?X=1") && is_githubs("https://raw.githubusercontent.com/a/b/HEAD/x.png")
+    for bad in ["https://github-production-user-asset-1.evil.com/x", "https://github-production-user-asset-1@evil.com/.s3.amazonaws.com", "http://raw.githubusercontent.com/a", "https://raw.githubusercontent.com.evil.com/a", ""] { assert !is_githubs(bad) }
+}

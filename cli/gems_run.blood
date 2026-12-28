@@ -1,0 +1,131 @@
+namespace repolen
+
+// Looks for underrated repos: a dozen searches for small ones that are alive, then one question each for groups of them
+// about who uses them. What it finds is kept in a file, and the app and the chat show that again without asking GitHub.
+
+pub struct Finds {
+    /// Seconds since 1970; 0 means nobody has looked yet.
+    pub at: u64 = 0,
+    /// "" for every language.
+    pub language: str = "",
+    /// Repos the searches gave, and those looked at up close.
+    pub looked: u64 = 0,
+    pub closely: u64 = 0,
+    /// The most underrated first.
+    pub list: Vec<workshop.Gem> = [],
+    /// What went wrong on the way, in sentences.
+    pub trouble: Vec<str> = [],
+}
+
+/// Where the last look is kept, next to the shelf.
+pub fn finds_path(shelf: str) -> str { "${workshop.folder_of(shelf)}/app-gems.json" }
+
+/// So many get a closer look, and so many are shown.
+const GEMS_CLOSER: u64 = 120
+const GEMS_SHOWN: u64 = 30
+
+/// Looks now and keeps what it found. Each look goes through other months, so the next one finds others.
+pub fn look_for_gems(dir: str, language: str, token: str) -> Finds needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { rl.Thrown } {
+    let now: u64 = (std.time.wall_ns() / 1000000000).to_u64()
+    let f: Finds = gems_now(language, token, now, now)?
+    if f.list.is_empty() { return f }
+    // Not being able to keep it is no reason to hide what was found.
+    try { write_whole(finds_path(dir), finds_json(f))? } catch { rl.Thrown { .. } => {} }
+    f
+}
+
+pub fn gems_now(language: str, token: str, now: u64, turn: u64) -> Finds needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { rl.Thrown } {
+    let trouble: Vec<str> = []
+    std.sys.Stdio.eprintln("Searching GitHub for small repos that are alive")
+    let urls: Vec<str> = []
+    // Without a login GitHub allows ten searches a minute.
+    for q in workshop.gem_searches(language, now, turn, if token.is_empty() { 6 } else { 12 }) { urls.push(search_url(q, 1, "")) }
+    let all: Vec<workshop.Gem> = []
+    let seen: Set<str> = Set.new()
+    for body in ask_searches(urls, token, 6, "small repos", mut trouble) {
+        for g in workshop.gems_in(rl.V.of(body)) { if seen.insert(g.repo.name.clone()) { all.push(g.clone()) } }
+    }
+    if all.is_empty() { fail thrown(if trouble.is_empty() { "GitHub found no small repos for that. Try another language." } else { trouble[0].clone() }) }
+    if token.is_empty() {
+        return Finds { at: now, language: language.clone(), looked: all.len(), list: workshop.guessed_gems(all, GEMS_SHOWN), trouble }
+    }
+    let near: Vec<workshop.Gem> = workshop.liveliest(all, GEMS_CLOSER)
+    std.sys.Stdio.eprintln("Counting who uses the ${near.len()} liveliest")
+    let closely: u64 = count_users(mut near, token, now, mut trouble)
+    let best: Vec<workshop.Gem> = if closely == 0 { workshop.guessed_gems(near, GEMS_SHOWN) } else { workshop.best_gems(near, GEMS_SHOWN) }
+    Finds { at: now, language: language.clone(), looked: all.len(), closely, list: best, trouble }
+}
+
+/// Fills in who uses each. Returns for how many GitHub said so.
+priv fn count_users(mut gs: Vec<workshop.Gem>, token: str, now: u64, mut trouble: Vec<str>) -> u64 needs { http.Client } {
+    let asks: Vec<str> = []
+    for i in 0..(gs.len() + workshop.USE_LOT - 1) / workshop.USE_LOT { asks.push(workshop.use_question(gs.slice(i * workshop.USE_LOT, std.num.min((i + 1) * workshop.USE_LOT, gs.len())))) }
+    let read: u64 = 0
+    let lost: u64 = 0
+    let bodies: Vec<str> = ask_graphql(asks, token)
+    for i in 0..bodies.len() {
+        let from: u64 = i * workshop.USE_LOT
+        let v = rl.V.of(bodies[i])
+        if !v.get("data").truthy() { lost += 1 }
+        let us: Vec<workshop.Used> = workshop.uses_in(v, gs.slice(from, std.num.min(from + workshop.USE_LOT, gs.len())), now)
+        for j in 0..us.len() {
+            gs[from + j].used = us[j].clone()
+            if us[j].read { read += 1 }
+        }
+    }
+    if lost > 0 { trouble.push("Missed $lost of ${asks.len()} answers about who uses them.") }
+    read
+}
+
+/// Several questions to GitHub's GraphQL side by side, with an answer for each; a failure is {}. It needs a login.
+pub fn ask_graphql(asks: Vec<str>, token: str) -> Vec<str> needs { http.Client } {
+    let limits = http.ClientTimeout { connect_ms: 10000, headers_ms: 25000, total_ms: 30000, idle_ms: 20000 }
+    let reqs: Vec<http.ClientRequest> = []
+    for a in asks {
+        reqs.push(try { http.ClientRequest.post("https://api.github.com/graphql").with_json_body(a).with_timeout(limits).with_header("User-Agent", USER_AGENT)?.with_bearer(token)? } catch { _ => return [] })
+    }
+    let out: Vec<str> = []
+    for r in http.Client.execute_all(reqs, 8) {
+        out.push(match r { .Ok(resp) => if resp.status == 200 { rl.json_parse(std.text.from_utf8_lossy(resp.bytes())) ?? "{}" } else { "{}" }, .Err(_) => "{}" })
+    }
+    out
+}
+
+pub fn finds_json(f: Finds) -> str {
+    let rows: Vec<str> = []
+    for g in f.list { rows.push(workshop.gem_json(g)) }
+    let o = rl.Obj.new()
+    o.int("at", f.at)
+    o.text("language", f.language)
+    o.int("looked", f.looked)
+    o.int("closely", f.closely)
+    o.raw("list", rl.json_arr(rows))
+    o.raw("trouble", rl.json_list(f.trouble))
+    o.done()
+}
+
+/// Reads it back. A damaged file gives an empty one.
+pub fn finds_from(text: str) -> Finds {
+    let json: str = rl.json_parse(text) ?? "{}"
+    let v = rl.V.of(json)
+    let f = Finds { at: whole_of(v.get("at")), language: v.get("language").text(), looked: whole_of(v.get("looked")), closely: whole_of(v.get("closely")) }
+    for x in v.get("list").list() { if workshop.gem_from(x) is .Some(g) { f.list.push(g) } }
+    for x in v.get("trouble").list() { f.trouble.push(x.text()) }
+    f
+}
+
+/// `repolen underrated`
+pub fn underrated(args: Vec<str>, dir: str, token: str) -> str needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { rl.Thrown } {
+    let show: u64 = number(args, "--show", 15, GEMS_SHOWN)?
+    let f: Finds = look_for_gems(dir, language_in(args)?, token)?
+    let o: str = "\n  Underrated: used by many, starred by few\n\n"
+    for i in 0..std.num.min(show, f.list.len()) {
+        let g: view workshop.Gem = f.list[i]
+        o.push("  ${g.repo.name}  ${workshop.count(g.repo.stars, "star")}  ${g.repo.language}\n    ${workshop.brief(g.repo.about, 110)}\n    ${workshop.gem_reason(g)}\n\n")
+    }
+    if f.list.is_empty() { o.push("  Nothing stood out this time. Every look goes through other months, so look again.\n\n") }
+    o.push("  ${workshop.count(f.looked, "small repo")} looked at${if f.closely == 0 { ". Sign in with GitHub's own program (gh auth login) to have their users counted" } else { ", the users of ${f.closely} counted" }}.\n")
+    for t in f.trouble { o.push("  $t\n") }
+    o.push("\n  Take one apart: repolen teardown owner/name\n\n")
+    o
+}

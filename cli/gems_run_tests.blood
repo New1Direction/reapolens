@@ -1,0 +1,48 @@
+namespace repolen
+
+fn asker(n: str) -> str { "{\"createdAt\":\"2026-12-20T00:00:00Z\",\"authorAssociation\":\"NONE\",\"author\":{\"login\":\"$n\"}}" }
+
+fn answer_all() -> str { "{\"items\":[{\"full_name\":\"ada/engine\",\"description\":\"An engine\",\"language\":\"Rust\",\"stargazers_count\":90,\"forks_count\":9,\"open_issues_count\":12}],\"data\":{\"r0\":{\"owner\":{},\"releases\":{\"nodes\":[]},\"pullRequests\":{\"nodes\":[]},\"issues\":{\"nodes\":[${asker("bo")},${asker("cy")},${asker("di")}]}}}}" }
+
+test "a look counts who uses the repos, and each repo once" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status: 200, body: std.bytes.of_str(answer_all()) })), std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let f: Finds = gems_now("", "t", 1798400000, 5)?
+        assert f.list.len() == 1 && f.list[0].repo.name == "ada/engine" && f.list[0].used.strangers == 3
+        assert f.looked == 1 && f.closely == 1 && f.trouble.is_empty() && http.ClientStubCtrl.request_count() == 13
+    }
+}
+
+test "without a login it asks less and says what it can't know" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status: 200, body: std.bytes.of_str(answer_all()) })), std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let f: Finds = gems_now("Rust", "", 1798400000, 5)?
+        assert f.list.len() == 1 && !f.list[0].used.read && f.closely == 0 && http.ClientStubCtrl.request_count() == 6
+        assert workshop.gem_reason(f.list[0]) == "9 forks and 12 open issues at only 90 stars"
+    }
+}
+
+test "when GitHub refuses, the look says so" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status: 403 })), std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let why: str = match try gems_now("", "t", 1798400000, 5) { .Ok(_) => "", .Err(rl.Thrown { msg }) => msg.clone() }
+        assert why.contains("the limit is reached")
+    }
+}
+
+test "when the searches of a minute are used up, the look waits for the next one and asks again" {
+    provide { std.sys.Clock.Fixed } {
+        let full: http.ClientHeaders = http.ClientHeaders.new()
+        full.set("x-ratelimit-remaining", "0")?
+        full.set("x-ratelimit-reset", "${now_secs() + 20}")?
+        provide { http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status: 403, headers: full })), std.sys.Stdio.Capture } {
+            let why: str = match try gems_now("", "t", 1798400000, 5) { .Ok(_) => "", .Err(rl.Thrown { msg }) => msg.clone() }
+            assert why.contains("the limit is reached")
+            assert http.ClientStubCtrl.request_count() == 24
+        }
+    }
+}
+
+test "a look comes back from its file, and a broken file is an empty one" {
+    let g = workshop.Gem { repo: workshop.Repo { name: "ada/engine", about: "An \"engine\"", language: "Rust", stars: 90 }, asks: 3, used: workshop.Used { read: true, strangers: 4 } }
+    let f: Finds = finds_from(finds_json(Finds { at: 7, language: "Rust", looked: 9, closely: 8, list: [g.clone()], trouble: ["x"] }))
+    assert f.at == 7 && f.language == "Rust" && f.looked == 9 && f.closely == 8 && f.list == [g] && f.trouble == ["x"]
+    for bad in ["", "{", "[1]", "{\"list\":[1,{}]}"] { assert finds_from(bad).list.is_empty() && finds_from(bad).at == 0 }
+}

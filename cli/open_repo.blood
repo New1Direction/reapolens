@@ -59,7 +59,7 @@ pub struct Opened {
 /// Code that isn't read at all. The languages that are stand in core/workshop/tongues.blood.
 const OTHER_CODE: [str; 18] = ["asm", "s", "S", "cob", "cbl", "pro", "abap", "as", "ahk", "applescript", "bat", "nix", "sas", "apl", "e", "f", "f77", "agda"]
 
-priv fn Opened.empty(repo: str) -> Opened {
+fn Opened.empty(repo: str) -> Opened {
     Opened { repo: repo.clone(), commit: "", sources: [], papers: [], all: [], license: "", about: "", licenses: [], extra: [], unread: [], readme: "", text: 0 }
 }
 
@@ -127,7 +127,7 @@ priv fn Opened.keep(mut o: Opened, path: str, bytes: [u8]) {
 }
 
 /// What the package file or the README says the project is.
-priv fn Opened.settle(mut o: Opened) {
+fn Opened.settle(mut o: Opened) {
     let all: Set<str> = Set.new()
     for p in o.all {
         if p == "SKILL.md" || p.ends_with("/SKILL.md") { let _ = all.insert(p.clone()) }
@@ -137,12 +137,15 @@ priv fn Opened.settle(mut o: Opened) {
     // Root files first, so the main package wins over the ones inside.
     o.papers.sort_by { a, b => a.path.len().cmp(b.path.len()) }
     o.sources.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    // A package further in only speaks for itself, so the README goes before it.
+    let inner: str = ""
     for p in o.papers {
+        let root: bool = !p.path.contains("/")
         if workshop.file_name(p.path) == "package.json" {
             let clean: str = rl.json_parse(p.text) ?? continue
             let v = rl.V.of(clean)
-            if o.about.is_empty() && v.get("description").is_str() {
-                o.about = v.get("description").text()
+            if v.get("description").is_str() {
+                if o.about.is_empty() && root { o.about = v.get("description").text() } else if inner.is_empty() { inner = v.get("description").text() }
             }
             if o.license.is_empty() && v.get("license").is_str() {
                 o.license = v.get("license").text()
@@ -155,8 +158,8 @@ priv fn Opened.settle(mut o: Opened) {
             let raw: str = l[eq + 1..l.len()].trim().clone()
             let bare: str = raw.replace("\"", "")
             let val: str = bare.replace("'", "")
-            if key == "description" && o.about.is_empty() {
-                o.about = val.clone()
+            if key == "description" {
+                if o.about.is_empty() && root { o.about = val.clone() } else if inner.is_empty() { inner = val.clone() }
             }
             if key == "license" && o.license.is_empty() && !val.contains("{") {
                 o.license = val
@@ -166,24 +169,53 @@ priv fn Opened.settle(mut o: Opened) {
     if o.about.is_empty() {
         o.about = first_words(o.readme)
     }
+    if o.about.is_empty() { o.about = inner }
 }
 
-/// The first plain sentence of a README.
+/// What a README says first about the project, in plain words. Its lines may break in the middle of a sentence.
 pub fn first_words(readme: str) -> str {
-    for l in readme.lines() {
+    let all: Vec<str> = opening(readme, 1)
+    if all.is_empty() { "" } else { all[0].clone() }
+}
+
+/// The first few paragraphs in a README that say something about the project, `most` of them, in plain words.
+pub fn opening(readme: str, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let code: bool = false
+    for l in workshop.readme_words(readme, 12000).split("\n") {
         let s: str = l.trim()
-        if s.len() < 25 {
-            continue
-        }
+        if s.starts_with("```") { code = !code }
+        if code || s.len() < 25 { continue }
         let plain: bool = true
-        for bad in ["#", "<", "!", "[", "|", "=", "-", "*", "`", ">", ":", "."] {
+        for bad in ["#", "<", "!", "[", "|", "=", "- ", "* ", "+ ", "`", ">", ":", ".", "…"] {
             plain = plain && !s.starts_with(bad)
         }
-        if plain {
-            return rl.one_line(workshop.unlinked(s), 240)
+        // A row of links or languages isn't a sentence.
+        let words: u64 = 0
+        for w in s.split(" ") { if w.len() > 1 { words += 1 } }
+        for between in [" · ", " | ", " • "] { plain = plain && s.split(between).len() < 4 }
+        if plain && words >= 5 && !is_notice(s) {
+            let bare: str = s.replace("*", "").replace("`", "").replace("[", "").replace("]", "")
+            let said: str = rl.one_line(workshop.unlinked(bare).trim(), 240)
+            // After the first one only whole sentences: buttons and credits come as lines of their own too.
+            if out.is_empty() || is_sentence(said) { out.push(said) }
+            if out.len() >= most { return out }
         }
     }
-    ""
+    out
+}
+
+priv fn is_sentence(s: str) -> bool {
+    if s.len() < 45 || s.contains("→") || (s.byte(0) >= 48 && s.byte(0) <= 57) { return false }
+    for end in [".", "!", "?", "…", "。", "！", "？"] { if s.ends_with(end) { return true } }
+    false
+}
+
+/// News, a warning or a list of translations on top of a README says nothing about what it is.
+priv fn is_notice(s: str) -> bool {
+    let low: str = std.text.ascii_lower_str(s)
+    for w in ["note:", "warning", "important", "news", "update:", "**note", "**warning", "**important", "**news", "**update", "deprecated", "english |", "this readme"] { if low.starts_with(w) { return true } }
+    false
 }
 
 // ---- From GitHub ----

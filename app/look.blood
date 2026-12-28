@@ -275,47 +275,109 @@ const HOOD: [str; 26] = [
     "hhhhhhrrdbdkkkdrbrdddddddd",
 ]
 
-/// ReapoLens's mark: the reaper's hood, `size` points wide, with the lens where a face would be.
-pub fn reaper(mut c: ui.canvas.Ctx, size: f32) {
-    let dot: f32 = size / 26.0
+/// ReapoLens's mark, alive: the reaper's hood, `size` points wide, with the lens where a face would be. It looks where `r`
+/// looks, and `thinks` while ReapoLens works. Everything is drawn from `r`; nothing here keeps time.
+pub fn reaper<Msg>(mut v: ui.View<Msg>, key: str, size: f32, r: Reaper, gaze: Gaze, steps: f32, thinks: bool) needs { Skin } {
+    let quick: ui.motion.Token = if thinks { ui.motion.REFLOW } else { ui.motion.SNAP }
+    let gx: f32 = v.spring("${key}x", gaze.x.to_f32() / steps, quick)
+    let gy: f32 = v.spring("${key}y", gaze.y.to_f32() / steps, quick)
+    let lid: f32 = v.spring("${key}lid", if r.asleep { 1.0 } else { match r.mien { .Shut | .Smile => 1.0, .Droop => 0.42, _ => 0.0 } }, ui.motion.LEAD)
+    let wide: f32 = v.spring("${key}wide", if r.mien == .Wide { 1.0 } else { 0.0 }, ui.motion.POP)
+    let breath: f32 = v.spring("${key}up", if r.up { 1.0 } else { 0.0 }, ui.motion.DRIFT)
+    let hop: f32 = v.spring("${key}hop", if r.hop { 1.0 } else { 0.0 }, ui.motion.POP)
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let dot: f32 = size / 26.0
+        hood(mut c, dot, breath * 0.45, hop * 1.6, thinks, .None)
+        // The lens has less room sideways than up and down. What is deeper in it moves further, so it seems round.
+        let x: f32 = size * 0.485 + gx * dot * 1.25
+        let y: f32 = size * 0.54 + gy * dot * 2.1 - (breath * 0.45 + hop * 1.6) * dot
+        eye(mut c, x, y, size * 0.215, gx, gy, lid, wide, r, thinks)
+        // The hem lies over a lid that is on its way.
+        if lid > 0.02 && lid < 0.97 && r.mien != .Smile { hood(mut c, dot, breath * 0.45, hop * 1.6, thinks, .Some(y - size * 0.25 + size * 0.5 * lid)) }
+        if r.asleep && size > 60.0 { snore(mut c, size) }
+    }
+    v.decorative()
+}
+
+/// The cloth. Breathing in, the top rises more than the shoulders. With `hem`, only the light on the edge, down to there.
+priv fn hood(mut c: ui.canvas.Ctx, dot: f32, breath: f32, hop: f32, thinks: bool, hem: Option<f32>) {
+    // Between two places the rows overlap a little, or the wall shows through.
+    let thick: f32 = if breath > 0.01 || hop > 0.01 || hop < -0.01 { dot * 1.16 } else { dot }
     for y in 0..26u64 {
         let row: str = HOOD[y]
-        let mid: f32 = (y.to_f32() + 0.5) * dot
+        let part: f32 = 1.0 - y.to_f32() / 25.0
+        let mid: f32 = (y.to_f32() + 0.5 - breath * (0.4 + part) - hop * (0.4 + part * 0.6)) * dot
+        if hem is .Some(low) && mid > low { break }
         let from: u64 = 0
         for x in 1..27u64 {
             if x < 26 && row.byte(x) == row.byte(from) { continue }
-            let ink: u32 = match row.byte(from) { 107 => 0x0a0304, 100 => 0x4a0510, 114 => 0xb80a15, 104 => 0xff2f1c, 98 => 0x4d8cff, _ => 0 }
-            if ink != 0 { c.line(ui.canvas.Pt.new(from.to_f32() * dot, mid), ui.canvas.Pt.new(x.to_f32() * dot, mid), ui.canvas.StrokeStyle { width: dot, ink: ui.Color.from_rgb(ink, 1.0) }) }
+            let of: u8 = row.byte(from)
+            if hem.is_some() && of != 98 { from = x; continue }
+            let ink: u32 = match of { 107 => 0x0a0304, 100 => 0x4a0510, 114 => 0xb80a15, 104 => 0xff2f1c, 98 => 0x4d8cff, _ => 0 }
+            let how: ui.canvas.Drift = if thinks && of == 98 { .Breathe { period_ns: 900_000_000, low: 0.25 } } else { .Still }
+            if ink != 0 { c.line(ui.canvas.Pt.new(from.to_f32() * dot, mid), ui.canvas.Pt.new(x.to_f32() * dot, mid), ui.canvas.StrokeStyle { width: thick, ink: ui.Color.from_rgb(ink, 1.0), drift: how }) }
             from = x
         }
     }
-    eye(mut c, size * 0.485, size * 0.54, size * 0.215)
 }
 
-/// The lens itself.
-priv fn eye(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32) {
-    let at = ui.canvas.Pt.new(x, y)
-    c.arc(at, r, 0.0, ui.motion.TAU, ui.canvas.StrokeStyle { width: r * 0.27, ink: ui.Color.from_rgb(0xf4e8de, 1.0) })
-    c.arc(at, r * 0.53, 0.0, ui.motion.TAU, ui.canvas.StrokeStyle { width: r * 0.27, ink: ui.Color.from_rgb(0x4d8cff, 1.0) })
-    c.arc(at, r * 0.1, 0.0, ui.motion.TAU, ui.canvas.StrokeStyle { width: r * 0.2, ink: ui.Color.from_rgb(0xf4e8de, 1.0) })
+/// The lens itself. `lid` closes it, `wide` opens it further than usual.
+priv fn eye(mut c: ui.canvas.Ctx, x: f32, y: f32, round: f32, gx: f32, gy: f32, lid: f32, wide: f32, r: Reaper, thinks: bool) {
+    let cream: ui.Color = ui.Color.from_rgb(0xf4e8de, 1.0)
+    let blue: ui.Color = ui.Color.from_rgb(0x4d8cff, 1.0)
+    let big: f32 = round * (1.0 + wide * 0.08)
+    if lid < 0.97 {
+        c.arc(ui.canvas.Pt.new(x, y), big, 0.0, ui.motion.TAU, ui.canvas.StrokeStyle { width: big * 0.27, ink: cream })
+        let deep = ui.canvas.Pt.new(x + gx * big * 0.17, y + gy * big * 0.17)
+        let inner: f32 = big * (0.53 - wide * 0.14)
+        if r.dizzy || thinks {
+            c.arc(deep, inner, 0.0, 4.2, ui.canvas.StrokeStyle { width: big * 0.27, ink: blue, drift: .Spin { rad_per_s: if r.dizzy { -14.0 } else { 4.2 } } })
+        } else {
+            c.arc(deep, inner, 0.0, ui.motion.TAU, ui.canvas.StrokeStyle { width: big * 0.27, ink: blue })
+        }
+        c.arc(ui.canvas.Pt.new(x + gx * big * 0.27, y + gy * big * 0.27), big * 0.1, 0.0, ui.motion.TAU, ui.canvas.StrokeStyle { width: big * 0.2, ink: cream })
+    }
+    if lid > 0.02 && lid < 0.97 {
+        // The dark comes down from above, and for a smile up from below.
+        let all: f32 = big * 1.17
+        let step: f32 = all / 9.0
+        let smiles: bool = r.mien == .Smile && !r.asleep
+        let top: f32 = if smiles { y - all } else { y - all + 2.0 * all * lid }
+        let low: f32 = if smiles { y + all - 2.0 * all * lid } else { y + all }
+        for i in 0..18u64 {
+            let at: f32 = y - all + (i.to_f32() + 0.5) * step
+            if at > top && at < low { continue }
+            let half: f32 = std.num.max(all * all - (at - y) * (at - y), 0.0).sqrt() + 1.6
+            c.line(ui.canvas.Pt.new(x - half, at), ui.canvas.Pt.new(x + half, at), ui.canvas.StrokeStyle { width: step * 1.15, ink: ui.Color.from_rgb(0x0a0304, 1.0) })
+        }
+    }
+    if lid > 0.7 {
+        // What is left of a closed eye: a bow, upwards for a smile and downwards for everything else.
+        let line = ui.canvas.StrokeStyle { width: big * 0.25, ink: ui.Color.from_rgb(0xf4e8de, std.num.min((lid - 0.7) * 3.6, 1.0)), caps: ui.CAP_ROUND }
+        if r.mien == .Smile && !r.asleep {
+            c.arc(ui.canvas.Pt.new(x, y + big * 0.42), big * 0.82, 3.55, 5.87, line)
+        } else {
+            c.arc(ui.canvas.Pt.new(x, y - big * 0.55), big * 0.98, 0.72, 2.42, line)
+        }
+    }
+}
+
+/// Three letters above a sleeping head, coming and going.
+priv fn snore(mut c: ui.canvas.Ctx, size: f32) needs { Skin } {
+    let zs: [(f32, f32, f32, u64); 3] = [(0.80, 0.24, 0.03, 2_600_000_000), (0.88, 0.14, 0.04, 3_100_000_000), (0.95, 0.04, 0.025, 3_700_000_000)]
+    for z in zs {
+        let (x, y, r) = (size * z.0, size * z.1, size * z.2)
+        let st = ui.canvas.StrokeStyle { width: std.num.max(r * 0.4, 1.2), ink: soft_ink(), caps: ui.CAP_ROUND, drift: .Breathe { period_ns: z.3, low: 0.1 } }
+        c.line(ui.canvas.Pt.new(x - r, y - r), ui.canvas.Pt.new(x + r, y - r), st)
+        c.line(ui.canvas.Pt.new(x + r, y - r), ui.canvas.Pt.new(x - r, y + r), st)
+        c.line(ui.canvas.Pt.new(x - r, y + r), ui.canvas.Pt.new(x + r, y + r), st)
+    }
 }
 
 /// A quarter ring that turns while something is going on.
 pub fn turning<Msg>(mut v: ui.View<Msg>, key: str, size: f32) needs { Skin } {
     v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
         c.arc(ui.canvas.Pt.new(size / 2.0, size / 2.0), size / 2.0 - 2.0, 0.0, 4.4, ui.canvas.StrokeStyle { width: 2.2, ink: hot_ink(), caps: ui.CAP_ROUND, drift: .Spin { rad_per_s: 5.0 } })
-    }
-    v.decorative()
-}
-
-/// The lens looking around: what shows while ReapoLens works.
-pub fn looking_lens<Msg>(mut v: ui.View<Msg>, key: str, size: f32) needs { Skin } {
-    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
-        let at = ui.canvas.Pt.new(size / 2.0, size / 2.0)
-        let r: f32 = size / 2.0 - size * 0.06
-        c.arc(at, r, 0.0, ui.motion.TAU, ui.canvas.StrokeStyle { width: r * 0.18, ink: tone(0xf4e8de, 0x584648) })
-        c.arc(at, r * 0.56, 0.0, 4.2, ui.canvas.StrokeStyle { width: r * 0.24, ink: ui.Color.from_rgb(0x4d8cff, 1.0), caps: ui.CAP_ROUND, drift: .Spin { rad_per_s: 4.2 } })
-        c.arc(at, r * 0.1, 0.0, ui.motion.TAU, ui.canvas.StrokeStyle { width: r * 0.2, ink: hot_ink() })
     }
     v.decorative()
 }

@@ -1,0 +1,249 @@
+namespace app
+
+// The page of cards. The one on top follows the hand, the next one waits under the edge and slides up.
+
+/// How wide a card is, where there's room for it and where there isn't.
+const CARD_W: f32 = 500.0
+const CARD_SLIM: f32 = 430.0
+
+/// Where the cards begin, under the head.
+const DECK_TOP: f32 = 4.0
+
+pub fn swipe_page(s: State, mut v: ui.View<Msg>, w: f32, h: f32) needs { Skin } {
+    let room: f32 = w - 56.0
+    let long: f32 = tabs_long(s, mut v)
+    let beside: bool = tabs_beside(long, room, if s.can_star() { 400.0 } else { 230.0 })
+    let head: f32 = 26.0 + 40.0 + 14.0 + if beside { 0.0 } else { 40.0 }
+    let n: u64 = s.deck.kept.repos.len()
+    v.col("shead", ui.Box { w: .Fill, gap: 12.0, pad: ui.Insets { left: 28.0, right: 28.0, top: 26.0, bottom: 14.0 } }) { mut v =>
+        if !beside { big_tabs(mut v, discover_tabs(s), tabs_size(long, room, 27.0)) }
+        v.row("top", ui.Box { w: .Fill, h: .Fixed(if beside { 40.0 } else { 28.0 }), align: .Center, gap: 8.0 }) { mut v =>
+            if beside { big_tabs(mut v, discover_tabs(s), 30.0) }
+            v.space()
+            if s.can_star() {
+                v.text("sw", "Star what I keep", say(mut v, 12.5, ui.FACE_MEDIUM, soft_ink()))
+                flip(mut v, "stars", "Star what I keep on GitHub", s.prefs.stars, .Swipe(.Stars))
+                v.spacer("sg", .Fixed(6.0), .Fixed(1.0))
+            }
+            if !s.deck.listed { chip(mut v, "lang", "${if s.tongue.is_empty() { "Any language" } else { s.tongue.clone() }}  ${if s.langs_open { "▴" } else { "▾" }}", !s.tongue.is_empty(), .Langs) }
+            chip(mut v, "kept", if n == 0 { "Kept" } else { "Kept  $n" }, s.deck.listed, .Swipe(.List))
+        }
+        if s.langs_open && !s.deck.listed { language_chips(s, mut v, room) }
+        if !s.deck.star_failed.is_empty() { note(mut v, "star", s.deck.star_failed, false, true) }
+    }
+    if s.deck.listed { kept_list(s, mut v, w) } else { deck_view(s, mut v, w, h - head - if s.picks.is_empty() { 0.0 } else { 57.0 }) }
+}
+
+priv fn kept_list(s: State, mut v: ui.View<Msg>, w: f32) needs { Skin } {
+    v.scroll("keptlist", ui.Box { w: .Fill, h: .Fill, gap: 3.0, pad: ui.Insets { left: 14.0, right: 14.0, top: 0.0, bottom: 26.0 } }) { mut v =>
+        if s.deck.kept.repos.is_empty() {
+            empty(mut v, "bookmark", "Nothing kept yet", "Swipe a repo to the right and it waits for you here.")
+            v.row("back", ui.Box { w: .Fill, justify: .Center }) { mut v => push(mut v, "b", "Start swiping", .Hot, .Swipe(.List)) }
+        }
+        for i in 0..s.deck.kept.repos.len() {
+            let r: view workshop.Repo = s.deck.kept.repos[i]
+            v.row(r.name, ui.Box { w: .Fill, align: .Center, gap: 2.0 }) { mut v =>
+                v.col("c", ui.Box { w: .Fill }) { mut v => repo_card(s, mut v, "k", i, r, w - 28.0 - 30.0, "") }
+                small_button(mut v, "x", "xmark", "Don't keep ${r.name}", .Swipe(.Drop1(r.name.clone())))
+            }
+        }
+    }
+}
+
+/// `h` is about how high the room for the cards is.
+priv fn deck_view(s: State, mut v: ui.View<Msg>, w: f32, h: f32) needs { Skin } {
+    // Whoever has never swiped is told how.
+    let fresh: bool = s.deck.kept.repos.is_empty() && s.deck.kept.passed.is_empty()
+    let tall: f32 = std.num.clamp(h - if fresh { 46.0 } else { 34.0 }, 330.0, 640.0).round()
+    let wide: f32 = if w > 760.0 && tall > 520.0 { CARD_W } else { CARD_SLIM }
+    let card: ui.Rect = ui.Rect.new(((w - wide) * 0.5).round(), DECK_TOP, wide, tall)
+    v.stack("deck", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.key(.Left, ui.Mods {}, .Swipe(.Go(.Skip)))
+        v.key(.Right, ui.Mods {}, .Swipe(.Go(.Keep)))
+        v.key(.Down, ui.Mods {}, .Swipe(.Go(.Next)))
+        v.key(.Up, ui.Mods {}, .Swipe(.Go(.Back)))
+        // Under the cards, so that a pulled one goes over them.
+        if s.deck.top() is .Some(r) { deck_buttons(s, mut v, r, card) } else { deck_end(s, mut v) }
+        if s.deck.gone is .Some(g) && g.way == .Next { swipe_card(s, mut v, g.at, card, h, .Some(g.way)) }
+        if s.deck.at < s.deck.cards.len() { swipe_card(s, mut v, s.deck.at, card, h, .None) }
+        if s.deck.at + 1 < s.deck.cards.len() { swipe_card(s, mut v, s.deck.at + 1, card, if fresh { h + 20.0 } else { tall + DECK_TOP + 14.0 }, .None) }
+        if s.deck.gone is .Some(g) && g.way != .Next { swipe_card(s, mut v, g.at, card, h, .Some(g.way)) }
+        if fresh && s.deck.top().is_some() {
+            v.col("how", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 0.0, right: 0.0, top: DECK_TOP + tall + 12.0, bottom: 0.0 } }) { mut v =>
+                v.row("r", ui.Box { w: .Fill, justify: .Center }) { mut v => v.text("w", "Drag it left or right, or use the arrow keys. Down is the next one.", say(mut v, 12.5, ui.FACE_REGULAR, faint_ink())) }
+            }
+        }
+    }
+    v.on_input(|move e| hands_for(s, e, card))
+}
+
+/// Nothing on top: more is on its way, it didn't come, or that was all.
+priv fn deck_end(s: State, mut v: ui.View<Msg>) needs { Skin } {
+    v.col("end", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets { left: 28.0, right: 28.0, top: 60.0, bottom: 0.0 } }) { mut v =>
+        if s.dealing() {
+            v.row("n", ui.Box { w: .Fill, justify: .Center, align: .Center, gap: 9.0 }) { mut v =>
+                turning(mut v, "turn", 16.0)
+                v.text("w", "Getting repos from GitHub…", say(mut v, 13.5, ui.FACE_MEDIUM, soft_ink()))
+            }
+        } else if !s.deck.failed.is_empty() {
+            empty(mut v, "wifi.slash", "No repos came", s.deck.failed)
+            v.row("b", ui.Box { w: .Fill, justify: .Center }) { mut v => push(mut v, "again", "Try again", .Hot, .Swipe(.Go(.Next))) }
+        } else {
+            empty(mut v, "rectangle.stack.fill", "You've seen them all", "Try another language, or go through them again.")
+            v.row("b", ui.Box { w: .Fill, justify: .Center }) { mut v => push(mut v, "again", "Start over", .Hot, .Swipe(.Afresh)) }
+        }
+    }
+}
+
+/// `below` is where a card waits that isn't on top yet.
+priv fn swipe_card(s: State, mut v: ui.View<Msg>, i: u64, card: ui.Rect, below: f32, gone: Option<Way>) needs { Skin } {
+    let r: view workshop.Repo = s.deck.cards[i]
+    let on: bool = i == s.deck.at
+    // Mostly up or down is no pull to the side.
+    let level: bool = s.deck.dx.abs() >= s.deck.dy.abs()
+    let to_x: f32 = match gone { .Some(.Keep) => 330.0, .Some(.Skip) => -330.0, .Some(_) => 0.0, .None => if on && level { s.deck.dx } else { 0.0 } }
+    let to_y: f32 = if gone.is_some() { card.y } else if on { card.y + if level { 0.0 } else { std.num.max(s.deck.dy, 0.0) * 0.4 } } else { below + if level { 0.0 } else { std.num.min(s.deck.dy, 0.0) } }
+    // In the hand it follows at once; let go, it takes its time.
+    let held: bool = s.deck.grab.is_some() || s.deck.dx != 0.0
+    let x: f32 = v.spring("x$i", to_x, if held { ui.motion.SNAP } else { ui.motion.SETTLE })
+    let y: f32 = v.spring("y$i", to_y, if held { ui.motion.SNAP } else { ui.motion.SETTLE })
+    let seen: f32 = v.spring("o$i", if gone.is_some() { 0.0 } else { 1.0 }, ui.motion.SETTLE)
+    let pull: f32 = std.num.clamp((x.abs() - 12.0) / 58.0, 0.0, 1.0)
+    let edge: ui.Color = if x > 0.0 { ui.Color.over_srgb(line_ink(), good_ink(), pull) } else { ui.Color.over_srgb(line_ink(), hot_ink(), pull) }
+    v.col("c$i", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: std.num.max(card.x + x, 0.0), right: 0.0, top: y, bottom: 0.0 } }) { mut v =>
+        v.stack("card", ui.Box { w: .Fixed(card.w), h: .Fixed(card.h), style: v.style(ui.Style { bg: .Some(card_ink()), radius: 18.0, border_w: 1.0 + pull, border: .Some(edge), clip_children: true, opacity: seen }) }) { mut v =>
+            v.col("in", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                let high: f32 = std.num.min(card.w * 0.5636, card.h * 0.45).round()
+                // A wide banner is shown whole, and leaves its room to the words.
+                if s.deck.cover(r.name) is .Some(k) && s.deck.covers[k].w > 0 && s.deck.pics.contains(r.name) {
+                    let c: view Cover = s.deck.covers[k]
+                    if c.w == PIC_DOTS_W.to_u64() { high = std.num.max(std.num.min(high, card.w * c.h.to_f32() / c.w.to_f32()), 130.0).round() }
+                }
+                card_picture(s, mut v, r, card.w, high)
+                card_words(s, mut v, r, card.w, card.h - high)
+            }
+            if pull > 0.0 {
+                v.row("stamp", ui.Box { w: .Fill, h: .Hug, justify: if x > 0.0 { .Start } else { .End }, pad: ui.Insets.xy(18.0, 18.0) }) { mut v =>
+                    v.row("s", ui.Box { w: .Hug, h: .Fixed(44.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { bg: .Some(if x > 0.0 { good_ink() } else { hot_fill() }), radius: 10.0, opacity: pull }) }) { mut v =>
+                        v.text("w", if x > 0.0 { "Keep" } else { "Skip" }, say(mut v, 27.0, ui.FACE_USER, if x > 0.0 { card_ink() } else { on_hot_ink() }))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The README's own picture, or the name in big letters.
+priv fn card_picture(s: State, mut v: ui.View<Msg>, r: workshop.Repo, w: f32, h: f32) needs { Skin } {
+    if s.deck.cover(r.name) is .Some(k) && s.deck.pics.lookup(r.name) is .Some(id) {
+        let c: view Cover = s.deck.covers[k]
+        // Two dots for each point, unless the picture is small.
+        let scale: f32 = std.num.min(std.num.min(w / c.w.to_f32(), h / c.h.to_f32()), 1.0)
+        let whole: bool = c.w == PIC_DOTS_W.to_u64() && c.h == PIC_DOTS_H.to_u64()
+        v.row("pic", ui.Box { w: .Fill, h: .Fixed(h), align: if whole { .Start } else { .Center }, justify: .Center, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(c.back, 1.0)), clip_children: true }) }) { mut v =>
+            let size: ui.Size = if whole { ui.Size { w, h: w * c.h.to_f32() / c.w.to_f32() } } else { ui.Size { w: c.w.to_f32() * scale, h: c.h.to_f32() * scale } }
+            v.image_styled("p", size, id, v.style(ui.Style {}))
+            v.decorative()
+        }
+        return
+    }
+    let name: str = halves(r.name).1
+    let pt: f32 = if name.len() <= 9 { 76.0 } else if name.len() <= 14 { 56.0 } else { 40.0 }
+    v.row("pic", ui.Box { w: .Fill, h: .Fixed(h), align: .Center, justify: .Center, style: v.style(ui.Style { gradient: .Some(ui.Gradient { from: hot_fill(), to: ui.Color.from_rgb(0x2b0508, 1.0), vertical: true }), clip_children: true }) }) { mut v =>
+        v.text("n", trimmed(name, w * 1.1, pt * 0.62, 1), v.style(ui.Style { font: ui.Font.aligned(pt, ui.FACE_USER, .Center), color: .Some(on_hot_ink()) }))
+        v.decorative()
+    }
+}
+
+priv fn card_words(s: State, mut v: ui.View<Msg>, r: workshop.Repo, w: f32, h: f32) needs { Skin } {
+    let (owner, repo) = halves(r.name)
+    let room: f32 = w - 44.0
+    // Bigger cards have bigger words.
+    let pt: f32 = if w > 460.0 { 16.5 } else { 15.0 }
+    let small: f32 = pt - 2.0
+    let line: f32 = small * 1.42
+    v.col("words", ui.Box { w: .Fill, h: .Fill, gap: 11.0, pad: ui.Insets { left: 22.0, right: 22.0, top: 18.0, bottom: 17.0 } }) { mut v =>
+        v.row("name", ui.Box { w: .Fill, h: .Fixed(42.0), align: .Center, gap: 12.0 }) { mut v =>
+            face(s, mut v, "face", r.name, 40.0)
+            v.col("n", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                one_line(mut v, "r", repo, 20.0, ui.FACE_SEMIBOLD, text_ink())
+                one_line(mut v, "o", owner, 12.5, ui.FACE_REGULAR, faint_ink())
+            }
+        }
+        if !r.about.is_empty() { v.text_box("about", trimmed(r.about, room, pt, 3), .Fill, .Hug, say(mut v, pt, ui.FACE_REGULAR, text_ink())) }
+        // What's left under the name, a description of up to three lines and the facts.
+        let about: f32 = std.num.min((v.measure_text(r.about, ui.Font.sized(pt, ui.FACE_REGULAR)) / (room * 0.93)).ceil(), 3.0) * pt * 1.35
+        let (from, reason) = s.why_look(r.name)
+        let left: f32 = h - 35.0 - 42.0 - 11.0 - about - 11.0 - 20.0 - if from.is_empty() { 0.0 } else { 47.0 }
+        if s.deck.cover(r.name) is .Some(k) {
+            for i in 0..s.deck.covers[k].words.len() {
+                let p: view str = s.deck.covers[k].words[i]
+                let lines: u64 = std.num.max((left - 11.0) / line, 0.0).to_u64()
+                if lines == 0 || same_words(p, r.about) { continue }
+                let wants: u64 = std.num.min((v.measure_text(p, ui.Font.sized(small, ui.FACE_REGULAR)) / (room * 0.93)).ceil().to_u64(), std.num.min(lines, 5))
+                v.text_box("more$i", trimmed(p, room, small + 0.2, wants), .Fill, .Hug, say(mut v, small, ui.FACE_REGULAR, soft_ink()))
+                left -= wants.to_f32() * line + 11.0
+            }
+        }
+        v.space()
+        if !from.is_empty() {
+            v.col("from", ui.Box { w: .Fill, h: .Fixed(36.0), gap: 2.0 }) { mut v =>
+                v.text("f", from, say(mut v, 12.5, ui.FACE_SEMIBOLD, hot_ink()))
+                one_line(mut v, "y", reason, 12.5, ui.FACE_REGULAR, soft_ink())
+            }
+        }
+        v.row("facts", ui.Box { w: .Fill, h: .Fixed(20.0), align: .Center, gap: 6.0 }) { mut v =>
+            if r.stars > 0 {
+                sign(mut v, "star", "star.fill", 11.0, hot_ink())
+                v.text("n", workshop.short_count(r.stars), say(mut v, 13.5, ui.FACE_SEMIBOLD, text_ink()))
+            }
+            if r.gained > 0 { v.text("up", "+${workshop.grouped(r.gained)}", say(mut v, 13.0, ui.FACE_SEMIBOLD, good_ink())) }
+            v.space()
+            fit_mark(s, mut v, r, 210.0)
+        }
+    }
+}
+
+/// Whether the README begins with what the line about the repo says anyway.
+pub fn same_words(a: str, b: str) -> bool {
+    let x: str = letters_of(a)
+    let y: str = letters_of(b)
+    let n: u64 = std.num.min(std.num.min(x.len(), y.len()), 36)
+    n > 0 && (x.contains(y[0..y.floor_char_boundary(n)]) || y.contains(x[0..x.floor_char_boundary(n)]))
+}
+
+priv fn letters_of(s: str) -> str {
+    let out: str = ""
+    for c in std.text.ascii_lower_str(s).chars() { if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c > 127 { out.push_char(c) } }
+    out
+}
+
+/// Skip on the left, everything else on the right: the same way the card would go.
+priv fn deck_buttons(s: State, mut v: ui.View<Msg>, r: workshop.Repo, card: ui.Rect) needs { Skin } {
+    v.col("no", ui.Box { w: .Fixed(std.num.max(card.x - 10.0, 0.0)), h: .Fixed(card.h + card.y), justify: .Center, align: .End }) { mut v => side_button(mut v, "skip", "xmark", "Skip", 52.0, .Quiet, .Swipe(.Go(.Skip))) }
+    v.col("yes", ui.Box { w: .Fill, h: .Fixed(card.h + card.y), justify: .Center, gap: 12.0, pad: ui.Insets { left: card.x + card.w + 10.0, right: 0.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+        let kept: bool = s.deck.kept.has(r.name)
+        side_button(mut v, "keep", if kept { "bookmark.fill" } else { "bookmark" }, if kept { "Kept" } else { "Keep" }, 52.0, .Hot, .Swipe(.Go(.Keep)))
+        let starred: bool = s.deck.stars.contains(r.name)
+        side_button(mut v, "star", if starred { "star.fill" } else { "star" }, if s.deck.starring.contains(r.name) { "…" } else if starred { "Starred" } else { "Star" }, 42.0, if starred { .Warm } else { .Quiet }, .Swipe(.Star(r.name.clone())))
+        if no_answer_now(s).is_empty() { side_button(mut v, "teach", "graduationcap.fill", "Teach me", 42.0, .Quiet, .AskOne(r.clone(), TEACH)) }
+        if s.taking(r.name) is .Some(k) && !s.takes[k].ended {
+            v.col("take", ui.Box { w: .Fixed(66.0), align: .Center, gap: 4.0 }) { mut v =>
+                v.row("t", ui.Box { w: .Fixed(42.0), h: .Fixed(42.0), align: .Center, justify: .Center }) { mut v => turning(mut v, "turn", 18.0) }
+                v.text("w", "Taking apart", say(mut v, 11.0, ui.FACE_MEDIUM, faint_ink()))
+            }
+        } else if s.shelved(r.name) {
+            side_button(mut v, "take", "shippingbox.fill", "See parts", 42.0, .Quiet, .SeeRepo(r.name.clone()))
+        } else {
+            side_button(mut v, "take", "wrench.adjustable.fill", "Take apart", 42.0, .Quiet, .Take(r.name.clone()))
+        }
+    }
+}
+
+priv fn side_button(mut v: ui.View<Msg>, key: str, symbol: str, words: str, size: f32, how: Push, move msg: Msg) needs { Skin } {
+    v.col(key, ui.Box { w: .Fixed(66.0), align: .Center, gap: 4.0 }) { mut v =>
+        round_button(mut v, "b", symbol, words, size, how, move msg)
+        v.text("w", words, say(mut v, 11.5, ui.FACE_MEDIUM, soft_ink()))
+        v.decorative()
+    }
+}

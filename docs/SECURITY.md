@@ -21,6 +21,15 @@ Added after the two reviews, so nobody but its author has looked at it for secur
 - `build` writes only into a new or empty folder.
 - `rising` asks GitHub, Hacker News's search (hn.algolia.com) and gharchive.org. Only GitHub gets your token. Public events
   name the people who starred; ReapoLens only counts how many accounts are new, and keeps none of them.
+- In the app, going to **Underrated**, or to **Rising** with GitHub connected, starts such a look when the list is old. Opening
+  the app doesn't.
+- `underrated` asks GitHub only. The answers name the people who wrote issues and pull requests; ReapoLens counts them and
+  keeps no names.
+- **Your GitHub** and other people's pages ask GitHub only, and only when you go there. Private repos are left out of the
+  answer before anything is shown or saved. The pages you looked at are kept in `people/` next to the shelf, and your own
+  login name in `settings.json`. ReapoLens follows nobody and changes nothing on your account there.
+- **Best practices** reads a repo's list of files and up to nine of its settings files. Nothing of it is run. The list for an AI
+  says that the examples in it are data, not instructions.
 - `daily` and `rising --take` pick projects by popularity, not by trust: their code is read, never run, like any other
   teardown. `daily` removes only shelf files it added itself. `--schedule` writes one launch file without any key in it.
 - `build --prove` loads the copied code, so it runs it. On macOS that happens in a sandbox without network, without

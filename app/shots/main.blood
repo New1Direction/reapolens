@@ -20,7 +20,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         let runs = std.sync.Channel.unbounded<app.Job>()
         let lives = std.sync.Channel.unbounded<app.Job>()
         let news = std.sync.Channel.unbounded<app.News>()
-        let s = app.State { now: app.now_s(), waiting: 1, prefs: repolen.read_prefs() }
+        let s = app.State { now: app.now_s(), waiting: 1, prefs: repolen.read_prefs(), lessons: repolen.read_lessons() }
         provide { app.Telling(news) } {
             let d = app.Desk { all: [], parts: [] }
             app.do_job(.Load, mut d, news)
@@ -31,11 +31,16 @@ pub fn main() -> u8 needs { std.sys.Host } {
                     bits.push(b.clone())
                 }
                 let what: str = if bits.len() > 1 { bits[1].clone() } else { "" }
-                if bits[0] == "live" { pretend(mut s, what) } else { app.update(mut s, asked_for(bits[0], what)) }
+                if bits[0] == "live" { pretend(mut s, what) } else if bits[0] == "mood" { mood(mut s, what) } else { app.update(mut s, asked_for(bits[0], what)) }
                 while !s.outbox.is_empty() {
                     let jobs: Vec<app.Job> = s.outbox.clone()
                     s.outbox = []
                     for j in jobs {
+                        // Nor does it change anything of the user's: it only writes into a folder made for pictures.
+                        let keeps: bool = j is .KeepPrefs { .. } || j is .KeepLessons { .. } || j is .KeepKept { .. } || j is .Keep { .. } || j is .KeepBuild { .. } || j is .DropBuild { .. } || j is .KeepKey { .. } || j is .DropKey { .. } || j is .AddTools || j is .DropForecast { .. } || j is .Judge { .. } || j is .JudgeBundle { .. }
+                        // Stars are the user's own, whatever folder this writes into.
+                        if j is .Star { .. } { continue }
+                        if keeps && (std.sys.Env.var("REPOLEN_HOME") ?? "").is_empty() { continue }
                         // A picture never costs anything: Claude is only asked when that was said in so many words.
                         let asks: bool = j is .Talk { .. } || j is .Make { .. } || j is .Problems { .. } || j is .BuildIdea { .. } || j is .LookUp { .. } || j is .TestHard { .. } || j is .Rewrite { .. } || j is .Workshop { .. } || j is .ForgeSpec { .. }
                         if asks && std.sys.Env.var("REPOLEN_SHOT_CLAUDE") != .Some("yes") { continue }
@@ -82,6 +87,30 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
 }
 
+/// The reaper in a mood, for as long as the picture takes.
+priv fn mood(mut s: app.State, what: str) needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    s.tick = now
+    s.reaper.beat(now, false)
+    match what {
+        "right" => s.reaper.look(app.Gaze { x: 8, y: 1 }, app.Gaze { x: 2, y: 0 }, now),
+        "up" => s.reaper.look(app.Gaze { x: -5, y: -6 }, app.Gaze { x: -1, y: -1 }, now),
+        "down" => s.reaper.look(app.Gaze { x: -3, y: 7 }, app.Gaze { x: -1, y: 2 }, now),
+        "shut" => s.reaper.feel(.Shut, 60_000, now),
+        "smile" => s.reaper.feel(.Smile, 60_000, now),
+        "droop" => { s.reaper.look(app.Gaze { x: 0, y: 5 }, app.Gaze { x: 0, y: 1 }, now); s.reaper.feel(.Droop, 60_000, now) },
+        "wide" => s.reaper.feel(.Wide, 60_000, now),
+        "dizzy" => for _ in 0..5u64 { s.reaper.poke(now) },
+        "asleep" => { s.reaper.asleep = true; s.reaper.big = app.Gaze { x: 0, y: 4 } },
+        "thinks" => s.talker = "elsewhere",
+        _ => {},
+    }
+}
+
+/// Made-up answers about a made-up repo, for pictures of the 5 Whys and of a lesson.
+const WHYS: str = "# Memory forgets the moment the power goes\nEverything in here is built around that one fact.\n\n## Why does this exist?\nPeople lost what they'd just written when their laptop died.\n\n## Why did they lose it?\nThe editor kept it in memory and saved once a minute.\n\n## Why not save on every key?\nWriting the whole file takes far too long for that. `store.js` measures it.\n\n## Why does the whole file have to be written?\nIt doesn't. This one only adds the new letter to the end of a log.\n\n## Why is adding to the end safe?\nWhat was written before is never touched, so a crash can only cost the last letter.\n\nNext: Teach me | What can I take from it? | Where's it going?"
+const LESSON: str = "# It writes a note before it does anything\nLike a waiter who writes the order down before walking to the kitchen.\n\n## The trouble\nWhen the power fails halfway through saving, you're left with half a file.\n\n## The trick\nEvery change goes to the end of a **log** first, a file that only ever grows. The real file comes later.\n\n## Step by step\n1. You type a letter.\n2. It's added to the log.\n3. Once a minute the log is folded into the real file.\n4. After a crash the log is read again.\n\n## See it yourself\nOpen `src/log.js` and look at `append`. It's nine lines.\n\nCheck: Why does it write to the log first? | So that a crash can only cost the last change, never the whole file.\nCheck: What would happen if the log were never folded in? | It would grow forever, and opening the diary would get slower every day.\nCheck: Why can the log be read again after a crash? | Its notes are in order, so doing them again gives the same diary.\n\nNext: Explain it simpler | Show me the trick in the code | Ask the 5 whys"
+
 /// A build that's on without anything running: what its bricks would say.
 priv fn pretend(mut s: app.State, what: str) {
     let n: u64 = s.on_no
@@ -91,6 +120,16 @@ priv fn pretend(mut s: app.State, what: str) {
     }
     if what.starts_with("rewriting,") {
         s.rewriting = .Some(app.Rewriting { part: what[10..what.len()].clone(), lang: .Js, steps: [app.Step { id: "1", tool: "make_brick", what: "x" }] })
+        return
+    }
+    if what == "lesson" || what == "whys" || what == "marked" {
+        let answer: str = if what == "whys" { WHYS } else { LESSON }
+        s.chat = app.Chat { id: "1", title: "x" }
+        s.chat.turns.push(app.Turn { mine: true, bits: [app.Bit { words: app.question(if what == "whys" { app.FIVE_WHYS } else { app.TEACH }, 1) }], repos: [workshop.Repo { name: "ada/diary" }] })
+        s.chat.turns.push(app.Turn { mine: false, bits: [app.Bit { words: answer }] })
+        s.page = .Chat
+        if what == "lesson" { app.update(mut s, .Fold(app.card_key(1, 1))) }
+        if what == "marked" { for k in 0..3u64 { app.update(mut s, .Mark(1, k, k != 1)) } }
         return
     }
     if what == "over" { app.hear(mut s, .LiveOver { n, why: "Its page's address was taken.", missing: [] }); return }
@@ -125,7 +164,19 @@ priv fn asked_for(step: str, what: str) -> app.Msg {
         "key" => .Set(.KeyPasted(repolen.brain_named(list[0]) ?? .DeepSeek, if list.len() > 1 { list[1].clone() } else { "" })),
         "nokey" => .Set(.DropKey(repolen.brain_named(what) ?? .DeepSeek)),
         "rising" => .Tab(.Rising),
+        "underrated" => .Tab(.Underrated),
+        "me" => .Folk(.Me),
+        "see" => .Folk(.See(what.clone())),
+        "side" => .Folk(.Side(match what { "stars" => .Stars, "nods" => .Nods, _ => .Repos })),
+        "stars" => .Folk(.MoreStars),
+        "devs" => .Folk(.Devs(true)),
+        "habits" => .Habits(true),
+        "copyhabits" => .CopyHabits,
         "trending" => .Tab(.Trending),
+        "swipe" => .Tab(.Swipe),
+        "go" => .Swipe(.Go(match what { "keep" => .Keep, "skip" => .Skip, "back" => .Back, _ => .Next })),
+        "pull" => .Swipe(.Roll { dx: if list.len() > 1 { (std.num.parse_u64(list[1]) ?? 0).to_f32() } else { 0.0 - (std.num.parse_u64(what) ?? 0).to_f32() }, dy: 0.0, precise: true }),
+        "kept" => .Swipe(.List),
         "since" => .Since(what.clone()),
         "tongue" => .Tongue(what.clone()),
         "query" => .Query(what.clone()),

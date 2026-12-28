@@ -1,0 +1,114 @@
+namespace app
+
+fn found_gem(name: str, strangers: u64) -> workshop.Gem { workshop.Gem { repo: workshop.Repo { name: name.clone(), about: "About $name", language: "Rust", stars: 70 }, used: workshop.Used { read: true, strangers, downloads: 5000 } } }
+
+fn some_finds(at: u64, language: str) -> repolen.Finds { repolen.Finds { at, language: language.clone(), looked: 900, closely: 120, list: [found_gem("ann/lamp", 9), found_gem("bob/kettle", 6)] } }
+
+test "going to Underrated looks by itself, once a day, and pressing the arrow finds others" {
+    let s: State = opened()
+    let _ = sent(mut s)
+    update(mut s, .Tab(.Underrated))
+    update(mut s, .Tab(.Underrated))
+    assert sent(mut s) == ["dig"] && s.digging
+    hear(mut s, .Dug { finds: some_finds(s.now, "") })
+    assert !s.digging && s.gems().len() == 2 && s.waiting == 1
+    assert sent(mut s) == ["faces"]
+    update(mut s, .Tab(.Trending))
+    let _ = sent(mut s)
+    update(mut s, .Tab(.Underrated))
+    assert sent(mut s) == []
+    update(mut s, .Dig)
+    assert sent(mut s) == ["dig"]
+    hear(mut s, .DigFailed { why: "No connection." })
+    assert !s.digging && s.dig_failed == "No connection." && s.gems().len() == 2
+    s.now += 90000
+    update(mut s, .Tab(.Underrated))
+    assert sent(mut s) == ["dig"]
+}
+
+test "another language is another list" {
+    let s: State = opened()
+    update(mut s, .Tab(.Underrated))
+    update(mut s, .Tongue("Go"))
+    hear(mut s, .Dug { finds: some_finds(s.now, "") })
+    // The answer was for every language, so it asks again for this one.
+    assert s.digging && s.gems().is_empty()
+    hear(mut s, .Dug { finds: some_finds(s.now, "Go") })
+    assert !s.digging && s.gems().len() == 2
+}
+
+test "the list on disk is only used when it's newer" {
+    let s: State = opened()
+    hear(mut s, .FoundBefore { finds: some_finds(50, "") })
+    assert s.finds.at == 50
+    hear(mut s, .FoundBefore { finds: some_finds(40, "Go") })
+    assert s.finds.at == 50 && s.finds.language.is_empty()
+}
+
+test "Rising looks by itself when GitHub is connected, and not again for some hours" {
+    let s: State = opened()
+    s.links = .Some(repolen.Links {})
+    update(mut s, .Tab(.Rising))
+    assert !sent(mut s).contains("look") && !s.looking
+    // Without a login a look takes most of what GitHub allows in an hour, so that needs a click.
+    s.links = .Some(repolen.Links { gh_in: true })
+    s.prefs.github = true
+    update(mut s, .Tab(.Rising))
+    assert sent(mut s).contains("look") && s.looking
+    hear(mut s, .Looked { feed: repolen.Feed { at: s.now } })
+    update(mut s, .Tab(.Rising))
+    assert !sent(mut s).contains("look")
+    s.now += 30000
+    update(mut s, .Tab(.Rising))
+    assert sent(mut s).contains("look")
+}
+
+test "what was swiped away isn't offered again" {
+    let s: State = opened()
+    s.finds = some_finds(s.now, "")
+    s.deck.kept.pass("ann/lamp")
+    assert s.gems().len() == 1 && s.gems()[0].repo.name == "bob/kettle"
+}
+
+test "the cards mix in underrated repos and say why" {
+    let s: State = swiping(["a/a", "b/b", "c/c", "d/d", "e/e", "f/f"])
+    s.finds = some_finds(s.now, "")
+    s.shuffle()
+    assert deck_names(s).slice(0, 6) == ["a/a", "b/b", "ann/lamp", "c/c", "d/d", "bob/kettle"]
+    assert s.why_look("ann/lamp") == ("Underrated", "9 strangers got involved lately, 5,000 downloads") && s.why_look("a/a") == ("", "")
+}
+
+test "the way between the lists fits any window, also with a sixth one" {
+    let s: State = opened()
+    assert tabs_size(200.0, 600.0, 30.0) == 30.0 && tabs_size(600.0, 300.0, 30.0) == 15.0
+    assert tabs_beside(500.0, 724.0) && !tabs_beside(560.0, 724.0) && !tabs_beside(300.0, 640.0)
+    s.found_for = "a parser"
+    s.finds = some_finds(s.now, "")
+    update(mut s, .Tab(.Underrated))
+    // The smallest window, an ordinary one, and that with a README beside the list.
+    for w in [980.0f32, 1240.0, 1241.0] {
+        s.peek = if w == 1241.0 { .Some(Peek { repo: found_gem("ann/lamp", 9).repo, reading: false }) } else { .None }
+        let seen: Vec<str> = []
+        for m in click_all(s, w, 620.0) { match m { .Tab(.Search) => seen.push("results"), .Go(.Forecasts) => seen.push("forecasts"), .Tab(.Trending) => seen.push("trending"), _ => {} } }
+        for x in ["results", "forecasts", "trending"] { assert seen.contains(x) }
+    }
+}
+
+test "every row of the list can be looked at, taken apart and picked, at any size" {
+    let s: State = opened()
+    s.finds = some_finds(s.now, "")
+    update(mut s, .Tab(.Underrated))
+    for size in [(980.0f32, 620.0f32), (1240.0, 800.0)] {
+        let seen: Vec<str> = []
+        for m in click_all(s, size.0, size.1) {
+            match m {
+                .Peek(r) => seen.push("peek ${r.name}"),
+                .Pick(r) => seen.push("pick ${r.name}"),
+                .Take(r) => seen.push("take $r"),
+                .Dig => seen.push("dig"),
+                _ => {},
+            }
+        }
+        for x in ["peek ann/lamp", "pick ann/lamp", "take bob/kettle", "dig"] { assert seen.contains(x) }
+    }
+}

@@ -1,0 +1,145 @@
+namespace app
+
+priv fn linked_state() -> State {
+    let s: State = opened()
+    s.links = .Some(repolen.Links { gh: "/usr/bin/gh", gh_in: true })
+    s
+}
+
+priv fn page_of(login: str, at: u64) -> repolen.Profile {
+    let p = workshop.Person { login: login.clone(), name: "Ada L", about: "Counts things.", followers: 1200, owns: 2, likes: 3, did: 40, best: 9, best_at: 900000, streak: 2, born: 400000 }
+    for i in 0..53 { p.weeks.push(i % 7) }
+    p.repos = [workshop.Repo { name: "$login/engine", about: "Counts", stars: 10, language: "Rust" }]
+    p.liked = [workshop.Repo { name: "bob/tool", about: "A tool", stars: 5, language: "Go" }]
+    p.next = "Y3Vy"
+    repolen.Profile { at, who: p }
+}
+
+test "a name is found in whatever is typed" {
+    assert login_meant(" @ada ") == "ada" && login_meant("https://github.com/ada/engine") == "ada" && login_meant("ada/engine") == "ada" && login_meant("a b").is_empty() && login_meant("").is_empty()
+}
+
+test "the user's own page asks once, is kept, and is remembered by name" {
+    let s: State = linked_state()
+    update(mut s, .Folk(.Me))
+    assert s.page == .Person && s.folk.mine && s.folk.asking && sent(mut s) == ["visit"]
+    // First as it was, then as it is.
+    hear(mut s, .Visited { asked: "", mine: true, page: .Some(page_of("ada", 5)), done: false, why: "" })
+    assert s.folk.asking && s.prefs.me == "ada" && s.folk.who == "ada"
+    hear(mut s, .Visited { asked: "", mine: true, page: .Some(page_of("ada", s.now)), done: true, why: "" })
+    assert !s.folk.asking && s.waiting <= 1
+    assert sent(mut s) == ["keep-prefs", "faces"]
+    // Going away and back is no reason to ask again, and one's own name leads to the same page.
+    update(mut s, .Go(.Shelf))
+    update(mut s, .Folk(.Me))
+    assert sent(mut s) == [] && s.folk.page.is_some()
+    update(mut s, .Go(.Shelf))
+    update(mut s, .Folk(.See("ADA")))
+    assert s.folk.mine && sent(mut s) == []
+    update(mut s, .Folk(.Again))
+    assert sent(mut s) == ["visit"]
+    assert repolen.prefs_from(repolen.prefs_text(s.prefs)).me == "ada" && repolen.prefs_from("{\"me\":\"../x\"}").me.is_empty()
+}
+
+test "without GitHub nothing is asked, and connecting it goes on by itself" {
+    let s: State = opened()
+    update(mut s, .Folk(.Me))
+    assert sent(mut s) == ["links"] && !s.folk.asking
+    hear(mut s, .Links { links: repolen.Links { gh: "/usr/bin/gh" } })
+    assert sent(mut s) == [] && !s.folk.asking
+    hear(mut s, .Links { links: repolen.Links { gh: "/usr/bin/gh", gh_in: true } })
+    assert sent(mut s) == ["visit"] && s.folk.asking
+}
+
+test "there's a way back from every page of somebody" {
+    let s: State = linked_state()
+    update(mut s, .Go(.Discover))
+    let _ = sent(mut s)
+    update(mut s, .Folk(.See("ada")))
+    hear(mut s, .Visited { asked: "ada", mine: false, page: .Some(page_of("ada", s.now)), done: true, why: "" })
+    update(mut s, .Folk(.See("bob")))
+    assert s.folk.page.is_none() && s.folk.who == "bob" && s.folk.trail == ["ada"]
+    // Late news about the one before is no news.
+    hear(mut s, .Visited { asked: "ada", mine: false, page: .Some(page_of("ada", s.now)), done: true, why: "" })
+    assert s.folk.page.is_none()
+    hear(mut s, .Visited { asked: "bob", mine: false, page: .None, done: true, why: "GitHub knows nobody called bob." })
+    assert s.folk.failed.contains("nobody") && !s.folk.asking
+    update(mut s, .Folk(.Back))
+    assert s.page == .Person && s.folk.who == "ada" && s.folk.trail.is_empty()
+    // A repo opens beside the page; escape closes that first.
+    update(mut s, .Peek(workshop.Repo { name: "bob/tool", stars: 1 }))
+    assert s.page == .Person && s.peek.is_some()
+    update(mut s, .Escape)
+    assert s.page == .Person && s.peek.is_none()
+    update(mut s, .Escape)
+    assert s.page == .Discover
+}
+
+test "more stars go behind the others, each once" {
+    let s: State = linked_state()
+    update(mut s, .Folk(.See("ada")))
+    hear(mut s, .Visited { asked: "ada", mine: false, page: .Some(page_of("ada", s.now)), done: true, why: "" })
+    update(mut s, .Folk(.Side(.Stars)))
+    let _ = sent(mut s)
+    update(mut s, .Folk(.MoreStars))
+    update(mut s, .Folk(.MoreStars))
+    assert sent(mut s) == ["likes"]
+    hear(mut s, .Liked { login: "ada", list: [workshop.Repo { name: "bob/tool" }, workshop.Repo { name: "x/new", stars: 1 }], next: "", why: "" })
+    assert s.folk.page is .Some(p) && p.who.liked.len() == 2 && p.who.next.is_empty() && !s.folk.more
+    update(mut s, .Folk(.MoreStars))
+    assert !sent(mut s).contains("likes")
+}
+
+test "trending shows people when asked to, for the same language and period" {
+    let s: State = linked_state()
+    update(mut s, .Tab(.Trending))
+    let _ = sent(mut s)
+    update(mut s, .Folk(.Devs(true)))
+    update(mut s, .TrendAgain)
+    assert sent(mut s) == ["devs"] && s.devs_wait()
+    hear(mut s, .DevsCame { key: trend_key("", "daily"), devs: repolen.Devs { at: s.now, since: "daily", list: [workshop.Dev { login: "ada", repo: .Some(workshop.Repo { name: "ada/engine" }) }] }, why: "" })
+    assert s.devs_here().is_some() && !s.devs_wait() && sent(mut s) == ["faces"]
+    update(mut s, .Since("weekly"))
+    assert sent(mut s) == ["devs"]
+    hear(mut s, .DevsCame { key: trend_key("", "weekly"), devs: repolen.Devs {}, why: "It broke." })
+    assert s.folk.devs_failed == "It broke."
+    update(mut s, .Folk(.Devs(false)))
+    assert !sent(mut s).contains("devs")
+}
+
+test "what a repo does well is looked up once and can be copied" {
+    let s: State = linked_state()
+    update(mut s, .Peek(workshop.Repo { name: "a/b", stars: 1 }))
+    let _ = sent(mut s)
+    update(mut s, .Habits(true))
+    update(mut s, .Habits(false))
+    update(mut s, .Habits(true))
+    assert sent(mut s) == ["habits"]
+    // The README arrives in between, and one doesn't undo the other.
+    hear(mut s, .ReadIt { repo: "a/b", words: [], failed: "" })
+    assert s.peek is .Some(p) && p.weighing && p.habits_on
+    hear(mut s, .HabitsCame { repo: "a/b", list: [workshop.Habit { what: "Versions are locked", why: "Good.", path: "Cargo.lock" }], why: "" })
+    update(mut s, .CopyHabits)
+    assert s.clip is .Give { text } && text.contains("Versions are locked") && text.contains("blob/HEAD/Cargo.lock")
+    assert s.peek is .Some(q) && q.habits_copied && !q.weighing
+}
+
+test "the year is told in plain words" {
+    let p: workshop.Person = page_of("ada", 1).who
+    assert year_said(p).starts_with("40 contributions in the last year, 9 of them on ") && year_said(p).ends_with("2 days in a row now.")
+    assert folk_facts(p).starts_with("1,200 followers  ·  2 repos") && !folk_facts(workshop.Person { login: "x", group: true }).contains("follower")
+}
+
+test "everything on somebody's page can be reached with the mouse" {
+    let sizes: Vec<(f32, f32)> = [(980.0, 620.0), (1240.0, 800.0)]
+    for size in sizes {
+        let s: State = linked_state()
+        update(mut s, .Folk(.Me))
+        hear(mut s, .Visited { asked: "", mine: true, page: .Some(page_of("ada", s.now)), done: true, why: "" })
+        let seen: Vec<str> = []
+        for m in click_all(s, size.0, size.1) {
+            match m { .Folk(.Back) => seen.push("back"), .Folk(.Side(.Stars)) => seen.push("stars"), .Folk(.Side(.Nods)) => seen.push("nods"), .Peek(_) => seen.push("repo"), .Pick(_) => seen.push("pick"), .Folk(.Again) => seen.push("again"), .Folk(.Me) => seen.push("me"), _ => {} }
+        }
+        for x in ["back", "stars", "nods", "repo", "pick", "again", "me"] { assert seen.contains(x) }
+    }
+}

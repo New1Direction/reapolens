@@ -1,0 +1,181 @@
+namespace app
+
+// Teaching people a repo. Two of the questions have an answer of their own shape: the 5 Whys go down to the root of it
+// as a ladder, and a lesson ends with cards to turn over. Whoever gets two of three has understood the repo.
+
+/// Where these two stand among the questions.
+pub const FIVE_WHYS: u64 = 8
+pub const TEACH: u64 = 9
+
+/// More cards than this would be an exam.
+pub const MOST_CARDS: u64 = 3
+
+/// "Check: question | answer" at the end of a lesson.
+pub fn check_in(line: str) -> Option<(str, str)> {
+    let bare: str = line.replace("**", "").trim().clone()
+    if bare.starts_with("- ") { bare = bare[2..bare.len()].trim().clone() }
+    if !std.text.ascii_lower_str(bare).starts_with("check:") { return .None }
+    let bits: Vec<str> = []
+    let rest: str = bare[6..bare.len()].clone()
+    for b in rest.split("|") { bits.push(b.clone()) }
+    if bits.len() < 2 { return .None }
+    let asks: str = inline(bits[0].trim())
+    let says: str = inline(std.text.join(bits.slice(1, bits.len()), "|").trim())
+    if asks.is_empty() || says.is_empty() { .None } else { .Some((asks, says)) }
+}
+
+/// A label that is a why, the way the 5 Whys have them.
+pub fn is_why(label: str) -> bool { std.text.ascii_lower_str(label).contains("why") && label.trim().ends_with("?") }
+
+/// Whether an answer goes down a ladder of whys.
+pub fn Sheet.is_ladder(x: Sheet) -> bool {
+    let n: u64 = 0
+    for r in x.rows { if is_why(r.0) { n += 1 } }
+    n >= 3
+}
+
+// ---- What was learned ----
+
+pub fn card_key(i: u64, k: u64) -> str { "card$i.$k" }
+
+/// Whether they got this card, once they said so.
+pub fn State.marked(s: State, i: u64, k: u64) -> Option<bool> {
+    let key: str = card_key(i, k)
+    for m in s.marks { if m.0 == key { return .Some(m.1) } }
+    .None
+}
+
+/// How many of a lesson's cards they got, once all of them are turned over.
+pub fn State.graded(s: State, i: u64, all: u64) -> Option<u64> {
+    let got: u64 = 0
+    for k in 0..all {
+        let .Some(yes) = s.marked(i, k) else { return .None }
+        if yes { got += 1 }
+    }
+    if all == 0 { .None } else { .Some(got) }
+}
+
+pub fn State.mark(mut s: State, i: u64, k: u64, yes: bool) {
+    if i >= s.chat.turns.len() || s.marked(i, k).is_some() { return }
+    let all: u64 = sheet_of(answer_of(s.chat.turns[i])).checks.len()
+    if k >= all { return }
+    s.marks.push((card_key(i, k), yes))
+    if yes && s.prefs.alive {
+        s.reaper.stir(s.tick)
+        s.reaper.feel(.Smile, 1300, s.tick)
+    }
+    let .Some(got) = s.graded(i, all) else { return }
+    let l = repolen.Lesson { repo: s.taught_in(i), got, all, at: s.now }
+    if l.understood() && s.prefs.alive { s.reaper.jump(s.tick) }
+    if l.repo.is_empty() { return }
+    let kept: Vec<repolen.Lesson> = []
+    for x in s.lessons { if !same_repo(x.repo, l.repo) { kept.push(x.clone()) } }
+    kept.push(l)
+    s.lessons = move kept
+    s.send(.KeepLessons { all: s.lessons.clone() }, 0)
+}
+
+priv fn same_repo(a: str, b: str) -> bool { std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b) }
+
+/// How the last lesson about this repo went.
+pub fn State.lesson(s: State, repo: str) -> Option<repolen.Lesson> {
+    for l in s.lessons { if same_repo(l.repo, repo) { return .Some(l.clone()) } }
+    .None
+}
+
+/// How many of the repos on the shelf they have understood.
+pub fn State.understood(s: State) -> u64 {
+    let n: u64 = 0
+    for x in s.all { if s.lesson(x.teardown.repo) is .Some(l) { if l.understood() { n += 1 } } }
+    n
+}
+
+/// The repo an answer is a lesson about, or "" when that isn't sure: the one that was sent along or named, else the one
+/// that was read for it. "Explain it simpler" names none, so it goes back to the question before.
+pub fn State.taught_in(s: State, i: u64) -> str {
+    let last: u64 = i + 1
+    let j: u64 = std.num.min(i, s.chat.turns.len())
+    while j > 0 {
+        j -= 1
+        if !s.chat.turns[j].mine { continue }
+        let t: Turn = s.chat.turns[j].clone()
+        if t.repos.len() == 1 { return t.repos[0].name.clone() }
+        if t.repos.len() > 1 { return "" }
+        for q in quoted_in(t.text()) { if s.shelved(q) { return q.clone() } }
+        for k in j + 1..last {
+            for b in s.chat.turns[k].bits {
+                if b.step is .Some(x) && !x.bad && (x.tool == "explain_repo" || x.tool == "read_repo" || x.tool == "read_map") {
+                    let bits: Vec<str> = []
+                    for w in x.what.split(" in ") { bits.push(w.clone()) }
+                    return bits[bits.len() - 1].trim().replace("https://github.com/", "").clone()
+                }
+            }
+        }
+        last = j
+    }
+    ""
+}
+
+/// Asks one of the questions about a repo on the shelf. A folder has no address to send along, so it goes by its name.
+pub fn State.teach(mut s: State, repo: str, i: u64) {
+    if s.talker.is_empty() && s.ai.is_some() {
+        if halves(repo).0.is_empty() || repo.starts_with("local/") { update(mut s, .SayNow(question(i, 1).replace("this", "`$repo`, a folder of mine on the shelf,"))) } else { update(mut s, .AskOne(s.known_repo(repo) ?? workshop.Repo { name: repo.clone() }, i)) }
+    }
+}
+
+// ---- How it looks ----
+
+const STEP_W: f32 = 24.0
+
+/// One why of the ladder. The last one is the root, so it has the red.
+pub fn why_row(mut v: ui.View<Msg>, r: u64, n: u64, root: bool, row: (str, str), room: f32) needs { Skin } {
+    v.row_ix(1000 + r, ui.Box { w: .Fill, gap: 15.0 }) { mut v =>
+        v.col("rail", ui.Box { w: .Fixed(STEP_W), h: .Fill, align: .Center, gap: 5.0 }) { mut v =>
+            let st = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center), color: .Some(if root { on_hot_ink() } else { glow_ink() }), bg: .Some(if root { hot_fill() } else { lift_ink() }), radius: STEP_W / 2.0 })
+            v.row("n", ui.Box { w: .Fixed(STEP_W), h: .Fixed(STEP_W), align: .Center, justify: .Center, style: st }) { mut v => v.text("t", "$n", v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center), color: .Some(if root { on_hot_ink() } else { glow_ink() }) })) }
+            if !root { v.rect("down", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(edge_ink()) }) }) }
+        }
+        v.col("w", ui.Box { w: .Fill, gap: 5.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 3.0, bottom: if root { 0.0 } else { 8.0 } } }) { mut v =>
+            v.text_box("q", row.0, .Fill, .Hug, say(mut v, 14.0, ui.FACE_SEMIBOLD, glow_ink()))
+            drawn_blocks(mut v, blocks(row.1), 14.0)
+        }
+    }
+}
+
+/// The cards at the end of a lesson.
+pub fn check_cards(s: State, mut v: ui.View<Msg>, i: u64, all: Vec<(str, str)>, room: f32) needs { Skin } {
+    v.col("cards", ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 4.0, bottom: 0.0 } }) { mut v =>
+        v.row("t", ui.Box { w: .Fill, align: .Center, gap: 9.0 }) { mut v =>
+            v.text("l", "Did it stick?", say(mut v, 14.0, ui.FACE_SEMIBOLD, glow_ink()))
+            v.text("h", "Think of your answer, then turn the card over.", say(mut v, 12.5, ui.FACE_REGULAR, faint_ink()))
+        }
+        for k in 0..all.len() { check_card(s, mut v, i, k, all[k]) }
+        if s.graded(i, all.len()) is .Some(got) {
+            let l = repolen.Lesson { repo: "", got, all: all.len(), at: 0 }
+            v.text_box("sum", "$got of ${all.len()}. ${if l.understood() { "You've got it." } else { "Read it once more, or ask for it simpler." }}", .Fill, .Hug, say(mut v, 13.0, ui.FACE_MEDIUM, if l.understood() { good_ink() } else { soft_ink() }))
+        }
+    }
+}
+
+priv fn check_card(s: State, mut v: ui.View<Msg>, i: u64, k: u64, c: (str, str)) needs { Skin } {
+    let key: str = card_key(i, k)
+    let said: Option<bool> = s.marked(i, k)
+    let open: bool = said.is_some() || s.unfolded.contains(key)
+    let st = v.style(ui.Style { bg: .Some(floor_ink()), hover_bg: .Some(if open { floor_ink() } else { lift_ink() }), border_w: 1.0, border: .Some(line_ink()), radius: 10.0, pad: ui.Insets.xy(15.0, 12.0), transition: .Curve(ui.motion.SWIFT.enter) })
+    v.col_ix(k, ui.Box { w: .Fill, gap: 9.0, style: st }) { mut v =>
+        if !open { v.on_click(.Fold(key.clone())) }
+        v.row("q", ui.Box { w: .Fill, align: .Center, gap: 12.0 }) { mut v =>
+            v.text_box("w", c.0, .Fill, .Hug, say(mut v, 14.0, ui.FACE_MEDIUM, text_ink()))
+            if said is .Some(yes) { sign(mut v, "s", if yes { "checkmark.circle.fill" } else { "arrow.counterclockwise" }, 12.0, if yes { good_ink() } else { faint_ink() }) } else if !open { sign(mut v, "s", "chevron.down", 9.0, faint_ink()) }
+        }
+        if open {
+            v.text_box("a", c.1, .Fill, .Hug, say(mut v, 13.5, ui.FACE_REGULAR, soft_ink()))
+            if said.is_none() {
+                v.row("do", ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
+                    push(mut v, "yes", "Got it", .Warm, .Mark(i, k, true))
+                    push(mut v, "no", "Not yet", .Quiet, .Mark(i, k, false))
+                }
+            }
+        }
+    }
+}

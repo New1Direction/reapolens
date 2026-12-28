@@ -55,6 +55,8 @@ const TOO_LITTLE: u64 = 8
 pub struct Climb {
     small: Vec<workshop.Climber>,
     loud: Vec<workshop.Climber>,
+    /// Likely to keep rising over the next months.
+    steady: Vec<workshop.Climber>,
     looked: u64,
     closely: u64,
     junk: u64,
@@ -68,38 +70,82 @@ priv fn search_url(q: str, page: u64, sort: str) -> str {
 
 /// Reads several addresses side by side, as JSON; a failure is {}. Refusals are reported once.
 priv fn ask_all(urls: Vec<str>, token: str, at_once: u64, what: str, mut trouble: Vec<str>) -> Vec<str> needs { http.Client } {
+    told_all(ask_once(urls, token, at_once), what, mut trouble)
+}
+
+/// The same for searches. GitHub takes 30 a minute, so what comes too early is asked again when the minute is over.
+priv fn ask_searches(urls: Vec<str>, token: str, at_once: u64, what: str, mut trouble: Vec<str>) -> Vec<str> needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    let got: Vec<HubSaid> = ask_once(urls, token, at_once)
+    let now: u64 = now_secs()
+    let until: u64 = 0
+    let again: Vec<str> = []
+    for i in 0..got.len() {
+        if !got[i].limited() || got[i].opens == 0 { continue }
+        again.push(urls[i].clone())
+        until = std.num.max(until, got[i].opens)
+    }
+    if !again.is_empty() && until <= now + 75 {
+        let rest: u64 = std.num.max(until, now) - now + 1
+        std.sys.Stdio.eprintln("repolen: GitHub wants a break, going on in $rest seconds ...")
+        std.sys.Clock.sleep(std.time.nanos(rest * 1000000000))
+        let more: Vec<HubSaid> = ask_once(again, token, at_once)
+        let n: u64 = 0
+        for i in 0..got.len() {
+            if !got[i].limited() || got[i].opens == 0 { continue }
+            got[i] = more[n].clone()
+            n += 1
+        }
+    }
+    told_all(got, what, mut trouble)
+}
+
+/// One answer: its status, 0 without a connection, its JSON, and when GitHub takes questions again.
+struct HubSaid {
+    status: u64,
+    text: str = "{}",
+    opens: u64 = 0,
+}
+
+priv fn HubSaid.limited(r: HubSaid) -> bool { r.status == 403 || r.status == 429 }
+
+priv fn ask_once(urls: Vec<str>, token: str, at_once: u64) -> Vec<HubSaid> needs { http.Client } {
     let reqs: Vec<http.ClientRequest> = []
     for u in urls {
         // Only GitHub gets the token.
         let key: str = if u.starts_with("https://api.github.com/") { token.clone() } else { "" }
         reqs.push(github_get(u, key, "application/vnd.github+json") ?? http.ClientRequest.get(u))
     }
-    let out: Vec<str> = []
-    let why: str = ""
-    let lost: u64 = 0
+    let out: Vec<HubSaid> = []
     for r in http.Client.execute_all(reqs, at_once) {
         match r {
             .Ok(resp) => {
-                if resp.status == 200 {
-                    out.push(rl.json_parse(std.text.from_utf8_lossy(resp.bytes())) ?? "{}")
-                    continue
+                let a = HubSaid { status: resp.status.to_u64() }
+                if resp.status == 200 { a.text = rl.json_parse(std.text.from_utf8_lossy(resp.bytes())) ?? "{}" }
+                if a.limited() && resp.header("x-ratelimit-remaining") is .Some(left) && left == "0" {
+                    a.opens = if resp.header("x-ratelimit-reset") is .Some(x) { std.num.parse_u64(x) ?? 0 } else { 0 }
                 }
-                // A repo that is gone by now is no trouble.
-                if resp.status != 404 && resp.status != 451 {
-                    lost += 1
-                    why = if resp.status == 403 || resp.status == 429 { "the limit is reached" } else { "HTTP ${resp.status}" }
-                }
+                out.push(a)
             },
-            .Err(_) => {
-                lost += 1
-                why = "no connection"
-            },
+            .Err(_) => out.push(HubSaid { status: 0 }),
         }
-        out.push("{}")
     }
-    if lost > 0 {
-        trouble.push("Missed $lost of ${urls.len()} answers about $what: $why.")
+    out
+}
+
+/// The texts in their order, "{}" for what didn't come, and a word about those.
+priv fn told_all(got: Vec<HubSaid>, what: str, mut trouble: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let why: str = ""
+    let lost: u64 = 0
+    for a in got {
+        // A repo that is gone by now is no trouble.
+        if a.status != 200 && a.status != 404 && a.status != 451 {
+            lost += 1
+            why = if a.status == 0 { "no connection" } else if a.limited() { "the limit is reached" } else { "HTTP ${a.status}" }
+        }
+        out.push(a.text.clone())
     }
+    if lost > 0 { trouble.push("Missed $lost of ${got.len()} answers about $what: $why.") }
     out
 }
 
@@ -193,7 +239,7 @@ pub fn climb(taking: u64, language: str, dir: str, token: str, mut trouble: Vec<
         search_url(newborn, 1, "updated"), search_url(young, 1, "updated"), search_url(grown, 1, "stars"), search_url(newborn, 2, "updated"),
         search_url(young, 2, "updated"), search_url(newborn, 3, "updated"), search_url(older, 1, "updated"), search_url(grown, 2, "stars"),
     ]
-    for text in ask_all(urls.slice(0, e.fresh), token, 3, "new repos", mut trouble) {
+    for text in ask_searches(urls.slice(0, e.fresh), token, 3, "new repos", mut trouble) {
         let (more, spam) = workshop.climbers_in(rl.V.of(text), language, t.newest)
         junk += spam
         add_new(mut all, mut at, more)
@@ -239,7 +285,7 @@ pub fn climb(taking: u64, language: str, dir: str, token: str, mut trouble: Vec<
     for i in 0..(words.len() + 99) / 100 {
         lists.push(search_url(std.text.join(words.slice(i * 100, std.num.min(i * 100 + 100, words.len())), " "), 1, ""))
     }
-    for text in ask_all(lists, token, 3, "repos by name", mut trouble) {
+    for text in ask_searches(lists, token, 3, "repos by name", mut trouble) {
         let (more, spam) = workshop.climbers_in(rl.V.of(text), language, t.newest)
         junk += spam
         add_new(mut all, mut at, more)
@@ -278,7 +324,7 @@ pub fn climb(taking: u64, language: str, dir: str, token: str, mut trouble: Vec<
     std.sys.Stdio.eprintln("repolen: reading the star history of ${picks.len()} out of ${all.len()} ...")
     let histories: Vec<str> = []
     for i in picks {
-        histories.push("https://api.github.com/repos/${fresh[i].repo}/stargazers/history?per_page=4")
+        histories.push("https://api.github.com/repos/${fresh[i].repo}/stargazers/history?per_page=5")
     }
     let near: Vec<workshop.Climber> = []
     let n: u64 = 0
@@ -311,12 +357,58 @@ pub fn climb(taking: u64, language: str, dir: str, token: str, mut trouble: Vec<
     for i in 0..last.len() {
         let c: workshop.Climber = near[last[i]].clone()
         c.rush = workshop.rush_from(rl.V.of(got[i]), now, newest)
-        if workshop.looks_bought(c.rush) {
+        if workshop.looks_bought(c.rush) || workshop.looks_delivered(c, now) {
             junk += 1
+            continue
         }
         sure.push(c)
     }
-    Climb { small: workshop.hottest(sure, now, true), loud: workshop.hottest(sure, now, false), looked: all.len(), closely: near.len(), junk }
+    let small: Vec<workshop.Climber> = workshop.hottest(sure, now, true)
+    let loud: Vec<workshop.Climber> = workshop.hottest(sure, now, false)
+    let not: Vec<workshop.Climber> = small.clone()
+    for c in loud { not.push(c.clone()) }
+    let steady: Vec<workshop.Climber> = if token.is_empty() { [] } else { workshop.steadiest(pulls_of(steady_ones(near, fresh, token, now), token, now), not, STEADY_SHOWN) }
+    Climb { small, loud, steady, looked: all.len(), closely: near.len(), junk }
+}
+
+/// So many could be rising stars and get a closer look, and so many are shown.
+const STEADY_CLOSER: u64 = 120
+const STEADY_SHOWN: u64 = 12
+
+/// Those that gained many stars in four weeks: from the histories read already, and from more of them.
+priv fn steady_ones(near: Vec<workshop.Climber>, fresh: Vec<workshop.Climber>, token: str, now: u64) -> Vec<workshop.Climber> needs { http.Client, std.sys.Stdio } {
+    let read: Set<str> = Set.new()
+    for c in near { let _ = read.insert(c.repo.clone()) }
+    let more: Vec<workshop.Climber> = []
+    let urls: Vec<str> = []
+    for c in workshop.could_rise(fresh, now, STEADY_CLOSER + near.len()) {
+        if more.len() >= STEADY_CLOSER || read.contains(c.repo) { continue }
+        urls.push("https://api.github.com/repos/${c.repo}/stargazers/history?per_page=5")
+        more.push(c.clone())
+    }
+    std.sys.Stdio.eprintln("repolen: looking for rising stars among ${near.len() + more.len()} ...")
+    // One that is missed isn't worth a word.
+    let quiet: Vec<str> = []
+    let texts: Vec<str> = ask_all(urls, token, 10, "", mut quiet)
+    for i in 0..more.len() { more[i].pace = workshop.pace_from(rl.V.of(texts[i]), now, more[i].born) }
+    for c in near { more.push(c.clone()) }
+    workshop.could_rise(more, now, more.len())
+}
+
+/// Work of the last months, six repos to a question. What GitHub doesn't answer is left out.
+priv fn pulls_of(cs: Vec<workshop.Climber>, token: str, now: u64) -> Vec<workshop.Climber> needs { http.Client } {
+    let asks: Vec<str> = []
+    let lots: Vec<Vec<workshop.Climber>> = []
+    let steady: Vec<workshop.Climber> = []
+    for c in cs { if workshop.is_steady(c) { steady.push(c.clone()) } }
+    for i in 0..(steady.len() + workshop.USE_LOT - 1) / workshop.USE_LOT {
+        lots.push(steady.slice(i * workshop.USE_LOT, std.num.min((i + 1) * workshop.USE_LOT, steady.len())))
+        asks.push(workshop.pull_question(lots[i], now))
+    }
+    let out: Vec<workshop.Climber> = []
+    let bodies: Vec<str> = ask_graphql(asks, token)
+    for i in 0..bodies.len() { for c in workshop.rises_in(rl.V.of(bodies[i]), lots[i]) { out.push(c.clone()) } }
+    out
 }
 
 priv fn first(cs: Vec<workshop.Climber>, n: u64) -> Vec<workshop.Climber> { cs.slice(0, std.num.min(cs.len(), n)) }
@@ -342,7 +434,7 @@ pub fn rising(args: Vec<str>, dir: str, token: str) -> str needs { http.Client, 
     let now: u64 = (std.time.wall_ns() / 1000000000).to_u64()
     let small: Vec<workshop.Climber> = first(c.small, show)
     let loud: Vec<workshop.Climber> = first(c.loud, (show + 1) / 2)
-    let text: str = workshop.rising_text(small, loud, now, c.looked, c.closely, c.junk, trouble)
+    let text: str = workshop.rising_text(small, loud, first(c.steady, show), now, c.looked, c.closely, c.junk, trouble)
     if take == 0 {
         if !small.is_empty() {
             text.push("  Take one apart: repolen teardown ${small[0].repo}        The best three: repolen rising --take 3\n\n")

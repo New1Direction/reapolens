@@ -1,0 +1,188 @@
+namespace app
+
+const SEC: u64 = 1_000_000_000
+
+/// Runs the reaper from one moment to another the way the window does: only when it asked to be woken.
+priv fn live(mut r: Reaper, from: u64, to: u64, thinking: bool, see: |Reaper| -> ()) -> u64 {
+    let n: u64 = 0
+    let now: u64 = from
+    loop {
+        let next: u64 = r.due(true)
+        if next == 0 || next > to || n > 100_000 { return n }
+        now = std.num.max(now, next)
+        r.beat(now, thinking)
+        see(r)
+        n += 1
+    }
+}
+
+test "it looks where the mouse is" {
+    assert gaze_at(0.0, 0.0, 300.0, BIG_STEPS) == Gaze {}
+    assert gaze_at(900.0, 0.0, 300.0, BIG_STEPS) == Gaze { x: 8, y: 0 }
+    assert gaze_at(0.0, -150.0, 300.0, BIG_STEPS) == Gaze { x: 0, y: -4 }
+    // Never further than the eye goes, whichever way.
+    let g: Gaze = gaze_at(-700.0, 700.0, 300.0, BIG_STEPS)
+    assert g == Gaze { x: -6, y: 6 }
+}
+
+test "it blinks now and then, never on the beat, and opens again" {
+    let r = Reaper {}
+    let shut: Vec<u64> = []
+    r.beat(SEC, false)
+    let last: u64 = SEC
+    while last < 50 * SEC {
+        last = std.num.max(last, r.due(true))
+        let was: Mien = r.mien
+        r.beat(last, false)
+        if r.mien == .Shut && was != .Shut { shut.push(last) }
+        if r.mien == .Shut { assert r.due(true) <= last + 130_000_000 }
+    }
+    assert shut.len() >= 8 && shut.len() <= 30
+    let gaps: Vec<u64> = []
+    for i in 1..shut.len() { let g: u64 = (shut[i] - shut[i - 1]) / 10_000_000; if !gaps.contains(g) { gaps.push(g) } }
+    assert gaps.len() >= 5
+}
+
+test "it falls asleep, stops the clock when nobody comes, and wakes up" {
+    let r = Reaper {}
+    r.beat(SEC, false)
+    let _ = live(mut r, SEC, 59 * SEC, false, |_r| {})
+    assert !r.asleep
+    let _ = live(mut r, 59 * SEC, 70 * SEC, false, |_r| {})
+    assert r.asleep
+    let _ = live(mut r, 70 * SEC, 2000 * SEC, false, |_r| {})
+    assert r.asleep && r.due(true) == 0
+    r.look(Gaze { x: 3, y: 0 }, Gaze {}, 2000 * SEC)
+    assert !r.asleep && r.mien == .Wide && r.big.x == 3 && r.due(true) > 0
+}
+
+test "work keeps it awake and its eyes busy" {
+    let r = Reaper {}
+    r.beat(SEC, true)
+    let seen: Vec<Gaze> = []
+    let n: u64 = live(mut r, SEC, 400 * SEC, true, |_r| {})
+    assert !r.asleep && r.due(true) > 0
+    // Lively, but no more than a few times a second.
+    assert n > 400 && n < 2400
+    let at: u64 = 400 * SEC
+    for _ in 0..40u64 { at = std.num.max(at, r.due(true)); r.beat(at, true); if !seen.contains(r.big) { seen.push(r.big) } }
+    assert seen.len() >= 3
+}
+
+test "an idle one asks for little" {
+    let r = Reaper {}
+    r.beat(SEC, false)
+    assert live(mut r, SEC, 60 * SEC, false, |_r| {}) < 140
+}
+
+test "poking it is fun, five times is too much" {
+    let r = Reaper {}
+    r.beat(SEC, false)
+    r.poke(2 * SEC)
+    assert r.mien == .Smile && r.hop && !r.dizzy
+    for i in 1..5u64 { r.poke(2 * SEC + i * 200_000_000) }
+    assert r.dizzy && r.mien == .Wide
+    let _ = live(mut r, 3 * SEC, 6 * SEC, false, |_r| {})
+    assert !r.dizzy && !r.hop
+}
+
+test "the window wakes it only in front, and it reacts to what comes back" {
+    let s = State { loaded: true, tick: SEC, now: 1000 }
+    assert s.greets() && !s.thinks() && s.wakes() > 0
+    update(mut s, .Eyes(.Beat))
+    update(mut s, .Eyes(.At(Gaze { x: 5, y: 1 }, Gaze { x: 1, y: 0 })))
+    assert s.reaper.big.x == 5
+    // Behind another window it ends what it was at, and then it keeps still.
+    s.reaper.poke(SEC)
+    update(mut s, .Focus(false))
+    let n: u64 = 0
+    while s.wakes() > 0 && n < 20 { s.tick = std.num.max(s.tick, s.wakes()); update(mut s, .Eyes(.Beat)); n += 1 }
+    assert s.wakes() == 0 && s.reaper.mien == .Open && !s.reaper.hop
+    s.talker = "c"
+    assert s.wakes() > 0
+    s.talker = ""
+    update(mut s, .Focus(true))
+    assert s.wakes() > 0
+    s.chat.id = "c"
+    s.talker = "c"
+    assert s.thinks()
+    hear(mut s, .Heard { chat: "c", heard: .Over { bad: true, said: "no" } })
+    assert s.reaper.mien == .Droop && !s.thinks()
+    s.talker = "c"
+    hear(mut s, .Heard { chat: "c", heard: .Over { bad: false, said: "" } })
+    assert s.reaper.mien == .Smile && s.reaper.hop
+}
+
+priv fn mouse(x: f32, y: f32, move kind: ui.InputKind) -> ui.InputEvent { ui.InputEvent { kind, x, y, rect: ui.Rect.new(0.0, 0.0, 1240.0, 800.0), mods: ui.Mods {}, time_ns: 0 } }
+
+test "the mouse only means something when it changes where it looks" {
+    let s = State { loaded: true, tick: SEC }
+    let (x, y) = big_eye(1240.0, 800.0)
+    assert (match eyes_for(s, mouse(x + 400.0, y, .Move), x, y) { .Send(.Eyes(.At(g, _))) => g.x == 8 && g.y == 0, _ => false })
+    s.reaper.look(Gaze { x: 8, y: 0 }, gaze_at(x + 400.0 - 30.6, y - 69.0, 160.0, SMALL_STEPS), SEC)
+    assert eyes_for(s, mouse(x + 401.0, y, .Move), x, y) is .Pass
+    assert eyes_for(s, mouse(x + 5.0, y - 9.0, .Down { button: .Left, clicks: 1 }), x, y) is .Send(_)
+    assert eyes_for(s, mouse(x + 300.0, y, .Down { button: .Left, clicks: 1 }), x, y) is .Pass
+    s.talker = "c"
+    assert eyes_for(s, mouse(x + 400.0, y, .Move), x, y) is .Pass
+}
+
+test "the reaper sees the mouse everywhere, and nothing under the mouse loses it" {
+    let s: State = opened()
+    s.page = .Chat
+    let hand = Hand { s: s.clone() }
+    let scene = ui.Scene.open<Msg>(4096, 1240.0, 800.0)
+    let shell = ui.FakeShell {}
+    for _ in 0..3 { let _ = scene.step_outline_with(hand, mut shell, ui.OutlineText {}, |p, mut v| { provide { Skin.Is(p.s.light()) } { draw(p.s, mut v) } }) }
+    let missed: u64 = 0
+    let y: f32 = 8.0
+    while y < 800.0 {
+        let x: f32 = 8.0
+        while x < 1240.0 {
+            let before: u64 = hand.asked.len()
+            scene.input_with(mut hand, ui.Input.Move { x, y }, |p, mut v| { provide { Skin.Is(p.s.light()) } { draw(p.s, mut v) } }, |mut p, move m, move c| {
+                if m is .Eyes(.At(a, b)) { p.s.reaper.look(a, b, SEC) }
+                p.asked.push(m)
+                c
+            })
+            let (ex, ey) = big_eye(1240.0, 800.0)
+            let big: Gaze = if s.greets() { gaze_at(x - ex, y - ey, 300.0, BIG_STEPS) } else { Gaze {} }
+            if hand.s.reaper.big != big { missed += 1 }
+            for k in before..hand.asked.len() { assert hand.asked[k] is .Eyes(_) }
+            x += 41.0
+        }
+        y += 23.0
+    }
+    assert missed == 0
+}
+
+test "a timer that rings early doesn't leave its eye shut" {
+    let s = State { loaded: true, tick: SEC }
+    let shut: u64 = 0
+    for _ in 0..300u64 {
+        let next: u64 = s.wakes()
+        if next == 0 { break }
+        s.tick = std.num.max(next, 3_000_000) - 3_000_000
+        update(mut s, .Eyes(.Beat))
+        // The same moment twice would never ring.
+        assert s.wakes() != next
+        if s.reaper.mien == .Shut { shut += 1 }
+    }
+    // Until it fell asleep and nobody came.
+    assert shut > 5 && s.reaper.asleep && s.wakes() == 0
+}
+
+test "whoever wants it still gets it still" {
+    let s = State { loaded: true, tick: SEC, now: 1000 }
+    assert s.wakes() > 0
+    update(mut s, .Set(.Alive))
+    let (x, y) = big_eye(1240.0, 800.0)
+    assert !s.prefs.alive && s.wakes() == 0
+    assert eyes_for(s, mouse(x + 400.0, y, .Move), x, y) is .Pass
+    s.chat.id = "c"
+    s.talker = "c"
+    hear(mut s, .Heard { chat: "c", heard: .Over { bad: false, said: "" } })
+    assert s.wakes() == 0 && s.reaper.mien == .Open && !s.reaper.hop
+    update(mut s, .Set(.Alive))
+    assert s.prefs.alive && s.wakes() > 0
+}

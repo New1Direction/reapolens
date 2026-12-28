@@ -1,0 +1,253 @@
+namespace app
+
+// People: the user's own GitHub, anybody else's page, and the developers that trend. GitHub is only asked when the user
+// goes there, and what came is shown again from disk while it's still fresh.
+
+/// The three lists on somebody's page.
+@derive(std.Eq)
+pub enum Side { Repos, Stars, Nods }
+
+pub enum FolkMsg {
+    /// The user's own page, somebody else's, and the one before it.
+    Me, See(str), Back,
+    Side(Side),
+    Again, MoreStars,
+    /// Trending shows people instead of repos.
+    Devs(bool),
+    /// What's typed in the field for a name, and going there.
+    Name(str), Find,
+}
+
+pub struct Folk {
+    /// Whose page it is, "" as long as the user's own name isn't known.
+    pub who: str = "",
+    pub mine: bool = false,
+    pub page: Option<repolen.Profile> = .None,
+    pub asking: bool = false,
+    pub failed: str = "",
+    pub side: Side = .Repos,
+    /// The next stars are on their way.
+    pub more: bool = false,
+    pub more_failed: str = "",
+    pub name: str = "",
+    /// The people looked at before this one, "" for the user, and where the first of them was opened.
+    pub trail: Vec<str> = [],
+    pub from: Page = .Discover,
+
+    pub nods: repolen.Nods = repolen.Nods {},
+    pub nodding: bool = false,
+    pub nods_failed: str = "",
+
+    pub devs_on: bool = false,
+    pub devs: Vec<repolen.Devs> = [],
+    pub devs_asked: Vec<str> = [],
+    pub devs_failed: str = "",
+}
+
+/// A page is good for half an hour, like a list.
+const FOLK_KEEPS: u64 = 1800
+
+/// `ada` of "@ada", "https://github.com/ada/engine" or "ada/engine"; "" when it can't be a name.
+pub fn login_meant(typed: str) -> str {
+    let t: str = typed.trim().replace("https://", "").replace("http://", "").replace("github.com/", "").replace("@", "").clone()
+    let s: str = t.split("/")[0].trim().clone()
+    if workshop.login_ok(s) { s } else { "" }
+}
+
+/// Somebody's picture goes by their name, as a repo's does.
+pub fn face_of(login: str) -> workshop.Repo { workshop.Repo { name: "$login/x" } }
+
+pub fn State.folk_does(mut s: State, m: FolkMsg) {
+    match m {
+        .Me => s.visit("", false),
+        .See(who) => s.visit(who, false),
+        .Back => {
+            if s.folk.trail.is_empty() {
+                s.page = s.folk.from
+                s.peek = .None
+            } else {
+                let last: str = s.folk.trail[s.folk.trail.len() - 1].clone()
+                s.folk.trail = s.folk.trail.slice(0, s.folk.trail.len() - 1)
+                s.open_page(last, false)
+            }
+        },
+        .Side(x) => {
+            s.folk.side = x.clone()
+            if x == .Nods { s.ask_nods(false) }
+            s.folk_faces()
+        },
+        .Again => if s.folk.side == .Nods { s.ask_nods(true) } else { s.open_page(if s.folk.mine { "" } else { s.folk.who.clone() }, true) },
+        .MoreStars => {
+            if !s.folk.more && s.folk.page is .Some(p) && !p.who.next.is_empty() {
+                s.folk.more = true
+                s.folk.more_failed = ""
+                s.send(.Likes { login: p.who.login.clone(), next: p.who.next.clone() })
+            }
+        },
+        .Devs(on) => { s.folk.devs_on = on; s.ask_trend(false) },
+        .Name(t) => s.folk.name = t.clone(),
+        .Find => {
+            let who: str = login_meant(s.folk.name)
+            if !who.is_empty() { s.folk.name = ""; s.visit(who, false) }
+        },
+    }
+}
+
+/// Goes to somebody's page and remembers the way back. "" is the user.
+priv fn State.visit(mut s: State, who: str, again: bool) {
+    if s.page == .Person {
+        let here: str = if s.folk.mine { "" } else { s.folk.who.clone() }
+        if here != who { s.folk.trail.push(here) }
+    } else {
+        s.folk.trail = []
+        s.folk.from = if s.page == .Settings { s.before } else { s.page }
+    }
+    s.open_page(who, again)
+}
+
+priv fn State.open_page(mut s: State, who: str, again: bool) {
+    let mine: bool = who.is_empty() || (!s.prefs.me.is_empty() && std.text.ascii_lower_str(who) == std.text.ascii_lower_str(s.prefs.me))
+    let name: str = if mine { s.prefs.me.clone() } else { who.clone() }
+    let same: bool = s.folk.page is .Some(p) && std.text.ascii_lower_str(p.who.login) == std.text.ascii_lower_str(name)
+    s.page = .Person
+    if !same { s.folk.page = .None; s.folk.side = .Repos; s.peek = .None }
+    s.folk.who = name.clone()
+    s.folk.mine = mine
+    s.folk.failed = ""
+    s.folk.more_failed = ""
+    if mine {
+        if s.links.is_none() { s.look_at_links(); return }
+        if !s.can_star() { return }
+    }
+    if same && !again && s.folk.page is .Some(p) && p.at + FOLK_KEEPS > s.now { return }
+    s.folk.asking = true
+    s.send(.Visit { login: name, mine, again })
+}
+
+/// The links are read: if the user waits on their own page, go on.
+pub fn State.me_now(mut s: State) { if s.page == .Person && s.folk.mine && s.folk.page.is_none() && !s.folk.asking && s.can_star() { s.open_page("", false) } }
+
+priv fn State.ask_nods(mut s: State, again: bool) {
+    if s.folk.nodding || (!again && s.folk.nods.at > 0 && s.folk.nods.at + FOLK_KEEPS > s.now) { return }
+    s.folk.nodding = true
+    s.folk.nods_failed = ""
+    s.send(.Nods)
+}
+
+/// The list of developers for the language and period on the page.
+pub fn State.devs_here(s: State) -> Option<u64> {
+    for i in 0..s.folk.devs.len() { if s.folk.devs[i].language == s.tongue && s.folk.devs[i].since == s.since { return .Some(i) } }
+    .None
+}
+
+pub fn State.devs_wait(s: State) -> bool { s.folk.devs_asked.contains(trend_key(s.tongue, s.since)) }
+
+pub fn State.ask_devs(mut s: State, again: bool) {
+    let key: str = trend_key(s.tongue, s.since)
+    if s.folk.devs_asked.contains(key) { return }
+    s.folk.devs_failed = ""
+    if !again && s.devs_here() is .Some(i) && s.folk.devs[i].at + FOLK_KEEPS > s.now { return }
+    s.folk.devs_asked.push(key)
+    s.send(.Devs { language: s.tongue.clone(), since: s.since.clone() })
+}
+
+/// The pictures for the list that shows.
+priv fn State.folk_faces(mut s: State) {
+    let rs: Vec<workshop.Repo> = []
+    if s.folk.page is .Some(p) {
+        rs.push(face_of(p.who.login))
+        if s.folk.side == .Stars { for r in p.who.liked { rs.push(r.clone()) } }
+    }
+    if s.folk.side == .Nods { for n in s.folk.nods.list { rs.push(n.repo.clone()) } }
+    s.ask_faces(rs)
+}
+
+pub fn State.folk_hears(mut s: State, n: News) {
+    match n {
+        .Visited { asked, mine, page, done, why } => {
+            if done { s.answered() }
+            // Somebody else's page is open by now.
+            if mine != s.folk.mine || (!mine && std.text.ascii_lower_str(asked) != std.text.ascii_lower_str(s.folk.who)) { return }
+            if page is .Some(p) {
+                s.folk.page = .Some(p.clone())
+                s.folk.who = p.who.login.clone()
+                if mine && s.prefs.me != p.who.login {
+                    s.prefs.me = p.who.login.clone()
+                    s.send(.KeepPrefs { prefs: s.prefs.clone() }, 0)
+                }
+                s.folk_faces()
+            }
+            if done { s.folk.asking = false; s.folk.failed = why.clone() }
+        },
+        .Liked { login, list, next, why } => {
+            s.answered()
+            s.folk.more = false
+            if s.folk.page is .Some(p) && p.who.login == login {
+                s.folk.more_failed = why.clone()
+                if why.is_empty() {
+                    let q: repolen.Profile = p.clone()
+                    for r in list {
+                        let known: bool = false
+                        for k in q.who.liked { known = known || k.name == r.name }
+                        if !known { q.who.liked.push(r.clone()) }
+                    }
+                    q.who.next = next.clone()
+                    s.folk.page = .Some(move q)
+                    s.folk_faces()
+                }
+            }
+        },
+        .Nodded { nods, why } => {
+            s.answered()
+            s.folk.nodding = false
+            s.folk.nods_failed = why.clone()
+            if why.is_empty() { s.folk.nods = nods.clone() }
+            s.folk_faces()
+        },
+        .DevsCame { key, devs, why } => {
+            s.answered()
+            let left: Vec<str> = []
+            for k in s.folk.devs_asked { if k != key { left.push(k.clone()) } }
+            s.folk.devs_asked = move left
+            if !why.is_empty() {
+                if key == trend_key(s.tongue, s.since) { s.folk.devs_failed = why.clone() }
+                return
+            }
+            let all: Vec<repolen.Devs> = []
+            for d in s.folk.devs { if trend_key(d.language, d.since) != key { all.push(d.clone()) } }
+            all.push(devs.clone())
+            s.folk.devs = move all
+            let rs: Vec<workshop.Repo> = []
+            for d in devs.list { rs.push(face_of(d.login)) }
+            s.ask_faces(rs)
+        },
+        .HabitsCame { repo, list, why } => {
+            s.answered()
+            if s.peek is .Some(p) && p.repo.name == repo { s.peek = .Some(Peek { habits: if why.is_empty() { .Some(list.clone()) } else { .None }, weighing: false, habits_failed: why.clone(), ..p.clone() }) }
+        },
+        _ => {},
+    }
+}
+
+// ---- The good habits of the repo in the drawer ----
+
+pub fn State.show_habits(mut s: State, on: bool) {
+    let .Some(p) = s.peek else { return }
+    let q: Peek = p.clone()
+    q.habits_on = on
+    if on && q.habits.is_none() && !q.weighing {
+        q.weighing = true
+        q.habits_failed = ""
+        s.send(.Habits { repo: q.repo.name.clone() })
+    }
+    s.peek = .Some(move q)
+}
+
+/// Puts them on the clipboard, as a list for an AI that writes code.
+pub fn State.copy_habits(mut s: State) {
+    let .Some(p) = s.peek else { return }
+    let .Some(hs) = p.habits else { return }
+    let text: str = workshop.habits_text(p.repo.name, hs)
+    s.peek = .Some(Peek { habits_copied: true, ..p.clone() })
+    s.clip = .Give { text }
+}

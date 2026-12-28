@@ -1,0 +1,369 @@
+namespace app
+
+// Swiping: one repo at a time, as big as the page allows. To the right it's kept, to the left it never comes back, and
+// on downwards is the next one, like the short videos on a phone. This is what the hands do; swipe_view draws it.
+
+/// Where a card went.
+@derive(Copy, Eq)
+pub enum Way { Keep, Skip, Next, Back }
+
+pub enum Swipe {
+    /// The mouse took hold of the card, moved it and let go.
+    Grab(f32, f32),
+    Drag(f32, f32),
+    LetGo,
+    /// Taken away by something else, such as another window.
+    Drop,
+    /// Two fingers on the trackpad, or a mouse wheel (then not `precise`).
+    Roll { dx: f32, dy: f32, precise: bool },
+    Go(Way),
+    /// What had to happen a moment later: the card that left is gone, one that was half pulled goes back.
+    Rest,
+    /// A star on GitHub for this one, or no longer.
+    Star(str),
+    /// Whether keeping also stars.
+    Stars,
+    /// The kept ones, or back to the cards.
+    List,
+    Drop1(str),
+    /// Everything that was passed over may come back.
+    Afresh,
+}
+
+/// The card that is on its way out.
+@derive(Copy, Eq)
+pub struct Gone { pub at: u64, pub way: Way }
+
+/// What a card shows besides the name: what the README says first, and its first picture.
+pub struct Cover {
+    pub repo: str,
+    pub words: Vec<str> = [],
+    /// Dots of the picture; none when there is none.
+    pub w: u64 = 0,
+    pub h: u64 = 0,
+    pub dots: Vec<u8> = [],
+    /// What lies behind a picture that lets something through.
+    pub back: u32 = 0,
+}
+
+pub struct Deck {
+    pub cards: Vec<workshop.Repo> = [],
+    /// The one on top.
+    pub at: u64 = 0,
+    pub grab: Option<(f32, f32)> = .None,
+    /// How far the top card is from its place.
+    pub dx: f32 = 0.0,
+    pub dy: f32 = 0.0,
+    pub gone: Option<Gone> = .None,
+    /// When `Rest` is due, or 0.
+    pub ends: u64 = 0,
+    /// Two fingers send a stream that goes on after they left. One stream turns one card.
+    pub rolled: u64 = 0,
+    pub speed: f32 = 0.0,
+    pub spent: bool = false,
+    pub sum: f32 = 0.0,
+    pub listed: bool = false,
+    pub kept: repolen.Keepers = repolen.Keepers {},
+    /// Without their dots once those are on the graphics card.
+    pub covers: Vec<Cover> = [],
+    pub cover_asked: Vec<str> = [],
+    pub pics: Map<str, ui.ImageId> = Map.new(),
+    pub stars: Vec<str> = [],
+    pub starring: Vec<str> = [],
+    pub star_failed: str = "",
+    pub failed: str = "",
+}
+
+/// Pulled this far, a card goes when it's let go.
+pub const FAR: f32 = 110.0
+
+/// So far a wheel has to turn for the next card.
+const TURN: f32 = 36.0
+
+/// After this long without a move, two fingers have left the trackpad.
+const QUIET: u64 = 220
+
+/// How long a card takes to leave.
+const LEAVES: u64 = 420
+
+/// With fewer cards than this ahead, the next list is read.
+const AHEAD: u64 = 5
+
+pub fn Deck.top(d: Deck) -> Option<workshop.Repo> { if d.at < d.cards.len() { .Some(d.cards[d.at].clone()) } else { .None } }
+
+pub fn Deck.cover(d: Deck, repo: str) -> Option<u64> {
+    for i in 0..d.covers.len() { if d.covers[i].repo == repo { return .Some(i) } }
+    .None
+}
+
+priv fn Deck.holds(d: Deck, repo: str) -> bool {
+    for r in d.cards { if r.name == repo { return true } }
+    false
+}
+
+/// Puts a repo under the others, unless it was here before.
+priv fn Deck.deal(mut d: Deck, r: workshop.Repo) -> bool {
+    if d.holds(r.name) || d.kept.has(r.name) || d.kept.passed.contains(r.name) || r.archived { return false }
+    d.cards.push(r.clone())
+    true
+}
+
+/// Whether ReapoLens can give stars in the user's name.
+pub fn State.can_star(s: State) -> bool { s.links is .Some(l) && (l.own_key || (l.gh_in && s.prefs.github)) }
+
+/// The lists for the cards' language that are still on their way.
+pub fn State.dealing(s: State) -> bool {
+    for p in ["daily", "weekly", "monthly"] { if s.trend_asked.contains(trend_key(s.tongue, p)) { return true } }
+    false
+}
+
+/// More cards, when there are few ahead: what's trending today, with a rising or underrated one after every second, then this week's and
+/// this month's. A list that isn't here yet is asked for, one at a time.
+pub fn State.deal(mut s: State) {
+    if s.deck.cards.len() >= s.deck.at + AHEAD { return }
+    // The underrated and the rising ones, taking turns.
+    let up: Vec<workshop.Repo> = []
+    for r in climbers(s.feed) { if s.tongue.is_empty() || r.language == s.tongue { up.push(r.clone()) } }
+    let rising: Vec<workshop.Repo> = []
+    let gems: Vec<workshop.Gem> = s.gems()
+    for i in 0..std.num.max(gems.len(), up.len()) {
+        if i < gems.len() { rising.push(gems[i].repo.clone()) }
+        if i < up.len() { rising.push(up[i].clone()) }
+    }
+    let c: u64 = 0
+    let whole: bool = true
+    for since in ["daily", "weekly", "monthly"] {
+        if s.deck.cards.len() >= s.deck.at + AHEAD { whole = false; break }
+        let .Some(i) = s.trend_at(trend_key(s.tongue, since)) else {
+            if s.deck.failed.is_empty() { s.ask_list(since, false) }
+            whole = false
+            break
+        }
+        let dealt: u64 = 0
+        for r in s.trends[i].repos.clone() {
+            if !s.deck.deal(r) { continue }
+            dealt += 1
+            if dealt % 2 == 0 {
+                while c < rising.len() {
+                    c += 1
+                    if s.deck.deal(rising[c - 1]) { break }
+                }
+            }
+        }
+    }
+    if whole { for r in rising { let _ = s.deck.deal(r) } }
+}
+
+/// The top cards get what they show: the owners' pictures, and what's in their READMEs.
+pub fn State.dress(mut s: State) {
+    let soon: Vec<workshop.Repo> = []
+    for i in s.deck.at..std.num.min(s.deck.at + 3, s.deck.cards.len()) { soon.push(s.deck.cards[i].clone()) }
+    for r in soon {
+        if s.deck.cover_asked.contains(r.name) { continue }
+        s.deck.cover_asked.push(r.name.clone())
+        s.send(.Cover { repo: r.name.clone() })
+    }
+    s.ask_faces(soon)
+}
+
+/// From the start, for another language or after everything passed over may come back.
+pub fn State.shuffle(mut s: State) {
+    s.deck.cards = []
+    s.deck.at = 0
+    s.deck.gone = .None
+    s.deck.failed = ""
+    s.deck.settle()
+    s.deal()
+    s.dress()
+}
+
+priv fn Deck.settle(mut d: Deck) {
+    d.grab = .None
+    d.dx = 0.0
+    d.dy = 0.0
+}
+
+/// The pictures that are far behind or belong to cards of before, by the repo's name. Their room is needed for others.
+pub fn Deck.stale(d: Deck) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in d.covers {
+        if !d.pics.contains(c.repo) { continue }
+        let near: bool = false
+        for i in 0..d.cards.len() { if d.cards[i].name == c.repo { near = i + 4 >= d.at && i <= d.at + 4 } }
+        if !near { out.push(c.repo.clone()) }
+    }
+    out
+}
+
+/// A picture that was let go is read again when its card comes back.
+pub fn Deck.forget(mut d: Deck, repo: str) {
+    let left: Vec<Cover> = []
+    for c in d.covers { if c.repo != repo { left.push(c.clone()) } }
+    d.covers = move left
+    let asked: Vec<str> = []
+    for a in d.cover_asked { if a != repo { asked.push(a.clone()) } }
+    d.cover_asked = move asked
+}
+
+pub fn State.swipe(mut s: State, x: Swipe) {
+    match x {
+        .Grab(gx, gy) => {
+            s.deck.grab = .Some((gx, gy))
+        },
+        .Drag(mx, my) => {
+            if s.deck.grab is .Some(g) {
+                s.deck.dx = mx - g.0
+                s.deck.dy = my - g.1
+            }
+        },
+        .LetGo => {
+            if s.deck.grab.is_none() { return }
+            let (dx, dy) = (s.deck.dx, s.deck.dy)
+            s.deck.grab = .None
+            if dx.abs() < 5.0 && dy.abs() < 5.0 {
+                // It was a click.
+                s.deck.settle()
+                if s.deck.top() is .Some(r) { if s.peek.is_some() { s.peek = .None } else { s.peek_at(r) } }
+            } else if dx.abs() >= FAR && dx.abs() >= dy.abs() {
+                s.go_swipe(if dx > 0.0 { .Keep } else { .Skip })
+            } else if dy.abs() >= FAR {
+                s.go_swipe(if dy < 0.0 { .Next } else { .Back })
+            } else {
+                s.deck.settle()
+            }
+        },
+        .Drop => s.deck.settle(),
+        .Roll { dx, dy, precise } => s.roll_swipe(dx, dy, precise),
+        .Go(w) => s.go_swipe(w),
+        .Rest => {
+            s.deck.ends = 0
+            s.deck.gone = .None
+            if s.deck.grab.is_none() { s.deck.settle() }
+        },
+        .Star(repo) => {
+            if !s.can_star() {
+                s.send(.Open { url: "https://github.com/$repo" }, 0)
+            } else if !s.deck.starring.contains(repo) {
+                s.deck.star_failed = ""
+                s.deck.starring.push(repo.clone())
+                s.send(.Star { repo: repo.clone(), on: !s.deck.stars.contains(repo) })
+            }
+        },
+        .Stars => {
+            s.prefs.stars = !s.prefs.stars
+            s.send(.KeepPrefs { prefs: s.prefs.clone() }, 0)
+        },
+        .List => {
+            s.deck.listed = !s.deck.listed
+            s.peek = .None
+            if s.deck.listed { s.ask_faces(s.deck.kept.repos.clone()) }
+        },
+        .Drop1(repo) => {
+            s.deck.kept.drop(repo)
+            s.save_kept()
+        },
+        .Afresh => {
+            s.deck.kept.passed = []
+            s.save_kept()
+            s.shuffle()
+        },
+    }
+}
+
+priv fn State.save_kept(mut s: State) { s.send(.KeepKept { kept: s.deck.kept.clone() }, 0) }
+
+priv fn State.go_swipe(mut s: State, w: Way) {
+    let now: u64 = s.tick
+    let from: u64 = s.deck.at
+    let here: Option<workshop.Repo> = s.deck.top()
+    s.deck.failed = ""
+    if w == .Back {
+        s.deck.settle()
+        if from == 0 { return }
+        s.deck.at -= 1
+        s.deck.gone = .None
+        s.peek = .None
+        s.dress()
+        return
+    }
+    let .Some(r) = here else { s.deal(); return }
+    match w {
+        .Keep => {
+            s.deck.kept.add(r)
+            s.save_kept()
+            s.reaper.feel(.Smile, 900, now)
+            s.reaper.jump(now)
+            if s.prefs.stars && s.can_star() && !s.deck.stars.contains(r.name) { s.swipe(.Star(r.name.clone())) }
+        },
+        .Skip => {
+            s.deck.kept.pass(r.name)
+            s.save_kept()
+        },
+        _ => {},
+    }
+    s.deck.at += 1
+    s.deck.gone = .Some(Gone { at: from, way: w })
+    s.deck.ends = now + ms(LEAVES)
+    s.deck.settle()
+    s.peek = .None
+    s.deal()
+    s.dress()
+}
+
+/// Two fingers: sideways they pull the card along, up and down they turn to the next or the one before.
+priv fn State.roll_swipe(mut s: State, dx: f32, dy: f32, precise: bool) {
+    let now: u64 = s.tick
+    let quiet: bool = s.deck.rolled == 0 || now >= s.deck.rolled + ms(QUIET)
+    let much: f32 = std.num.max(dx.abs(), dy.abs())
+    // What rolls on by itself only gets slower, so a sudden jump is a new push.
+    if quiet || (s.deck.spent && much > 14.0 && much > s.deck.speed * 2.5) { s.deck.spent = false; s.deck.sum = 0.0 }
+    s.deck.rolled = now
+    s.deck.speed = much
+    if s.deck.spent || s.deck.grab.is_some() { return }
+    if dx.abs() > dy.abs() {
+        s.deck.dx -= dx
+        s.deck.ends = now + ms(QUIET)
+        if s.deck.dx.abs() >= FAR { s.deck.spent = true; s.go_swipe(if s.deck.dx > 0.0 { .Keep } else { .Skip }) }
+        return
+    }
+    s.deck.sum += dy
+    if s.deck.sum.abs() >= TURN || (!precise && dy != 0.0) { s.deck.spent = true; s.go_swipe(if s.deck.sum > 0.0 { .Next } else { .Back }) }
+}
+
+/// What came back from GitHub.
+pub fn State.swiped(mut s: State, news: News) {
+    match news {
+        .Covered { cover } => {
+            s.answered()
+            if s.deck.cover(cover.repo).is_none() { s.deck.covers.push(cover.clone()) }
+        },
+        .Starred { repo, on, why } => {
+            s.answered()
+            let left: Vec<str> = []
+            for r in s.deck.starring { if r != repo { left.push(r.clone()) } }
+            s.deck.starring = move left
+            s.deck.star_failed = why.clone()
+            if !why.is_empty() { return }
+            let stars: Vec<str> = []
+            for r in s.deck.stars { if r != repo { stars.push(r.clone()) } }
+            if on { stars.push(repo.clone()) }
+            s.deck.stars = move stars
+        },
+        _ => {},
+    }
+}
+
+/// What the mouse and two fingers mean on the page of cards. `card` is where the top card lies, in the page's own measure.
+pub fn hands_for(s: State, e: ui.InputEvent, card: ui.Rect) -> ui.Reply<Msg> {
+    match e.kind {
+        .Down { button, .. } => {
+            let on: bool = e.x >= card.x && e.x <= card.x + card.w && e.y >= card.y && e.y <= card.y + card.h
+            if button == .Left && on && s.deck.top().is_some() { .Send(.Swipe(.Grab(e.x, e.y))) } else { .Pass }
+        },
+        .Move => if s.deck.grab.is_some() { .Send(.Swipe(.Drag(e.x, e.y))) } else { .Pass },
+        .Up { .. } => if s.deck.grab.is_some() { .Send(.Swipe(.LetGo)) } else { .Pass },
+        .Cancel => if s.deck.grab.is_some() { .Send(.Swipe(.Drop)) } else { .Pass },
+        .Wheel { dx, dy, precise } => .Send(.Swipe(.Roll { dx, dy, precise })),
+        _ => .Pass,
+    }
+}

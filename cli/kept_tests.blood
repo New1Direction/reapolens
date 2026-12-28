@@ -1,0 +1,73 @@
+namespace repolen
+
+fn a_repo(name: str) -> workshop.Repo { workshop.Repo { name: name.clone(), about: "It says \"hi\"", language: "Rust", stars: 7 } }
+
+test "what was kept and passed over is read the way it was written" {
+    let k = Keepers {}
+    k.add(a_repo("a/one"))
+    k.add(a_repo("b/two"))
+    k.add(a_repo("a/one"))
+    k.pass("c/three")
+    assert k.repos.len() == 2 && k.repos[0].name == "b/two"
+    assert keepers_from(keepers_text(k)) == k
+    assert keepers_from(keepers_text(Keepers {})) == Keepers {}
+    for bad in ["", "{", "[]", "{\"kept\":4,\"passed\":\"x\"}", "{\"kept\":[{\"repo\":\"\"},7],\"passed\":[\"../..\",3]}"] { assert keepers_from(bad) == Keepers {} }
+}
+
+test "a repo is kept or passed over, never both" {
+    let k = Keepers {}
+    k.pass("a/one")
+    k.add(a_repo("a/one"))
+    assert k.has("a/one") && k.passed.is_empty()
+    k.pass("a/one")
+    assert !k.has("a/one") && k.passed == ["a/one"]
+    k.pass("a/one")
+    assert k.passed.len() == 1
+    for i in 0..2100u64 { k.pass("x/r$i") }
+    assert k.passed.len() == 2000 && k.passed[1999] == "x/r2099"
+}
+
+test "a star goes to GitHub once, and what it refuses is said in words that help" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status: 204 })) } {
+        star_it("ada/engine", true, "t")?
+        star_it("ada/engine", false, "t")?
+        assert http.ClientStubCtrl.request_count() == 2
+        // Without a login, and for what is no repo, nobody is asked.
+        for bad in ["ada", "ada/../../user", "ada/engine?x=1", "https://github.com/ada/engine"] { assert (try star_it(bad, true, "t")) is .Err(_) }
+        assert (try star_it("ada/engine", true, "")) is .Err(_)
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+    for x in [(401u16, "Sign in again"), (404u16, "isn't allowed"), (500u16, "HTTP 500")] {
+        provide { http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status: x.0 })) } {
+            let why: str = match try star_it("ada/engine", true, "t") { .Ok(_) => "", .Err(rl.Thrown { msg }) => msg.clone() }
+            assert why.contains(x.1)
+        }
+    }
+}
+
+test "a card quotes whole sentences, not buttons and credits" {
+    let readme: str = "# Thing\n\nA small server that keeps your notes\n\nCreated by somebody with a lot of love\n\nAll releases → Changelog and more here\n\n7. Done. The skills start by themselves when you ask about them.\n\nIt writes every note into one file, so nothing is lost when the power fails.\n\nStart it with one command, and open the page it prints. It works offline.\n\nA fourth paragraph that is long enough to be one, but nobody has asked for it."
+    assert opening(readme, 3) == ["A small server that keeps your notes", "It writes every note into one file, so nothing is lost when the power fails.", "Start it with one command, and open the page it prints. It works offline."]
+    assert first_words(readme) == "A small server that keeps your notes" && opening("", 3) == []
+}
+
+test "a README in Chinese, or one that starts with an emoji, is quoted like any other" {
+    let chinese: str = "免费开源， 本地一键装进 Claude Code、 Codex、 Cursor 等常用 Agent 里面。"
+    let rocket: str = "🚀 A small server that keeps every note you write in one file."
+    let accent: str = "Élan is a small tool that keeps every note you write in one file."
+    assert opening("# T\n\nA first line that is short but fine\n\n$chinese\n\n$rocket\n\n$accent", 4) == ["A first line that is short but fine", chinese, rocket, accent]
+}
+
+test "only pictures that are on GitHub itself are looked at" {
+    let readme: str = "# Thing\n[![build](https://img.shields.io/x.png)](https://ci)\n![shot](./docs/my%20shot.png \"A title\")\n<img width=\"400\" src=\"https://user-images.githubusercontent.com/1/2.png\"><img src='assets/logo.svg'>\n![](https://evil.example/track.png)\n![x](https://github.com/ada/engine/blob/main/a.gif?raw=true) [a link](b.png)\n<img src=\"https://github.com/user-attachments/assets/12-34\">\n![up](../../x.png)\n![d](data:image/png;base64,AAAA)"
+    assert pictures_in(readme, "ada/engine") == [
+        raw_url("ada/engine", "docs/my shot.png"),
+        "https://user-images.githubusercontent.com/1/2.png",
+        "https://raw.githubusercontent.com/ada/engine/main/a.gif",
+        "https://github.com/user-attachments/assets/12-34",
+    ]
+    assert pictures_in("", "a/b") == [] && pictures_in("](", "a/b") == [] && pictures_in("src=", "a/b") == [] && pictures_in("![x](", "a/b") == []
+    let many: str = ""
+    for i in 0..40u64 { many = "$many![x](p$i.png)\n" }
+    assert pictures_in(many, "a/b").len() == 8
+}

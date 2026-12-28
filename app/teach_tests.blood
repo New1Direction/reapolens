@@ -1,0 +1,118 @@
+namespace app
+
+const LESSON: str = "# It writes everything down before doing it\nLike a waiter who notes the order first.\n\n## The trouble\nPower fails halfway.\n\n## The trick\nA log.\n\n**Check:** Why a log? | So nothing is lost | ever.\n- Check: What if it's full? | It starts a new one.\nCheck: Why in order? | So replaying gives the same result.\n\nNext: Explain it simpler | Ask the 5 whys"
+const WHYS: str = "# Disks forget\nIt all rests on that.\n\n## Why does it exist?\nPeople lost work.\n\n## Why did they lose it?\nIt was only in memory.\n\n## Why only there?\nDisks are slow.\n\nNext: Teach me"
+
+/// A chat in which this was asked, with these repos, and answered after looking at `read`.
+fn taught(asked: str, repos: Vec<str>, read: str, answer: str) -> State {
+    let s = State { now: 1000000, waiting: 1, prefs: repolen.Prefs { ai: "claude" }, ai: .Some(.Claude) }
+    s.chat = Chat { id: "1", title: "x" }
+    let sent: Vec<workshop.Repo> = []
+    for r in repos { sent.push(workshop.Repo { name: r.clone() }) }
+    s.chat.turns.push(Turn { mine: true, bits: [Bit { words: asked.clone() }], repos: sent })
+    let bits: Vec<Bit> = []
+    if !read.is_empty() { bits.push(Bit { words: "", step: .Some(Step { id: "1", tool: "read_repo", what: read.clone(), ended: true }) }) }
+    bits.push(Bit { words: answer.clone() })
+    s.chat.turns.push(Turn { mine: false, bits })
+    s
+}
+
+fn kept(mut s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for j in s.outbox { if j is .KeepLessons { all } { for l in all { out.push("${l.repo} ${l.got}/${l.all}") } } }
+    s.outbox = []
+    out
+}
+
+test "a lesson ends with cards, and they aren't in its rows" {
+    let x: Sheet = sheet_of(LESSON)
+    assert x.head == "It writes everything down before doing it"
+    assert x.rows.len() == 3 && x.rows[2].1.trim() == "A log."
+    assert x.checks == [("Why a log?", "So nothing is lost | ever."), ("What if it's full?", "It starts a new one."), ("Why in order?", "So replaying gives the same result.")]
+    assert x.next == ["Explain it simpler", "Ask the 5 whys"]
+    assert !x.is_ladder()
+    // Without an answer it's just a line, and in code it stays code.
+    assert sheet_of("Check: the log first.").checks.is_empty() && sheet_of("Check: the log first.").rows.len() == 1
+    assert sheet_of("```\nCheck: a | b\n```").checks.is_empty()
+    assert sheet_of("Hi.\n\nCheck: a? | b\nCheck: c? | d\nCheck: e? | f\nCheck: g? | h").checks.len() == 3
+}
+
+test "while a lesson is written, half a card never shows" {
+    for part in ["C", "Chec", "Check:", "Check: Why a", "Check: Why a log? | So"] {
+        let x: Sheet = sheet_of("# Good\nIt works.\n\n$part", true)
+        assert x.rows.len() == 1 && x.rows[0].1.trim() == "It works." && x.checks.is_empty()
+    }
+}
+
+test "five whys are a ladder, other answers aren't" {
+    assert sheet_of(WHYS).is_ladder()
+    assert !sheet_of("# A\nb\n\n## Why it's good\nx\n\n## Why not\ny\n\n## Why now\nz").is_ladder()
+}
+
+test "turning over all cards writes down what was understood, once" {
+    let s: State = taught(question(TEACH, 1), ["a/log"], "", LESSON)
+    update(mut s, .Fold(card_key(1, 0)))
+    assert s.marked(1, 0).is_none() && kept(mut s) == []
+    update(mut s, .Mark(1, 0, true))
+    update(mut s, .Mark(1, 0, false))
+    update(mut s, .Mark(1, 1, false))
+    assert s.graded(1, 3).is_none() && kept(mut s) == [] && s.lesson("a/log").is_none()
+    update(mut s, .Mark(1, 2, true))
+    assert s.graded(1, 3) == .Some(2) && kept(mut s) == ["a/log 2/3"]
+    let .Some(l) = s.lesson("A/Log") else { assert false; return }
+    assert l.understood() && l.at == 1000000
+    // Nothing that isn't a card counts.
+    update(mut s, .Mark(1, 3, true))
+    update(mut s, .Mark(0, 0, true))
+    update(mut s, .Mark(9, 0, true))
+    assert s.marks.len() == 3 && kept(mut s) == []
+    // Another go takes the place of the first.
+    s.marks = []
+    for k in 0..3u64 { update(mut s, .Mark(1, k, false)) }
+    assert kept(mut s) == ["a/log 0/3"] && s.lessons.len() == 1
+}
+
+test "a lesson belongs to the repo it was about, or to none" {
+    assert taught(question(TEACH, 1), ["a/log"], "x/other", LESSON).taught_in(1) == "a/log"
+    assert taught("Teach me how a/log works", [], "https://github.com/a/log", LESSON).taught_in(1) == "a/log"
+    assert taught("Teach me how a/log works", [], "src/log.c in a/log", LESSON).taught_in(1) == "a/log"
+    assert taught(question(TEACH, 2), ["a/log", "b/log"], "a/log", LESSON).taught_in(1) == ""
+    let s: State = taught("What is a log?", [], "", LESSON)
+    assert s.taught_in(1) == ""
+    for k in 0..3u64 { update(mut s, .Mark(1, k, true)) }
+    assert s.graded(1, 3) == .Some(3) && kept(mut s) == [] && s.lessons.is_empty()
+    // "Explain it simpler" is still about the same one.
+    let t: State = taught(question(TEACH, 1), ["a/log"], "", LESSON)
+    t.chat.turns.push(Turn { mine: true, bits: [Bit { words: "Explain it simpler" }] })
+    t.chat.turns.push(Turn { mine: false, bits: [Bit { words: LESSON }] })
+    assert t.taught_in(3) == "a/log"
+}
+
+test "5 Whys and Teach me are a click away for one repo" {
+    assert questions_for(1).contains(FIVE_WHYS) && questions_for(1).contains(TEACH)
+    assert QUESTIONS[FIVE_WHYS].0 == "5 Whys" && QUESTIONS[TEACH].0 == "Teach me"
+    assert label_of(question(FIVE_WHYS, 1)) == "5 Whys" && label_of(question(TEACH, 2)) == "Teach me"
+    // What they ask for is what the AI was told about.
+    assert RULES.contains("When they ask for the 5 whys") && RULES.contains("When they want to be taught")
+    assert check_in("Check: Why does it keep two lists? | So that reading never has to wait for writing.").is_some() && RULES.contains("Check: Why does it keep two lists? | So that")
+    let s: State = taught("x", [], "", "y")
+    s.picks = [workshop.Repo { name: "c/d" }]
+    update(mut s, .Teach("a/log", TEACH))
+    assert s.page == .Chat && s.chat.turns[2].text() == question(TEACH, 1) && s.chat.turns[2].repos[0].name == "a/log"
+    // What was picked before stays.
+    assert s.picks.len() == 1 && s.picks[0].name == "c/d"
+    // One at a time.
+    update(mut s, .Teach("a/log", FIVE_WHYS))
+    assert s.chat.turns.len() == 4
+}
+
+test "a folder on the shelf is asked about by its name" {
+    let s: State = taught("x", [], "", "y")
+    update(mut s, .Teach("local/my-shop", TEACH))
+    assert s.chat.turns[2].text().starts_with("Teach me how `local/my-shop`, a folder of mine on the shelf, works") && s.chat.turns[2].repos.is_empty()
+}
+
+test "a repo that's on the shelf already says so" {
+    let r = workshop.Repo { name: "a/log" }
+    assert window_note(1, 1, "", [r.clone()], ["a/log"]).contains("already on the shelf") && !window_note(1, 1, "", [r]).contains("already")
+}

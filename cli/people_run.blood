@@ -1,0 +1,144 @@
+namespace repolen
+
+// The people behind the repos: GitHub's trending developers, somebody's profile, and what the people one follows star.
+// Nothing here starts by itself, and what came is kept in files next to the shelf, so the app can show it again at once.
+
+/// GitHub's list of trending developers as it was at `at`.
+pub struct Devs {
+    pub at: u64 = 0,
+    pub language: str = "",
+    pub since: str = "daily",
+    pub list: Vec<workshop.Dev> = [],
+}
+
+/// Reads that page now. It's public and gets no token.
+pub fn look_at_devs(language: str, since: str) -> Devs needs { http.Client, std.sys.Clock } fails { rl.Thrown } {
+    let list: Vec<workshop.Dev> = workshop.devs_in(page(workshop.devs_url(language, since), "text/html", "")?)
+    if list.is_empty() { fail thrown(if language.is_empty() { "GitHub's page of developers came without any; it may have changed" } else { "nobody trends in $language right now" }) }
+    Devs { at: now_seconds(), language: language.clone(), since: if workshop.period_ok(since) { since.clone() } else { "daily" }, list }
+}
+
+/// A profile and when it was read.
+pub struct Profile {
+    pub at: u64 = 0,
+    pub who: workshop.Person = workshop.Person {},
+}
+
+priv fn person_path(shelf: str, login: str) -> str { "${workshop.folder_of(shelf)}/people/${std.text.ascii_lower_str(login)}.json" }
+
+/// The profile as it was last seen, or none.
+pub fn person_kept(shelf: str, login: str) -> Option<Profile> needs { std.sys.Fs } {
+    if shelf.is_empty() || !workshop.login_ok(login) { return .None }
+    let v = rl.V.of(rl.json_parse(std.sys.Fs.read_text(person_path(shelf, login)) ?? "{}") ?? "{}")
+    match workshop.person_from(v.get("who")) { .Some(who) => .Some(Profile { at: whole_of(v.get("at")), who }), .None => .None }
+}
+
+/// Reads somebody's public profile now, and keeps it. Without a login there's no year, and only the latest stars.
+pub fn look_at_person(shelf: str, login: str, token: str) -> Profile needs { http.Client, std.sys.Fs, std.sys.Clock } fails { rl.Thrown } {
+    if !workshop.login_ok(login) { fail thrown("that's no name GitHub could give") }
+    let who: workshop.Person = if token.is_empty() {
+        let url: str = "https://api.github.com/users/$login"
+        let me: str = github_says(url, "")?
+        // The profile stands without the two lists.
+        let repos: str = try { github_says("$url/repos?per_page=100&sort=pushed&type=owner", "")? } catch { rl.Thrown { .. } => "[]" }
+        let liked: str = try { github_says("$url/starred?per_page=${workshop.LIKES}", "")? } catch { rl.Thrown { .. } => "[]" }
+        let a: str = rl.json_parse(me) ?? "{}"
+        let b: str = rl.json_parse(repos) ?? "[]"
+        let c: str = rl.json_parse(liked) ?? "[]"
+        match workshop.person_open(rl.V.of(a), rl.V.of(b), rl.V.of(c)) { .Some(p) => p, .None => fail thrown("GitHub knows nobody called $login") }
+    } else {
+        let v = rl.V.of(ask_graphql([workshop.person_question(login)], token)[0])
+        match workshop.person_in(v) {
+            .Some(p) => p,
+            .None => fail thrown(if v.get("data").truthy() { "GitHub knows nobody called $login" } else { "GitHub didn't answer; try again in a moment" }),
+        }
+    }
+    let k = Profile { at: now_seconds(), who }
+    if !shelf.is_empty() {
+        let o = rl.Obj.new()
+        o.int("at", k.at)
+        o.raw("who", workshop.person_json(k.who))
+        try { write_whole(person_path(shelf, login), o.done())? } catch { rl.Thrown { .. } => {} }
+    }
+    k
+}
+
+/// What the user is called on GitHub.
+pub fn my_login(token: str) -> str needs { http.Client } fails { rl.Thrown } {
+    if token.is_empty() { fail thrown("this needs GitHub connected") }
+    let v = rl.V.of(ask_graphql([workshop.me_question()], token)[0])
+    let (login, _) = workshop.me_in(v)
+    if login.is_empty() { fail thrown("GitHub didn't answer; try again in a moment") }
+    login
+}
+
+/// The next page of somebody's stars, and the mark of the one after it.
+pub fn more_likes(login: str, next: str, token: str) -> (Vec<workshop.Repo>, str) needs { http.Client } fails { rl.Thrown } {
+    let v = rl.V.of(ask_graphql([workshop.likes_question(login, next)], token)[0])
+    if !v.get("data").truthy() { fail thrown("GitHub didn't answer; try again in a moment") }
+    workshop.likes_of(v.get("data").get("user"))
+}
+
+/// What the people the user follows starred lately.
+pub struct Nods {
+    pub at: u64 = 0,
+    /// How many people that are.
+    pub people: u64 = 0,
+    pub list: Vec<workshop.Nod> = [],
+}
+
+/// Stars from this many days back still count as lately.
+const NOD_DAYS: u64 = 60
+
+/// Asks who the user follows and what those starred. The user's own stars and repos aren't in it.
+pub fn look_at_nods(token: str) -> Nods needs { http.Client, std.sys.Clock } fails { rl.Thrown } {
+    if token.is_empty() { fail thrown("this needs GitHub connected") }
+    let v = rl.V.of(ask_graphql([workshop.me_question()], token)[0])
+    let (_, people) = workshop.me_in(v)
+    if !v.get("data").truthy() { fail thrown("GitHub didn't answer; try again in a moment") }
+    let now: u64 = now_seconds()
+    let asks: Vec<str> = []
+    let i: u64 = 0
+    while i < people.len() {
+        asks.push(workshop.nods_question(people.slice(i, std.num.min(i + workshop.NOD_LOT, people.len()))))
+        i += workshop.NOD_LOT
+    }
+    let all: Vec<workshop.Nod> = []
+    let came: u64 = 0
+    for b in ask_graphql(asks, token) {
+        let a = rl.V.of(b)
+        if a.get("data").truthy() { came += 1 }
+        workshop.nods_in(a, now - NOD_DAYS * 86400, mut all)
+    }
+    if came == 0 && !asks.is_empty() { fail thrown("GitHub didn't answer; try again in a moment") }
+    Nods { at: now, people: people.len(), list: workshop.best_nods(all, [], 60) }
+}
+
+/// `repolen devs`
+pub fn devs_command(args: Vec<str>) -> str needs { http.Client, std.sys.Clock } fails { rl.Thrown } {
+    let since: str = option(args, "--since")
+    let d: Devs = look_at_devs(language_in(args)?, if since.is_empty() { "daily" } else { since })?
+    let o: str = "\n  Developers trending on GitHub\n\n"
+    for x in d.list {
+        o.push("  ${x.login}${if x.name.is_empty() { "" } else { "  ${x.name}" }}\n")
+        if x.repo is .Some(r) { o.push("    ${r.name}  ${workshop.brief(r.about, 90)}\n") }
+    }
+    o.push("\n  See one: repolen person <login>\n\n")
+    o
+}
+
+/// `repolen person <login>`
+pub fn person_command(words: Vec<str>, dir: str, token: str) -> str needs { http.Client, std.sys.Fs, std.sys.Clock } fails { rl.Thrown } {
+    if words.is_empty() { fail thrown("whose profile? For example: repolen person torvalds") }
+    let p: workshop.Person = look_at_person(dir, words[0].replace("@", "").replace("https://github.com/", ""), token)?.who
+    let o: str = "\n  ${if p.name.is_empty() { p.login.clone() } else { "${p.name} (${p.login})" }}\n"
+    if !p.about.is_empty() { o.push("  ${p.about}\n") }
+    o.push("\n  ${if p.group { "" } else { "${workshop.count(p.followers, "follower")}, " }}${workshop.count(p.owns, "public repo")}${if p.likes == 0 { "" } else { ", ${workshop.count(p.likes, "star")} given" }}\n")
+    if p.did > 0 { o.push("  ${workshop.count(p.did, "contribution")} in the last year, ${workshop.count(p.best, "contribution")} on the best day\n") }
+    if !p.repos.is_empty() { o.push("\n  Best repos\n") }
+    for r in p.repos.slice(0, std.num.min(p.repos.len(), 8)) { o.push("    ${r.name}  ${workshop.count(r.stars, "star")}  ${workshop.brief(r.about, 80)}\n") }
+    if !p.liked.is_empty() { o.push("\n  Starred lately\n") }
+    for r in p.liked.slice(0, std.num.min(p.liked.len(), 8)) { o.push("    ${r.name}  ${workshop.count(r.stars, "star")}  ${workshop.brief(r.about, 80)}\n") }
+    o.push("\n")
+    o
+}

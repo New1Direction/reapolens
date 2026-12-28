@@ -1,0 +1,248 @@
+namespace app
+
+// The reaper in the window: where it looks, when it blinks and when it nods off. This file only decides. look.blood draws it,
+// chat_view.blood and view.blood say where. It asks to be woken when the next thing is due, so an idle window has no clock running.
+
+/// Nobody moved the mouse or wrote for this long: it looks around by itself.
+const BORED: u64 = 4_000_000_000
+
+/// And then it falls asleep.
+const SLEEPY: u64 = 60_000_000_000
+
+/// Nobody's there any more. It keeps still until somebody comes back.
+const GONE: u64 = 300_000_000_000
+
+/// Poked this often without a pause, it gets dizzy.
+const TOO_MUCH: u64 = 5
+
+@derive(Copy, Eq) pub enum Mien { Open, Shut, Smile, Droop, Wide }
+
+/// Where an eye looks: whole steps to the right and down, eight at most for the big one and two for the small one.
+@derive(Copy, Eq) pub struct Gaze { pub x: i64 = 0, pub y: i64 = 0 }
+
+pub const BIG_STEPS: f32 = 8.0
+
+pub const SMALL_STEPS: f32 = 2.0
+
+/// Where it may look when nobody is there, and while it thinks.
+const AROUND: [Gaze; 8] = [Gaze { x: -7, y: -1 }, Gaze { x: 6, y: -2 }, Gaze {}, Gaze { x: 3, y: 4 }, Gaze { x: -4, y: 4 }, Gaze {}, Gaze { x: 7, y: 1 }, Gaze { x: -3, y: -5 }]
+
+const PONDERING: [Gaze; 6] = [Gaze { x: 5, y: -6 }, Gaze { x: -5, y: -6 }, Gaze { x: 0, y: -7 }, Gaze { x: 7, y: -3 }, Gaze { x: -7, y: -3 }, Gaze { x: 2, y: 5 }]
+
+pub struct Reaper {
+    pub big: Gaze = Gaze {}
+    pub small: Gaze = Gaze {}
+    pub mien: Mien = .Open
+    /// Breathing in: one dot taller.
+    pub up: bool = false
+    pub hop: bool = false
+    pub asleep: bool = false
+    pub dizzy: bool = false
+    /// The last sign of somebody being there.
+    priv seen: u64 = 0
+    /// When what it's doing now is over, or 0.
+    priv mien_ends: u64 = 0
+    priv hop_ends: u64 = 0
+    priv dizzy_ends: u64 = 0
+    priv blink_at: u64 = 0
+    priv look_at: u64 = 0
+    priv breathe_at: u64 = 0
+    priv still: bool = false
+    priv poked: u64 = 0
+    priv poked_at: u64 = 0
+    priv seed: u64 = 20_261_227
+}
+
+/// How far something is to look at it, in steps. From `reach` on it's as far as the eye goes.
+pub fn gaze_at(dx: f32, dy: f32, reach: f32, steps: f32) -> Gaze {
+    let far: f32 = (dx * dx + dy * dy).sqrt()
+    if far < 1.0 { return Gaze {} }
+    let k: f32 = std.num.min(far / reach, 1.0) * steps / far
+    Gaze { x: (dx * k).round().to_i64(), y: (dy * k).round().to_i64() }
+}
+
+/// Some number from `from` up to `to`. Blinking on the beat would look like a machine.
+priv fn Reaper.some(mut r: Reaper, from: u64, to: u64) -> u64 {
+    r.seed = (r.seed * 1_103_515_245 + 12_345) % 2_147_483_648
+    from + (r.seed / 65_536) % (to - from + 1)
+}
+
+priv fn ms(n: u64) -> u64 { n * 1_000_000 }
+
+/// Somebody is there.
+pub fn Reaper.stir(mut r: Reaper, now: u64) {
+    if r.asleep {
+        r.asleep = false
+        r.feel(.Wide, 350, now)
+        r.blink_at = now + ms(700)
+    }
+    r.still = false
+    r.seen = now
+    r.look_at = now + BORED
+}
+
+/// Makes a face for a while.
+pub fn Reaper.feel(mut r: Reaper, m: Mien, for_ms: u64, now: u64) {
+    r.mien = m
+    r.mien_ends = now + ms(for_ms)
+}
+
+pub fn Reaper.jump(mut r: Reaper, now: u64) {
+    r.hop = true
+    r.hop_ends = now + ms(130)
+}
+
+pub fn Reaper.look(mut r: Reaper, big: Gaze, small: Gaze, now: u64) {
+    r.stir(now)
+    r.big = big
+    r.small = small
+}
+
+/// The mouse left the window.
+pub fn Reaper.lose(mut r: Reaper, now: u64) {
+    r.big = Gaze {}
+    r.small = Gaze {}
+    r.look_at = now + ms(900)
+}
+
+/// Clicked on.
+pub fn Reaper.poke(mut r: Reaper, now: u64) {
+    r.stir(now)
+    r.poked = if now < r.poked_at + ms(900) { r.poked + 1 } else { 1 }
+    r.poked_at = now
+    r.jump(now)
+    if r.poked >= TOO_MUCH {
+        r.poked = 0
+        r.dizzy = true
+        r.dizzy_ends = now + ms(2600)
+        r.feel(.Wide, 2600, now)
+    } else if !r.dizzy {
+        r.feel(.Smile, 420, now)
+    }
+}
+
+/// Does everything that's due. `thinking` while ReapoLens works on something.
+pub fn Reaper.beat(mut r: Reaper, now: u64, thinking: bool) {
+    if r.seen == 0 { r.stir(now); r.blink_at = now + ms(1200); r.look_at = now + ms(1800) }
+    if r.mien_ends != 0 && now >= r.mien_ends { r.mien = .Open; r.mien_ends = 0 }
+    if r.hop_ends != 0 && now >= r.hop_ends { r.hop = false; r.hop_ends = 0 }
+    if r.dizzy_ends != 0 && now >= r.dizzy_ends { r.dizzy = false; r.dizzy_ends = 0 }
+    if thinking {
+        // Work keeps it awake.
+        if r.asleep { r.stir(now) }
+        r.seen = now
+    } else if now >= r.seen + SLEEPY {
+        if !r.asleep { r.big = Gaze { x: 0, y: 4 }; r.small = Gaze { x: 0, y: 1 } }
+        r.asleep = true
+        r.still = now >= r.seen + GONE
+    }
+    if now >= r.breathe_at {
+        r.up = !r.up
+        r.breathe_at = now + ms(if r.asleep { 2400 } else if thinking { 520 } else { 1700 })
+    }
+    if r.asleep { return }
+    if now >= r.blink_at {
+        if r.mien == .Open && !r.dizzy { r.feel(.Shut, 130, now) }
+        // Now and then twice in a row.
+        r.blink_at = now + ms(if r.some(1, 6) == 1 { 330 } else { r.some(2300, 6000) })
+    }
+    if now >= r.look_at {
+        let g: Gaze = if thinking { PONDERING[r.some(0, 5)] } else { AROUND[r.some(0, 7)] }
+        r.big = g
+        r.small = Gaze { x: g.x / 3, y: g.y / 3 }
+        r.look_at = now + ms(if thinking { r.some(700, 1500) } else { r.some(1100, 3200) })
+    }
+}
+
+/// When it wants the next `beat`, or 0 for never. Breathing only counts where it can be seen.
+pub fn Reaper.due(r: Reaper, breathes: bool) -> u64 {
+    if r.still { return 0 }
+    if r.seen == 0 { return 1 }
+    let t: u64 = if r.asleep { r.seen + GONE } else { std.num.min(std.num.min(r.blink_at, r.look_at), r.seen + SLEEPY) }
+    if breathes { t = std.num.min(t, r.breathe_at) }
+    let e: u64 = r.ends()
+    std.num.max(if e != 0 { std.num.min(t, e) } else { t }, 1)
+}
+
+/// When the next thing it does only for a moment is over, or 0.
+pub fn Reaper.ends(r: Reaper) -> u64 {
+    let t: u64 = 0
+    for x in [r.mien_ends, r.hop_ends, r.dizzy_ends] { if x != 0 && (t == 0 || x < t) { t = x } }
+    t
+}
+
+// ---- In the window ----
+
+/// How big it is on the front page.
+pub const BIG: f32 = 104.0
+
+/// The middle of the small one's eye, next to the name.
+const SMALL_X: f32 = 30.6
+
+const SMALL_Y: f32 = 69.0
+
+/// Whether ReapoLens works on something the user waits for.
+pub fn State.thinks(s: State) -> bool { !s.talker.is_empty() || !s.on_now().is_empty() || s.making.is_some() || s.rewriting.is_some() }
+
+/// The front page before the first message, where the big one stands.
+pub fn State.greets(s: State) -> bool { s.page == .Chat && s.chat.turns.is_empty() }
+
+/// When the reaper wants to be woken, or 0. Behind other windows it keeps still, but never in the middle of a blink, and
+/// whoever waits for an answer sees it think.
+pub fn State.wakes(s: State) -> u64 {
+    if !s.prefs.alive { return 0 }
+    if s.behind && !s.thinks() { return s.reaper.ends() }
+    s.reaper.due(s.page == .Chat && (s.greets() || !s.talker.is_empty()))
+}
+
+/// What the mouse means to the reaper. It never takes anything away from what is under the mouse.
+pub fn eyes_for(s: State, e: ui.InputEvent, big_x: f32, big_y: f32) -> ui.Reply<Msg> {
+    if !s.prefs.alive { return .Pass }
+    match e.kind {
+        .Move => {
+            if s.thinks() { return .Pass }
+            let big: Gaze = if s.greets() { gaze_at(e.x - big_x, e.y - big_y, 300.0, BIG_STEPS) } else { Gaze {} }
+            let small: Gaze = gaze_at(e.x - SMALL_X, e.y - SMALL_Y, 160.0, SMALL_STEPS)
+            if big == s.reaper.big && small == s.reaper.small && !s.reaper.asleep { .Pass } else { .Send(.Eyes(.At(big, small))) }
+        },
+        .Leave => if s.thinks() || s.reaper.asleep { .Pass } else { .Send(.Eyes(.Lost)) },
+        .Down { button, .. } => {
+            let dx: f32 = e.x - big_x
+            let dy: f32 = e.y - big_y
+            if s.greets() && button == .Left && dx * dx + dy * dy < BIG * BIG * 0.2 { .Send(.Eyes(.Poke)) } else { .Pass }
+        },
+        _ => .Pass,
+    }
+}
+
+pub fn State.eyes(mut s: State, e: Eyes) {
+    match e {
+        // A timer may ring a few milliseconds early, and never again for the same moment. So what is due then counts as due.
+        .Beat => s.reaper.beat(std.num.max(s.tick, s.wakes()), s.thinks()),
+        .At(big, small) => s.reaper.look(big, small, s.tick),
+        .Lost => s.reaper.lose(s.tick),
+        .Poke => {
+            s.reaper.poke(s.tick)
+            // The keyboard stays with the message box.
+            s.want_keys = true
+        },
+    }
+}
+
+/// Something ended that the user waited for.
+pub fn State.react(mut s: State, news: News) {
+    if !s.prefs.alive || !s.is_over(news) { return }
+    let sad: bool = match news { .Heard { heard: .Over { bad, .. }, .. } => bad, .TakeFailed { .. } => true, _ => false }
+    s.reaper.stir(s.tick)
+    if sad { s.reaper.feel(.Droop, 2600, s.tick) } else {
+        s.reaper.feel(.Smile, 1300, s.tick)
+        s.reaper.jump(s.tick)
+    }
+}
+
+/// It reads along while a message is written.
+pub fn State.read_along(mut s: State) {
+    if !s.prefs.alive { return }
+    let at: f32 = std.num.min(s.draft.caret.to_f32() / 60.0, 1.0) * 10.0 - 5.0
+    s.reaper.look(Gaze { x: at.round().to_i64(), y: 7 }, Gaze { x: 2, y: 1 }, s.tick)
+}

@@ -660,6 +660,8 @@ priv fn give(name: str, slot: str, kind: str, sig: str, line: u64, doc: str) -> 
 priv fn js_facts(c: Code, mut f: FileFacts) {
     // Names exported by `export { a as b }`, declared elsewhere in the file.
     let later: Vec<(str, str)> = []
+    // Where something is handed out further in, as libraries do that also run without modules.
+    let deep: Vec<u64> = []
     let own_code: bool = false
     let n: u64 = c.toks.len()
     let i: u64 = 0
@@ -682,6 +684,8 @@ priv fn js_facts(c: Code, mut f: FileFacts) {
         }
         if top && (c.word(i, "module") || c.word(i, "exports")) {
             common_js(c, i, mut f, mut later)
+        } else if is_handed_out(c, i) {
+            deep.push(i)
         }
         if top && (c.word(i, "type") || c.word(i, "class") || c.word(i, "interface") || c.word(i, "abstract")) {
             js_known(c, i, mut f)
@@ -691,8 +695,10 @@ priv fn js_facts(c: Code, mut f: FileFacts) {
         }
         i += 1
     }
+    let inside: bool = f.gives.is_empty() && later.is_empty()
+    if inside { for d in deep { common_js(c, d, mut f, mut later, true) } }
     for l in later {
-        js_local(c, l.0, l.1, mut f)
+        js_local(c, l.0, l.1, mut f, inside)
     }
     f.barrel = !own_code && f.gives.is_empty() && !f.imports.is_empty()
 }
@@ -817,11 +823,10 @@ priv fn js_export(c: Code, i: u64, mut f: FileFacts, mut later: Vec<(str, str)>,
         return e
     }
     if slot == "default" {
-        if c.is_word(j) && !c.sym(j + 1, 40) && !c.sym(j + 1, 46) && !c.word(j, "new") {
+        if c.is_word(j) && !c.sym(j + 1, 40) && !c.sym(j + 1, 46) && !c.arrow(j + 1, 61) && !c.any(j, ["new", "async"]) {
             later.push((c.text(j), slot))
         } else {
-            let g: Give = wrapped(c, j, name_from(f.path), slot, c.toks[i].line, c.doc(i)) ?? give(name_from(f.path), slot, "value", "default", c.toks[i].line, c.doc(i))
-            f.gives.push(move g)
+            f.gives.push(js_nameless(c, j, name_from(f.path), "default", c.toks[i].line, c.doc(i)))
         }
     }
     j
@@ -949,7 +954,13 @@ priv fn js_const(c: Code, i: u64, doc: str) -> Give {
         ty = c.slice(j + 1, e)
         j = e
     }
-    let v: u64 = j + 1
+    js_value(c, j + 1, name, ty, line, doc)
+}
+
+/// The value at `v`, which may be a function. `ty` is what the author says it is.
+priv fn js_value(c: Code, at: u64, name: str, said: str, line: u64, doc: str) -> Give {
+    let v: u64 = at
+    let ty: str = said.clone()
     if c.word(v, "async") {
         v += 1
     }
@@ -1113,8 +1124,34 @@ priv fn js_known(c: Code, i: u64, mut f: FileFacts) {
     }
 }
 
-/// `module.exports = …` and `exports.name = …`.
-priv fn common_js(c: Code, i: u64, mut f: FileFacts, mut later: Vec<(str, str)>) {
+/// A function or another value that is handed out without a name of its own. `sig` is what to call it when it's no function.
+priv fn js_nameless(c: Code, v: u64, name: str, sig: str, line: u64, doc: str) -> Give {
+    let g: Give = js_value(c, v, name, "", line, doc)
+    if g.kind != "function" { return give(name, "default", "value", sig, line, doc) }
+    g.slot = "default"
+    g
+}
+
+/// Whether something is put into `module.exports` or `exports.name` at `i`.
+priv fn is_handed_out(c: Code, i: u64) -> bool {
+    if i > 0 && c.sym(i - 1, 46) { return false }
+    let j: u64 = if c.word(i, "module") && c.sym(i + 1, 46) && c.word(i + 2, "exports") { i + 3 } else if c.word(i, "exports") { i + 1 } else { return false }
+    if c.sym(j, 46) && c.is_word(j + 1) { j += 2 } else if c.word(i, "exports") { return false }
+    c.sym(j, 61) && !c.sym(j + 1, 61) && !c.arrow(j, 61)
+}
+
+/// What the function around a whole library gives back: the last `return name` in the file.
+priv fn given_back(c: Code) -> str {
+    let k: u64 = c.toks.len()
+    while k > 0 {
+        k -= 1
+        if c.word(k, "return") && c.is_word(k + 1) && (c.sym(k + 2, 59) || c.sym(k + 2, 125)) && declared(c, c.text(k + 1)) { return c.text(k + 1) }
+    }
+    ""
+}
+
+/// `module.exports = …` and `exports.name = …`. `deep` when it isn't at the top level, as in `if (typeof module === "object") { … }`.
+priv fn common_js(c: Code, i: u64, mut f: FileFacts, mut later: Vec<(str, str)>, deep: bool = false) {
     let j: u64 = if c.word(i, "module") && c.sym(i + 1, 46) && c.word(i + 2, "exports") { i + 2 } else if c.word(i, "exports") { i } else { return }
     if c.sym(j + 1, 46) && c.is_word(j + 2) && c.sym(j + 3, 61) && !c.sym(j + 4, 61) {
         let slot: str = c.text(j + 2)
@@ -1137,13 +1174,14 @@ priv fn common_js(c: Code, i: u64, mut f: FileFacts, mut later: Vec<(str, str)>)
             }
             later.push((p.0.clone(), p.0.clone()))
         }
-    } else if c.word(v, "function") || c.word(v, "class") || c.word(v, "async") {
+    } else if c.word(v, "function") || c.word(v, "class") || (c.word(v, "async") && c.word(v + 1, "function")) {
         let _ = js_decl(c, v, "default", c.doc(i), mut f)
-    } else if c.is_word(v) && !c.sym(v + 1, 40) && !c.word(v, "new") {
+    } else if c.is_word(v) && !c.sym(v + 1, 40) && !c.arrow(v + 1, 61) && !c.any(v, ["new", "async"]) {
         later.push((c.text(v), "default"))
+    } else if deep && c.is_word(v) && c.sym(v + 1, 40) && !given_back(c).is_empty() {
+        later.push((given_back(c), "default"))
     } else {
-        let g: Give = wrapped(c, v, name_from(f.path), "default", c.toks[i].line, c.doc(i)) ?? give(name_from(f.path), "default", "value", "module.exports", c.toks[i].line, c.doc(i))
-        f.gives.push(move g)
+        f.gives.push(js_nameless(c, v, name_from(f.path), "module.exports", c.toks[i].line, c.doc(i)))
     }
 }
 
@@ -1157,10 +1195,12 @@ priv fn declared(c: Code, name: str) -> bool {
     false
 }
 
-/// Finds the declaration behind `export { name as slot }`, or passes on an imported name.
-priv fn js_local(c: Code, name: str, slot: str, mut f: FileFacts) {
+/// Finds the declaration behind `export { name as slot }`, or passes on an imported name. `inside` looks further in than the top level.
+priv fn js_local(c: Code, name: str, slot: str, mut f: FileFacts, inside: bool = false) {
+    let at: Option<u64> = .None
+    let col: u64 = if inside { 1000 } else { 1 }
     for i in 0..c.toks.len() {
-        if !c.toks[i].first || c.toks[i].col != 0 || !c.any(i, ["function", "class", "const", "let", "var", "async", "abstract", "interface", "type", "enum"]) {
+        if !c.toks[i].first || c.toks[i].col >= col || !c.any(i, ["function", "class", "const", "let", "var", "async", "abstract", "interface", "type", "enum"]) {
             continue
         }
         let j: u64 = i
@@ -1168,9 +1208,14 @@ priv fn js_local(c: Code, name: str, slot: str, mut f: FileFacts) {
             j += 1
         }
         if c.word(j + 1, name) || (c.sym(j + 1, 42) && c.word(j + 2, name)) {
-            let _ = js_decl(c, i, slot, c.doc(i), mut f)
-            return
+            at = .Some(i)
+            col = c.toks[i].col
+            if col == 0 { break }
         }
+    }
+    if at is .Some(i) {
+        let _ = js_decl(c, i, slot, c.doc(i), mut f)
+        return
     }
     for m in mut f.imports {
         if !m.again && m.names.contains(name) {

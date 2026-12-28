@@ -1,0 +1,317 @@
+namespace workshop
+
+// The people behind the repos: who trends, somebody's profile with their year and their stars, and what the people one
+// follows are starring. Everything here is public on GitHub.
+
+/// Somebody on GitHub's list of trending developers, with the repo it names.
+@derive(std.Eq, std.Show)
+pub struct Dev {
+    pub login: str,
+    pub name: str = "",
+    /// Their popular repo, when the page names one.
+    pub repo: Option<Repo> = .None,
+}
+
+/// A name GitHub could give an account: letters, digits and `-`, so it can't end the quotes of a question or a path.
+pub fn login_ok(s: str) -> bool {
+    if s.is_empty() || s.len() > 39 || s.starts_with("-") { return false }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95) { return false }
+    }
+    true
+}
+
+pub fn devs_url(language: str, since: str) -> str { trending_url(language, since).replace("github.com/trending", "github.com/trending/developers") }
+
+/// The developers on that page, in its order.
+pub fn devs_in(html: str) -> Vec<Dev> {
+    let out: Vec<Dev> = []
+    let rows: Vec<str> = html.split("<article class=\"Box-row d-flex\"")
+    for i in 1..rows.len() {
+        let row: str = rows[i].clone()
+        let login: str = before(after(row, " id=\"pa-"), "\"")
+        if !login_ok(login) { continue }
+        let known: bool = false
+        for d in out { known = known || d.login == login }
+        if known { continue }
+        let d = Dev { login: login.clone(), name: line_of(tagless(before(after(after(row, "<h1 class=\"h3"), ">"), "</h1>")), 80) }
+        if d.name == login { d.name = "" }
+        let rest: str = after(row, "Popular repo")
+        let slug: str = before(after(rest, " href=\"/"), "\"")
+        if slug_ok(slug) { d.repo = .Some(Repo { name: slug, about: brief(line_of(tagless(before(after(after(rest, "<div class=\"f6 color-fg-muted mt-1"), ">"), "</div>")), 2000), 240) }) }
+        out.push(d)
+    }
+    out
+}
+
+pub fn devs_json(ds: Vec<Dev>) -> str {
+    let rows: Vec<str> = []
+    for d in ds {
+        let o = rl.Obj.new()
+        o.text("login", d.login)
+        o.text("name", d.name)
+        if d.repo is .Some(r) { o.raw("repo", repo_json(r)) }
+        rows.push(o.done())
+    }
+    rl.json_arr(rows)
+}
+
+// ---- A profile ----
+
+/// Somebody, or an organization, as anyone can see them.
+@derive(std.Eq, std.Show)
+pub struct Person {
+    pub login: str = "",
+    pub name: str = "",
+    pub about: str = "",
+    pub place: str = "",
+    /// An organization has no year and no stars of its own.
+    pub group: bool = false,
+    pub born: u64 = 0,
+    pub followers: u64 = 0,
+    pub following: u64 = 0,
+    /// All their public repos that aren't forks, and the ones with the most stars.
+    pub owns: u64 = 0,
+    pub repos: Vec<Repo> = [],
+    /// Everything they starred, and the latest of it.
+    pub likes: u64 = 0,
+    pub liked: Vec<Repo> = [],
+    /// Where the next page of stars starts, or "".
+    pub next: str = "",
+    /// What they did in the last year: a number for each week, oldest first, and all together.
+    pub weeks: Vec<u64> = [],
+    pub did: u64 = 0,
+    /// The best day of it: how much, and when.
+    pub best: u64 = 0,
+    pub best_at: u64 = 0,
+    /// Days in a row up to today or yesterday.
+    pub streak: u64 = 0,
+}
+
+const REPO_ASKS: str = "nameWithOwner isPrivate viewerHasStarred description stargazerCount forkCount createdAt pushedAt isArchived homepageUrl licenseInfo{spdxId} primaryLanguage{name}"
+
+priv fn likes_ask(first: u64, after_it: str) -> str {
+    "starredRepositories(first:$first,orderBy:{field:STARRED_AT,direction:DESC}${if after_it.is_empty() { "" } else { ",after:\"$after_it\"" }}){totalCount pageInfo{hasNextPage endCursor} nodes{$REPO_ASKS}}"
+}
+
+priv fn hub_ask(q: str) -> str {
+    let o = rl.Obj.new()
+    o.text("query", q)
+    o.done()
+}
+
+/// How many stars one page has.
+pub const LIKES: u64 = 40
+
+/// The question about somebody, for GitHub's GraphQL.
+pub fn person_question(login: str) -> str {
+    let user: str = "...on User{name bio location createdAt followers{totalCount} following{totalCount} contributionsCollection{contributionCalendar{totalContributions weeks{contributionDays{date contributionCount}}}} ${likes_ask(LIKES, "")}}"
+    let owns: str = "repositories(first:30,privacy:PUBLIC,isFork:false,ownerAffiliations:OWNER,orderBy:{field:STARGAZERS,direction:DESC}){totalCount nodes{$REPO_ASKS}}"
+    hub_ask("query{repositoryOwner(login:\"${if login_ok(login) { login.clone() } else { "" }}\"){__typename login $user ...on Organization{name description location createdAt} $owns}}")
+}
+
+/// Whether a text can be one of GitHub's page marks. It goes back into a question, between quotes.
+pub fn mark_ok(s: str) -> bool {
+    if s.len() > 200 { return false }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 61 || b == 43 || b == 47 || b == 58 || b == 45 || b == 95) { return false }
+    }
+    true
+}
+
+pub fn likes_question(login: str, next: str) -> str { hub_ask("query{user(login:\"${if login_ok(login) { login.clone() } else { "" }}\"){${likes_ask(LIKES, if mark_ok(next) { next.clone() } else { "" })}}}") }
+
+/// Who the login belongs to, and who they follow.
+pub fn me_question() -> str { hub_ask("query{viewer{login name following(first:100){nodes{login}}}}") }
+
+pub fn me_in(v: rl.V) -> (str, Vec<str>) {
+    let me = v.get("data").get("viewer")
+    let out: Vec<str> = []
+    for x in me.get("following").get("nodes").list() { if login_ok(x.get("login").text()) { out.push(x.get("login").text()) } }
+    (if login_ok(me.get("login").text()) { me.get("login").text() } else { "" }, out)
+}
+
+/// A repo as GraphQL describes it. With a login GitHub also tells about private ones; those are nobody's business here.
+pub fn repo_hub(r: rl.V) -> Option<Repo> {
+    let slug: str = r.get("nameWithOwner").text()
+    if !slug_ok(slug) || r.get("isPrivate").truthy() { return .None }
+    let x = Repo { name: slug, stars: whole(r.get("stargazerCount")), forks: whole(r.get("forkCount")), born: seconds(r.get("createdAt")), pushed: seconds(r.get("pushedAt")), archived: r.get("isArchived").truthy() }
+    if r.get("description").is_str() { x.about = brief(line_of(r.get("description").text(), 2000), 240) }
+    if r.get("primaryLanguage").get("name").is_str() { x.language = line_of(r.get("primaryLanguage").get("name").text(), 40) }
+    let l: str = if r.get("licenseInfo").get("spdxId").is_str() { r.get("licenseInfo").get("spdxId").text() } else { "" }
+    if l != "NOASSERTION" { x.license = line_of(l, 40) }
+    let home: str = if r.get("homepageUrl").is_str() { line_of(r.get("homepageUrl").text(), 200) } else { "" }
+    if home.starts_with("https://") || home.starts_with("http://") { x.home = home }
+    .Some(x)
+}
+
+priv fn hub_repos(v: rl.V) -> Vec<Repo> {
+    let out: Vec<Repo> = []
+    for x in v.get("nodes").list() { if repo_hub(x) is .Some(r) { out.push(r) } }
+    out
+}
+
+priv fn words_in(v: rl.V, most: u64) -> str { if v.is_str() { brief(line_of(v.text(), 1000), most) } else { "" } }
+
+/// The answer to `person_question`. `None` when there's nobody by that name.
+pub fn person_in(v: rl.V) -> Option<Person> {
+    let u = v.get("data").get("repositoryOwner")
+    let login: str = u.get("login").text()
+    if !u.get("login").is_str() || !login_ok(login) { return .None }
+    let group: bool = u.get("__typename").text() == "Organization"
+    let p = Person {
+        login, group, name: words_in(u.get("name"), 80), about: words_in(if group { u.get("description") } else { u.get("bio") }, 240), place: words_in(u.get("location"), 60), born: seconds(u.get("createdAt")),
+        followers: whole(u.get("followers").get("totalCount")), following: whole(u.get("following").get("totalCount")), owns: whole(u.get("repositories").get("totalCount")), repos: hub_repos(u.get("repositories")),
+    }
+    let (liked, next) = likes_of(u)
+    p.liked = liked
+    p.next = next
+    p.likes = whole(u.get("starredRepositories").get("totalCount"))
+    let year = u.get("contributionsCollection").get("contributionCalendar")
+    p.did = whole(year.get("totalContributions"))
+    let run: u64 = 0
+    let last: u64 = 0
+    for w in year.get("weeks").list() {
+        let sum: u64 = 0
+        for d in w.get("contributionDays").list() {
+            let n: u64 = whole(d.get("contributionCount"))
+            sum += n
+            // Today may still be empty.
+            last = run
+            run = if n > 0 { run + 1 } else { 0 }
+            if n > p.best {
+                p.best = n
+                p.best_at = seconds_of_day(d.get("date").text())
+            }
+        }
+        p.weeks.push(sum)
+    }
+    p.streak = if run > 0 { run } else { last }
+    .Some(p)
+}
+
+priv fn seconds_of_day(s: str) -> u64 {
+    let ms: f64 = rl.parse_iso("${s}T12:00:00Z") ?? 0.0
+    if ms > 0.0 { (ms / 1000.0).to_u64() } else { 0 }
+}
+
+/// A page of stars in an answer about a user, and the mark of the next one.
+pub fn likes_of(u: rl.V) -> (Vec<Repo>, str) {
+    let s = u.get("starredRepositories")
+    let next: str = if s.get("pageInfo").get("hasNextPage").truthy() && s.get("pageInfo").get("endCursor").is_str() { s.get("pageInfo").get("endCursor").text() } else { "" }
+    (hub_repos(s), if mark_ok(next) { next } else { "" })
+}
+
+// ---- Without a login ----
+
+/// The same from GitHub's open API: it has no year, and a page of stars at most.
+pub fn person_open(who: rl.V, repos: rl.V, liked: rl.V) -> Option<Person> {
+    let login: str = who.get("login").text()
+    if !who.get("login").is_str() || !login_ok(login) { return .None }
+    let p = Person {
+        login, group: who.get("type").text() == "Organization", name: words_in(who.get("name"), 80), about: words_in(if who.get("bio").is_str() { who.get("bio") } else { who.get("description") }, 240),
+        place: words_in(who.get("location"), 60), born: seconds(who.get("created_at")), followers: whole(who.get("followers")), following: whole(who.get("following")), owns: whole(who.get("public_repos")),
+    }
+    for r in repos.list() { if slug_ok(r.get("full_name").text()) && !r.get("fork").truthy() { p.repos.push(repo_github(r)) } }
+    p.repos.sort_by { a, b => if a.stars == b.stars { a.name.cmp(b.name) } else if a.stars > b.stars { .Less } else { .Greater } }
+    for r in liked.list() { if slug_ok(r.get("full_name").text()) { p.liked.push(repo_github(r)) } }
+    .Some(p)
+}
+
+// ---- What the people one follows are starring ----
+
+/// A repo that people one follows starred lately.
+@derive(std.Eq, std.Show)
+pub struct Nod {
+    pub repo: Repo,
+    /// Who did, the latest first, and when the latest was.
+    pub who: Vec<str> = [],
+    pub at: u64 = 0,
+}
+
+/// So many people go into one question; more at once is too much for GitHub.
+pub const NOD_LOT: u64 = 6
+
+pub fn nods_question(logins: Vec<str>) -> str {
+    let q: str = "query{"
+    for i in 0..logins.len() {
+        if login_ok(logins[i]) { q.push("u$i:user(login:\"${logins[i]}\"){login starredRepositories(first:10,orderBy:{field:STARRED_AT,direction:DESC}){edges{starredAt node{$REPO_ASKS}}}} ") }
+    }
+    q.push("}")
+    hub_ask(q)
+}
+
+/// Adds one answer: every repo once, with everybody who starred it since `after_it`.
+pub fn nods_in(v: rl.V, after_it: u64, mut all: Vec<Nod>) {
+    for i in 0..NOD_LOT {
+        let u = v.get("data").get("u$i")
+        let login: str = u.get("login").text()
+        if !u.get("login").is_str() || !login_ok(login) { continue }
+        for e in u.get("starredRepositories").get("edges").list() {
+            let at: u64 = seconds(e.get("starredAt"))
+            if at < after_it { continue }
+            let Some(r) = repo_hub(e.get("node")) else { continue }
+            // Starred already: no news.
+            if e.get("node").get("viewerHasStarred").truthy() { continue }
+            // Starring one's own is no recommendation.
+            if std.text.ascii_lower_str(r.name).starts_with("${std.text.ascii_lower_str(login)}/") { continue }
+            let k: u64 = 0
+            while k < all.len() && all[k].repo.name != r.name { k += 1 }
+            if k == all.len() { all.push(Nod { repo: r }) }
+            if !all[k].who.contains(login) { all[k].who.push(login.clone()) }
+            all[k].at = std.num.max(all[k].at, at)
+        }
+    }
+}
+
+/// The ones several people agree on first, then the latest. What `not` has already isn't news.
+pub fn best_nods(all: Vec<Nod>, not: Vec<Repo>, most: u64) -> Vec<Nod> {
+    let out: Vec<Nod> = []
+    for p in all {
+        let known: bool = false
+        for n in not { known = known || n.name == p.repo.name }
+        if !known { out.push(p.clone()) }
+    }
+    out.sort_by { a, b => if a.who.len() != b.who.len() { if a.who.len() > b.who.len() { .Less } else { .Greater } } else if a.at == b.at { a.repo.name.cmp(b.repo.name) } else if a.at > b.at { .Less } else { .Greater } }
+    out.slice(0, std.num.min(out.len(), most))
+}
+
+/// "ada and bob starred it 3 days ago".
+pub fn nod_reason(p: Nod, now: u64) -> str {
+    let n: u64 = p.who.len()
+    let who: str = match n { 0 => "Somebody", 1 => p.who[0].clone(), 2 => "${p.who[0]} and ${p.who[1]}", _ => "${p.who[0]}, ${p.who[1]} and ${n - 2} more" }
+    "$who starred it${if p.at == 0 { "" } else { " ${long_ago(p.at, now)}" }}"
+}
+
+// ---- Keeping them ----
+
+pub fn person_json(p: Person) -> str {
+    let o = rl.Obj.new()
+    o.text("login", p.login)
+    o.text("name", p.name)
+    o.text("about", p.about)
+    o.text("place", p.place)
+    o.bool("group", p.group)
+    for x in [("born", p.born), ("followers", p.followers), ("following", p.following), ("owns", p.owns), ("likes", p.likes), ("did", p.did), ("best", p.best), ("bestAt", p.best_at), ("streak", p.streak)] { o.int(x.0, x.1) }
+    let ws: Vec<str> = []
+    for w in p.weeks { ws.push("$w") }
+    o.raw("weeks", rl.json_arr(ws))
+    o.raw("repos", repos_json(p.repos))
+    o.raw("liked", repos_json(p.liked))
+    o.text("next", p.next)
+    o.done()
+}
+
+pub fn person_from(v: rl.V) -> Option<Person> {
+    let login: str = v.get("login").text()
+    if !v.get("login").is_str() || !login_ok(login) { return .None }
+    let p = Person {
+        login, name: words_in(v.get("name"), 80), about: words_in(v.get("about"), 240), place: words_in(v.get("place"), 60), group: v.get("group").truthy(), born: whole(v.get("born")),
+        followers: whole(v.get("followers")), following: whole(v.get("following")), owns: whole(v.get("owns")), likes: whole(v.get("likes")), did: whole(v.get("did")), best: whole(v.get("best")),
+        best_at: whole(v.get("bestAt")), streak: whole(v.get("streak")), repos: repos_from(v.get("repos")), liked: repos_from(v.get("liked")), next: if mark_ok(v.get("next").text()) { v.get("next").text() } else { "" },
+    }
+    for w in v.get("weeks").list() { if p.weeks.len() < 60 { p.weeks.push(whole(w)) } }
+    .Some(p)
+}

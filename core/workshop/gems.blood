@@ -1,0 +1,220 @@
+namespace workshop
+
+// Underrated: small repos that many people use and few have starred. Somebody who isn't on the team and still reports a
+// problem or sends code is a real user, and so is a download; both can be counted on GitHub. This file makes the
+// questions, reads the answers and puts them in order; fetching lives in cli/gems_run.blood.
+
+/// What shows that a repo is used. Nobody's name is kept, only how many there were.
+@derive(std.Eq, std.Show)
+pub struct Used {
+    /// False when GitHub said nothing about it.
+    pub read: bool = false,
+    /// People from outside who wrote or sent code in the last ninety days, and those who sent code.
+    pub strangers: u64 = 0,
+    pub senders: u64 = 0,
+    /// Of the files in the latest four releases.
+    pub downloads: u64 = 0,
+    /// How many projects its owner has, when that's an organization.
+    pub family: u64 = 0,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Gem {
+    pub repo: Repo,
+    /// Open issues, from the search that found it.
+    pub asks: u64 = 0,
+    pub used: Used = Used {},
+}
+
+const DAY_S: u64 = 86400
+const NINETY: u64 = 7776000
+
+/// So many repos fit into one question before GitHub calls it too much.
+pub const USE_LOT: u64 = 6
+
+/// The bands of stars that are searched, so that the smallest get their share.
+const BANDS: [str; 3] = ["20..90", "90..250", "250..800"]
+
+/// The searches for one look. Each covers another stretch of time in which repos were made; `turn` moves all of them, so the
+/// next look finds others. Repos younger than half a year are left to Rising.
+pub fn gem_searches(language: str, now: u64, turn: u64, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    // Fewer repos are in one language, so its stretches are longer.
+    let wide: u64 = if language.is_empty() { 60 } else { 365 }
+    let newest: u64 = now / DAY_S - 182
+    let span: u64 = 3400 - wide
+    let lang: str = if language.is_empty() { "" } else { " language:${if language.contains(" ") { "\"$language\"" } else { language.clone() }}" }
+    for k in 0..most {
+        let back: u64 = (turn % 100003 * 7919 + k * span / most + k * 137) % span
+        let to: u64 = newest - back
+        out.push("created:${date_of((to - wide) * DAY_S)}..${date_of(to * DAY_S)} stars:${BANDS[k % 3]} forks:>=3 pushed:>${date_of(now - 30 * DAY_S)} archived:false$lang")
+    }
+    out
+}
+
+/// Lists, lessons, and what only makes sense next to something bigger. Not what anybody would call a find.
+const NO_FINDS: [str; 22] = ["awesome", "curated", "cheatsheet", "cheat sheet", "interview", "dotfiles", "homework", "coursework", "tutorial", "check-in", "checkin", "sign-in bot", " sdk", "-sdk", "sdk ", "helm chart", "helm-chart", "terraform provider", "terraform-provider", "mirror of", "deprecated", "签到"]
+
+priv fn is_plain(low: str) -> bool {
+    for p in NO_FINDS { if low.contains(p) { return true } }
+    false
+}
+
+const MODS: [str; 12] = ["minecraft", "modpack", "foundry", "world of warcraft", "modded", "mod for", "mods for", " mod ", "game system for", "ffxiv", "xiv/", "crafting plugin"]
+
+/// Whether it's an add-on for a game. Those have crowds of users who write in, and would fill the whole list.
+pub fn is_addon(r: Repo) -> bool {
+    let low: str = std.text.ascii_lower_str("${r.name} ${r.about} ${std.text.join(r.topics, " ")} ")
+    for m in MODS { if low.contains(m) { return true } }
+    false
+}
+
+/// The repos in an answer from GitHub's search that could be underrated.
+pub fn gems_in(v: rl.V) -> Vec<Gem> {
+    let out: Vec<Gem> = []
+    for r in v.get("items").list() {
+        let slug: str = r.get("full_name").text()
+        if !slug_ok(slug) || r.get("fork").truthy() || r.get("archived").truthy() { continue }
+        let x: Repo = repo_github(r)
+        // More forks than stars: people copy it to run it, and never look at it.
+        if x.about.is_empty() || x.language.is_empty() || x.stars < 10 || x.forks > x.stars { continue }
+        if smells(slug.replace("/", " "), x.about) || is_plain(std.text.ascii_lower_str("$slug ${x.about}")) { continue }
+        out.push(Gem { repo: x, asks: whole(r.get("open_issues_count")) })
+    }
+    out
+}
+
+/// How much is going on for so few stars, as far as the search tells.
+priv fn stir(g: Gem) -> f64 { (g.repo.forks + g.asks * 3).to_f64() / (g.repo.stars + 30).to_f64().pow(0.9) }
+
+/// The ones worth a closer look, the liveliest first.
+pub fn liveliest(gs: Vec<Gem>, most: u64) -> Vec<Gem> {
+    let out: Vec<Gem> = gs.clone()
+    out.sort_by { a, b => if stir(a) == stir(b) { a.repo.name.cmp(b.repo.name) } else if stir(a) > stir(b) { .Less } else { .Greater } }
+    out.slice(0, std.num.min(out.len(), most))
+}
+
+/// The question about who uses these, for GitHub's GraphQL. A name is letters, digits, `-`, `_` and `.`, so it can't end the quotes.
+pub fn use_question(gs: Vec<Gem>) -> str {
+    let q: str = "query{"
+    for i in 0..gs.len() {
+        let bits: Vec<str> = gs[i].repo.name.split("/")
+        if !slug_ok(gs[i].repo.name) || bits.len() != 2 { continue }
+        q.push("r$i:repository(owner:\"${bits[0]}\",name:\"${bits[1]}\"){owner{...on Organization{repositories(privacy:PUBLIC,isFork:false){totalCount}}}")
+        q.push(" releases(first:4,orderBy:{field:CREATED_AT,direction:DESC}){nodes{releaseAssets(first:12){nodes{downloadCount}}}}")
+        q.push(" issues(first:25,orderBy:{field:CREATED_AT,direction:DESC}){nodes{createdAt authorAssociation author{login}}}")
+        q.push(" pullRequests(first:15,orderBy:{field:CREATED_AT,direction:DESC}){nodes{createdAt authorAssociation author{login}}}}")
+    }
+    q.push("}")
+    let o = rl.Obj.new()
+    o.text("query", q)
+    o.done()
+}
+
+const TEAM: str = " OWNER MEMBER COLLABORATOR "
+
+/// Puts everybody from outside who wrote one of these since `after` into `who`.
+priv fn outsiders(v: rl.V, owner: str, after: u64, mut who: Vec<str>) {
+    for x in v.get("nodes").list() {
+        if !x.get("author").get("login").is_str() || seconds(x.get("createdAt")) < after || TEAM.contains(" ${x.get("authorAssociation").text()} ") { continue }
+        let name: str = std.text.ascii_lower_str(x.get("author").get("login").text())
+        if name.is_empty() || name == owner || name.contains("bot") || name == "renovate" || name == "github-actions" || name.contains("copilot") || who.contains(name) { continue }
+        who.push(name)
+    }
+}
+
+/// The answers to `use_question`, in the order of its repos.
+pub fn uses_in(v: rl.V, gs: Vec<Gem>, now: u64) -> Vec<Used> {
+    let out: Vec<Used> = []
+    for i in 0..gs.len() {
+        let r = v.get("data").get("r$i")
+        if r.get("issues").get("nodes").len() == 0 && r.get("pullRequests").get("nodes").len() == 0 && r.get("releases").get("nodes").len() == 0 {
+            out.push(Used {})
+            continue
+        }
+        let owner: str = std.text.ascii_lower_str(gs[i].repo.name.split("/")[0])
+        let who: Vec<str> = []
+        outsiders(r.get("pullRequests"), owner, now - NINETY, mut who)
+        let u = Used { read: true, senders: who.len(), family: whole(r.get("owner").get("repositories").get("totalCount")) }
+        outsiders(r.get("issues"), owner, now - NINETY, mut who)
+        u.strangers = who.len()
+        for x in r.get("releases").get("nodes").list() {
+            for a in x.get("releaseAssets").get("nodes").list() { u.downloads += whole(a.get("downloadCount")) }
+        }
+        out.push(u)
+    }
+    out
+}
+
+/// An owner with more projects than this is a company, and its pieces are known to whoever needs them.
+const COMPANY: u64 = 40
+
+/// How much it's used for so few stars. The people who write in are the test: small repos picked by them alone had ten
+/// times the downloads per star of ones picked at random. Downloads are on top, where there are any.
+pub fn gem_worth(g: Gem) -> f64 { (g.used.strangers.to_f64() + (1.0 + g.used.downloads.to_f64() / 200.0).ln() * 1.09) / (g.repo.stars + 40).to_f64().pow(0.6) }
+
+/// The list, the most underrated first: one per owner, and one add-on for a game in six.
+pub fn best_gems(gs: Vec<Gem>, most: u64) -> Vec<Gem> {
+    let fit: Vec<Gem> = []
+    for g in gs { if g.used.read && g.used.strangers >= 3 && g.used.family <= COMPANY { fit.push(g.clone()) } }
+    fit.sort_by { a, b => if gem_worth(a) == gem_worth(b) { a.repo.name.cmp(b.repo.name) } else if gem_worth(a) > gem_worth(b) { .Less } else { .Greater } }
+    thinned(fit, most)
+}
+
+/// For somebody without a GitHub login: the liveliest the search found, unseen up close.
+pub fn guessed_gems(gs: Vec<Gem>, most: u64) -> Vec<Gem> { thinned(liveliest(gs, gs.len()), most) }
+
+priv fn thinned(gs: Vec<Gem>, most: u64) -> Vec<Gem> {
+    let out: Vec<Gem> = []
+    let owners: Vec<str> = []
+    let mods: u64 = 0
+    for g in gs {
+        if out.len() >= most { break }
+        let owner: str = std.text.ascii_lower_str(g.repo.name.split("/")[0])
+        if owners.contains(owner) { continue }
+        if is_addon(g.repo) {
+            if mods * 6 > out.len() { continue }
+            mods += 1
+        }
+        owners.push(owner)
+        out.push(g.clone())
+    }
+    out
+}
+
+/// "2.3 million", "104,000", "870": nobody needs the last digit.
+pub fn about_count(n: u64) -> str {
+    if n >= 1000000 {
+        let tenths: u64 = n / 100000
+        return "${tenths / 10}${if tenths % 10 == 0 || tenths >= 100 { "" } else { ".${tenths % 10}" }} million"
+    }
+    if n >= 10000 { return grouped(n / 1000 * 1000) }
+    if n >= 100 { grouped(n / 10 * 10) } else { "$n" }
+}
+
+/// Why it's on the list, in numbers.
+pub fn gem_reason(g: Gem) -> str {
+    if !g.used.read { return "${count(g.repo.forks, "fork")} and ${count(g.asks, "open issue")} at only ${count(g.repo.stars, "star")}" }
+    let o: str = "${count(g.used.strangers, "stranger")} got involved lately"
+    if g.used.downloads >= 100 { o.push(", ${about_count(g.used.downloads)} downloads") }
+    o
+}
+
+// ---- Keeping them ----
+
+pub fn gem_json(g: Gem) -> str {
+    let o = rl.Obj.new()
+    o.raw("repo", repo_json(g.repo))
+    o.int("asks", g.asks)
+    o.bool("read", g.used.read)
+    o.int("strangers", g.used.strangers)
+    o.int("senders", g.used.senders)
+    o.int("downloads", g.used.downloads)
+    o.int("family", g.used.family)
+    o.done()
+}
+
+pub fn gem_from(v: rl.V) -> Option<Gem> {
+    let r: Repo = repo_from(v.get("repo"))?
+    .Some(Gem { repo: r, asks: whole(v.get("asks")), used: Used { read: v.get("read").truthy(), strangers: whole(v.get("strangers")), senders: whole(v.get("senders")), downloads: whole(v.get("downloads")), family: whole(v.get("family")) } })
+}

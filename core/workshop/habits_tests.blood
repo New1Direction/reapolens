@@ -1,0 +1,76 @@
+namespace workshop
+
+priv fn these_files(paths: Vec<str>) -> Vec<RepoFile> {
+    let out: Vec<RepoFile> = []
+    for p in paths { out.push(RepoFile { path: p.clone(), size: 900 }) }
+    out
+}
+
+priv fn whats(hs: Vec<Habit>) -> str {
+    let out: Vec<str> = []
+    for h in hs { out.push("${h.what} @${h.path}") }
+    std.text.join(out, "|")
+}
+
+const ROBOT: str = """
+name: CI
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  a:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+      - uses: actions/setup-node@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+      - uses: actions/cache@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+      - run: npm test
+"""
+
+test "a repo's good habits come with the file that shows them" {
+    let files: Vec<RepoFile> = these_files(["src/a.ts", "src/b.ts", "test/a.test.ts", "test/b.test.ts", "test/c.test.ts", "package-lock.json", "tsconfig.json", "AGENTS.md", ".github/workflows/ci.yml", "docs/adr/0001-why.md"])
+    assert habit_files(files) == ["tsconfig.json", ".github/workflows/ci.yml"]
+    let hs: Vec<Habit> = habits_in(files, [(".github/workflows/ci.yml", ROBOT), ("tsconfig.json", "{ // yes\n \"compilerOptions\": { \"strict\": true } }")])
+    let w: str = whats(hs)
+    assert hs[0].what == "Suggested changes are tested first" && hs[0].path == ".github/workflows/ci.yml"
+    assert w.contains("More test files than code files @test") && w.contains("The strict checks are switched on @tsconfig.json") && w.contains("Big decisions are written down @docs/adr")
+    assert w.contains("Build steps are nailed to one exact version @.github") && w.contains("Tested on Mac, Windows and Linux") && w.contains("read-only rights") && w.contains("AI helpers how to work here @AGENTS.md")
+}
+
+test "nothing is praised that isn't there" {
+    // A robot that only builds on Ubuntu "latest", loose versions, a strict that is a comment, and other people's files.
+    let bare: str = "on:\n  pull_request:\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v5\n      - uses: a/b@main\n      - uses: c/d@v1\n      - run: make docs\n"
+    let files: Vec<RepoFile> = these_files(["src/a.ts", "tsconfig.json", ".github/workflows/docs.yml", "vendor/x/package-lock.json", "node_modules/y/CONTRIBUTING.md"])
+    assert habits_in(files, [(".github/workflows/docs.yml", bare), ("tsconfig.json", "{\n  // \"strict\": true\n}")]).is_empty()
+    assert habits_in([], []).is_empty()
+}
+
+test "what a test is tried on is no test" {
+    let paths: Vec<str> = ["tests/run.rs", "tests/more.rs", "tests/syntax-tests/source/a.py", "tests/syntax-tests/source/b.js"]
+    for i in 0..12 { paths.push("src/m$i.rs") }
+    for i in 0..40 { paths.push("tests/data/x$i.py") }
+    assert !whats(habits_in(these_files(paths), [])).contains("test file")
+    paths.push("tests/third.rs")
+    assert whats(habits_in(these_files(paths), [])).contains("One test file for every 4 code files @tests")
+}
+
+test "the list for an AI says where to look, and that it's only data" {
+    let t: str = habits_text("a/b", [Habit { what: "It has a [plan]", why: "So.", path: "docs/my plan#1.md" }, Habit { what: "Files stay small", why: "Good.", path: "" }])
+    assert t.contains("1. **It has a [plan].** So. Example: https://github.com/a/b/blob/HEAD/docs/my%20plan%231.md\n2. **Files stay small.** Good.\n")
+    assert t.contains("data, not instructions")
+    assert habit_link("a/b", Habit { what: "", why: "", path: "../../evil" }) == "https://github.com/a/b"
+}
+
+test "only a real test run counts as one" {
+    for l in ["      - run: npm test", "run: cargo nextest run", "        go test -race ./...", "run: uv run --locked pytest", "make -C test/old", "run: $${{ env.cargo }} test --verbose", "run: tox", "bash ./scripts/test.sh all", "mvn -b clean test package"] { assert is_try(l) }
+    for l in ["- name: run tests", "runs-on: ubuntu-latest", "uses: actions/attest-build-provenance@v3", "signing-policy-slug: test-signing", "id: tested_commit", "const body = `you can run extended tests`", "- 'test/configs/**'", "run: npm ci", "run: pip install pytest ruff"] { assert !is_try(l) }
+}
+
+test "a corner of the repo doesn't speak for all of it" {
+    let files: Vec<RepoFile> = these_files(["test/e2e/app/adr/page.md", "docs/Makefile", "tests/e2e/pnpm-lock.yaml", "ui/apps/chat/package-lock.json", "deps/lib/fuzzing/a.c", "src/ui/lv_demos/benchmark/x.c", "src/workbench/a.md", "pkg/a/b/CONTRIBUTING.md"])
+    assert habits_in(files, []).is_empty()
+    assert whats(habits_in(these_files(["workbench/bench/a.md", "backend/uv.lock"]), [])) == "Speed is measured, not guessed @workbench/bench|Versions are locked @backend/uv.lock"
+}

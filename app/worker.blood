@@ -6,6 +6,13 @@ namespace app
 pub enum Job {
     /// What the user set, to be kept.
     KeepPrefs { prefs: repolen.Prefs },
+    /// What they have understood.
+    KeepLessons { all: Vec<repolen.Lesson> },
+    KeepKept { kept: repolen.Keepers },
+    /// The first words and the first picture of a README.
+    Cover { repo: str },
+    /// A star on GitHub in the user's name, or not any more. Only for a click or a swipe.
+    Star { repo: str, on: bool },
     /// Which programs are here and signed in, without asking anybody outside.
     CheckLinks,
     /// Tell Claude Code about ReapoLens's tools.
@@ -19,8 +26,19 @@ pub enum Job {
     /// Read the shelf and the last look from disk. The only job that runs without a click: it's local.
     Load,
     Look { language: str },
+    Dig { language: str },
     /// GitHub's trending list for a language ("" for all) and a period.
     Trend { language: str, since: str },
+    /// Somebody's page, or with `mine` the user's own, whatever they're called now.
+    Visit { login: str, mine: bool, again: bool },
+    /// The next page of somebody's stars.
+    Likes { login: str, next: str },
+    /// What the people the user follows starred.
+    Nods,
+    /// GitHub's trending developers.
+    Devs { language: str, since: str },
+    /// What a repo does well.
+    Habits { repo: str },
     Search { n: u64, words: str, sift: workshop.Sift, language: str, page: u64 },
     /// A README, and with `bare` also what GitHub knows about the repo, for when only its name is known.
     /// `language` is its main one, when that's known.
@@ -126,8 +144,17 @@ pub enum News {
     Said { line: str },
     Looked { feed: repolen.Feed },
     LookFailed { why: str },
+    FoundBefore { finds: repolen.Finds },
+    Dug { finds: repolen.Finds },
+    DigFailed { why: str },
     Trended { trend: repolen.Trend },
     TrendFailed { key: str, why: str },
+    /// `asked` is the name that was asked for. `done`: nothing more comes.
+    Visited { asked: str, mine: bool, page: Option<repolen.Profile>, done: bool, why: str },
+    Liked { login: str, list: Vec<workshop.Repo>, next: str, why: str },
+    Nodded { nods: repolen.Nods, why: str },
+    DevsCame { key: str, devs: repolen.Devs, why: str },
+    HabitsCame { repo: str, list: Vec<workshop.Habit>, why: str },
     FoundRepos { n: u64, found: repolen.Found },
     SearchFailed { n: u64, why: str },
     ReadIt { repo: str, words: Vec<Block>, failed: str },
@@ -135,6 +162,9 @@ pub enum News {
     Mixed { repo: str, mix: Vec<(str, u64)> },
     /// A repo that was only a name so far.
     Knows { repo: workshop.Repo },
+    Covered { cover: Cover },
+    /// `why` it didn't work, or "".
+    Starred { repo: str, on: bool, why: str },
     /// `missing` are the accounts whose picture didn't come.
     Faces { faces: Vec<Face>, missing: Vec<str> },
     Took { what: str, repo: str, parts: u64 },
@@ -258,6 +288,7 @@ pub fn do_job(job: Job, mut d: Desk, news: std.sync.Channel<News>) needs { http.
         },
         .Radar { domain } => radar_job(domain, news),
         .KeepPrefs { prefs } => try { repolen.keep_prefs(prefs)? } catch { rl.Thrown { msg } => tell(news, .Said { line: sentence(msg) }) },
+        .KeepLessons { all } => try { repolen.keep_lessons(all)? } catch { rl.Thrown { msg } => tell(news, .Said { line: sentence(msg) }) },
         .CheckLinks => tell(news, .Links { links: repolen.look_at_links() }),
         .AddTools => tell(news, .ToolsAdded { why: try { repolen.add_tools(repolen.find_claude() ?? "", std.sys.Process.self_path() ?? "")?; "" } catch { rl.Thrown { msg } => sentence(msg) } }),
         .KeepKey { brain, key } => {
@@ -278,12 +309,30 @@ pub fn do_job(job: Job, mut d: Desk, news: std.sync.Channel<News>) needs { http.
             tell(news, .Shelf { all: d.all.clone(), bad, feed, ai: if who is .Some(a) { .Some(a.brain) } else { .None }, bill: if who is .Some(a) { a.bill() } else { "" }, chats: chat_names(), trend: repolen.trend_from(std.sys.Fs.read_text(repolen.trend_path(repolen.shelf_dir() ?? "")) ?? "{}"), forecasts: repolen.read_forecasts(repolen.shelf_dir() ?? ""), builds: repolen.build_names(repolen.shelf_dir() ?? "") })
             tell_made(d.parts, false, news)
             tell(news, .Judged { all: judged(repolen.shelf_dir() ?? "") })
+            tell(news, .FoundBefore { finds: repolen.finds_from(std.sys.Fs.read_text(repolen.finds_path(repolen.shelf_dir() ?? "")) ?? "{}") })
         },
         .ReadMade => tell_made(d.parts, true, news),
         .Trend { language, since } => try {
             tell(news, .Trended { trend: repolen.look_at_trending(repolen.shelf_dir() ?? "", language, since)? })
         } catch {
             rl.Thrown { msg } => tell(news, .TrendFailed { key: trend_key(language, since), why: sentence(msg) }),
+        },
+        .Visit { login, mine, again } => visit_job(login, mine, again, news),
+        .Likes { login, next } => try {
+            let (list, then) = repolen.more_likes(login, next, token())?
+            tell(news, .Liked { login: login.clone(), list, next: then, why: "" })
+        } catch {
+            rl.Thrown { msg } => tell(news, .Liked { login: login.clone(), list: [], next: "", why: sentence(msg) }),
+        },
+        .Nods => try { tell(news, .Nodded { nods: repolen.look_at_nods(token())?, why: "" }) } catch { rl.Thrown { msg } => tell(news, .Nodded { nods: repolen.Nods {}, why: sentence(msg) }) },
+        .Devs { language, since } => {
+            let key: str = trend_key(language, since)
+            try { tell(news, .DevsCame { key: key.clone(), devs: repolen.look_at_devs(language, since)?, why: "" }) } catch { rl.Thrown { msg } => tell(news, .DevsCame { key: key.clone(), devs: repolen.Devs {}, why: sentence(msg) }) }
+        },
+        .Habits { repo } => try {
+            tell(news, .HabitsCame { repo: repo.clone(), list: repolen.habits_of(repo, repolen.read_settings_cli())?, why: "" })
+        } catch {
+            rl.Thrown { msg } => tell(news, .HabitsCame { repo: repo.clone(), list: [], why: sentence(msg) }),
         },
         .Search { n, words, sift, language, page } => try {
             tell(news, .FoundRepos { n, found: repolen.search_github(words, sift, language, page, token())? })
@@ -310,6 +359,19 @@ pub fn do_job(job: Job, mut d: Desk, news: std.sync.Channel<News>) needs { http.
             rl.Thrown { msg } => tell(news, .ReadIt { repo: repo.clone(), words: [], failed: sentence(msg) }),
         },
         .Faces { owners, ask } => tell(news, faces_of(owners, ask)),
+        .KeepKept { kept } => try { repolen.keep_keepers(kept)? } catch { rl.Thrown { msg } => tell(news, .Said { line: sentence(msg) }) },
+        .Cover { repo } => tell(news, .Covered { cover: cover_of(repo, token()) }),
+        .Star { repo, on } => try {
+            repolen.star_it(repo, on, token())?
+            tell(news, .Starred { repo: repo.clone(), on, why: "" })
+        } catch {
+            rl.Thrown { msg } => tell(news, .Starred { repo: repo.clone(), on, why: sentence(msg) }),
+        },
+        .Dig { language } => try {
+            tell(news, .Dug { finds: repolen.look_for_gems(repolen.shelf_dir()?, language, token())? })
+        } catch {
+            rl.Thrown { msg } => tell(news, .DigFailed { why: sentence(msg) }),
+        },
         .Look { language } => try {
             let feed: repolen.Feed = repolen.look_for_rising(repolen.shelf_dir()?, language, token())?
             tell(news, .Looked { feed })
@@ -517,6 +579,24 @@ const FACE_SIDE: u32 = 80
 const FACE_BYTES: u64 = 400000
 
 /// Small square pictures of GitHub accounts, from this Mac or from GitHub. They're public, so no token goes along.
+/// Somebody's page: at once as it was last seen, then as it is now, unless that was only just.
+priv fn visit_job(login: str, mine: bool, again: bool, news: std.sync.Channel<News>) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let dir: str = repolen.shelf_dir() ?? ""
+    let now: u64 = (std.time.wall_ns() / 1000000000).to_u64()
+    let kept: Option<repolen.Profile> = repolen.person_kept(dir, login)
+    if kept is .Some(k) {
+        let fresh: bool = !again && k.at + 1800 > now && k.at <= now
+        tell(news, .Visited { asked: login.clone(), mine, page: .Some(k.clone()), done: fresh, why: "" })
+        if fresh { return }
+    }
+    try {
+        let who: str = if mine { repolen.my_login(token())? } else { login.clone() }
+        tell(news, .Visited { asked: login.clone(), mine, page: .Some(repolen.look_at_person(dir, who, token())?), done: true, why: "" })
+    } catch {
+        rl.Thrown { msg } => tell(news, .Visited { asked: login.clone(), mine, page: .None, done: true, why: sentence(msg) }),
+    }
+}
+
 priv fn faces_of(owners: Vec<str>, ask: bool) -> News needs { http.Client, std.sys.Env, std.sys.Fs } {
     let dir: str = "${workshop.folder_of(repolen.shelf_dir() ?? "")}/faces"
     let faces: Vec<Face> = []

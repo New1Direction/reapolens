@@ -101,7 +101,10 @@ about it, and names what it comes down to:
 - **How it's laid out:** which assemblies start things, which get things in and out, which do the work.
 
 Every part on the shelf answers the same five questions. All of it is worked out from the code, the license and the map. No AI
-is asked, and nothing is guessed. **Explain it to me** hands the repo to the chat, which reads those pieces first.
+is asked, and nothing is guessed. Two buttons go further and ask your AI, which
+reads those pieces first. **5 Whys** goes from why the repo exists down to the one thing it all rests on. **Teach me** explains it
+in plain words and ends with three cards: think of your answer, turn the card over. Get two of three and the repo counts as
+understood. Both are also among the questions for any repo you pick in the chat.
 
 ## 2. Shelf
 
@@ -403,12 +406,45 @@ It runs only when you ask. Each time it:
 2. leaves out forks, archived projects, link lists, spam, fake repos and everything that's on the trending page already.
 3. reads GitHub's star history of the most promising ones, and the last hours of the best of those.
 4. leaves out bought stars: many accounts made in the last three weeks, or a row of stars and nobody who forks, asks or
-   pushes anything. Rushes that are over go too.
+   pushes anything. So are hundreds of stars on one day for a repo that sat there for weeks and never got an issue. Rushes
+   that are over go too.
 
 "Still small" means no day with a hundred stars yet. Those are the ones to look at first. `~/.repolen/rising.json`
 remembers star counts (no names of people), so the next run also knows what a project gained since you last looked.
 
-### How good is it?
+**Rising stars** is the slower list: projects between a week and a year old that gained many stars in four weeks while
+somebody kept working on them, at most three in four of those stars on one day. The best twelve are shown. It needs a GitHub
+login.
+
+    repolen underrated                   small projects that many people use and few have starred
+    repolen underrated --language rust --show 30
+
+**Underrated** counts people. Somebody who isn't on the team and still reports a problem or sends code is a real user, and
+so is a download. Each look searches a dozen stretches of time for projects with 20 to 800 stars that were worked on this
+month, and asks GitHub about the 120 liveliest: how many strangers got involved in the last three months ("lately" on the page), and how often
+the latest releases were downloaded. Companies with more than 40 projects, lists, lessons and copied scripts are left out,
+and add-ons for games get one place in six. The next look goes through other months, so it finds others. Without a GitHub login
+it can only guess from forks and open issues, and says so.
+
+    repolen devs                         GitHub's trending developers (--since weekly, --language rust)
+    repolen person sindresorhus          somebody's year, repos and latest stars
+    repolen habits sharkdp/bat           what a project does well, and in which file (--text: as a list for an AI)
+
+### How good are Rising stars and Underrated?
+
+Rising stars was tested on the past. From 3,000 projects drawn at random, those with 30 to 1,000 stars on 27 September 2026
+were judged by what could be seen that day, then followed for 90 days. Of all 2,411, 2.2% doubled and gained at least 100
+stars. Of those the rule picked, 27% did (17% to 35% when the days are mixed 300 times). So about one in four, and three in
+four don't. With the projects split into two halves it was 30% and 20%, so expect the lower end. Having many stars predicts
+nothing. The real list draws from projects somebody noticed already and leaves out bought stars, which the test didn't, so it
+may do better or worse.
+
+Underrated can't be tested like that, because "better than its stars" isn't a number. One check that is: of 120 projects in
+one look, the 40 picked only by how many strangers write in had 17 downloads per star in the middle, against 1.8 for
+projects drawn at random (counting those with files to download, 19 and 40). It says that people use them, not that
+the code is good. For that, take one apart.
+
+### How good is Rising?
 
 The order comes from a test on GitHub's star data from May to September 2025: stand at a moment in the past, look only
 at what was visible then, pick ten small projects, and see what happened in the next two days.
@@ -472,10 +508,21 @@ and puts their parts on your shelf. Ideas then have fresh material. It runs when
   buttons for what to do next. A button sends its words right away and leaves what you were typing alone. Long rows show
   their start, with **More** for the rest. Under **steps** is everything the agent did. Only the last two jobs stay open;
   click an older one to see it again.
-- **Discover** has three lists: **Trending** (GitHub's own page, for today, this week or this month, and by language),
-  **Rising** (section 7) and the results of the search at the top. The search takes plain words, `owner/repo` or an
+- **Discover** has four lists: **Trending** (GitHub's own page, for today, this week or this month, and by language),
+  **Rising** and **Underrated** (section 7), and the results of the search at the top. The search takes plain words, `owner/repo` or an
   address, and sorts by best match, most stars, new, or hidden gems: 15 to 800 stars, and worked on in the last two months. Click a
   repo for its README.
+- **Underrated** looks by itself when you go there and its list is over a day old. **Rising** does after six hours, if GitHub is
+  connected. The arrow gets a fresh list. Nothing looks while you're elsewhere.
+- **Developers**, a switch on Trending, shows GitHub's trending developers instead of the repos. Click one for their page.
+- **Best practices**, next to the README of every repo, says what the project does well, why that helps, and in which file
+  to see it. No AI is asked: it reads the list of files and up to nine settings files, so it finds habits (tested changes, locked
+  versions, decisions written down) and not good code. **Copy as a to-do for your AI** hands the list to the AI of your choice.
+- **Swipe** (new, still an experiment) shows one repo at a time as a big card, with the picture from its README. It mixes
+  what trends with rising and underrated repos, and says on the card which it is and why. Pull it to
+  the right to keep it, to the left to never see it again, and go down for the next one: with the mouse, two fingers or the
+  arrow keys. What you keep waits under **Kept**, in `~/.repolen/kept.json` on this Mac. The star button gives the repo a star
+  on GitHub, and **Star what I keep** does that for everything you keep. That's off until you turn it on, because stars are public.
 - **A mark on each repo** says what its code is good for before you take it apart: *fits builds* for JavaScript, TypeScript
   and Python, *some fits builds* for Java, Go, C and C++, *not for builds* for the other languages you can take apart and read (section 1), and *can't read it* for the rest.
   It goes by the main language, so it's a first guess. Click the repo and it says what else is in there: TensorFlow is mostly
@@ -483,6 +530,10 @@ and puts their parts on your shelf. Ideas then have fresh material. It runs when
 - **Add to chat** picks a repo, up to six. Then choose a question (the rundown, what to take, what to learn, where
   it's going, more like it, or compare them) or write your own. Picking sends nothing; asking does. The agent gets
   the names and descriptions, and reads the repos itself.
+- **Your GitHub**, above Settings, is your own page: your year as drips of blood (one a week, longer for more work), your
+  repos, your stars, and **From people you follow**: what they starred in the last 60 days, most shared first. Anybody else has
+  the same page: click a repo's owner, or type a name into **Find somebody**. It shows public repos only. Without a GitHub login
+  you see others' repos and stars, but not their year.
 - **Forecasts**, beside Rising, keeps what was predicted about where repos are going, and how much of it came true. See below.
 - Trending costs none of GitHub's 60 requests an hour. Searching has its own limit of 10 a minute without a token. The
   last trending list, and the owners' pictures, are kept next to the shelf.

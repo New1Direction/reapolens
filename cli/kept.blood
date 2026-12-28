@@ -1,0 +1,158 @@
+namespace repolen
+
+// What came of swiping through repos: those the user kept, and those they don't want to see again. A small file of its
+// own next to the shelf. A missing or broken one means nobody has swiped yet.
+
+/// So many of those that were passed over are remembered, the latest ones.
+const MOST_PASSED: u64 = 2000
+
+@derive(Eq)
+pub struct Keepers {
+    /// The newest first.
+    pub repos: Vec<workshop.Repo> = [],
+    pub passed: Vec<str> = [],
+}
+
+pub fn Keepers.has(k: Keepers, repo: str) -> bool {
+    for r in k.repos { if r.name == repo { return true } }
+    false
+}
+
+pub fn Keepers.add(mut k: Keepers, r: workshop.Repo) {
+    if k.has(r.name) { return }
+    let all: Vec<workshop.Repo> = [r.clone()]
+    for x in k.repos { all.push(x.clone()) }
+    k.repos = move all
+    let left: Vec<str> = []
+    for p in k.passed { if p != r.name { left.push(p.clone()) } }
+    k.passed = move left
+}
+
+pub fn Keepers.drop(mut k: Keepers, repo: str) {
+    let left: Vec<workshop.Repo> = []
+    for r in k.repos { if r.name != repo { left.push(r.clone()) } }
+    k.repos = move left
+}
+
+/// Not again, please.
+pub fn Keepers.pass(mut k: Keepers, repo: str) {
+    k.drop(repo)
+    if k.passed.contains(repo) { return }
+    k.passed.push(repo.clone())
+    if k.passed.len() > MOST_PASSED {
+        let late: Vec<str> = []
+        for i in k.passed.len() - MOST_PASSED..k.passed.len() { late.push(k.passed[i].clone()) }
+        k.passed = move late
+    }
+}
+
+pub fn keepers_path(shelf: str) -> str { "${workshop.folder_of(shelf)}/kept.json" }
+
+pub fn keepers_from(text: str) -> Keepers {
+    let v = rl.V.of(rl.json_parse(text) ?? "{}")
+    let k = Keepers {}
+    for x in v.get("kept").list() { if workshop.repo_from(x) is .Some(r) && !k.has(r.name) { k.repos.push(r) } }
+    for x in v.get("passed").list() {
+        let name: str = workshop.repo_meant(x.text())
+        if !name.is_empty() && !k.has(name) { k.passed.push(name) }
+    }
+    k
+}
+
+pub fn keepers_text(k: Keepers) -> str {
+    let rows: Vec<str> = []
+    for r in k.repos { rows.push(workshop.repo_json(r)) }
+    "{\"kept\":[${std.text.join(rows, ",\n")}],\n\"passed\":${rl.json_list(k.passed)}}\n"
+}
+
+pub fn read_keepers() -> Keepers needs { std.sys.Env, std.sys.Fs } {
+    let shelf: str = shelf_dir() ?? ""
+    if shelf.is_empty() { return Keepers {} }
+    keepers_from(std.sys.Fs.read_text(keepers_path(shelf)) ?? "{}")
+}
+
+pub fn keep_keepers(k: Keepers) needs { std.sys.Env, std.sys.Fs } fails { rl.Thrown } { write_whole(keepers_path(shelf_dir()?), keepers_text(k))? }
+
+// ---- Stars ----
+
+/// Gives a repo a star on GitHub in the user's name, or takes theirs back. Only ever for a click or a swipe of theirs.
+pub fn star_it(slug: str, on: bool, token: str) needs { http.Client } fails { rl.Thrown } {
+    // The name becomes part of an address.
+    if workshop.repo_meant(slug) != slug { fail thrown("$slug isn't a repo on GitHub") }
+    if token.is_empty() { fail thrown("Sign in to GitHub first, in Settings") }
+    let url: str = "https://api.github.com/user/starred/$slug"
+    let resp: http.ClientResponse = try {
+        let req = if on { http.ClientRequest.put(url) } else { http.ClientRequest.delete(url) }
+        send(
+            req.with_header("Accept", "application/vnd.github+json")?
+                .with_header("User-Agent", USER_AGENT)?
+                .with_header("X-GitHub-Api-Version", "2022-11-28")?
+                .with_bearer(token)?,
+        )?
+    } catch { _ => fail thrown("GitHub could not be reached") }
+    match resp.status {
+        204 | 304 => {},
+        401 => fail thrown("GitHub doesn't accept your login any more. Sign in again in Settings"),
+        403 | 404 => fail thrown("Your GitHub login isn't allowed to give stars"),
+        _ => fail thrown("GitHub answered HTTP ${resp.status}"),
+    }
+}
+
+// ---- What a README shows ----
+
+/// The addresses of pictures in a README, in their order. Only those that are on GitHub itself, so that nobody else hears
+/// who is looking at it. Badges and vector drawings are left out.
+pub fn pictures_in(readme: str, slug: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in readme.split("\n") {
+        let rest: str = l.clone()
+        loop {
+            // `![words](address)` or `src="address"`, whichever comes first.
+            let a: u64 = rest.find("](") ?? rest.len()
+            let b: u64 = rest.find("src=") ?? rest.len()
+            let at: u64 = std.num.min(a, b)
+            if at >= rest.len() { break }
+            let shown: bool = b < a || rest[0..at].contains("![")
+            let from: u64 = at + if b < a { 4 } else { 2 }
+            rest = rest[from..rest.len()].clone()
+            let to: str = ""
+            for c in rest.chars() {
+                let ends: bool = c == 34 || c == 39 || c == 41 || c == 60 || c == 62 || c == 32
+                // It may stand in quotes or brackets.
+                if ends && to.is_empty() && c != 41 { continue }
+                if ends { break }
+                to.push_char(c)
+            }
+            if shown {
+                let url: str = on_github(to, slug)
+                if !url.is_empty() && !out.contains(url) { out.push(url) }
+            }
+            if out.len() >= 8 { return out }
+        }
+    }
+    out
+}
+
+/// Where GitHub keeps this picture, or "" when it's elsewhere or no picture to show.
+priv fn on_github(to: str, slug: str) -> str {
+    let low: str = std.text.ascii_lower_str(to)
+    for no in [".svg", "badge", "shield", "sponsor", "contributor", "star-history", "/workflows/", "qrcode", "qr-code", "wechat", "logo-dark"] { if low.contains(no) { return "" } }
+    let bare: str = to.clone()
+    bare = bare[0..bare.find("?") ?? bare.len()].clone()
+    for own in ["https://raw.githubusercontent.com/", "https://user-images.githubusercontent.com/", "https://github.com/user-attachments/assets/"] { if to.starts_with(own) { return to.clone() } }
+    if bare.starts_with("https://github.com/") {
+        // A picture's page in some repo; the picture itself is next to it.
+        for way in ["/blob/", "/raw/"] {
+            let i: u64 = bare.find(way) ?? 0
+            if i > 19 { return "https://raw.githubusercontent.com/${bare[19..i].clone()}/${bare[i + way.len()..bare.len()].clone()}" }
+        }
+        return ""
+    }
+    if bare.contains("://") || bare.starts_with("//") || bare.starts_with("#") || bare.starts_with("data:") { return "" }
+    while bare.starts_with("./") { bare = bare[2..bare.len()].clone() }
+    while bare.starts_with("/") { bare = bare[1..bare.len()].clone() }
+    let kind: bool = false
+    for end in [".png", ".jpg", ".jpeg", ".gif", ".webp"] { kind = kind || std.text.ascii_lower_str(bare).ends_with(end) }
+    if !kind || !workshop.safe_path(bare) { return "" }
+    raw_url(slug, bare.replace("%20", " "))
+}

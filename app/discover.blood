@@ -5,7 +5,7 @@ namespace app
 // there, presses something or searches.
 
 @derive(Copy, Eq)
-pub enum Tab { Trending, Rising, Search }
+pub enum Tab { Trending, Rising, Underrated, Swipe, Search }
 
 /// The repo in the drawer, and its README once it's here.
 pub struct Peek {
@@ -15,6 +15,12 @@ pub struct Peek {
     pub failed: str = "",
     /// How much of it is in which language, for a repo whose main one builds can't use.
     pub mix: Vec<(str, u64)> = [],
+    /// What it does well shows instead of the README.
+    pub habits_on: bool = false,
+    pub habits: Option<Vec<workshop.Habit>> = .None,
+    pub weighing: bool = false,
+    pub habits_failed: str = "",
+    pub habits_copied: bool = false,
 }
 
 /// The picture of a repo's owner, small and square, four bytes a dot.
@@ -26,8 +32,11 @@ pub const MOST_PICKS: u64 = 6
 /// A list is good for half an hour; then going there asks again.
 const LIST_KEEPS: u64 = 1800
 
+/// Who uses a small repo changes slowly, so that list is good for a day.
+const FINDS_KEEP: u64 = 86400
+
 /// What to ask about a repo: the button, the question about one, and about several.
-pub const QUESTIONS: [(str, str, str); 8] = [
+pub const QUESTIONS: [(str, str, str); 11] = [
     ("The rundown", "Give me the rundown on this: what it is, what's cool about it, what I can learn from it, what I could take from it, and who'd use it.", "Give me the rundown on each of these: what it is, what's cool about it, what I can learn from it, what I could take from it, and who'd use it."),
     ("Where's it going?", "Where is this going? What's it becoming, is it real or hype, what could kill it, and what should I do now?", "Where is each of these going? What's it becoming, is it real or hype, what could kill it, and which one would you bet on?"),
     ("What's cool?", "What's really cool or clever in this? Look at the code, not just the README.", "What's really cool or clever in each of these? Look at the code, not just the READMEs."),
@@ -36,17 +45,20 @@ pub const QUESTIONS: [(str, str, str); 8] = [
     ("Who'd use it?", "Who would really use this, when would they reach for it, and what do they use today?", "Who would really use each of these, when would they reach for it, and what do they use today?"),
     ("More like it", "Find more repos like this, also small ones most people haven't seen.", "Find more repos like these, also small ones most people haven't seen."),
     ("Compare them", "", "Compare these: what each does best, what really sets them apart, and which one to pick for what."),
+    ("5 Whys", "Ask five whys about this, each about the answer before it: from why it exists down to the root of it. Look at the code, not just the README.", "Pick the one of these with the most to teach, and ask five whys about it, each about the answer before it, down to the root of it."),
+    ("Teach me", "Teach me how this works, from the ground up and in plain words. Then check if I got it.", "Teach me how these work, from the ground up and in plain words, and what one could learn from the other. Then check if I got it."),
+    ("Best practices", "What does this do well that I should do in my own projects? Read the code, not just the README. Give me the five best habits, each with the file that shows it and the first step to do it myself.", "What do these do well that I should do in my own projects? Read the code, not just the READMEs. Give me the five best habits, each with the file that shows it and the first step to do it myself."),
 ]
 
-/// The questions worth a button for this many repos, the likeliest first. The rundown covers the others.
-pub fn questions_for(n: u64) -> Vec<u64> { if n > 1 { [0, 7, 4, 1, 6] } else { [0, 4, 3, 1, 6] } }
+/// The questions worth a button for this many repos, the likeliest first. The rundown and the lesson cover the others.
+pub fn questions_for(n: u64) -> Vec<u64> { if n > 1 { [0, 7, 10, 4, 1, 6] } else { [0, 8, 9, 10, 4, 1, 6] } }
 
 pub fn trend_key(language: str, since: str) -> str { "${std.text.ascii_lower_str(language)}|$since" }
 
 /// The list for the language and period on the page, if it has been read.
 pub fn State.trend_here(s: State) -> Option<u64> { s.trend_at(trend_key(s.tongue, s.since)) }
 
-priv fn State.trend_at(s: State, key: str) -> Option<u64> {
+pub fn State.trend_at(s: State, key: str) -> Option<u64> {
     for i in 0..s.trends.len() {
         if trend_key(s.trends[i].language, s.trends[i].since) == key {
             return .Some(i)
@@ -57,18 +69,21 @@ priv fn State.trend_at(s: State, key: str) -> Option<u64> {
 
 pub fn State.trend_waits(s: State) -> bool { s.trend_asked.contains(trend_key(s.tongue, s.since)) }
 
-pub fn State.ask_trend(mut s: State, again: bool) {
-    let key: str = trend_key(s.tongue, s.since)
+pub fn State.ask_trend(mut s: State, again: bool) { if s.folk.devs_on { s.ask_devs(again) } else { s.ask_list(s.since.clone(), again) } }
+
+/// The trending list of a period, in the language on the page.
+pub fn State.ask_list(mut s: State, since: str, again: bool) {
+    let key: str = trend_key(s.tongue, since)
     if s.trend_asked.contains(key) {
         return
     }
-    if !again && s.trend_here() is .Some(i) && s.trends[i].at + LIST_KEEPS > s.now {
+    if !again && s.trend_at(key) is .Some(i) && s.trends[i].at + LIST_KEEPS > s.now {
         s.ask_faces(s.trends[i].repos.clone())
         return
     }
     s.trend_asked.push(key)
     s.trend_failed = ""
-    s.send(.Trend { language: s.tongue.clone(), since: s.since.clone() })
+    s.send(.Trend { language: s.tongue.clone(), since: since.clone() })
 }
 
 pub fn State.keep_trend(mut s: State, t: repolen.Trend) {
@@ -141,7 +156,8 @@ pub fn State.unpick(mut s: State, repo: str) {
 
 /// The words of a question about these many repos.
 pub fn question(i: u64, n: u64) -> str {
-    let k: u64 = std.num.min(i, if n > 1 { 7 } else { 6 })
+    // One repo can't be compared.
+    let k: u64 = if i >= QUESTIONS.len() || (i == 7 && n < 2) { 6 } else { i }
     if n > 1 { QUESTIONS[k].2.clone() } else { QUESTIONS[k].1.clone() }
 }
 
@@ -154,7 +170,8 @@ pub fn label_of(words: str) -> str {
 }
 
 pub fn State.peek_at(mut s: State, r: workshop.Repo) {
-    s.page = .Discover
+    // Somebody's page has room for it, too.
+    if s.page != .Person { s.page = .Discover }
     if s.peek is .Some(p) && p.repo.name == r.name && p.failed.is_empty() {
         return
     }
@@ -177,7 +194,9 @@ pub fn State.known_repo(s: State, name: str) -> Option<workshop.Repo> {
             }
         }
     }
+    for g in s.finds.list { if std.text.ascii_lower_str(g.repo.name) == want { return .Some(g.repo.clone()) } }
     for c in s.feed.small { if std.text.ascii_lower_str(c.repo) == want { return .Some(workshop.repo_of(c)) } }
+    for c in s.feed.steady { if std.text.ascii_lower_str(c.repo) == want { return .Some(workshop.repo_of(c)) } }
     for c in s.feed.loud { if std.text.ascii_lower_str(c.repo) == want { return .Some(workshop.repo_of(c)) } }
     .None
 }
@@ -223,9 +242,45 @@ pub fn trend_name(t: repolen.Trend) -> str { "${if t.language.is_empty() { "" } 
 
 pub fn climbers(f: repolen.Feed) -> Vec<workshop.Repo> {
     let out: Vec<workshop.Repo> = []
+    for c in f.steady { out.push(workshop.repo_of(c)) }
     for c in f.small { out.push(workshop.repo_of(c)) }
     for c in f.loud { out.push(workshop.repo_of(c)) }
     out
+}
+
+/// The underrated ones, without those the user swiped away.
+pub fn State.gems(s: State) -> Vec<workshop.Gem> {
+    let out: Vec<workshop.Gem> = []
+    if s.finds.language != s.tongue { return out }
+    for g in s.finds.list { if !s.deck.kept.passed.contains(g.repo.name) { out.push(g.clone()) } }
+    out
+}
+
+/// What's climbing changes by the hour.
+const FEED_KEEPS: u64 = 21600
+
+/// Looks for rising repos when the list is old, for those whose GitHub login allows enough questions.
+pub fn State.climb_by_itself(mut s: State) {
+    if s.links.is_none() { s.look_at_links() }
+    if s.can_star() && !s.looking && s.look_failed.is_empty() && (s.feed.at == 0 || s.feed.at + FEED_KEEPS <= s.now) { update(mut s, .Look) }
+}
+
+/// Looks for underrated repos, when there's no list for this language from the last day, or when the user wants others.
+pub fn State.dig(mut s: State, again: bool) {
+    if s.digging { return }
+    if !again && s.finds.at > 0 && s.finds.language == s.tongue && s.finds.at + FINDS_KEEP > s.now { return }
+    s.digging = true
+    s.dig_failed = ""
+    s.line = ""
+    s.send(.Dig { language: s.tongue.clone() })
+}
+
+/// Why a repo is worth a look, when one of the lists knows.
+pub fn State.why_look(s: State, name: str) -> (str, str) {
+    for g in s.finds.list { if g.repo.name == name { return ("Underrated", workshop.gem_reason(g)) } }
+    for c in s.feed.small { if c.repo == name { return ("Rising", workshop.reason(c, s.now)) } }
+    for c in s.feed.steady { if c.repo == name { return ("Rising star", workshop.steady_reason(c)) } }
+    ("", "")
 }
 
 /// Shows what the agent found on the page made for it.

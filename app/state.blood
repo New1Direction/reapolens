@@ -4,7 +4,7 @@ namespace app
 // jobs go into the outbox, and `main` hands them to the workers.
 
 @derive(Copy, Eq)
-pub enum Page { Chat, Discover, Shelf, Map, Roots, Build, Forecasts, Settings }
+pub enum Page { Chat, Discover, Shelf, Map, Roots, Build, Forecasts, Settings, Person }
 
 /// A repo on its way to the shelf.
 pub struct Taking {
@@ -46,6 +46,11 @@ pub struct State {
     /// The start guide was asked for.
     pub guide: bool = false,
     pub in_front: bool = false,
+    /// Another window is in front of this one.
+    pub behind: bool = false,
+    pub reaper: Reaper = Reaper {},
+    /// The clock that only runs forwards, in nanoseconds, at the last message.
+    pub tick: u64 = 0,
     /// Where Escape leads from the settings.
     pub before: Page = .Chat,
 
@@ -64,6 +69,10 @@ pub struct State {
     pub language: str = "",
     pub looking: bool = false,
     pub look_failed: str = "",
+    /// The underrated repos of the last look.
+    pub finds: repolen.Finds = repolen.Finds {},
+    pub digging: bool = false,
+    pub dig_failed: str = "",
 
     pub tab: Tab = .Trending,
     /// GitHub's trending lists read so far, one for each language and period.
@@ -94,6 +103,10 @@ pub struct State {
     pub face_asked: Vec<str> = [],
     pub new_faces: Vec<Face> = [],
     pub faces: Map<str, ui.ImageId> = Map.new(),
+    /// People: the user's own page, others', and who trends.
+    pub folk: Folk = Folk {},
+    /// The repos to swipe through, and those kept.
+    pub deck: Deck = Deck {},
 
     pub asked: str = "",
     /// Only parts of this project; "" for all.
@@ -212,6 +225,10 @@ pub struct State {
     pub copied: u64 = 0,
     /// What was opened up in the conversation: older jobs, long rows, lists of steps.
     pub unfolded: Vec<str> = [],
+    /// Cards of the lessons in this chat that were turned over, and whether the user got them.
+    pub marks: Vec<(str, bool)> = [],
+    /// How the lessons about every repo went.
+    pub lessons: Vec<repolen.Lesson> = [],
     /// The languages to choose from are showing.
     pub langs_open: bool = false,
     pub clip: Clip = .Nothing,
@@ -223,17 +240,25 @@ pub struct State {
 
 pub const PAGE_OF_CARDS: u64 = 48
 
+/// What the reaper notices.
+@derive(Copy) pub enum Eyes { Beat, At(Gaze, Gaze), Lost, Poke }
+
 pub enum Msg {
     Go(Page),
     /// Something on the Settings page.
     Set(Setting),
     Focus(bool),
+    Eyes(Eyes),
     Poll,
     Take(str),
     Forget(str),
     Language(str),
     Look,
+    /// Look for other underrated repos.
+    Dig,
     Tab(Tab),
+    /// Something on the page of cards.
+    Swipe(Swipe),
     /// The trending list on the front page, whole.
     LastTrend,
     Since(str),
@@ -261,9 +286,17 @@ pub enum Msg {
     AskShelf,
     /// What this repo comes down to, and have Claude talk it through.
     SeeRoots(str),
-    Explain(str),
+    /// One of the questions, about a repo on the shelf.
+    Teach(str, u64),
+    /// A card of this answer was turned over: did they get it?
+    Mark(u64, u64, bool),
     Peek(workshop.Repo),
     PeekOff,
+    /// Something about people.
+    Folk(FolkMsg),
+    /// What the open repo does well, or its README again.
+    Habits(bool),
+    CopyHabits,
     SeeFound(Step),
     /// Ask GitHub how the open predictions about this repo turned out; "" for all.
     CheckForecasts(str),
@@ -520,11 +553,13 @@ pub fn update(mut s: State, msg: Msg) {
     match msg {
         .Set(x) => s.settle(x),
         .Focus(on) => s.focus(on),
+        .Eyes(e) => s.eyes(e),
         .Go(p) => {
             if p == .Settings && s.page != .Settings { s.before = s.page; s.look_at_links() }
             s.page = p
             s.want_keys = p == .Chat
             if p == .Discover && s.tab == .Trending { s.ask_trend(false) }
+            if p == .Discover && s.tab == .Swipe { update(mut s, .Tab(.Swipe)) }
             if p == .Forecasts { s.ask_faces(foretold_repos(s.forecasts), false) }
             if p == .Build { s.own_up() }
             if p == .Build && s.table.fits.is_empty() && !s.table.asking { s.ask_fits() }
@@ -533,8 +568,18 @@ pub fn update(mut s: State, msg: Msg) {
             s.page = .Discover
             s.tab = t
             if t == .Trending { s.ask_trend(false) }
-            if t == .Rising { s.ask_faces(climbers(s.feed)) }
+            if t == .Rising { s.climb_by_itself(); s.ask_faces(climbers(s.feed)) }
+            if t == .Underrated { s.dig(false); s.ask_gem_faces() }
+            if t == .Swipe {
+                s.peek = .None
+                if s.links.is_none() { s.look_at_links() }
+                s.ask_list("daily", false)
+                s.dig(false)
+                s.deal()
+                s.dress()
+            }
         },
+        .Swipe(x) => s.swipe(x),
         .LastTrend => {
             if s.last_trend() is .Some(i) {
                 s.tongue = s.trends[i].language.clone()
@@ -543,7 +588,7 @@ pub fn update(mut s: State, msg: Msg) {
             update(mut s, .Tab(.Trending))
         },
         .Since(x) => { s.since = x.clone(); s.trend_failed = ""; s.ask_trend(false) },
-        .Tongue(l) => { s.tongue = l.clone(); s.langs_open = false; s.trend_failed = ""; s.ask_trend(false) },
+        .Tongue(l) => { s.tongue = l.clone(); s.langs_open = false; s.trend_failed = ""; match s.tab { .Swipe => { s.shuffle(); s.dig(false) }, .Underrated => { s.dig(false); s.ask_gem_faces() }, _ => s.ask_trend(false) } },
         .TrendAgain => s.ask_trend(true),
         .Query(t) => s.query = t.clone(),
         .Search => s.search(1),
@@ -551,7 +596,7 @@ pub fn update(mut s: State, msg: Msg) {
         .MoreFound => if !s.searching && s.found.more { s.search(s.found_page + 1) },
         .Sift(x) => { s.sift_by = x; if s.query.trim().is_empty() { s.query = s.found_for.clone() }; s.search(1) },
         .SearchIn(l) => { s.search_in = l.clone(); s.langs_open = false; if s.query.trim().is_empty() { s.query = s.found_for.clone() }; s.search(1) },
-        .FindField => { s.page = .Discover; s.want_search = true },
+        .FindField => { s.page = .Discover; if s.tab == .Swipe { update(mut s, .Tab(.Trending)) }; s.want_search = true },
         .Pick(x) => s.pick(x),
         .Unpick(name) => s.unpick(name),
         .DropPicks => s.picks = [],
@@ -588,12 +633,12 @@ pub fn update(mut s: State, msg: Msg) {
                 update(mut s, .SayNow("Which of my parts can do this: ${s.asked.trim()}\nLook for what it does, not only for these words, and read the likely ones before you say so."))
             }
         },
-        .Explain(repo) => {
-            if s.talker.is_empty() && s.ai.is_some() {
-                update(mut s, .SayNow("Explain ${repo} to me from first principles.\nLook at what it comes down to and read the code of those pieces. Then: what has to be true for it to work, the few ideas everything else follows from, and which piece I should take first and for what."))
-            }
-        },
+        .Teach(repo, i) => s.teach(repo, i),
+        .Mark(i, k, yes) => s.mark(i, k, yes),
         .Peek(x) => s.peek_at(x),
+        .Folk(m) => s.folk_does(m),
+        .Habits(on) => s.show_habits(on),
+        .CopyHabits => s.copy_habits(),
         .PeekOff => s.peek = .None,
         .SeeFound(x) => s.see_found(x),
         .CheckForecasts(repo) => {
@@ -621,6 +666,7 @@ pub fn update(mut s: State, msg: Msg) {
                 s.send(.Look { language: s.language.clone() })
             }
         },
+        .Dig => s.dig(true),
         .Open(url) => s.send(.Open { url: url.clone() }, 0),
         .Ask(t) => { s.asked = t.clone(); s.sift() },
         .Only(repo) => { s.only = if s.only == repo { "" } else { repo.clone() }; s.sift() },
@@ -747,7 +793,10 @@ pub fn update(mut s: State, msg: Msg) {
             if s.page == .Settings {
                 update(mut s, .Go(s.before))
             } else if s.page == .Discover {
+                if s.tab == .Swipe && s.peek.is_none() { s.deck.listed = false }
                 s.peek = .None
+            } else if s.page == .Person {
+                if s.peek.is_some() { s.peek = .None } else { s.folk_does(.Back) }
             } else if !s.open.is_empty() {
                 s.open = ""
             } else if s.page == .Shelf && !s.asked.is_empty() {
@@ -771,7 +820,7 @@ priv fn State.write(mut s: State, pen: Pen) {
             s.draft.write(pen)
         },
         .Paste => s.clip = .Want,
-        _ => s.draft.write(pen),
+        _ => { s.draft.write(pen); s.read_along() },
     }
 }
 
@@ -782,6 +831,7 @@ priv fn State.set_aside(mut s: State) {
     }
     s.back = .None
     s.unfolded = []
+    s.marks = []
     s.copied = 0
 }
 
@@ -830,7 +880,9 @@ priv fn State.ask(mut s: State) {
             typed.push(t.text())
         }
     }
-    let q = Question { chat: s.chat.id.clone(), session: s.chat.session.clone(), by: s.chat.by.clone(), words, typed, note: window_note(s.parts.len(), s.all.len(), build_brief(s.table), s.picks), story: before }
+    let here: Vec<str> = []
+    for r in s.picks { if s.shelved(r.name) { here.push(r.name.clone()) } }
+    let q = Question { chat: s.chat.id.clone(), session: s.chat.session.clone(), by: s.chat.by.clone(), words, typed, note: window_note(s.parts.len(), s.all.len(), build_brief(s.table), s.picks, here), story: before }
     s.chat.turns.push(Turn { mine: false })
     s.talker = s.chat.id.clone()
     s.draft = Draft {}
@@ -915,6 +967,12 @@ priv fn State.arrived(mut s: State, key: str) {
     s.trend_asked = move kept
 }
 
+priv fn State.ask_gem_faces(mut s: State) {
+    let rs: Vec<workshop.Repo> = []
+    for g in s.gems() { rs.push(g.repo.clone()) }
+    s.ask_faces(rs)
+}
+
 /// The repos the forecasts are about, by name.
 priv fn foretold_repos(fs: Vec<workshop.Forecast>) -> Vec<workshop.Repo> {
     let out: Vec<workshop.Repo> = []
@@ -932,8 +990,10 @@ priv fn named_shortly(rs: Vec<workshop.Repo>) -> str {
 /// What a worker reports.
 pub fn hear(mut s: State, news: News) {
     s.chime(news)
+    s.react(news)
     match news {
         .Links { .. } | .ToolsAdded { .. } | .KeyKept { .. } | .MacLook { .. } => s.linked(news),
+        .Covered { .. } | .Starred { .. } => s.swiped(news),
         .Said { line } => s.line = line.clone(),
         .Shelf { all, bad, feed, ai, bill, chats, trend, forecasts, builds } => {
             s.answered()
@@ -953,6 +1013,7 @@ pub fn hear(mut s: State, news: News) {
             s.keep_trend(trend)
             // Only pictures that are on this Mac already: opening the app asks nobody for anything.
             if s.last_trend() is .Some(i) { s.ask_faces(s.trends[i].repos.clone(), false) }
+            if first && !s.prefs.me.is_empty() { s.ask_faces([face_of(s.prefs.me)], false) }
             if feed.at > s.feed.at {
                 s.feed = feed.clone()
                 if !s.looking { s.language = feed.language.clone() }
@@ -1001,13 +1062,15 @@ pub fn hear(mut s: State, news: News) {
             s.answered()
             s.arrived(trend_key(trend.language, trend.since))
             s.keep_trend(trend)
-            s.ask_faces(trend.repos)
+            if s.tab == .Swipe { s.deal(); s.dress() } else { s.ask_faces(trend.repos) }
         },
         .TrendFailed { key, why } => {
             s.answered()
             s.arrived(key)
             if key == trend_key(s.tongue, s.since) { s.trend_failed = why.clone() }
+            if s.tab == .Swipe { s.deck.failed = why.clone() }
         },
+        .Visited { .. } | .Liked { .. } | .Nodded { .. } | .DevsCame { .. } | .HabitsCame { .. } => s.folk_hears(news),
         .FoundRepos { n, found } => {
             s.answered()
             if n == s.search_no {
@@ -1043,7 +1106,7 @@ pub fn hear(mut s: State, news: News) {
         .ReadIt { repo, words, failed } => {
             s.answered()
             if s.peek is .Some(p) && std.text.ascii_lower_str(p.repo.name) == std.text.ascii_lower_str(repo) {
-                s.peek = .Some(Peek { repo: p.repo.clone(), reading: false, words: words.clone(), failed: failed.clone() })
+                s.peek = .Some(Peek { reading: false, words: words.clone(), failed: failed.clone(), ..p.clone() })
             }
         },
         .Faces { faces, missing } => {
@@ -1053,6 +1116,20 @@ pub fn hear(mut s: State, news: News) {
             let kept: Vec<str> = []
             for o in s.face_asked { if !missing.contains(o) { kept.push(o.clone()) } }
             s.face_asked = move kept
+        },
+        .FoundBefore { finds } => if finds.at > s.finds.at { s.finds = finds.clone() },
+        .Dug { finds } => {
+            s.answered()
+            s.digging = false
+            s.finds = finds.clone()
+            if s.tab == .Underrated { s.ask_gem_faces() }
+            // Another language was chosen in the meantime.
+            if finds.language != s.tongue && (s.tab == .Underrated || s.tab == .Swipe) { s.dig(false) }
+        },
+        .DigFailed { why } => {
+            s.answered()
+            s.digging = false
+            s.dig_failed = why.clone()
         },
         .LookFailed { why } => {
             s.answered()
