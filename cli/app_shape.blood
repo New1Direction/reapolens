@@ -1,0 +1,562 @@
+namespace repolen
+
+// What the user had changed about the app itself, by saying it to an AI: its colours, the widgets on its board, what the first
+// page says and offers, and which pages are there. It's one small readable file next to the shelf. The open window looks at it
+// all the time, so a change is there while whoever made it still works. Nothing in it is code: what a widget works out is done by
+// a plugin, in the sandbox.
+
+pub const MOST_WIDGETS: u64 = 12
+const MOST_BUTTONS: u64 = 8
+const MOST_SHAPES: u64 = 40
+
+/// The pages that can be put away. The others are always there, so there's always a way back.
+pub const HIDEABLE: [str; 3] = ["discover", "build", "github"]
+
+/// What a widget can be given of what the app knows.
+const APP_DATA: [str; 5] = ["projects", "parts", "trending", "rising", "kept"]
+
+pub const SHOWS: [str; 7] = ["text", "number", "list", "table", "bars", "line", "picture"]
+
+/// Three colours make a look, and the rest is worked out from them. Any of the others can be said, too.
+@derive(Eq)
+pub struct AppLook {
+    pub name: str = "",
+    pub back: u32 = 0,
+    pub text: u32 = 0,
+    pub accent: u32 = 0,
+    pub card: Option<u32> = .None,
+    pub side: Option<u32> = .None,
+    pub good: Option<u32> = .None,
+    pub warn: Option<u32> = .None,
+    pub bad: Option<u32> = .None,
+}
+
+@derive(Eq)
+pub struct Widget {
+    pub name: str,
+    pub title: str = "",
+    /// Who works out what it shows; "" for one that only has `text`.
+    pub plugin: str = "",
+    pub text: str = "",
+    /// JSON: for each thing the plugin takes a value, `{"ask": "label"}` for a field, or `{"app": "rising"}`.
+    pub with: str = "{}",
+    /// One of `SHOWS`, or "" for what goes with the result.
+    pub show: str = "",
+    pub wide: bool = false,
+}
+
+@derive(Eq)
+pub struct AppShape {
+    pub look: Option<AppLook> = .None,
+    pub widgets: Vec<Widget> = [],
+    /// Buttons on the first page: what's on them, and the message they start.
+    pub buttons: Vec<(str, str)> = [],
+    pub greeting: str = "",
+    pub hide: Vec<str> = [],
+}
+
+// ---- Colours ----
+
+/// What a colour is for. `palette` has them in this order.
+@derive(Copy, Eq)
+pub enum Role { Floor, Wall, Hole, Card, On, Lift, Line, Edge, Field, Text, Soft, Faint, Dim, Hot, Fill, Over, Down, OnFill, Glow, Good, Warn, Bad, Code, Thread, Seam, Picked, Deep }
+
+pub fn Role.at(r: Role) -> u64 {
+    match r {
+        .Floor => 0, .Wall => 1, .Hole => 2, .Card => 3, .On => 4, .Lift => 5, .Line => 6, .Edge => 7, .Field => 8, .Text => 9, .Soft => 10, .Faint => 11, .Dim => 12, .Hot => 13,
+        .Fill => 14, .Over => 15, .Down => 16, .OnFill => 17, .Glow => 18, .Good => 19, .Warn => 20, .Bad => 21, .Code => 22, .Thread => 23, .Seam => 24, .Picked => 25, .Deep => 26,
+    }
+}
+
+/// `#1b2a4a` or `#abc`.
+pub fn colour_from(s: str) -> Option<u32> {
+    let t: str = std.text.ascii_lower_str(s.trim())
+    if t.starts_with("#") { t = t[1..t.len()].clone() }
+    if t.len() == 3 { t = "${t[0..1]}${t[0..1]}${t[1..2]}${t[1..2]}${t[2..3]}${t[2..3]}" }
+    if t.len() != 6 { return .None }
+    let n: u32 = 0
+    for i in 0..6u64 {
+        let b: u8 = t.byte(i)
+        let d: u32 = if b >= 48 && b <= 57 { (b - 48).to_u32() } else if b >= 97 && b <= 102 { (b - 87).to_u32() } else { return .None }
+        n = n * 16 + d
+    }
+    .Some(n)
+}
+
+pub fn colour_text(n: u32) -> str {
+    let digits: str = "0123456789abcdef"
+    let out: str = "#"
+    for k in [20u32, 16, 12, 8, 4, 0] { let d: u64 = ((n >> k) & 15).to_u64(); out.push(digits[d..d + 1]) }
+    out
+}
+
+priv fn channel(n: u32, by: u32) -> f64 { ((n >> by) & 255).to_f64() }
+
+/// `a` with this much of `b` in it.
+pub fn blend(a: u32, b: u32, much: f64) -> u32 {
+    let out: u32 = 0
+    for by in [16u32, 8, 0] { out = out | (((channel(a, by) + (channel(b, by) - channel(a, by)) * much).round().to_u32()) << by) }
+    out
+}
+
+/// How bright it looks, from 0 to 1, the way the web's rules for readable text count it.
+pub fn brightness(n: u32) -> f64 {
+    let sum: f64 = 0.0
+    let parts: Vec<(u32, f64)> = [(16, 0.2126), (8, 0.7152), (0, 0.0722)]
+    for p in parts {
+        let c: f64 = channel(n, p.0) / 255.0
+        sum += p.1 * (if c <= 0.04045 { c / 12.92 } else { std.f64.pow((c + 0.055) / 1.055, 2.4) })
+    }
+    sum
+}
+
+/// How well one is seen on the other: 1 for not at all, 21 for black on white.
+pub fn contrast(a: u32, b: u32) -> f64 {
+    let (x, y) = (brightness(a), brightness(b))
+    (std.num.max(x, y) + 0.05) / (std.num.min(x, y) + 0.05)
+}
+
+/// Whether dark words are read better on it than light ones.
+pub fn AppLook.light(l: AppLook) -> bool { brightness(l.back) > 0.179 }
+
+/// A colour to stand behind words. One from the middle, where nothing reads well, moves to the side it's nearer to.
+fn firm(ground: u32, light: bool) -> u32 {
+    let (ink, away): (u32, u32) = if light { (0x000000, 0xffffff) } else { (0xffffff, 0x000000) }
+    for i in 0..21u64 {
+        let c: u32 = blend(ground, away, i.to_f64() / 20.0)
+        if contrast(c, ink) >= 8.0 { return c }
+    }
+    away
+}
+
+/// The same colour, brighter or darker until it can be read on all of these.
+fn readable(ink: u32, on: Vec<u32>, least: f64) -> u32 {
+    let far: u32 = if contrast(0xffffff, on[0]) > contrast(0x000000, on[0]) { 0xffffff } else { 0x000000 }
+    for i in 0..21u64 {
+        let c: u32 = blend(ink, far, i.to_f64() / 20.0)
+        let good: bool = true
+        for o in on { good = good && contrast(c, o) >= least }
+        if good { return c }
+    }
+    far
+}
+
+/// Every colour of the app, in the order of `Role`. Whatever was asked for, words can be read.
+pub fn palette(l: AppLook) -> Vec<u32> {
+    let light: bool = l.light()
+    let black: u32 = 0x000000
+    let white: u32 = 0xffffff
+    let wall: u32 = firm(l.back, light)
+    let floor: u32 = firm(l.side ?? (if light { blend(wall, black, 0.05) } else { blend(wall, black, 0.32) }), light)
+    let card: u32 = firm(l.card ?? (if light { blend(wall, white, 0.75) } else { blend(wall, white, 0.055) }), light)
+    let grounds: Vec<u32> = [wall, card, floor]
+    let text: u32 = readable(l.text, grounds, 7.0)
+    let hot: u32 = readable(l.accent, grounds, 3.0)
+    // A button in the colour of the page wouldn't look like one.
+    let fill: u32 = if contrast(l.accent, card) < 1.6 { hot } else { l.accent }
+    let on_fill: u32 = if contrast(white, fill) >= 4.0 || contrast(white, fill) > contrast(0x101010, fill) { white } else { 0x101010 }
+    let lift: u32 = blend(card, text, 0.08)
+    let words: Vec<u32> = [wall, card, floor, lift]
+    let good: u32 = l.good ?? (if light { 0x15703b } else { 0x62d08f })
+    let warn: u32 = l.warn ?? (if light { 0x806000 } else { 0xffcf5a })
+    let bad: u32 = l.bad ?? (if light { 0xa84300 } else { 0xff9142 })
+    let field: u32 = if light { blend(card, white, 0.6) } else { floor }
+    [
+        floor, wall, blend(wall, text, 0.13), card, blend(card, l.accent, 0.16), lift, blend(card, text, 0.16), blend(card, text, 0.3), field,
+        text, readable(blend(wall, text, 0.74), words, 4.6), readable(blend(wall, text, 0.56), words, 4.5), readable(blend(wall, text, 0.42), [wall, card], 3.0), hot,
+        fill, blend(fill, white, 0.12), blend(fill, black, 0.22), on_fill, readable(blend(text, l.accent, 0.5), words, 4.5),
+        readable(good, words, 4.0), readable(warn, words, 4.0), readable(bad, words, 4.0), readable(blend(wall, text, 0.9), [field, card], 7.0), blend(wall, text, 0.36), blend(wall, text, 0.12),
+        blend(card, l.accent, 0.24), blend(fill, black, 0.6),
+    ]
+}
+
+// ---- The file ----
+
+pub fn shape_path(shelf: str) -> str { "${workshop.folder_of(shelf)}/app.json" }
+
+priv fn old_shapes(shelf: str) -> str { "${workshop.folder_of(shelf)}/app-before" }
+
+pub fn shape_from(text: str) -> AppShape {
+    let v = rl.V.of(rl.json_parse(text) ?? "{}")
+    let a = AppShape { greeting: rl.one_line(v.get("greeting").text(), 80) }
+    if v.get("look").is_obj() { a.look = look_from(v.get("look")) catch { _ => .None } }
+    for w in v.get("widgets").list() {
+        if a.widgets.len() >= MOST_WIDGETS { break }
+        let one: Widget = widget_from(w) catch { _ => continue }
+        if a.widget(one.name).is_none() { a.widgets.push(one) }
+    }
+    for b in v.get("buttons").list() {
+        let (label, say) = (rl.one_line(b.get("label").text(), 28), rl.slice16(b.get("message").text().trim(), 2000))
+        if !label.is_empty() && !say.is_empty() && a.buttons.len() < MOST_BUTTONS { a.buttons.push((label, say)) }
+    }
+    for h in v.get("hide").strs() { if workshop.one_of(h, ["discover", "build", "github"]) { workshop.add_once(mut a.hide, h) } }
+    a
+}
+
+pub fn AppShape.widget(a: AppShape, name: str) -> Option<u64> {
+    for i in 0..a.widgets.len() { if a.widgets[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn look_from(v: rl.V) -> Option<AppLook> fails { rl.Thrown } {
+    if v.get("name").is("normal") { return .None }
+    let l = AppLook { name: rl.one_line(v.get("name").text(), 24) }
+    if l.name.is_empty() { l.name = "Your own" }
+    l.back = said_colour(v, "back")? ?? fail thrown("a look needs `back`, `text` and `accent`, each like \"#0b1a2e\"")
+    l.text = said_colour(v, "text")? ?? fail thrown("a look needs `text`, too, such as \"#e6f0ff\"")
+    l.accent = said_colour(v, "accent")? ?? fail thrown("a look needs `accent`, too: the colour of buttons and of what's chosen")
+    l.card = said_colour(v, "card")?
+    l.side = said_colour(v, "side")?
+    l.good = said_colour(v, "good")?
+    l.warn = said_colour(v, "warn")?
+    l.bad = said_colour(v, "bad")?
+    .Some(l)
+}
+
+priv fn said_colour(v: rl.V, key: str) -> Option<u32> fails { rl.Thrown } {
+    let s: str = v.get(key).text()
+    if s.trim().is_empty() { return .None }
+    .Some(colour_from(s) ?? fail thrown("`$key` has to be a colour like \"#0b1a2e\", not “${rl.one_line(s, 40)}”"))
+}
+
+priv fn look_json(l: AppLook) -> str {
+    let o = rl.Obj.new()
+    o.text("name", l.name)
+    o.text("back", colour_text(l.back))
+    o.text("text", colour_text(l.text))
+    o.text("accent", colour_text(l.accent))
+    let more: Vec<(str, Option<u32>)> = [("card", l.card), ("side", l.side), ("good", l.good), ("warn", l.warn), ("bad", l.bad)]
+    for m in more { if m.1 is .Some(c) { o.text(m.0, colour_text(c)) } }
+    o.done()
+}
+
+priv fn widget_from(v: rl.V) -> Widget fails { rl.Thrown } {
+    let w = Widget {
+        name: widget_name(v.get("name").text())?, title: rl.one_line(v.get("title").text(), 60), plugin: v.get("plugin").text().trim().clone(), text: rl.slice16(v.get("text").text(), 2000),
+        with: if v.get("with").is_obj() { rl.json_canon(v.get("with").json()) ?? "{}" } else { "{}" }, show: v.get("show").text().trim().clone(), wide: v.get("wide").truthy(),
+    }
+    if w.title.is_empty() { w.title = w.name.replace("_", " ") }
+    if w.plugin.is_empty() && w.text.trim().is_empty() { fail thrown("a widget needs a `plugin` that works out what it shows, or `text`") }
+    if !w.show.is_empty() && !is_show(w.show) { fail thrown("`show` is one of ${std.text.join(show_names(), ", ")}. Leave it out for what goes with the result") }
+    w
+}
+
+priv fn widget_name(s: str) -> str fails { rl.Thrown } { workshop.plugin_name(s) catch { _ => fail thrown("a widget's name has 3 to 40 letters, digits or _, and starts with a letter, such as top_repos. What stands on it is its `title`") } }
+
+priv fn show_names() -> Vec<str> { let out: Vec<str> = []; for s in SHOWS { out.push(s.clone()) }; out }
+
+priv fn is_show(s: str) -> bool { show_names().contains(s) }
+
+priv fn widget_json(w: Widget) -> str {
+    let o = rl.Obj.new()
+    o.text("name", w.name)
+    o.text("title", w.title)
+    if !w.plugin.is_empty() { o.text("plugin", w.plugin); o.raw("with", w.with) }
+    if !w.text.is_empty() { o.text("text", w.text) }
+    if !w.show.is_empty() { o.text("show", w.show) }
+    if w.wide { o.bool("wide", true) }
+    o.done()
+}
+
+pub fn shape_json(a: AppShape) -> str {
+    let o = rl.Obj.new()
+    if a.look is .Some(l) { o.raw("look", look_json(l)) }
+    let rows: Vec<str> = []
+    for w in a.widgets { rows.push(widget_json(w)) }
+    o.raw("widgets", rl.json_arr(rows))
+    let buttons: Vec<str> = []
+    for b in a.buttons { let x = rl.Obj.new(); x.text("label", b.0); x.text("message", b.1); buttons.push(x.done()) }
+    o.raw("buttons", rl.json_arr(buttons))
+    if !a.greeting.is_empty() { o.text("greeting", a.greeting) }
+    o.raw("hide", rl.json_list(a.hide))
+    o.done()
+}
+
+pub fn read_shape(shelf: str) -> AppShape needs { std.sys.Fs } { if shelf.is_empty() { AppShape {} } else { shape_from(std.sys.Fs.read_text(shape_path(shelf)) ?? "{}") } }
+
+/// Changes when the file does, or a plugin. Cheap enough to be asked every second.
+pub fn shape_mark(shelf: str) -> str needs { std.sys.Fs } {
+    if shelf.is_empty() { return "" }
+    let o: str = ""
+    for p in [shape_path(shelf), plugins_dir(shelf)] { if (try std.sys.Fs.stat(p)) is .Ok(s) { o.push("${s.modified.ns}/${s.len} ") } else { o.push("- ") } }
+    // A change by hand to a file in the folder doesn't change the folder.
+    for e in std.sys.Fs.list(plugins_dir(shelf)) ?? [] { if e.name.ends_with(".json") && (try std.sys.Fs.stat("${plugins_dir(shelf)}/${e.name}")) is .Ok(s) { o.push("${s.modified.ns} ") } }
+    o
+}
+
+priv fn shape_numbers(shelf: str) -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = []
+    for e in std.sys.Fs.list(old_shapes(shelf)) ?? [] {
+        if !e.name.ends_with(".json") { continue }
+        let n: f64 = std.num.parse_f64(e.name[0..e.name.len() - 5]) catch { _ => continue }
+        out.push(n.to_u64())
+    }
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+pub fn can_undo_shape(shelf: str) -> bool needs { std.sys.Fs } { !shape_numbers(shelf).is_empty() }
+
+/// Keeps a new shape, and lays the one that was there with the older ones.
+pub fn keep_shape(shelf: str, a: AppShape) needs { std.sys.Fs } fails { rl.Thrown } {
+    let was: AppShape = read_shape(shelf)
+    if was == a { return }
+    let had: Vec<u64> = shape_numbers(shelf)
+    write_whole("${old_shapes(shelf)}/${if had.is_empty() { 1 } else { had[had.len() - 1] + 1 }}.json", "${rl.json_pretty(shape_json(was))}\n")?
+    if had.len() >= MOST_SHAPES { let _ = try std.sys.Fs.remove("${old_shapes(shelf)}/${had[0]}.json") }
+    write_whole(shape_path(shelf), "${rl.json_pretty(shape_json(a))}\n")?
+}
+
+/// Goes back to the shape before.
+pub fn undo_shape(shelf: str) -> AppShape needs { std.sys.Fs } fails { rl.Thrown } {
+    let had: Vec<u64> = shape_numbers(shelf)
+    if had.is_empty() { fail thrown("nothing about the app was changed yet, so there's nothing to go back to") }
+    let last: str = "${old_shapes(shelf)}/${had[had.len() - 1]}.json"
+    let a: AppShape = shape_from(std.sys.Fs.read_text(last) ?? fail thrown("the shape before can't be read"))
+    write_whole(shape_path(shelf), "${rl.json_pretty(shape_json(a))}\n")?
+    let _ = try std.sys.Fs.remove(last)
+    a
+}
+
+// ---- What a widget shows ----
+
+/// A field in a widget: what it's for in the plugin, the words on it, and what's in it at first.
+pub struct Asks { pub name: str, pub label: str, pub start: str }
+
+pub fn Widget.asks(w: Widget) -> Vec<Asks> {
+    let out: Vec<Asks> = []
+    let v = rl.V.of(w.with)
+    for k in v.keys() {
+        let x: rl.V = v.get(k)
+        if x.is_obj() && x.get("ask").is_str() { out.push(Asks { name: k.clone(), label: rl.one_line(x.get("ask").text(), 60), start: if x.get("start").is_str() { x.get("start").text() } else if x.get("start").nullish() { "" } else { x.get("start").json() } }) }
+    }
+    out
+}
+
+/// What came of working out a widget.
+pub struct Shown {
+    /// Why there's nothing to see.
+    pub why: str = "",
+    /// It waits for the user to type something.
+    pub waits: bool = false,
+    pub show: str = "",
+    /// JSON.
+    pub answer: str = "",
+}
+
+/// What somebody typed, the way the plugin takes it.
+fn typed_json(shape: str, value: str) -> str {
+    if shape == "yes/no" { return if workshop.one_of(std.text.ascii_lower_str(value), ["yes", "true", "on", "1"]) { "true" } else { "false" } }
+    if workshop.one_of(shape, ["text", "address", "time"]) { return rl.jstr(value) }
+    let json: str = rl.json_parse(value) ?? ""
+    if json.is_empty() { rl.jstr(value) } else { json }
+}
+
+priv fn repo_facts(r: workshop.Repo) -> str {
+    let o = rl.Obj.new()
+    o.text("repo", r.name)
+    o.text("about", rl.one_line(r.about, 200))
+    o.text("language", r.language)
+    o.int("stars", r.stars)
+    o.int("gained", r.gained)
+    o.done()
+}
+
+/// What the app knows, as plain lists. All of it is on this Mac already: a widget never makes the app ask anybody.
+priv fn app_data(which: str, shelf: str) -> str needs { std.sys.Fs } {
+    let rows: Vec<str> = []
+    let bad: Vec<str> = []
+    match which {
+        "trending" => for r in trend_from(std.sys.Fs.read_text(trend_path(shelf)) ?? "{}").repos { rows.push(repo_facts(r)) },
+        "kept" => for r in keepers_from(std.sys.Fs.read_text(keepers_path(shelf)) ?? "{}").repos { if rows.len() < 300 { rows.push(repo_facts(r)) } },
+        "rising" => {
+            let f: Feed = feed_from(std.sys.Fs.read_text(feed_path(shelf)) ?? "{}")
+            for c in f.small { rows.push(repo_facts(workshop.Repo { name: c.repo.clone(), about: c.about.clone(), language: c.language.clone(), stars: c.stars, gained: c.gained })) }
+        },
+        "projects" => for s in read_shelf(shelf, mut bad) {
+            let o = rl.Obj.new()
+            o.text("repo", s.teardown.repo)
+            o.int("parts", s.teardown.parts.len())
+            let ran: u64 = 0
+            for p in s.teardown.parts { if p.fared.is_some() { ran += 1 } }
+            o.int("tried", ran)
+            rows.push(o.done())
+        },
+        _ => for s in read_shelf(shelf, mut bad) {
+            for p in s.teardown.parts {
+                if rows.len() >= 2000 { break }
+                let o = rl.Obj.new()
+                o.text("part", p.id)
+                o.text("repo", p.repo)
+                o.text("about", rl.one_line(p.about, 160))
+                o.text("language", p.lang.label())
+                o.text("license", p.license)
+                rows.push(o.done())
+            }
+        },
+    }
+    rl.json_arr(rows)
+}
+
+/// All a widget's plugin is given, or None when the user has to type something first.
+priv fn widget_given(w: Widget, takes: Vec<workshop.Port>, typed: Vec<(str, str)>, shelf: str) -> Option<str> needs { std.sys.Fs } fails { rl.Thrown } {
+    let o = rl.Obj.new()
+    let v = rl.V.of(w.with)
+    for k in v.keys() {
+        let shape: str = ""
+        let free: bool = false
+        for t in takes { if t.name == k { shape = t.shape.label().clone(); free = t.free } }
+        let x: rl.V = v.get(k)
+        if x.is_obj() && x.get("app").is_str() {
+            let which: str = x.get("app").text()
+            if !workshop.one_of(which, ["projects", "parts", "trending", "rising", "kept"]) { fail thrown("the app has no “${rl.one_line(which, 40)}”. It has ${data_names()}") }
+            o.raw(k, app_data(which, shelf))
+        } else if x.is_obj() && x.get("ask").is_str() {
+            let now: str = if x.get("start").is_str() { x.get("start").text() } else if x.get("start").nullish() { "" } else { x.get("start").json() }
+            for t in typed { if t.0 == k { now = t.1.clone() } }
+            if now.trim().is_empty() {
+                if free { continue }
+                return .None
+            }
+            o.raw(k, typed_json(shape, now))
+        } else { o.val(k, x) }
+    }
+    .Some(o.done())
+}
+
+priv fn data_names() -> str { let out: Vec<str> = []; for d in APP_DATA { out.push(d.clone()) }; std.text.join(out, ", ") }
+
+/// What goes with a result, when nobody said it.
+pub fn show_for(said: str, answer: str) -> str {
+    if !said.is_empty() { return said.clone() }
+    let v = rl.V.of(answer)
+    if v.is_str() { return if v.text().trim().starts_with("<svg") || v.text().trim().starts_with("<?xml") { "picture" } else { "text" } }
+    if v.is_list() {
+        let (numbers, tables, pairs) = (true, true, true)
+        for x in v.list() {
+            numbers = numbers && is_number(x)
+            tables = tables && x.is_obj()
+            pairs = pairs && x.is_list() && x.len() == 2 && is_number(x.at(1))
+        }
+        return if v.len() == 0 { "list" } else if numbers { "line" } else if pairs { "bars" } else if tables { "table" } else { "list" }
+    }
+    if v.is_obj() {
+        let numbers: bool = true
+        for k in v.keys() { numbers = numbers && is_number(v.get(k)) }
+        return if numbers { "bars" } else { "table" }
+    }
+    if is_number(v) { "number" } else { "text" }
+}
+
+pub fn is_number(v: rl.V) -> bool { let j: str = v.json(); !v.is_str() && !v.is_obj() && !v.is_list() && j != "true" && j != "false" && j != "null" && v.num().is_some() }
+
+/// Works out what a widget shows now. A widget that can't says why; the others go on.
+pub fn show_widget(w: Widget, typed: Vec<(str, str)>, set: Settings) -> Shown needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if w.plugin.is_empty() { return Shown { show: "text", answer: rl.jstr(w.text) } }
+    try { shown_or_why(w, typed, set)? } catch { e => Shown { why: e.msg.clone() } }
+}
+
+priv fn shown_or_why(w: Widget, typed: Vec<(str, str)>, set: Settings) -> Shown needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { rl.Thrown } {
+    let own: str = written_plugin(set.shelf, w.plugin) ?? fail thrown("there is no plugin called “${rl.one_line(w.plugin, 40)}”. Make it with make_plugin first")
+    let takes: Vec<workshop.Port> = workshop.said_ports(rl.V.of(own).get("takes"))
+    let .Some(given) = widget_given(w, takes, typed, set.shelf)? else { return Shown { waits: true } }
+    let r: PluginRun = use_plugin(w.plugin, rl.V.of(given), set)?
+    if r.more > 0 { fail thrown("${w.plugin} gives more than a widget can show. Let it give less, such as the first ten") }
+    Shown { show: show_for(w.show, r.answer), answer: r.answer }
+}
+
+// ---- What an AI can do with it ----
+
+/// The widgets that a plugin is needed for.
+pub fn widgets_with(shelf: str, plugin: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for w in read_shape(shelf).widgets { if w.plugin == plugin { out.push(w.name.clone()) } }
+    out
+}
+
+pub fn change_app(args: rl.V, set: Settings) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { rl.Thrown } {
+    let o = rl.Obj.new()
+    if args.get("undo").truthy() {
+        let a: AppShape = undo_shape(set.shelf)?
+        o.raw("now", shape_json(a))
+        o.text("next", "The app is back to how it was before the last change. undo again goes one further.")
+        return o.done()
+    }
+    let a: AppShape = read_shape(set.shelf)
+    let was: AppShape = a.clone()
+    let said: Vec<str> = []
+    if args.get("look").is_obj() {
+        a.look = look_from(args.get("look"))?
+        if a.look is .Some(l) {
+            let p: Vec<u32> = palette(l)
+            o.text("look", "${l.name}, ${if l.light() { "light" } else { "dark" }}")
+            if p[Role.Wall.at()] != l.back { said.push("Nothing reads well on `back`, so it became ${colour_text(p[Role.Wall.at()])}.") }
+            if p[Role.Text.at()] != l.text { said.push("`text` was hard to read on that, so it became ${colour_text(p[Role.Text.at()])}.") }
+            if p[Role.Hot.at()] != l.accent { said.push("`accent` was hard to see on that, so signs and lines use ${colour_text(p[Role.Hot.at()])}.") }
+        } else { o.text("look", "the app's own colours") }
+    }
+    let one: rl.V = args.get("widget")
+    if one.is_obj() {
+        let name: str = widget_name(one.get("name").text())?
+        let at: Option<u64> = a.widget(name)
+        if one.get("remove").truthy() {
+            let i: u64 = at ?? fail thrown("there is no widget called $name")
+            let left: Vec<Widget> = []
+            for k in 0..a.widgets.len() { if k != i { left.push(a.widgets[k].clone()) } }
+            a.widgets = move left
+            o.text("widget", "$name is gone")
+        } else {
+            // Only what's new has to be said for one that's there.
+            let mix = rl.Obj.new()
+            let old: str = if at is .Some(i) { widget_json(a.widgets[i]) } else { "{}" }
+            let had = rl.V.of(old)
+            for k in ["name", "title", "plugin", "text", "with", "show", "wide"] { if !one.get(k).nullish() { mix.val(k, one.get(k)) } else if !had.get(k).nullish() { mix.val(k, had.get(k)) } }
+            let both: str = mix.done()
+            let w: Widget = widget_from(rl.V.of(both))?
+            if at.is_none() && a.widgets.len() >= MOST_WIDGETS { fail thrown("there are $MOST_WIDGETS widgets already, and more don't fit. Take one away first") }
+            let s: Shown = show_widget(w, [], set)
+            if !s.why.is_empty() { fail thrown("the widget can't show anything, so it wasn't added. ${s.why}") }
+            if s.waits && w.asks().is_empty() { fail thrown("the plugin isn't given all it needs. Say it in `with`") }
+            if s.show == "picture" && s.answer.len() > 0 && !rl.V.of(s.answer).text().contains("<svg") { fail thrown("`show` is picture, but ${w.plugin} doesn't give an SVG") }
+            // Drawn once to see, so nobody is told that an empty picture is there.
+            let misses: Vec<str> = []
+            if s.show == "picture" && s.answer.len() > 0 {
+                let p: Picture = draw_picture(rl.V.of(s.answer).text(), 0x808080) catch { e => fail thrown("the widget would be empty, so it wasn't added. ${e.msg}") }
+                misses = p.misses.clone()
+            }
+            if at is .Some(i) { a.widgets[i] = w.clone() } else { a.widgets.push(w.clone()) }
+            o.text("widget", w.name)
+            o.text("shows", if s.waits { "nothing until the user types something" } else { "as ${s.show}: ${rl.slice16(s.answer, 1500)}" })
+            if !misses.is_empty() { o.text("notDrawn", "The app can't draw ${std.text.join(misses, ", ")}, so the picture shows without. Change the plugin if that matters") }
+        }
+    }
+    if args.get("buttons").is_list() {
+        a.buttons = []
+        let x = rl.Obj.new()
+        x.val("buttons", args.get("buttons"))
+        let text: str = x.done()
+        a.buttons = shape_from(text).buttons
+        if a.buttons.len() < args.get("buttons").len() { fail thrown("each of up to $MOST_BUTTONS buttons needs a `label` of up to 28 letters and a `message`") }
+    }
+    if args.get("greeting").is_str() { a.greeting = rl.one_line(args.get("greeting").text(), 80) }
+    if args.get("hide").is_list() {
+        a.hide = []
+        for h in args.get("hide").strs() {
+            if !workshop.one_of(h, ["discover", "build", "github"]) { fail thrown("only discover, build and github can be put away: without the others there's no way back") }
+            workshop.add_once(mut a.hide, h)
+        }
+    }
+    if a != was { keep_shape(set.shelf, a)? }
+    if a == was && args.keys().is_empty() {
+        o.raw("now", shape_json(a))
+        o.raw("plugins", rl.json_list(plugin_names(set.shelf)))
+        o.text("next", "This is what was changed about the app so far. A widget shows what a plugin gives, so make that with make_plugin first.")
+        return o.done()
+    }
+    if a == was { said.push("The app was like that already.") }
+    said.push("The ReapoLens app shows it within about a second when it's open, without a restart. ${if one.is_obj() { "Widgets are on its Board page. " } else { "" }}undo: true takes it back.")
+    o.text("next", std.text.join(said, " "))
+    o.done()
+}
+
+priv fn plugin_names(shelf: str) -> Vec<str> needs { std.sys.Fs } { let out: Vec<str> = []; for p in written_plugins(shelf) { out.push(p.0.clone()) }; out }

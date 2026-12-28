@@ -1,0 +1,586 @@
+/// Pictures a plugin gives, as dots. The drawing kit knows shapes, lines and straight gradients, but no words, no `hsl()`
+/// and no style sheets, and those are in most pictures an AI writes. So they're turned into what it does know first:
+/// a letter becomes the shape it has in one of the Mac's fonts.
+namespace repolen
+
+/// So wide and high a picture is at most, in dots.
+const PICTURE_W: f64 = 1400.0
+const PICTURE_H: f64 = 900.0
+/// More letters than this are a book.
+const MOST_LETTERS: u64 = 4000
+
+pub struct Picture {
+    pub w: u64 = 0,
+    pub h: u64 = 0,
+    pub dots: Vec<u8> = [],
+    /// What's in it that can't be drawn: `filter`, `mask`.
+    pub misses: Vec<str> = [],
+}
+
+// ---- Letters ----
+
+/// One font file, and where its tables are.
+struct Face { raw: Vec<u8>, em: f64, long: bool, glyf: u64, loca: u64, hmtx: u64, wide: u64, count: u64, cmap: u64, big: bool }
+
+priv fn be16(b: [u8], at: u64) -> u64 { if at + 2 > b.len() { 0 } else { b[at].to_u64() * 256 + b[at + 1].to_u64() } }
+priv fn be32(b: [u8], at: u64) -> u64 { be16(b, at) * 65536 + be16(b, at + 2) }
+priv fn signed16(b: [u8], at: u64) -> f64 { let n: u64 = be16(b, at); if n >= 32768 { n.to_f64() - 65536.0 } else { n.to_f64() } }
+
+/// A TrueType file, or the `nth` font in a collection.
+fn face_of(move raw: Vec<u8>, nth: u64) -> Option<Face> {
+    let start: u64 = 0
+    if be32(raw, 0) == 0x74746366 {
+        if nth >= be32(raw, 8) { return .None }
+        start = be32(raw, 12 + nth * 4)
+    }
+    let (head, maxp, hhea, hmtx, loca, glyf, cmap): (u64, u64, u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0, 0, 0)
+    for i in 0..be16(raw, start + 4) {
+        let at: u64 = start + 12 + i * 16
+        let to: u64 = be32(raw, at + 8)
+        match be32(raw, at) {
+            0x68656164 => head = to,
+            0x6d617870 => maxp = to,
+            0x68686561 => hhea = to,
+            0x686d7478 => hmtx = to,
+            0x6c6f6361 => loca = to,
+            0x676c7966 => glyf = to,
+            0x636d6170 => cmap = to,
+            _ => {},
+        }
+    }
+    if head == 0 || maxp == 0 || hhea == 0 || hmtx == 0 || loca == 0 || glyf == 0 || cmap == 0 { return .None }
+    // The table with every letter if there is one, else the usual one.
+    let (at, big): (u64, bool) = (0, false)
+    for i in 0..be16(raw, cmap + 2) {
+        let sub: u64 = cmap + be32(raw, cmap + 8 + i * 8)
+        let kind: u64 = be16(raw, sub)
+        if kind == 12 { at = sub; big = true } else if kind == 4 && !big { at = sub }
+    }
+    let em: f64 = be16(raw, head + 18).to_f64()
+    if at == 0 || em < 16.0 { return .None }
+    let (long, wide, count): (bool, u64, u64) = (be16(raw, head + 50) == 1, be16(raw, hhea + 34), be16(raw, maxp + 4))
+    if wide == 0 { return .None }
+    .Some(Face { raw: move raw, em, long, glyf, loca, hmtx, wide, count, cmap: at, big })
+}
+
+/// The number of a letter's shape, 0 if the font hasn't got it.
+fn Face.shape(f: Face, letter: u64) -> u64 {
+    let b: [u8] = f.raw
+    if f.big {
+        let (lo, hi): (u64, u64) = (0, be32(b, f.cmap + 12))
+        while lo < hi {
+            let mid: u64 = (lo + hi) / 2
+            let at: u64 = f.cmap + 16 + mid * 12
+            if letter < be32(b, at) { hi = mid } else if letter > be32(b, at + 4) { lo = mid + 1 } else { return be32(b, at + 8) + letter - be32(b, at) }
+        }
+        return 0
+    }
+    if letter > 65535 { return 0 }
+    let twice: u64 = be16(b, f.cmap + 6)
+    for i in 0..twice / 2 {
+        if letter > be16(b, f.cmap + 14 + i * 2) { continue }
+        let first: u64 = be16(b, f.cmap + 16 + twice + i * 2)
+        if letter < first { return 0 }
+        let delta: u64 = be16(b, f.cmap + 16 + twice * 2 + i * 2)
+        let spot: u64 = f.cmap + 16 + twice * 3 + i * 2
+        let off: u64 = be16(b, spot)
+        if off == 0 { return (letter + delta) % 65536 }
+        let g: u64 = be16(b, spot + off + (letter - first) * 2)
+        return if g == 0 { 0 } else { (g + delta) % 65536 }
+    }
+    0
+}
+
+fn Face.step(f: Face, shape: u64) -> f64 { be16(f.raw, f.hmtx + std.num.min(shape, f.wide - 1) * 4).to_f64() }
+
+/// How a shape is put down: size, slant and place.
+@derive(Copy)
+struct Put { a: f64, b: f64, c: f64, d: f64, x: f64, y: f64 }
+
+priv fn Put.at(p: Put, x: f64, y: f64) -> str { "${cents(p.a * x + p.c * y + p.x)} ${cents(p.b * x + p.d * y + p.y)}" }
+
+priv fn cents(x: f64) -> str { let n: f64 = (x * 100.0).round() / 100.0; "$n" }
+
+@derive(Copy)
+priv struct Dot { x: f64, y: f64, on: bool }
+
+/// A shape's outline as path data. Some shapes are made of others: an ä is an a and two dots.
+fn Face.outline(f: Face, shape: u64, p: Put, deep: u64, mut out: str) {
+    if shape >= f.count || deep > 5 { return }
+    let b: [u8] = f.raw
+    let from: u64 = if f.long { be32(b, f.loca + shape * 4) } else { be16(b, f.loca + shape * 2) * 2 }
+    let till: u64 = if f.long { be32(b, f.loca + shape * 4 + 4) } else { be16(b, f.loca + shape * 2 + 2) * 2 }
+    if till <= from || f.glyf + till > b.len() { return }
+    let at: u64 = f.glyf + from
+    let rings: u64 = be16(b, at)
+    at += 10
+    if rings >= 32768 {
+        for _ in 0..16u64 {
+            let (how, other): (u64, u64) = (be16(b, at), be16(b, at + 2))
+            at += 4
+            let (dx, dy): (f64, f64) = (0.0, 0.0)
+            if how & 1 != 0 { dx = signed16(b, at); dy = signed16(b, at + 2); at += 4 } else {
+                let (hi, lo): (f64, f64) = ((be16(b, at) / 256).to_f64(), (be16(b, at) % 256).to_f64())
+                dx = if hi >= 128.0 { hi - 256.0 } else { hi }
+                dy = if lo >= 128.0 { lo - 256.0 } else { lo }
+                at += 2
+            }
+            if how & 2 == 0 { dx = 0.0; dy = 0.0 }
+            let (sa, sb, sc, sd): (f64, f64, f64, f64) = (1.0, 0.0, 0.0, 1.0)
+            if how & 8 != 0 { sa = signed16(b, at) / 16384.0; sd = sa; at += 2 }
+            else if how & 64 != 0 { sa = signed16(b, at) / 16384.0; sd = signed16(b, at + 2) / 16384.0; at += 4 }
+            else if how & 128 != 0 { sa = signed16(b, at) / 16384.0; sb = signed16(b, at + 2) / 16384.0; sc = signed16(b, at + 4) / 16384.0; sd = signed16(b, at + 6) / 16384.0; at += 8 }
+            let q: Put = Put { a: p.a * sa + p.c * sb, b: p.b * sa + p.d * sb, c: p.a * sc + p.c * sd, d: p.b * sc + p.d * sd, x: p.a * dx + p.c * dy + p.x, y: p.b * dx + p.d * dy + p.y }
+            f.outline(other, q, deep + 1, mut out)
+            if how & 32 == 0 { return }
+        }
+        return
+    }
+    if rings == 0 { return }
+    let ends: Vec<u64> = []
+    for i in 0..rings { ends.push(be16(b, at + i * 2)) }
+    let dots: u64 = ends[rings - 1] + 1
+    at += rings * 2
+    at += 2 + be16(b, at)
+    let flags: Vec<u64> = []
+    while flags.len() < dots {
+        if at >= b.len() { return }
+        let g: u64 = b[at].to_u64()
+        at += 1
+        flags.push(g)
+        if g & 8 != 0 {
+            if at >= b.len() { return }
+            for _ in 0..b[at].to_u64() { flags.push(g) }
+            at += 1
+        }
+    }
+    let (xs, ys): (Vec<f64>, Vec<f64>) = ([], [])
+    for side in 0..2u64 {
+        let (short, same): (u64, u64) = if side == 0 { (2, 16) } else { (4, 32) }
+        let now: f64 = 0.0
+        for i in 0..dots {
+            if flags[i] & short != 0 {
+                if at >= b.len() { return }
+                now += if flags[i] & same != 0 { b[at].to_f64() } else { 0.0 - b[at].to_f64() }
+                at += 1
+            } else if flags[i] & same == 0 { now += signed16(b, at); at += 2 }
+            if side == 0 { xs.push(now) } else { ys.push(now) }
+        }
+    }
+    let first: u64 = 0
+    for end in ends {
+        if end + 1 > dots { return }
+        if end >= first + 1 {
+            let ring: Vec<Dot> = []
+            for i in first..end + 1 { ring.push(Dot { x: xs[i], y: ys[i], on: flags[i] & 1 != 0 }) }
+            ring_path(ring, p, mut out)
+        }
+        first = end + 1
+    }
+}
+
+/// One closed line. Between two dots that only pull at it lies one that it goes through.
+priv fn ring_path(ring: Vec<Dot>, p: Put, mut out: str) {
+    let n: u64 = ring.len()
+    let lead: Option<u64> = .None
+    for i in 0..n { if ring[i].on { lead = .Some(i); break } }
+    let start: Dot = if lead is .Some(i) { ring[i] } else { Dot { x: (ring[0].x + ring[n - 1].x) / 2.0, y: (ring[0].y + ring[n - 1].y) / 2.0, on: true } }
+    // From the dot after the start, once around.
+    let base: u64 = if lead is .Some(i) { i + 1 } else { 0 }
+    let left: u64 = if lead.is_some() { n - 1 } else { n }
+    out.push("M${p.at(start.x, start.y)}")
+    let pull: Option<Dot> = .None
+    for k in 0..left {
+        let d: Dot = ring[(base + k) % n]
+        if pull is .Some(q) {
+            if d.on { out.push("Q${p.at(q.x, q.y)} ${p.at(d.x, d.y)}"); pull = .None }
+            else { out.push("Q${p.at(q.x, q.y)} ${p.at((q.x + d.x) / 2.0, (q.y + d.y) / 2.0)}"); pull = .Some(d) }
+        } else if d.on { out.push("L${p.at(d.x, d.y)}") } else { pull = .Some(d) }
+    }
+    if pull is .Some(q) { out.push("Q${p.at(q.x, q.y)} ${p.at(start.x, start.y)}") }
+    out.push("Z")
+}
+
+/// The fonts a picture has asked for so far.
+priv struct Letters { names: Vec<str>, faces: Vec<Option<Face>>, left: u64, missing: bool }
+
+const FONTS: str = "/System/Library/Fonts"
+
+priv fn Letters.face(mut l: Letters, name: str) -> u64 needs { std.sys.Fs } {
+    for i in 0..l.names.len() { if l.names[i] == name { return i } }
+    let nth: u64 = if name.ends_with("#1") { 1 } else { 0 }
+    let file: str = name.replace("#1", "")
+    let raw: Vec<u8> = std.sys.Fs.read("$FONTS/$file") ?? []
+    l.names.push(name.clone())
+    l.faces.push(face_of(move raw, nth))
+    l.names.len() - 1
+}
+
+priv fn font_file(family: str, bold: bool) -> str {
+    let f: str = std.text.ascii_lower_str(family)
+    for w in ["mono", "menlo", "courier", "consolas", "code"] { if f.contains(w) { return if bold { "Menlo.ttc#1" } else { "Menlo.ttc" } } }
+    let sans: bool = f.contains("sans")
+    for w in ["serif", "georgia", "times", "garamond"] { if f.contains(w) && !sans { return if bold { "Supplemental/Georgia Bold.ttf" } else { "Supplemental/Georgia.ttf" } } }
+    if bold { "Supplemental/Arial Bold.ttf" } else { "Supplemental/Arial.ttf" }
+}
+
+// ---- What a tag says ----
+
+/// How words look here: what a tag says itself, or what the ones around it said.
+priv struct Hand { size: f64 = 16.0, bold: bool = false, family: str = "", anchor: str = "", line: str = "", gap: f64 = 0.0 }
+
+/// `12`, `12px`, `1.5em`; the first one of a list.
+priv fn length(s: str, size: f64) -> Option<f64> {
+    let t: str = s.trim().replace(",", " ")
+    for w in t.split(" ") {
+        if w.is_empty() { continue }
+        let (num, by): (str, f64) = if w.ends_with("rem") { (w[0..w.len() - 3].clone(), 16.0) } else if w.ends_with("em") { (w[0..w.len() - 2].clone(), size) } else if w.ends_with("px") { (w[0..w.len() - 2].clone(), 1.0) } else if w.ends_with("pt") { (w[0..w.len() - 2].clone(), 4.0 / 3.0) } else if w.ends_with("%") { (w[0..w.len() - 1].clone(), size / 100.0) } else { (w.clone(), 1.0) }
+        let n: f64 = std.num.parse_f64(num) catch { _ => return .None }
+        return if n > -100000.0 && n < 100000.0 { .Some(n * by) } else { .None }
+    }
+    .None
+}
+
+/// One tag's own words about itself: attributes, and style over them.
+priv struct Says { attrs: Vec<(str, str)>, style: Vec<(str, str)> }
+
+priv fn Says.get(s: Says, k: str) -> str {
+    for i in 0..s.style.len() { let j: u64 = s.style.len() - 1 - i; if s.style[j].0 == k { return s.style[j].1.clone() } }
+    for a in s.attrs { if a.0 == k { return a.1.clone() } }
+    ""
+}
+
+priv fn style_pairs(s: str, mut out: Vec<(str, str)>) {
+    for d in s.split(";") {
+        let at: u64 = std.text.find(d, ":") ?? continue
+        let v: str = d[at + 1..d.len()].trim().replace("!important", "")
+        let k: str = std.text.ascii_lower_str(d[0..at].trim())
+        if !k.is_empty() && !v.trim().is_empty() { out.push((k, v.trim().clone())) }
+    }
+}
+
+priv fn Hand.next(h: Hand, s: Says) -> Hand {
+    let n: Hand = Hand { size: h.size, bold: h.bold, family: h.family.clone(), anchor: h.anchor.clone(), line: h.line.clone(), gap: h.gap }
+    if length(s.get("font-size"), h.size) is .Some(x) { n.size = std.num.max(x, 0.0) }
+    let w: str = s.get("font-weight")
+    if !w.is_empty() { n.bold = w == "bold" || w == "bolder" || ((std.num.parse_f64(w) catch { _ => 400.0 }) >= 600.0) }
+    if !s.get("font-family").is_empty() { n.family = s.get("font-family") }
+    if !s.get("text-anchor").is_empty() { n.anchor = s.get("text-anchor") }
+    let line: str = s.get("dominant-baseline")
+    if line.is_empty() { line = s.get("alignment-baseline") }
+    if !line.is_empty() { n.line = line.clone() }
+    if length(s.get("letter-spacing"), n.size) is .Some(x) { n.gap = x }
+    n
+}
+
+/// How far down words go for what's said about their line, in sizes.
+priv fn line_drop(line: str) -> f64 {
+    match line { "middle" => 0.26, "central" => 0.35, "hanging" | "text-before-edge" | "text-top" => 0.73, "ideographic" | "text-after-edge" | "text-bottom" => -0.21, _ => 0.0 }
+}
+
+/// `hsl(200, 80%, 50%)` as the kit knows it.
+fn hsl_hex(inside: str) -> Option<str> {
+    let four: str = inside.replace(",", " ")
+    let clean: str = four.replace("/", " ")
+    let n: Vec<f64> = []
+    for w in clean.split(" ") {
+        if w.is_empty() { continue }
+        let pct: bool = w.ends_with("%")
+        let bare: str = w.replace("%", "")
+        let num: str = bare.replace("deg", "")
+        let x: f64 = std.num.parse_f64(num) catch { _ => return .None }
+        n.push(if n.len() == 3 && !pct { x * 100.0 } else { x })
+    }
+    if n.len() < 3 { return .None }
+    let turns: f64 = n[0] / 360.0
+    let h: f64 = (turns - turns.floor()) * 12.0
+    let s: f64 = std.num.clamp(n[1] / 100.0, 0.0, 1.0)
+    let l: f64 = std.num.clamp(n[2] / 100.0, 0.0, 1.0)
+    let a: f64 = s * std.num.min(l, 1.0 - l)
+    let rgb: u32 = 0
+    for off in [0.0f64, 8.0, 4.0] {
+        let k: f64 = off + h
+        if k >= 12.0 { k -= 12.0 }
+        let c: f64 = l - a * std.num.max(-1.0, std.num.min(std.num.min(k - 3.0, 9.0 - k), 1.0))
+        rgb = rgb * 256 + (std.num.clamp(c, 0.0, 1.0) * 255.0).round().to_u32()
+    }
+    if n.len() == 3 { return .Some(colour_text(rgb)) }
+    let (r, g, b): (u32, u32, u32) = ((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255)
+    .Some("rgba($r,$g,$b,${cents(std.num.clamp(n[3] / 100.0, 0.0, 1.0))})")
+}
+
+/// A value with colours the kit knows. `currentColor` is the app's own colour for words, so a picture fits every look.
+priv fn known_colours(v: str, ink: str) -> str {
+    let s: str = v.replace("currentColor", ink)
+    if s.contains("currentcolor") { s = s.replace("currentcolor", ink) }
+    for _ in 0..64u64 {
+        let at: u64 = std.text.find(s, "hsl") ?? break
+        let rest: str = s[at..s.len()].clone()
+        let (open, shut): (u64, u64) = (std.text.find(rest, "(") ?? break, std.text.find(rest, ")") ?? break)
+        if open > 4 || shut < open { break }
+        let hex: str = hsl_hex(rest[open + 1..shut]) ?? "#888888"
+        s = "${s[0..at]}$hex${rest[shut + 1..rest.len()]}"
+    }
+    s
+}
+
+// ---- Style sheets ----
+
+/// The simple rules of a style sheet: a tag, a `.class` or an `#id`, with what they say.
+priv fn sheet_rules(css: str, mut out: Vec<(str, str)>) {
+    let text: str = css.clone()
+    for _ in 0..200u64 {
+        let a: u64 = std.text.find(text, "/*") ?? break
+        let rest: str = text[a + 2..text.len()].clone()
+        let e: u64 = std.text.find(rest, "*/") ?? break
+        text = "${text[0..a]} ${rest[e + 2..rest.len()]}"
+    }
+    for r in text.split("}") {
+        let at: u64 = std.text.find(r, "{") ?? continue
+        let said: str = r[at + 1..r.len()].trim().clone()
+        let whos: str = r[0..at].clone()
+        for who in whos.split(",") { if out.len() < 400 && !who.trim().is_empty() { out.push((who.trim().clone(), said.clone())) } }
+    }
+}
+
+priv fn rule_fits(who: str, tag: str, id: str, classes: str) -> bool {
+    if who == tag || who == "*" { return true }
+    if who.starts_with("#") { return who[1..who.len()] == id }
+    let dot: u64 = std.text.find(who, ".") ?? return false
+    if dot > 0 && who[0..dot] != tag { return false }
+    for c in classes.split(" ") { if !c.is_empty() && c == who[dot + 1..who.len()] { return true } }
+    false
+}
+
+// ---- The whole picture ----
+
+/// Some words in one hand, on their way to a line.
+priv struct Bit { words: str, hand: Hand, open: str, tags: u64, x: Option<f64>, y: Option<f64>, dx: f64, dy: f64 }
+
+priv fn tag_text(name: str, s: Says, ink: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<$name")
+    for a in s.attrs {
+        if a.0 == "style" || a.0 == "class" { continue }
+        out.push_str(" ${a.0}=\"")
+        xml.escape_attr(mut out, known_colours(a.1, ink))
+        out.push_str("\"")
+    }
+    if !s.style.is_empty() {
+        let all: str = ""
+        for d in s.style { all.push("${d.0}:${d.1};") }
+        out.push_str(" style=\"")
+        xml.escape_attr(mut out, known_colours(all, ink))
+        out.push_str("\"")
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Lays the words of one `<text>` out and writes them as shapes.
+priv fn lay(bits: Vec<Bit>, mut l: Letters, mut out: str) needs { std.sys.Fs } {
+    let (px, py): (f64, f64) = (0.0, 0.0)
+    let i: u64 = 0
+    // What's before the first letter and behind the last doesn't count.
+    while i < bits.len() {
+        let j: u64 = i + 1
+        while j < bits.len() && bits[j].x.is_none() { j += 1 }
+        if bits[i].x is .Some(x) { px = x }
+        let whole: f64 = 0.0
+        for k in i..j { whole += bits[k].dx + words_wide(bits[k], mut l) }
+        px -= match bits[i].hand.anchor { "middle" => whole / 2.0, "end" => whole, _ => 0.0 }
+        for k in i..j {
+            if bits[k].y is .Some(y) { py = y }
+            px += bits[k].dx
+            py += bits[k].dy
+            let h: Hand = bits[k].hand.next(Says { attrs: [], style: [] })
+            let d: str = ""
+            let down: f64 = py + line_drop(h.line) * h.size
+            for c in bits[k].words.chars() {
+                if l.left == 0 { break }
+                l.left -= 1
+                let (at, g): (u64, u64) = l.letter(h, c.to_u64())
+                if l.faces[at] is .Some(f) {
+                    let by: f64 = h.size / f.em
+                    f.outline(g, Put { a: by, b: 0.0, c: 0.0, d: 0.0 - by, x: px, y: down }, 0, mut d)
+                    px += f.step(g) * by + h.gap
+                }
+            }
+            if !d.is_empty() {
+                out.push(bits[k].open)
+                out.push("<path d=\"$d\"/>")
+                for _ in 0..bits[k].tags { out.push("</g>") }
+            }
+        }
+        i = j
+    }
+}
+
+/// The font that has a letter, and its shape there.
+priv fn Letters.letter(mut l: Letters, h: Hand, c: u64) -> (u64, u64) needs { std.sys.Fs } {
+    let at: u64 = l.face(font_file(h.family, h.bold))
+    let g: u64 = if l.faces[at] is .Some(f) { f.shape(c) } else { 0 }
+    if g > 0 || c <= 32 { return (at, g) }
+    let all: u64 = l.face("Supplemental/Arial Unicode.ttf")
+    let o: u64 = if l.faces[all] is .Some(f) { f.shape(c) } else { 0 }
+    // Emoji have their own kind of font. Joiners and the like have no shape anywhere.
+    if o == 0 { if c != 0xfe0f && c != 0x200d { l.missing = true }; return (at, 0) }
+    (all, o)
+}
+
+priv fn words_wide(b: Bit, mut l: Letters) -> f64 needs { std.sys.Fs } {
+    let wide: f64 = 0.0
+    for c in b.words.chars() {
+        let (at, g): (u64, u64) = l.letter(b.hand, c.to_u64())
+        if l.faces[at] is .Some(f) { wide += f.step(g) * b.hand.size / f.em + b.hand.gap }
+    }
+    wide
+}
+
+/// Tags whose work isn't done here, so a picture that needs them looks different.
+const NOT_DRAWN: Vec<str> = ["radialGradient", "filter", "mask", "clipPath", "pattern", "marker", "image", "foreignObject", "textPath", "animate", "animateTransform", "animateMotion"]
+
+priv fn cant(e: xml.Error) -> rl.Thrown { let _ = e; rl.Thrown { msg: "The picture isn't an SVG that can be read." } }
+
+/// The same picture with words as shapes, colours the kit knows, and each rule of its style sheet where it belongs.
+pub fn plain_svg(drawing: str, ink: u32, mut misses: Vec<str>) -> str needs { std.sys.Fs } fails { rl.Thrown } {
+    let rules: Vec<(str, str)> = []
+    let at: u64 = 0
+    for _ in 0..20u64 {
+        let rest: str = drawing[at..drawing.len()].clone()
+        let a: u64 = std.text.find(rest, "<style") ?? break
+        let e: u64 = std.text.find(rest, "</style>") ?? break
+        if e < a { break }
+        let inside: str = rest[a..e].clone()
+        let gt: u64 = std.text.find(inside, ">") ?? break
+        let body: str = inside[gt + 1..inside.len()].clone()
+        let css: str = body.replace("<![CDATA[", "")
+        sheet_rules(css.replace("]]>", ""), mut rules)
+        at += e + 8
+    }
+    let mine: str = colour_text(ink)
+    let miss = xml.Scanner.new()
+    miss.push(std.bytes.of_str(drawing).view_of())
+    miss.finish()
+    let out: str = ""
+    let hands: Vec<Hand> = [Hand {}]
+    let l: Letters = Letters { names: [], faces: [], left: MOST_LETTERS, missing: false }
+    // Inside a <text>: what's collected, and the tags that are open in it.
+    let bits: Vec<Bit> = []
+    let opens: Vec<str> = []
+    let spot: Vec<(Option<f64>, Option<f64>, f64, f64)> = []
+    let gap: bool = false
+    let sheet: bool = false
+    loop {
+        let step = miss.next() catch { e => fail cant(e) }
+        let t: xml.Token = match step { .Token { token } => token, .NeedMore | .Eof => break }
+        let raw: str = std.text.from_utf8_lossy(t.content(miss.buffer()))
+        match t.kind {
+            .StartTag | .EmptyTag => {
+                let name: str = std.text.from_utf8_lossy(t.qualified(miss.buffer()))
+                let tag: str = std.text.from_utf8_lossy(t.local(miss.buffer()))
+                let says: Says = Says { attrs: [], style: [] }
+                let (own, id, classes): (str, str, str) = ("", "", "")
+                let each = t.attrs(miss.buffer())
+                loop {
+                    let a: xml.Attribute = each.next(miss.buffer()) ?? break
+                    let (k, v): (str, str) = (std.text.from_utf8_lossy(a.qualified(miss.buffer())), a.value(miss.buffer()))
+                    if k == "style" { own = v.clone() }
+                    if k == "id" { id = v.clone() }
+                    if k == "class" { classes = v.clone() }
+                    says.attrs.push((k, v))
+                }
+                for r in rules { if rule_fits(r.0, tag, id, classes) { style_pairs(r.1, mut says.style) } }
+                style_pairs(own, mut says.style)
+                for n in NOT_DRAWN { if n == tag { note_miss(tag, mut misses) } }
+                if !says.get("stroke-dasharray").is_empty() && says.get("stroke-dasharray") != "none" { note_miss("stroke-dasharray", mut misses) }
+                if tag == "style" { sheet = t.kind is .StartTag; continue }
+                let hand: Hand = hands[hands.len() - 1].next(says)
+                if tag == "text" || (!opens.is_empty() && (tag == "tspan" || tag == "a")) {
+                    if t.kind is .EmptyTag { continue }
+                    if tag == "text" { bits = []; spot = []; gap = false }
+                    let size: f64 = hand.size
+                    opens.push("${tag_text("g", says, mine)}>")
+                    let (x, y): (Option<f64>, Option<f64>) = (length(says.get("x"), size), length(says.get("y"), size))
+                    if tag == "text" { if x.is_none() { x = .Some(0.0) }; if y.is_none() { y = .Some(0.0) } }
+                    spot.push((x, y, length(says.get("dx"), size) ?? 0.0, length(says.get("dy"), size) ?? 0.0))
+                    hands.push(move hand)
+                    continue
+                }
+                if !opens.is_empty() { if t.kind is .StartTag { hands.push(move hand); opens.push(""); spot.push((.None, .None, 0.0, 0.0)) }; continue }
+                out.push(tag_text(name, says, mine))
+                if t.kind is .EmptyTag { out.push("/>") } else { out.push(">"); hands.push(move hand) }
+            },
+            .EndTag => {
+                let tag: str = std.text.from_utf8_lossy(t.local(miss.buffer()))
+                if tag == "style" { sheet = false; continue }
+                if hands.len() > 1 { let _ = try hands.pop() }
+                if opens.is_empty() { out.push("</${std.text.from_utf8_lossy(t.qualified(miss.buffer()))}>"); continue }
+                let _ = try opens.pop()
+                let _ = try spot.pop()
+                if opens.is_empty() { lay(bits, mut l, mut out); bits = [] }
+            },
+            .Text | .Cdata => {
+                if sheet || opens.is_empty() { continue }
+                let plain: str = if t.kind is .Text { xml.decode(t.content(miss.buffer())) } else { raw.clone() }
+                // Spaces and new lines in a row are one space, and none at the start.
+                let words: str = ""
+                for c in plain.chars() {
+                    if c == 32 || c == 9 || c == 10 || c == 13 { gap = true; continue }
+                    if gap && (!bits.is_empty() || !words.is_empty()) { words.push(" ") }
+                    gap = false
+                    words.push_char(c)
+                }
+                if words.is_empty() { continue }
+                let (x, y, dx, dy): (Option<f64>, Option<f64>, f64, f64) = (.None, .None, 0.0, 0.0)
+                // A place counts for the first words behind it.
+                for i in 0..spot.len() {
+                    if spot[i].0.is_some() { x = spot[i].0 }
+                    if spot[i].1.is_some() { y = spot[i].1 }
+                    dx += spot[i].2
+                    dy += spot[i].3
+                    spot[i] = (.None, .None, 0.0, 0.0)
+                }
+                let (open, tags): (str, u64) = ("", 0)
+                for o in opens { if !o.is_empty() { open.push(o); tags += 1 } }
+                let h: Hand = hands[hands.len() - 1].next(Says { attrs: [], style: [] })
+                bits.push(Bit { words, hand: move h, open, tags, x, y, dx, dy })
+            },
+            _ => {},
+        }
+    }
+    if l.missing { note_miss("some letters, such as emoji", mut misses) }
+    out
+}
+
+priv fn note_miss(what: str, mut misses: Vec<str>) { if !misses.contains(what) { misses.push(what.clone()) } }
+
+/// Four numbers of a viewBox, or else the size the picture says it has.
+priv fn picture_size(drawing: str) -> Option<(f64, f64)> {
+    let at: u64 = std.text.find(drawing, "viewBox=") ?? (return .None)
+    if at + 9 > drawing.len() { return .None }
+    let rest: str = drawing[at + 9..drawing.len()].clone()
+    let end: u64 = std.text.find(rest, drawing[at + 8..at + 9]) ?? (return .None)
+    let four: str = rest[0..end].clone()
+    let inside: str = four.replace(",", " ")
+    let nums: Vec<f64> = []
+    for w in inside.split(" ") {
+        if w.is_empty() { continue }
+        nums.push(std.num.parse_f64(w) catch { _ => return .None })
+    }
+    if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 { .Some((nums[2], nums[3])) } else { .None }
+}
+
+/// An SVG as dots, never bigger than a widget needs. `ink` is the colour words have in the app now.
+pub fn draw_picture(drawing: str, ink: u32) -> Picture needs { std.sys.Fs } fails { rl.Thrown } {
+    let (w, h) = picture_size(drawing) ?? fail rl.Thrown { msg: "The picture has no viewBox, so its size isn't known." }
+    let by: f64 = std.num.min(PICTURE_W / w, PICTURE_H / h)
+    let (pw, ph): (u64, u64) = (std.num.max((w * by).round().to_u64(), 1), std.num.max((h * by).round().to_u64(), 1))
+    let misses: Vec<str> = []
+    let plain: str = plain_svg(drawing, ink, mut misses)?
+    let d = svg.render(std.bytes.of_str(plain).view_of(), pw, ph) catch { _ => fail rl.Thrown { msg: "The picture isn't an SVG that can be drawn." } }
+    let seen: bool = false
+    let i: u64 = 3
+    while i < d.pixels.len() { if d.pixels[i] > 8 { seen = true; break }; i += 4 }
+    if !seen { fail rl.Thrown { msg: "The picture came out empty.${if misses.is_empty() { "" } else { " It needs what can't be drawn here: ${std.text.join(misses, ", ")}." }}" } }
+    Picture { w: d.width, h: d.height, dots: move d.pixels, misses: move misses }
+}

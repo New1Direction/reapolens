@@ -114,7 +114,7 @@ describe('protocol', () => {
   it('offers valid schemas, and its answers fit them', async () => {
     await serve({}, KEY);
     const { tools } = (await c.ask('tools/list')).result;
-    expect(tools.map((t) => t.name)).toEqual(['check_dependency', 'find_parts', 'read_part', 'copy_parts', 'take_apart', 'open_up', 'make_plugin', 'pick_up', 'scan_repo', 'blueprint_scene', 'deep_dive', 'compare_repos', 'evaluate_for_goal', 'analyze_product', 'fit_parts', 'spark_ideas', 'build_project', 'verify_quote', 'challenge_assumptions', 'check_spec', 'consult_memory', 'research_problem']);
+    expect(tools.map((t) => t.name)).toEqual(['check_dependency', 'find_parts', 'read_part', 'copy_parts', 'take_apart', 'open_up', 'make_plugin', 'change_app', 'pick_up', 'scan_repo', 'blueprint_scene', 'deep_dive', 'compare_repos', 'evaluate_for_goal', 'analyze_product', 'fit_parts', 'spark_ideas', 'build_project', 'verify_quote', 'challenge_assumptions', 'check_spec', 'consult_memory', 'research_problem']);
     const ajv = new Ajv({ allErrors: true });
     const calls = { scan_repo: { repo: 'acme/tool' }, check_dependency: { repo: 'npm:tool' }, compare_repos: { repos: ['acme/tool', 'acme/other'] }, evaluate_for_goal: { repo: 'acme/tool', goal: 'g' } };
     for (const t of tools) {
@@ -498,6 +498,63 @@ describe('workshop', () => {
     expect(execFileSync(process.execPath, ['--no-warnings', join(home, 'app/vendor/use.mjs')], { encoding: 'utf8' })).toBe('2 4\n');
     expect((await c.call('open_up', { repo, piece: 'nothing' })).isError).toBe(true);
     expect(c.seen).toEqual([]);
+  });
+
+  it('changes how the app looks and what is on its board, and takes it back', async () => {
+    await open();
+    const say = async (name, args) => { const r = await c.call(name, args); return `${r.isError ? 'ERROR ' : ''}${r.content[0].text}`; };
+    const change = (args) => say('change_app', args);
+    const file = () => JSON.parse(readFileSync(join(home, 'lens/app.json'), 'utf8'));
+    expect(JSON.parse(await change({})).now).toEqual({ widgets: [], buttons: [], hide: [] });
+    expect(await change({ undo: true })).toMatch(/^ERROR .*nothing to go back to/);
+
+    // Three colours are a look. What can't be read is moved until it can.
+    const sea = { name: 'Deep sea', back: '#071a2b', text: '#e3f1ff', accent: '#2fb7ff' };
+    expect(JSON.parse(await change({ look: sea })).look).toBe('Deep sea, dark');
+    expect(file().look).toEqual(sea);
+    expect(await change({ look: { ...sea, text: '#0a1c2d' } })).toMatch(/hard to read/);
+    expect(await change({ look: { ...sea, back: 'blue' } })).toMatch(/^ERROR .*`back` has to be a colour/);
+    expect(await change({ look: { name: 'Half', back: '#000' } })).toMatch(/^ERROR .*`text`/);
+    await change({ undo: true });
+    expect(file().look).toEqual(sea);
+
+    // A widget shows what a plugin gives. One that can't isn't added.
+    const own = { takes: 'text:text,times:number', bricks: [{ id: 1, own: 'again', takes: 'text:text,times:number', gives: 'list', code: 'export default (text, times) => Array(times).fill(text);', in: { text: { given: 'text' }, times: { given: 'times' } } }], example: { text: 'a', times: 2 } };
+    expect(await say('make_plugin', { name: 'again', about: 'Says it again.', ...own })).not.toMatch(/^ERROR/);
+    expect(JSON.parse(await change({ widget: { name: 'echo', title: 'Echo', plugin: 'again', with: { text: { ask: 'Your text', start: 'hey' }, times: 3 } } })).shows).toBe('as list: ["hey","hey","hey"]');
+    expect(JSON.parse(await change({ widget: { name: 'shy', plugin: 'again', with: { text: { ask: 'Your text' }, times: 3 } } })).shows).toMatch(/until the user types/);
+    expect(JSON.parse(await change({ widget: { name: 'echo', wide: true } })).shows).toMatch(/hey/);
+    expect(file().widgets.map((w) => [w.name, w.title, w.wide])).toEqual([['echo', 'Echo', true], ['shy', 'shy', undefined]]);
+    for (const [bad, why] of [
+      [{ name: 'lost', plugin: 'nobody' }, /no plugin called/],
+      [{ name: 'lost', plugin: 'again', with: { text: { app: 'mails' }, times: 1 } }, /the app has no/],
+      [{ name: 'lost', plugin: 'again', with: { text: 'a' } }, /times/],
+      [{ name: 'lost' }, /needs a `plugin`/],
+      [{ name: 'x', text: 'a' }, /widget's name/],
+      [{ name: 'gone', remove: true }, /no widget called/],
+    ]) expect(await change({ widget: bad })).toMatch(new RegExp(`^ERROR .*${why.source}`));
+    expect(file().widgets).toHaveLength(2);
+    expect(await say('make_plugin', { name: 'again', remove: true })).toMatch(/^ERROR .*widget with it: echo, shy/);
+
+    // A picture is drawn once to see. An empty one isn't added, and what can't be drawn is said.
+    const draw = (svg) => say('make_plugin', { name: 'art', about: 'Draws.', takes: 'word:text', example: { word: 'hi' }, bricks: [{ id: 1, own: 'art', takes: 'word:text', gives: 'text', code: `export default (word) => \`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 90 30">${svg}</svg>\`;`, in: { word: { given: 'word' } } }] });
+    const art = () => change({ widget: { name: 'art', plugin: 'art', with: { word: 'hi' } } });
+    await draw('<image href="file:///etc/hosts" width="9" height="9"/>');
+    expect(await art()).toMatch(/^ERROR .*came out empty.*image/);
+    await draw('<text y="20" fill="hsl(200, 80%, 50%)">${word}</text>');
+    expect(JSON.parse(await art())).toMatchObject({ widget: 'art', shows: expect.stringMatching(/^as picture/) });
+    await draw('<filter id="f"/><text y="20">${word}</text>');
+    expect(JSON.parse(await art()).notDrawn).toMatch(/filter/);
+    await change({ widget: { name: 'art', remove: true } });
+
+    // Words, buttons and pages. The ones that lead back can't be put away.
+    await change({ greeting: 'Hello', buttons: [{ label: 'Tidy', message: 'Tidy my shelf' }], hide: ['build'] });
+    expect(file()).toMatchObject({ greeting: 'Hello', buttons: [{ label: 'Tidy', message: 'Tidy my shelf' }], hide: ['build'], look: sea });
+    expect(await change({ hide: ['settings'] })).toMatch(/^ERROR /);
+    expect(await change({ look: { name: 'normal' } })).not.toMatch(/^ERROR/);
+    expect(file().look).toBeUndefined();
+    await change({ widget: { name: 'echo', remove: true } });
+    expect(file().widgets.map((w) => w.name)).toEqual(['shy']);
   });
 
   it('makes tools out of parts, and only lets a change through that works', async () => {

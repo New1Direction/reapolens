@@ -55,6 +55,9 @@ Added after the two reviews, so nobody but its author has looked at it for secur
 - Plugins (`make_plugin`, `repolen plugin`) are code from the shelf and code an agent wrote, and an agent can call them without asking
   again. They always run in that sandbox, offline. What they're given goes in through standard input and is in no file. A plugin's
   answer is made by a stranger's code, so an agent should read it as data.
+- An agent can change how the app looks and what's on its Board (`change_app`). That's a file of settings and no code. A widget runs a plugin,
+  so the same sandbox holds it, and only gets what you type, what the agent wrote down, or lists the app already has: trending and
+  rising repos, what you kept, and the projects and parts on your shelf. Opening the Board runs those plugins without another question.
 - `build --prove` loads the copied code, so it runs it. On macOS that happens in a sandbox without network, without
   writing, without starting programs, and without reading your home folder outside the new project. A part made to try
   all of that got nowhere (2026-12-24, by hand). On other systems `--prove` refuses.

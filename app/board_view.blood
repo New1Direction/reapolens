@@ -1,0 +1,165 @@
+namespace app
+
+// The board: a page with the user's own widgets. It's only there once there is one.
+
+pub fn board_view(s: State, mut v: ui.View<Msg>, w: f32, h: f32) needs { Skin } {
+    let room: f32 = w - 56.0
+    v.col("board", page_box(mut v)) { mut v =>
+        v.row("top", ui.Box { w: .Fill, h: .Fixed(76.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 28.0, right: 28.0, top: 14.0, bottom: 0.0 } }) { mut v =>
+            head(mut v, "t", "Board", 30.0)
+            v.space()
+            if s.shape_undo { push(mut v, "undo", "Undo", .Bare, .Board(.Undo)) }
+            push(mut v, "add", "Add a widget", .Quiet, .Say("Add a widget to my board that shows "))
+        }
+        v.scroll("all", ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets { left: 28.0, right: 28.0, top: 4.0, bottom: 28.0 } }) { mut v =>
+            // Two columns, so that a tall one leaves no hole beside it. A wide one goes across, and so does one that's alone.
+            let half: f32 = ((room - 14.0) / 2.0).floor()
+            let i: u64 = 0
+            while i < s.tiles.len() {
+                let to: u64 = i + 1
+                if !s.tiles[i].widget.wide { while to < s.tiles.len() && !s.tiles[to].widget.wide { to += 1 } }
+                if to - i == 1 { tile_view(s, mut v, i, room) } else {
+                    v.row_ix(i, ui.Box { w: .Fill, gap: 14.0, align: .Start }) { mut v =>
+                        for side in 0..2u64 {
+                            v.col_ix(side, ui.Box { w: .Fixed(half), gap: 14.0 }) { mut v =>
+                                for k in i..to { if (k - i) % 2 == side { tile_view(s, mut v, k, half) } }
+                            }
+                        }
+                    }
+                }
+                i = to
+            }
+        }
+    }
+}
+
+priv fn tile_view(s: State, mut v: ui.View<Msg>, i: u64, w: f32) needs { Skin } {
+    let t: view Pane = s.tiles[i]
+    let name: str = t.widget.name.clone()
+    let inner: f32 = w - 36.0
+    let st = v.style(ui.Style { bg: .Some(card_ink()), radius: 12.0, border_w: 1.0, border: .Some(line_ink()), clip_children: true, fade_enter: true })
+    v.col(name, ui.Box { w: .Fixed(w), gap: 10.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 12.0, bottom: 16.0 }, style: st }) { mut v =>
+        v.row("top", ui.Box { w: .Fill, h: .Fixed(24.0), align: .Center, gap: 4.0 }) { mut v =>
+            one_line(mut v, "t", trimmed(t.widget.title, inner - 80.0, 13.5, 1), 13.5, ui.FACE_SEMIBOLD, text_ink())
+            if t.busy { turning(mut v, "turn", 13.0) }
+            if !t.widget.plugin.is_empty() { small_button(mut v, "again", "arrow.clockwise", "Work out ${t.widget.title} again", .Board(.Again { name: name.clone() })) }
+            small_button(mut v, "drop", "xmark", "Take ${t.widget.title} away", .Board(.Drop { name: name.clone() }))
+        }
+        for a in t.widget.asks() {
+            let now: str = a.start.clone()
+            for x in t.typed { if x.0 == a.name { now = x.1.clone() } }
+            let (tile, field): (str, str) = (name.clone(), a.name.clone())
+            // An empty field says itself what it's for.
+            if !a.start.is_empty() { v.text("l-${a.name}", a.label, say(mut v, 11.5, ui.FACE_MEDIUM, faint_ink())) }
+            box_field(mut v, "f-${a.name}", a.label, now, .Fill, 34.0, |move x| .Board(.Type { name: tile.clone(), field: field.clone(), text: x }))
+        }
+        if !t.came { v.text("w", "Working it out…", say(mut v, 12.5, ui.FACE_REGULAR, faint_ink())) } else { seen_view(t, mut v, inner) }
+    }
+}
+
+priv fn seen_view(t: Pane, mut v: ui.View<Msg>, w: f32) needs { Skin } {
+    let x: view Seen = t.seen
+    if !x.why.is_empty() { note(mut v, "why", x.why, false, true); return }
+    if x.waits { v.text("w", "Type something to see it.", say(mut v, 12.5, ui.FACE_REGULAR, faint_ink())); return }
+    match x.show {
+        "number" => v.text("n", x.words, say(mut v, if x.words.len() > 14 { 28.0 } else { 46.0 }, ui.FACE_USER, hot_ink())),
+        "picture" => if t.image is .Some(id) {
+            let size: (f32, f32) = (t.pic.w.to_f32(), t.pic.h.to_f32())
+            let by: f32 = std.num.min(w / std.num.max(size.0, 1.0), 420.0 / std.num.max(size.1, 1.0))
+            v.row("p", ui.Box { w: .Fill, justify: .Center }) { mut v => v.image_styled("i", ui.Size { w: size.0 * by, h: size.1 * by }, id, v.style(ui.Style { radius: 6.0 })) }
+            v.describe(0, t.widget.title)
+        },
+        "line" => line_view(x, mut v, w),
+        "bars" => bars_view(x, mut v, w),
+        "table" | "list" => rows_view(x, mut v, w),
+        _ => v.text_box("t", x.words, .Fill, .Hug, say(mut v, 13.0, ui.FACE_REGULAR, text_ink())),
+    }
+    if x.more > 0 { v.text("more", "and ${workshop.grouped(x.more)} more", say(mut v, 11.5, ui.FACE_REGULAR, faint_ink())) }
+}
+
+priv fn rows_view(x: Seen, mut v: ui.View<Msg>, w: f32) needs { Skin } {
+    if x.rows.is_empty() { v.text("none", "Nothing yet.", say(mut v, 12.5, ui.FACE_REGULAR, faint_ink())); return }
+    let n: u64 = std.num.max(x.heads.len(), x.rows[0].len())
+    // The first column has the names, so it gets more room.
+    let share: f32 = w / (n.to_f32() + 0.8)
+    v.col("rows", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+        if !x.heads.is_empty() {
+            v.row("heads", ui.Box { w: .Fill, h: .Fixed(22.0), align: .Center }) { mut v =>
+                for k in 0..x.heads.len() { cell_view(mut v, k, x.heads[k], if k == 0 { share * 1.8 } else { share }, ui.FACE_SEMIBOLD, faint_ink()) }
+            }
+        }
+        for i in 0..x.rows.len() {
+            let link: str = x.links[i].clone()
+            let st = v.style(ui.Style { hover_bg: .Some(if link.is_empty() { ui.Color.clear() } else { lift_ink() }), radius: 5.0 })
+            v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(26.0), align: .Center, style: st }) { mut v =>
+                if !link.is_empty() { v.on_click(.Board(.See { what: link.clone() })) }
+                for k in 0..x.rows[i].len() { cell_view(mut v, k, x.rows[i][k], if n == 1 { w } else if k == 0 { share * 1.8 } else { share }, if k == 0 { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, if k == 0 { text_ink() } else { soft_ink() }) }
+            }
+        }
+    }
+}
+
+priv fn cell_view(mut v: ui.View<Msg>, k: u64, words: str, w: f32, face: u8, ink: ui.Color) {
+    v.col_ix(k, ui.Box { w: .Fixed(w), pad: ui.Insets { left: 4.0, right: 6.0, top: 0.0, bottom: 0.0 } }) { mut v => one_line(mut v, "c", words, 12.5, face, ink) }
+}
+
+priv fn bars_view(x: Seen, mut v: ui.View<Msg>, w: f32) needs { Skin } {
+    let top: f64 = 0.0
+    for n in x.nums { top = std.num.max(top, n.abs()) }
+    let names: f32 = std.num.min(w * 0.36, 190.0)
+    let long: f32 = w - names - 84.0
+    v.col("bars", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+        for i in 0..x.rows.len() {
+            v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(22.0), align: .Center, gap: 8.0 }) { mut v =>
+                v.col("n", ui.Box { w: .Fixed(names) }) { mut v => one_line(mut v, "c", x.rows[i][0], 12.5, ui.FACE_MEDIUM, text_ink()) }
+                let much: f32 = if top > 0.0 { (x.nums[i].abs() / top).to_f32() } else { 0.0 }
+                v.rect("b", ui.Box { w: .Fixed(std.num.max(long * much, 2.0)), h: .Fixed(12.0), style: v.style(ui.Style { bg: .Some(if x.nums[i] < 0.0 { thread_ink() } else { hot_fill() }), radius: 3.0 }) })
+                v.text("v", x.rows[i][1], say(mut v, 12.0, ui.FACE_MEDIUM, soft_ink()))
+            }
+        }
+    }
+}
+
+priv fn line_view(x: Seen, mut v: ui.View<Msg>, w: f32) needs { Skin } {
+    let n: u64 = x.nums.len()
+    if n == 0 { v.text("none", "Nothing yet.", say(mut v, 12.5, ui.FACE_REGULAR, faint_ink())); return }
+    let (low, high): (f64, f64) = (x.nums[0], x.nums[0])
+    for y in x.nums { low = std.num.min(low, y); high = std.num.max(high, y) }
+    let tall: f32 = 130.0
+    let across: f64 = if high > low { high - low } else { 1.0 }
+    let step: f32 = if n > 1 { (w - 12.0) / (n - 1).to_f32() } else { 0.0 }
+    let ink: ui.Color = hot_ink()
+    let ground: ui.Color = line_ink()
+    v.canvas("line", ui.Size { w, h: tall }) { mut c, _ =>
+        c.line(ui.canvas.Pt.new(0.0, tall - 2.0), ui.canvas.Pt.new(w, tall - 2.0), ui.canvas.StrokeStyle { width: 1.0, ink: ground })
+        for i in 0..n {
+            let y: f32 = tall - 10.0 - (tall - 20.0) * (if high > low { ((x.nums[i] - low) / across).to_f32() } else { 0.5 })
+            let at: f32 = 6.0 + step * i.to_f32()
+            if i > 0 {
+                let before: f32 = tall - 10.0 - (tall - 20.0) * (if high > low { ((x.nums[i - 1] - low) / across).to_f32() } else { 0.5 })
+                c.line(ui.canvas.Pt.new(at - step, before), ui.canvas.Pt.new(at, y), ui.canvas.StrokeStyle { width: 2.0, ink, caps: ui.CAP_ROUND })
+            }
+            if i + 1 == n { c.arc(ui.canvas.Pt.new(at, y), 2.5, 0.0, ui.motion.TAU, ui.canvas.StrokeStyle { width: 3.0, ink }) }
+        }
+    }
+    let words: str = "Low ${number_words(low)}, high ${number_words(high)}, last ${number_words(x.nums[n - 1])}"
+    v.describe(0, words)
+    v.text("w", words, say(mut v, 11.5, ui.FACE_REGULAR, faint_ink()))
+}
+
+/// The user's own buttons on the first page, in as many rows as they need.
+pub fn own_buttons(s: State, mut v: ui.View<Msg>, wide: f32) needs { Skin } {
+    let rows: Vec<Vec<u64>> = [[]]
+    let used: f32 = 0.0
+    for i in 0..s.shape.buttons.len() {
+        let w: f32 = v.measure_text(s.shape.buttons[i].0, ui.Font.sized(12.0, ui.FACE_MEDIUM)) + 34.0
+        if used + w > wide && !rows[rows.len() - 1].is_empty() { rows.push([]); used = 0.0 }
+        rows[rows.len() - 1].push(i)
+        used += w
+    }
+    for k in 0..rows.len() {
+        v.row_ix(700 + k, ui.Box { w: .Fill, h: .Fixed(30.0), gap: 8.0, justify: .Center }) { mut v =>
+            for i in rows[k] { chip(mut v, "own$i", s.shape.buttons[i].0, false, .Say(s.shape.buttons[i].1.clone())) }
+        }
+    }
+}

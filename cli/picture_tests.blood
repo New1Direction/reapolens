@@ -1,0 +1,80 @@
+namespace repolen
+
+priv fn pic(inside: str) -> Picture needs { std.sys.Fs } fails { rl.Thrown } { draw_picture("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 100\">$inside</svg>", 0x123456)? }
+
+/// The dot at a place of the 200 by 100 picture.
+priv fn Picture.dot(p: Picture, x: u64, y: u64) -> Vec<u8> { let i: u64 = (y * 7 * p.w + x * 7) * 4; [p.dots[i], p.dots[i + 1], p.dots[i + 2], p.dots[i + 3]] }
+
+/// Left, top, right and bottom of what's drawn, in the picture's own numbers.
+priv fn Picture.box(p: Picture) -> (u64, u64, u64, u64) {
+    let (a, b, c, d): (u64, u64, u64, u64) = (9999, 9999, 0, 0)
+    for y in 0..p.h { for x in 0..p.w { if p.dots[(y * p.w + x) * 4 + 3] > 40 { a = std.num.min(a, x); b = std.num.min(b, y); c = std.num.max(c, x); d = std.num.max(d, y) } } }
+    (a / 7, b / 7, c / 7, d / 7)
+}
+
+test "a picture is never bigger than a widget needs, and an empty one isn't a picture" {
+    provide { std.sys.Host } {
+        let p: Picture = pic("<rect width=\"200\" height=\"100\" fill=\"#ff0000\"/>")?
+        assert p.w == 1400 && p.h == 700 && p.dots.len() == 1400 * 700 * 4 && p.dot(100, 50) == [255, 0, 0, 255] && p.misses.is_empty()
+        for bad in ["<svg></svg>", "<svg viewBox=\"0 0 0 10\"></svg>", "<svg viewBox=\"0 0 a b\"></svg>", "<svg viewBox=", "hello", "<svg viewBox=\"0 0 9 9\"></svg>", "<svg viewBox=\"0 0 9 9\"><text></svg>"] { assert (try draw_picture(bad, 0)) is .Err(_) }
+    }
+}
+
+test "colours, style sheets and the app's own colour come out as they were written" {
+    provide { std.sys.Host } {
+        for how in ["fill=\"hsl(120, 100%, 50%)\"", "fill=\"hsl(120 100% 50%)\"", "fill=\"hsla(480deg,100%,50%,1)\"", "style=\"fill:hsl(120,100%,50%)\"", "class=\"a big\"", "id=\"b\"", "class=\"c\""] {
+            let p: Picture = pic("<style>/* x */ .a{fill:#00ff00} rect#z{fill:red} #b, rect.c { fill : hsl(120,100%,50%) !important; }</style><rect width=\"200\" height=\"100\" $how/>")?
+            assert p.dot(100, 50) == [0, 255, 0, 255]
+        }
+        assert pic("<g fill=\"currentColor\"><rect width=\"200\" height=\"100\"/></g>")?.dot(9, 9) == [0x12, 0x34, 0x56, 255]
+        assert hsl_hex("190, 75%, 55%") == .Some("#36c6e2") && hsl_hex("0,0%,100%") == .Some("#ffffff") && hsl_hex("nope") is .None
+    }
+}
+
+test "words are drawn where they belong, in their own colour" {
+    provide { std.sys.Host } {
+        let (l, t, r, b) = pic("<text x=\"100\" y=\"60\" font-size=\"40\" fill=\"red\">HH</text>")?.box()
+        // An H is 0.72 of the size wide and high, and stands on its line.
+        assert l >= 101 && l <= 105 && r >= 152 && r <= 158 && t >= 30 && t <= 33 && b >= 59 && b <= 60
+        let (ml, _, mr, _) = pic("<g font-size=\"40\" text-anchor=\"middle\"><text x=\"100\" y=\"60\">HH</text></g>")?.box()
+        assert ml >= 71 && ml <= 76 && mr >= 124 && mr <= 129
+        let (_, _, er, _) = pic("<text x=\"100\" y=\"60\" style=\"font-size:40px;text-anchor:end\">HH</text>")?.box()
+        assert er >= 95 && er <= 99
+        let (_, ct, _, cb) = pic("<text x=\"10\" y=\"50\" font-size=\"40\" dominant-baseline=\"central\">H</text>")?.box()
+        assert ct + cb >= 97 && ct + cb <= 103
+        // A tspan goes on behind the words before it, or starts where it says.
+        let two: Picture = pic("<text x=\"0\" y=\"60\" font-size=\"80\" fill=\"#ff0000\">I<tspan fill=\"#0000ff\">I</tspan><tspan x=\"150\" fill=\"#00ff00\">I</tspan></text>")?
+        assert two.dot(11, 30) == [255, 0, 0, 255] && two.dot(33, 30) == [0, 0, 255, 255] && two.dot(161, 30) == [0, 255, 0, 255]
+        // Letters made of others, a second font for what the first hasn't got, and bold ones are wider.
+        let (_, high, _, _) = pic("<text x=\"10\" y=\"80\" font-size=\"60\">\u{c4}</text>")?.box()
+        let (_, low, _, _) = pic("<text x=\"10\" y=\"80\" font-size=\"60\">A</text>")?.box()
+        assert high + 5 < low
+        assert pic("<text x=\"10\" y=\"80\" font-size=\"60\">\u{65e5}</text>")?.misses.is_empty()
+        let (_, _, thin, _) = pic("<text y=\"80\" font-size=\"40\">mmm</text>")?.box()
+        let (_, _, wide, _) = pic("<text y=\"80\" font-size=\"40\" font-weight=\"700\">mmm</text>")?.box()
+        assert wide > thin
+        let (_, _, mono, _) = pic("<text y=\"80\" font-size=\"40\" font-family=\"Menlo, monospace\">iii</text>")?.box()
+        let (_, _, sans, _) = pic("<text y=\"80\" font-size=\"40\">iii</text>")?.box()
+        assert mono > sans + 20
+    }
+}
+
+test "a picture says what of it can't be drawn" {
+    provide { std.sys.Host } {
+        let p: Picture = pic("<defs><radialGradient id=\"g\"/><filter id=\"f\"/><filter id=\"h\"/></defs><rect width=\"9\" height=\"9\"/><text y=\"50\">Hi \u{1f600}</text>")?
+        assert p.misses == ["radialGradient", "filter", "some letters, such as emoji"]
+        match try pic("<image href=\"file:///etc/hosts\" width=\"9\" height=\"9\"/>") { .Ok(_) => assert false, .Err(e) => assert e.msg.contains("empty") && e.msg.contains("image") }
+    }
+}
+
+test "broken pictures and broken fonts end with a message, not a crash" {
+    provide { std.sys.Host } {
+        for s in ["<svg viewBox=\"0 0 9 9\"><text", "<svg viewBox=\"0 0 9 9\"><text>a</g></text></svg>", "<svg viewBox=\"0 0 9 9\"><tspan>a</tspan></svg>", "<svg viewBox=\"0 0 9 9\"><text x=\"1e999\" font-size=\"-5\">a</text></svg>", "<svg viewBox=\"0 0 9 9\"><style>}{,</style><text><text>a</text></text></svg>"] { let _ = try draw_picture(s, 0) }
+        let whole: Vec<u8> = std.sys.Fs.read("/System/Library/Fonts/Supplemental/Arial.ttf") ?? []
+        for keep in [0u64, 3, 40, 400, 4000, 90000] {
+            let cut: Vec<u8> = []
+            for i in 0..std.num.min(keep, whole.len()) { cut.push(whole[i]) }
+            if face_of(move cut, 0) is .Some(f) { let d: str = ""; for g in 0..200u64 { f.outline(g, Put { a: 1.0, b: 0.0, c: 0.0, d: 1.0, x: 0.0, y: 0.0 }, 0, mut d); let _ = f.step(g); let _ = f.shape(g) } }
+        }
+    }
+}

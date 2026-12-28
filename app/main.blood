@@ -52,7 +52,10 @@ pub fn main() -> u8 needs { std.sys.Host } {
             // Read before the window opens, so that it never opens in the wrong colours.
             let prefs: repolen.Prefs = repolen.read_prefs()
             let mac_dark: bool = prefs.look != .Auto || repolen.mac_is_dark()
-            code = window(State { now: now_s(), waiting: 1, prefs, mac_dark, lessons: repolen.read_lessons(), deck: Deck { kept: repolen.read_keepers() } }, ui.app.Size { w: 1240.0, h: 800.0 }, quick, slow, finds, talks, runs, tries, makes, digs, l1, l2, l3, l4, news)
+            let start = State { now: now_s(), waiting: 1, prefs, mac_dark, lessons: repolen.read_lessons(), deck: Deck { kept: repolen.read_keepers() } }
+            let shelf: str = repolen.shelf_dir() ?? ""
+            start.wear(repolen.read_shape(shelf), repolen.shape_mark(shelf), repolen.can_undo_shape(shelf))
+            code = window(move start, ui.app.Size { w: 1240.0, h: 800.0 }, quick, slow, finds, talks, runs, tries, makes, digs, l1, l2, l3, l4, news)
             // Files are written whole or not at all, so a job that's cut off here leaves nothing broken.
             std.sys.Process.exit(code)
             a.join_ok()
@@ -87,7 +90,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
 }
 
 /// Opens the window on a state and keeps it going until it's closed.
-pub fn window(move start: State, size: ui.app.Size, quick: std.sync.Channel<Job>, slow: std.sync.Channel<Job>, finds: std.sync.Channel<Job>, talks: std.sync.Channel<Job>, runs: std.sync.Channel<Job>, tries: std.sync.Channel<Job>, makes: std.sync.Channel<Job>, digs: std.sync.Channel<Job>, l1: std.sync.Channel<Job>, l2: std.sync.Channel<Job>, l3: std.sync.Channel<Job>, l4: std.sync.Channel<Job>, news: std.sync.Channel<News>) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Env, ui.desktop.Host } {
+pub fn window(move start: State, size: ui.app.Size, quick: std.sync.Channel<Job>, slow: std.sync.Channel<Job>, finds: std.sync.Channel<Job>, talks: std.sync.Channel<Job>, runs: std.sync.Channel<Job>, tries: std.sync.Channel<Job>, makes: std.sync.Channel<Job>, digs: std.sync.Channel<Job>, l1: std.sync.Channel<Job>, l2: std.sync.Channel<Job>, l3: std.sync.Channel<Job>, l4: std.sync.Channel<Job>, news: std.sync.Channel<News>) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Env, ui.desktop.Host, std.sys.Fs } {
     let s: State = move start
     let r = ui.app.Runner.open<Win, Msg>()
     defer r.close()
@@ -104,19 +107,25 @@ pub fn window(move start: State, size: ui.app.Size, quick: std.sync.Channel<Job>
             theme: if s.light() { .Light } else { .Dark },
         })
         sh.on_change(|info| Msg.Focus(info.focused))
-        // Only while something is going on. An idle window has no clock running.
+        // An AI may change how the app looks while it works, in the chat here or anywhere else. That's a look at two files.
+        sh.every("glance", std.time.millis(1000), .Glance)
+        // Only while something is going on.
         let ms: i64 = s.tempo()
         if ms > 0 { sh.every("news$ms", std.time.millis(ms), .Poll) }
         let next: u64 = s.wakes()
         if next > 0 { sh.at("reaper", next, .Eyes(.Beat)) }
         if s.deck.ends > 0 { sh.at("swipe", s.deck.ends, .Swipe(.Rest)) }
-    }, |_w, s, mut v| { provide { Skin.Is(s.light()) } { draw(s, mut v) } }, |mut s, move m, mut c| {
+    }, |_w, s, mut v| { provide { Skin.Is(s.light(), s.colours) } { draw(s, mut v) } }, |mut s, move m, mut c| {
         s.tick = std.sys.Clock.now()
         if m is .Poll {
             loop {
                 let .Ok(n) = news.try_recv() else { break }
                 hear(mut s, n)
             }
+        }
+        if m is .Glance {
+            let mark: str = repolen.shape_mark(repolen.shelf_dir() ?? "")
+            if mark != s.shape_mark { s.shape_mark = mark; s.send(.ReadShape) }
         }
         if m is .Quit { c.quit() }
         s.now = now_s()
@@ -163,6 +172,18 @@ pub fn window(move start: State, size: ui.app.Size, quick: std.sync.Channel<Job>
             if !id.is_none() { s.deck.pics.insert(c.repo.clone(), id) }
             r.invalidate(.Main)
         }
+        for i in 0..s.tiles.len() {
+            if s.tiles[i].pic.dots.is_empty() { continue }
+            let p: Pic = s.tiles[i].pic.clone()
+            s.tiles[i].pic.dots = []
+            let id: ui.ImageId = ui.ImageId.none()
+            let _ = r.with_window(.Main, |mut w| { id = w.upload_image(p.dots, p.w, p.h) })
+            if s.tiles[i].image is .Some(old) { s.spare.push(old) }
+            s.tiles[i].image = if id.is_none() { .None } else { .Some(id) }
+            r.invalidate(.Main)
+        }
+        for id in s.spare { let _ = r.with_window(.Main, |mut w| { w.release_image(id) }) }
+        s.spare = []
         for repo in s.deck.stale() {
             if s.deck.pics.remove(repo) is .Some(id) { let _ = r.with_window(.Main, |mut w| { w.release_image(id) }) }
             s.deck.forget(repo)
@@ -217,14 +238,14 @@ pub fn window(move start: State, size: ui.app.Size, quick: std.sync.Channel<Job>
 
 priv fn is_quick(j: Job) -> bool {
     match j {
-        .Load | .KeepPrefs { .. } | .KeepLessons { .. } | .KeepKept { .. } | .AskMac | .Ring | .Match { .. } | .Fits { .. } | .KeepBuild { .. } | .ReadBuild { .. } | .DropBuild { .. } | .ShareBuild { .. } | .ReadShared { .. } | .Open { .. } | .Keep { .. } | .ReadChat { .. } | .ReadForecasts | .ReadMade | .Judge { .. } | .JudgeBundle { .. } | .DropForecast { .. } => true,
+        .Load | .ReadShape | .KeepShape { .. } | .UndoShape | .KeepPrefs { .. } | .KeepLessons { .. } | .KeepKept { .. } | .AskMac | .Ring | .Match { .. } | .Fits { .. } | .KeepBuild { .. } | .ReadBuild { .. } | .DropBuild { .. } | .ShareBuild { .. } | .ReadShared { .. } | .Open { .. } | .Keep { .. } | .ReadChat { .. } | .ReadForecasts | .ReadMade | .Judge { .. } | .JudgeBundle { .. } | .DropForecast { .. } => true,
         _ => false,
     }
 }
 
 priv fn is_find(j: Job) -> bool {
     match j {
-        .CheckLinks | .AddTools | .KeepKey { .. } | .DropKey { .. } | .KeepJev { .. } | .DropJev | .Trend { .. } | .Visit { .. } | .Likes { .. } | .Nods | .Devs { .. } | .Habits { .. } | .Search { .. } | .Readme { .. } | .Faces { .. } | .Cover { .. } | .Star { .. } | .CheckForecasts { .. } | .Who { .. } | .Radar { .. } => true,
+        .CheckLinks | .ShowWidget { .. } | .AddTools | .KeepKey { .. } | .DropKey { .. } | .KeepJev { .. } | .DropJev | .Trend { .. } | .Visit { .. } | .Likes { .. } | .Nods | .Devs { .. } | .Habits { .. } | .Search { .. } | .Readme { .. } | .Faces { .. } | .Cover { .. } | .Star { .. } | .CheckForecasts { .. } | .Who { .. } | .Radar { .. } => true,
         _ => false,
     }
 }

@@ -22,6 +22,7 @@ In the order an agent needs them. None of these needs an AI key.
 | `take_apart` | What's in this project? Puts its parts on your shelf. With `want` you only get the ones for that. |
 | `open_up` | What's all of it made of? Its features, the pieces of one, and their steps down to the code. With `take` any piece becomes a part, also one the author didn't export. |
 | `make_plugin` | Turns parts into a tool of the agent's own, there at once. Also changes one, goes back a version, or takes it away. |
+| `change_app` | Changes the ReapoLens app while it's open: its colors, the widgets on its board, buttons and words on the first page, and which pages it shows. |
 | `pick_up` | Where did the work in this project stop? With `note` it leaves word for whoever goes on. |
 | `scan_repo` | What is this, how risky is it, and how does its README begin? |
 | `compare_repos` | The same facts and verdict for two to five projects, side by side. |
@@ -78,6 +79,28 @@ A plugin is code from the shelf that says what it's given. `make_plugin` with a 
 
 The example only shows that it runs, not that it's right: look at the answer. There can be 60 plugins, since an agent reads the whole list.
 Packages from npm or PyPI are only fetched when the agent says that you agreed.
+
+### Changing the app itself
+
+`change_app` changes the Mac app while it's open, also when the agent runs somewhere else. "Make ReapoLens look like the deep sea" is
+three colors:
+
+```json
+{ "look": { "name": "Deep sea", "back": "#071a2b", "text": "#e3f1ff", "accent": "#2fb7ff" } }
+```
+
+- **A look** is worked out from those three, or up to eight, colors. When words couldn't be read, ReapoLens moves a color until they can,
+  and says so. `{ "name": "normal" }` brings back the app's own.
+- **A widget** shows what a plugin gives: text, a number, a list, a table, bars, a line or an SVG picture. What the plugin takes is a
+  value, a field for the user (`{ "ask": "Your text" }`), or what the app knows (`{ "app": "rising" }`: also `trending`, `kept`,
+  `projects` and `parts`). One that can't show anything isn't added, and neither is an empty picture. Up to 12 stand on the
+  app's **Board** page.
+- **A picture** can have shapes, words and straight gradients. `currentColor` is the app's own text color, so it fits every look. Filters,
+  masks, clips, round gradients, images and animation aren't drawn, and the agent is told when its picture has any.
+- **`buttons`, `greeting` and `hide`** change the first page and put pages away. Chat, Shelf and Settings always stay.
+- **`undo`** takes back the last change, up to 40 times.
+
+It's all in one readable file, `~/.repolen/app.json`. Nothing in it is code: widgets are worked out by plugins, in the sandbox.
 
 ### Going on
 

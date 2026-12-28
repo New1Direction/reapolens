@@ -601,6 +601,12 @@ and puts their parts on your shelf. Ideas then have fresh material. It runs when
   buttons for what to do next. A button sends its words right away and leaves what you were typing alone. Long rows show
   their start, with **More** for the rest. Under **steps** is everything the agent did. Only the last two jobs stay open;
   click an older one to see it again.
+- **The app changes when you ask for it.** Say in the chat *make it look like a rainy night*, or *put a widget on my board that shows
+  what languages rising repos are written in*. Colors, widgets, your own buttons on the first page, the words above them, and pages you
+  don't need: it's there at once, and **Undo** takes it back. Claude Code can do the same from outside, with
+  [`change_app`](../mcp/README.md#changing-the-app-itself).
+- **Board** is there once you have a widget. Each shows what a [plugin](#plugins-builds-that-others-use) gives, from what you type into it
+  or from what the app already knows. It's worked out when you open the page, type, or press its arrow, and never asks the network.
 - **Discover** has four lists: **Trending** (GitHub's own page, for today, this week or this month, and by language),
   **Rising** and **Underrated** (section 7), and the results of the search at the top. The search takes plain words, `owner/repo` or an
   address, and sorts by best match, most stars, new, or hidden gems: 15 to 800 stars, and worked on in the last two months. Click a

@@ -1,0 +1,108 @@
+namespace app
+
+priv fn js(s: str) -> str { rl.json_parse(s) ?? "null" }
+
+priv fn see(show: str, json: str) -> Seen { seen_from(repolen.Shown { show: show.clone(), answer: js(json) }) }
+
+priv fn with_board(shape: str) -> State {
+    let s: State = opened()
+    s.wear(repolen.shape_from(shape), "1", true)
+    s
+}
+
+const TWO: str = r##"{"look":{"name":"Deep sea","back":"#071a2b","text":"#e3f1ff","accent":"#2fb7ff"},"widgets":[{"name":"top","title":"Top","plugin":"top_ones","with":{"rows":{"app":"rising"},"n":{"ask":"How many","start":3}}},{"name":"cut","title":"Cut","plugin":"shorten","with":{"text":{"ask":"Your text"}}}],"buttons":[{"label":"Tidy up","message":"Look at my shelf"}],"greeting":"Hi","hide":["discover","github"]}"##
+
+test "a result becomes rows, bars, numbers or words, and a long one says how much is missing" {
+    let t: Seen = see("table", r#"[{"repo":"a/b","stars":1200,"ok":true},{"repo":"c/d","stars":0.5}]"#)
+    assert t.heads == ["repo", "stars", "ok"] && t.rows == [["a/b", "1,200", "yes"], ["c/d", "0.5", ""]] && t.links == ["a/b", "c/d"]
+    assert see("table", r#"{"a":"b"}"#).rows == [["a", "b"]]
+    let b: Seen = see("bars", r#"{"Rust":4,"Go":2}"#)
+    assert b.rows == [["Rust", "4"], ["Go", "2"]] && b.nums == [4.0, 2.0]
+    assert see("bars", r#"[{"name":"x","n":3},{"name":"y"}]"#).rows == [["x", "3"]]
+    assert see("list", r#"[1,2,3,4,5,6,7,8,9,10,11,12,13,14]"#).more == 2
+    assert see("number", "12345.6").words == "12,346" && see("number", "-0.257").words == "-0.26" && see("number", "3.05").words == "3.05"
+    assert see("text", r#""hello""#).words == "hello" && see("line", "[1,null,3]").nums == [1.0, 3.0]
+    assert seen_from(repolen.Shown { why: "No." }).why == "No." && seen_from(repolen.Shown { waits: true }).waits
+}
+
+test "a look colours the whole window, and one of the shop's own takes it off" {
+    let s: State = with_board(TWO)
+    assert s.colours.len() == 27 && !s.light() && s.colours[repolen.Role.Wall.at()] == 0x071a2b
+    update(mut s, .Set(.Look(.Light)))
+    assert s.colours.is_empty() && s.light() && s.shape.look.is_none() && s.shape.widgets.len() == 2
+    assert sent(mut s).contains("keep-shape")
+}
+
+test "the board is worked out when it's opened, typing works it out again, and only the last answer counts" {
+    let s: State = with_board(TWO)
+    assert sent(mut s) == [] && s.has_board()
+    update(mut s, .Go(.Board))
+    assert sent(mut s) == ["show-widget", "show-widget"] && s.tiles[0].busy
+    let first: u64 = s.tiles[1].n
+    // Typed while it's still being worked out: once more after that, not once for every letter.
+    for t in ["h", "he", "hey"] { update(mut s, .Board(.Type { name: "cut", field: "text", text: t.clone() })) }
+    assert sent(mut s) == [] && s.tiles[1].again
+    hear(mut s, .WidgetCame { name: "cut", n: first, seen: Seen { show: "text", words: "h" }, pic: Pic {} })
+    assert s.outbox.len() == 1 && s.outbox[0] is .ShowWidget { typed, .. } && typed == [("text", "hey")]
+    assert sent(mut s) == ["show-widget"]
+    hear(mut s, .WidgetCame { name: "cut", n: first, seen: Seen { show: "text", words: "old" }, pic: Pic {} })
+    assert s.tiles[1].seen.words == "h" && s.tiles[1].busy
+    hear(mut s, .WidgetCame { name: "gone", n: 99, seen: Seen {}, pic: Pic {} })
+}
+
+test "a change from outside keeps what was typed, and the page goes when the last widget does" {
+    let s: State = with_board(TWO)
+    update(mut s, .Go(.Board))
+    update(mut s, .Board(.Type { name: "cut", field: "text", text: "hey" }))
+    let _ = sent(mut s)
+    hear(mut s, .Shaped { shape: repolen.shape_from(TWO.replace("Deep sea", "Night")), mark: "2", undo: true })
+    assert s.shape_mark == "2" && s.tiles[1].typed == [("text", "hey")] && sent(mut s) == ["show-widget", "show-widget"]
+    update(mut s, .Board(.Drop { name: "top" }))
+    assert s.tiles.len() == 1 && s.page == .Board && sent(mut s).contains("keep-shape")
+    update(mut s, .Board(.Drop { name: "cut" }))
+    assert s.page == .Chat && !s.has_board()
+    update(mut s, .Board(.Undo))
+    assert sent(mut s).contains("undo-shape")
+}
+
+test "a row leads to its part, its project on the shelf, or a repo on GitHub" {
+    let s: State = with_board(TWO)
+    update(mut s, .Board(.See { what: "a/one#read" }))
+    assert s.page == .Shelf && s.open == "a/one#read"
+    update(mut s, .Board(.See { what: "b/TWO" }))
+    assert s.page == .Shelf && s.only == "B/two"
+    update(mut s, .Board(.See { what: "new/thing" }))
+    assert s.page == .Discover && s.peek is .Some(p)
+    let page: Page = s.page
+    update(mut s, .Board(.See { what: "not a repo" }))
+    assert s.page == page
+}
+
+test "the window looks again after the chat's AI changed the app" {
+    let s: State = opened()
+    s.chat = Chat { id: "c", turns: [Turn { mine: true }, Turn { mine: false }] }
+    s.talker = "c"
+    hear(mut s, .Heard { chat: "c", heard: .Doing { step: Step { id: "1", tool: "change_app", what: "Deep sea" } } })
+    hear(mut s, .Heard { chat: "c", heard: .Done { id: "1", bad: false, text: "{\"look\":\"Deep sea, dark\"}" } })
+    assert sent(mut s).contains("read-shape")
+    assert step_words(Step { id: "1", tool: "change_app", what: "Deep sea", ended: true }) == "Changed the app: Deep sea"
+}
+
+test "every button on the board does one thing, and what's put away isn't there" {
+    let s: State = with_board(TWO)
+    update(mut s, .Go(.Board))
+    s.tiles[0].came = true
+    s.tiles[0].busy = false
+    s.tiles[0].seen = seen_from(repolen.Shown { show: "table", answer: js(r#"[{"repo":"a/b","stars":1}]"#) })
+    let (undo, add, drop, see, discover, me) = (false, false, false, false, false, false)
+    for m in click_all(s, 1240.0, 800.0) {
+        match m {
+            .Board(d) => match d { .Undo => undo = true, .Drop { .. } => drop = true, .See { what } => see = see || what == "a/b", _ => {} },
+            .Say(t) => add = add || t.starts_with("Add a widget"),
+            .Go(p) => discover = discover || p == .Discover,
+            .Folk(_) => me = true,
+            _ => {},
+        }
+    }
+    assert undo && add && drop && see && !discover && !me
+}

@@ -1,0 +1,261 @@
+namespace app
+
+// What the user had an AI change about the app: its colours and what's on the first page, and the board with its widgets. All of it
+// stands in one file next to the shelf (see `repolen.AppShape`). The window looks at that file once a second, so it goes along while
+// an AI still works, wherever that AI runs.
+
+/// A widget on the board, and what it shows now.
+pub struct Pane {
+    pub widget: repolen.Widget,
+    /// What the user typed into its fields.
+    pub typed: Vec<(str, str)> = [],
+    pub seen: Seen = Seen {},
+    /// It has shown something, or said why not.
+    pub came: bool = false,
+    /// It's being worked out, under this number, and something was typed since.
+    pub n: u64 = 0,
+    pub busy: bool = false,
+    pub again: bool = false,
+    /// A picture on its way to the graphics card, and the one that's there.
+    pub pic: Pic = Pic {},
+    pub image: Option<ui.ImageId> = .None,
+}
+
+pub struct Pic { pub dots: Vec<u8> = [], pub w: u64 = 0, pub h: u64 = 0 }
+
+/// A result, cut down to what a widget draws.
+@derive(Eq)
+pub struct Seen {
+    pub why: str = "",
+    pub waits: bool = false,
+    pub show: str = "",
+    pub words: str = "",
+    pub heads: Vec<str> = [],
+    pub rows: Vec<Vec<str>> = [],
+    /// For every row the repo or part it's about, or "".
+    pub links: Vec<str> = [],
+    pub nums: Vec<f64> = [],
+    /// So many rows didn't fit.
+    pub more: u64 = 0,
+}
+
+pub enum BoardDo {
+    Type { name: str, field: str, text: str },
+    Again { name: str },
+    Drop { name: str },
+    /// Go to what a row is about.
+    See { what: str },
+    /// Take back the last change to the app.
+    Undo,
+}
+
+const ROWS_SHOWN: u64 = 12
+
+const HEADS_SHOWN: u64 = 4
+
+// ---- What a result looks like ----
+
+/// 12,340 or 0.27.
+pub fn number_words(x: f64) -> str {
+    let size: f64 = x.abs()
+    let sign: str = if x < 0.0 { "-" } else { "" }
+    if size >= 1.0e15 { return rl.jnum(x) }
+    if size >= 1000.0 || size.round() == size { return "$sign${workshop.grouped(size.round().to_u64())}" }
+    let cents: u64 = (size * 100.0).round().to_u64()
+    if cents == 0 { return rl.jnum(x) }
+    let rest: u64 = cents % 100
+    "$sign${cents / 100}${if rest == 0 { "" } else if rest % 10 == 0 { ".${rest / 10}" } else if rest < 10 { ".0$rest" } else { ".$rest" }}"
+}
+
+priv fn cell(v: rl.V) -> str {
+    if repolen.is_number(v) { return number_words(v.num0()) }
+    if v.is_str() { return rl.one_line(v.text(), 200) }
+    let j: str = v.json()
+    match j { "true" => "yes", "false" => "no", "null" => "", _ => rl.one_line(j, 200) }
+}
+
+/// What a row can lead to.
+priv fn leads(v: rl.V) -> str { if v.get("part").is_str() { v.get("part").text() } else if v.get("repo").is_str() { v.get("repo").text() } else { "" } }
+
+pub fn seen_from(x: repolen.Shown) -> Seen {
+    let s = Seen { why: x.why.clone(), waits: x.waits, show: x.show.clone() }
+    if x.waits || !x.why.is_empty() { return s }
+    let v = rl.V.of(x.answer)
+    match x.show {
+        "number" => s.words = cell(v),
+        "picture" => s.words = v.text(),
+        "line" => for y in v.list() { if repolen.is_number(y) && s.nums.len() < 600 { s.nums.push(y.num0()) } },
+        "bars" => {
+            if v.is_obj() { for k in v.keys() { s.bar(rl.one_line(k, 80), v.get(k)) } } else {
+                for y in v.list() {
+                    if y.is_list() { s.bar(cell(y.at(0)), y.at(1)); continue }
+                    // From an object the first words and the first number.
+                    let label: str = ""
+                    let much: str = ""
+                    for k in y.keys() {
+                        if repolen.is_number(y.get(k)) { if much.is_empty() { much = k.clone() } } else if label.is_empty() { label = cell(y.get(k)) }
+                    }
+                    if !much.is_empty() { s.bar(label, y.get(much)) }
+                }
+            }
+        },
+        "table" => {
+            if v.is_obj() { for k in v.keys() { s.row([rl.one_line(k, 80), cell(v.get(k))], "") } } else {
+                for y in v.list() {
+                    for k in y.keys() { if s.heads.len() < HEADS_SHOWN && !s.heads.contains(k) { s.heads.push(k.clone()) } }
+                    let cells: Vec<str> = []
+                    if y.is_obj() { for h in s.heads { cells.push(cell(y.get(h))) } } else { cells.push(cell(y)) }
+                    s.row(move cells, leads(y))
+                }
+            }
+        },
+        "list" => if v.is_list() { for y in v.list() { s.row([if y.is_obj() && !leads(y).is_empty() { leads(y) } else { cell(y) }], leads(y)) } } else { s.row([cell(v)], "") },
+        _ => s.words = rl.slice16(if v.is_str() { v.text() } else { rl.json_pretty(x.answer) }, 2400),
+    }
+    s
+}
+
+priv fn Seen.row(mut s: Seen, move cells: Vec<str>, link: str) {
+    if s.rows.len() >= ROWS_SHOWN { s.more += 1; return }
+    s.rows.push(move cells)
+    s.links.push(link.clone())
+}
+
+priv fn Seen.bar(mut s: Seen, label: str, much: rl.V) {
+    if !repolen.is_number(much) { return }
+    if s.rows.len() < ROWS_SHOWN { s.nums.push(much.num0()) }
+    s.row([label.clone(), number_words(much.num0())], "")
+}
+
+// ---- What happens ----
+
+pub fn State.has_board(s: State) -> bool { !s.tiles.is_empty() }
+
+pub fn State.hides(s: State, page: str) -> bool { s.shape.hide.contains(page) }
+
+/// Puts on what's in the file. `mark` is how the file looked, `undo` whether there's something to go back to.
+pub fn State.wear(mut s: State, shape: repolen.AppShape, mark: str, undo: bool) {
+    s.shape_mark = mark.clone()
+    s.shape_undo = undo
+    s.colours = if shape.look is .Some(l) { repolen.palette(l) } else { [] }
+    let tiles: Vec<Pane> = []
+    for w in shape.widgets {
+        let t = Pane { widget: w.clone() }
+        for old in s.tiles {
+            if old.widget.name != w.name { continue }
+            // What it showed stays until there's something new, and so does what was typed.
+            t.image = old.image
+            t.typed = old.typed.clone()
+            if old.widget.show == w.show && old.widget.plugin == w.plugin { t.seen = old.seen.clone(); t.came = old.came }
+        }
+        tiles.push(move t)
+    }
+    for old in s.tiles {
+        let stays: bool = false
+        for t in tiles { stays = stays || t.widget.name == old.widget.name }
+        if !stays && old.image is .Some(id) { s.spare.push(id) }
+    }
+    s.tiles = move tiles
+    s.shape = shape.clone()
+    if s.page == .Board { if s.has_board() { s.fill_board() } else { s.page = .Chat } }
+}
+
+/// Works out every widget anew.
+pub fn State.fill_board(mut s: State) { for i in 0..s.tiles.len() { s.fill(i) } }
+
+priv fn State.fill(mut s: State, i: u64) {
+    if s.tiles[i].busy { s.tiles[i].again = true; return }
+    s.tile_no += 1
+    s.tiles[i].n = s.tile_no
+    s.tiles[i].busy = true
+    s.tiles[i].again = false
+    s.send(.ShowWidget { n: s.tile_no, widget: s.tiles[i].widget.clone(), typed: s.tiles[i].typed.clone(), ink: s.words_ink() })
+}
+
+/// The colour words have now, for pictures that go along with it.
+priv fn State.words_ink(s: State) -> u32 { if s.colours.is_empty() { if s.light() { 0x1f1213 } else { 0xf4e8de } } else { s.colours[repolen.Role.Text.at()] } }
+
+priv fn State.tile(s: State, name: str) -> Option<u64> {
+    for i in 0..s.tiles.len() { if s.tiles[i].widget.name == name { return .Some(i) } }
+    .None
+}
+
+pub fn State.board_does(mut s: State, d: BoardDo) {
+    match d {
+        .Type { name, field, text } => if s.tile(name) is .Some(i) {
+            let all: Vec<(str, str)> = []
+            for t in s.tiles[i].typed { if t.0 != field { all.push(t.clone()) } }
+            all.push((field.clone(), text.clone()))
+            s.tiles[i].typed = move all
+            s.fill(i)
+        },
+        .Again { name } => if s.tile(name) is .Some(i) { s.fill(i) },
+        .Drop { name } => {
+            let a: repolen.AppShape = s.shape.clone()
+            let left: Vec<repolen.Widget> = []
+            for w in a.widgets { if w.name != name { left.push(w.clone()) } }
+            a.widgets = move left
+            s.reshape(move a)
+        },
+        .See { what } => {
+            if s.part(what).is_some() { update(mut s, .SeePart(what.clone())); return }
+            let repo: str = workshop.repo_meant(what)
+            if repo.is_empty() { return }
+            for x in s.all {
+                if std.text.ascii_lower_str(x.teardown.repo) == std.text.ascii_lower_str(repo) { update(mut s, .SeeRepo(repo.clone())); return }
+            }
+            if s.tab == .Swipe { s.tab = .Trending }
+            s.page = .Discover
+            update(mut s, .Peek(workshop.Repo { name: repo }))
+        },
+        .Undo => s.send(.UndoShape),
+    }
+}
+
+/// Changes the app by hand. The window wears it at once, and it's kept.
+pub fn State.reshape(mut s: State, move a: repolen.AppShape) {
+    let mark: str = s.shape_mark.clone()
+    s.wear(a, mark, true)
+    s.send(.KeepShape { shape: move a })
+}
+
+pub fn State.tile_came(mut s: State, name: str, n: u64, seen: Seen, pic: Pic) {
+    s.answered()
+    let .Some(i) = s.tile(name) else { return }
+    // Said by a widget of the same name that isn't there any more.
+    if s.tiles[i].n != n { return }
+    s.tiles[i].busy = false
+    s.tiles[i].came = true
+    s.tiles[i].seen = seen.clone()
+    if !pic.dots.is_empty() { s.tiles[i].pic = Pic { dots: pic.dots.clone(), w: pic.w, h: pic.h } }
+    if s.tiles[i].again { s.fill(i) }
+}
+
+// ---- The worker's side ----
+
+/// Jobs about the look and the board.
+pub fn board_job(j: Job, news: std.sync.Channel<News>) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let shelf: str = repolen.shelf_dir() ?? ""
+    match j {
+        .ShowWidget { n, widget, typed, ink } => {
+            let seen: Seen = seen_from(repolen.show_widget(widget, typed, repolen.read_settings()))
+            let pic: Pic = Pic {}
+            if seen.show == "picture" && !seen.words.is_empty() {
+                match try repolen.draw_picture(seen.words, ink) {
+                    .Ok(p) => pic = Pic { w: p.w, h: p.h, dots: p.dots.clone() },
+                    .Err(e) => seen = Seen { why: e.msg.clone() },
+                }
+                // Its text is long, and nobody reads it.
+                seen.words = ""
+            }
+            let _ = news.send(.WidgetCame { name: widget.name.clone(), n, seen, pic: move pic })
+            return
+        },
+        .KeepShape { shape } => try { repolen.keep_shape(shelf, shape)? } catch { e => { let _ = news.send(.Said { line: sentence(e.msg) }) } },
+        .UndoShape => { let _ = try repolen.undo_shape(shelf) },
+        _ => {},
+    }
+    // How it looked before it's read: a change in between is seen the next time.
+    let mark: str = repolen.shape_mark(shelf)
+    let _ = news.send(.Shaped { shape: repolen.read_shape(shelf), mark, undo: repolen.can_undo_shape(shelf) })
+}
