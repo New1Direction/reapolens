@@ -23,6 +23,19 @@ const TOP_H: f32 = 16.0
 
 const FOOT_H: f32 = 34.0
 
+/// Between the conversation and the message box: what it's doing while it writes, and the way to what can't be seen. Its room
+/// is always there, so nothing jumps when it fills.
+const STRIP_H: f32 = 32.0
+
+/// As far as a card's shadow falls: the card before may not show with it.
+const SHADE_H: f32 = 24.0
+
+/// How much of the lower edge fades when an answer goes on below it.
+const FADE_H: f32 = 30.0
+
+/// How big the reaper is while it thinks.
+const WAIT_BIG: f32 = 84.0
+
 /// How far a sheet's words are from its edge.
 const SHEET_X: f32 = 26.0
 
@@ -33,6 +46,9 @@ priv fn words_font() -> ui.Font needs { Skin } { ui.Font.sized(14.5, cut_of(ui.F
 
 /// Where the keyboard goes when a message can be written. The box keeps its place on the page, so it keeps its name.
 pub fn box_id() -> ui.Id { ui.Id.root().child("root").child("page").child("in").child("line").child("ask") }
+
+/// The conversation, for measuring it.
+pub fn talk_id() -> ui.Id { ui.Id.root().child("root").child("page").child("in").child("hall").child("talk") }
 
 pub fn chat_view(s: State, mut v: ui.View<Msg>, w: f32, h: f32) needs { Skin } {
     let page: ui.Box = page_box(mut v)
@@ -48,7 +64,7 @@ pub fn chat_view(s: State, mut v: ui.View<Msg>, w: f32, h: f32) needs { Skin } {
     let chart_h: f32 = if chart > 1.0 { chart + 10.0 } else { 0.0 }
     // With repos picked and nothing typed yet, the questions are a click away.
     let offer: bool = !s.picks.is_empty() && s.fresh() && shown.is_empty() && no_answer_now(s).is_empty()
-    let asks: Vec<Vec<u64>> = if offer { question_lines(mut v, s.picks.len(), wide) } else { [] }
+    let asks: Vec<Vec<u64>> = if offer { question_lines(mut v, s.picks.len(), wide, s.asks_open) } else { [] }
     let asks_h: f32 = if offer { asks.len().to_f32() * 37.0 + 6.0 } else { 0.0 }
     let first: bool = s.chat.turns.is_empty()
     v.stack("page", page) { mut v =>
@@ -57,7 +73,9 @@ pub fn chat_view(s: State, mut v: ui.View<Msg>, w: f32, h: f32) needs { Skin } {
         v.col("in", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
             if first { hello(s, mut v, wide, h) } else {
                 v.spacer("top", .Fill, .Fixed(TOP_H))
-                talk(s, mut v, w, wide, h - TOP_H - tall - FOOT_H - asks_h - chart_h)
+                let room: f32 = h - TOP_H - tall - STRIP_H - FOOT_H - asks_h - chart_h
+                talk(s, mut v, w, wide, room)
+                strip(s, mut v, wide, room)
             }
             if offer && !first {
                 v.col("offer", ui.Box { w: .Fixed(wide), h: .Fixed(asks_h) }) { mut v => questions(mut v, asks) }
@@ -70,7 +88,7 @@ pub fn chat_view(s: State, mut v: ui.View<Msg>, w: f32, h: f32) needs { Skin } {
             }
             if first { below(s, mut v, w, wide, asks, offer) } else {
                 v.row("foot", ui.Box { w: .Fill, h: .Fixed(FOOT_H), align: .Center, justify: .Center }) { mut v =>
-                    if s.back.is_some() { push(mut v, "end", "Back to the newest", .Bare, .Latest) } else { v.text("w", foot_words(s), say(mut v, 11.5, ui.FACE_REGULAR, faint_ink())) }
+                    v.text("w", foot_words(s), say(mut v, 11.5, ui.FACE_REGULAR, faint_ink()))
                 }
             }
         }
@@ -88,12 +106,10 @@ priv fn foot_words(s: State) -> str {
 // ---- Before the first message ----
 
 /// What to try: a label, and the message it starts.
-const STARTS: [(str, str); 5] = [
+const STARTS: [(str, str); 3] = [
     ("Find repos", "Find me GitHub repos for this, also small ones most people haven't seen: "),
     ("Give me an idea", "Look at my whole shelf and give me up to three ideas that solve a real problem. No toys."),
-    ("5 Whys", "Ask five whys about this repo, down to the root of it: "),
     ("Teach me", "Teach me how this repo works, in plain words: "),
-    ("Can I trust it?", "Should I depend on this one: "),
 ]
 
 /// Above the big reaper. With less on the page, the message box moves to where the eye rests.
@@ -138,7 +154,8 @@ priv fn below(s: State, mut v: ui.View<Msg>, w: f32, wide: f32, asks: Vec<Vec<u6
                 } }
                 if !s.shape.buttons.is_empty() { own_buttons(s, mut v, wide) }
             }
-            if s.hides("trending") { return }
+            // With repos in the chat it's about those.
+            if s.hides("trending") || !s.picks.is_empty() { return }
             v.spacer("tg", .Fill, .Fixed(26.0))
             front_trend(s, mut v, wide)
         }
@@ -183,26 +200,65 @@ priv fn trend_tile(s: State, mut v: ui.View<Msg>, k: u64, r: workshop.Repo, w: f
 
 // ---- The conversation: a job a sheet ----
 
+/// The wheel moves the page at once.
+const BY_HAND: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.01, bounce: 0.0 }, exit: ui.motion.Spring { duration: 0.01, bounce: 0.0 } }
+
 priv fn talk(s: State, mut v: ui.View<Msg>, w: f32, wide: f32, room: f32) needs { Skin } {
     let clip = v.style(ui.Style { clip_children: true })
-    // While it follows, the end of the conversation sits on the message box and the rest is cut off above.
-    if s.back is .Some(at) {
-        v.list("talk", ui.Box { w: .Fill, h: .Fixed(room), style: clip }, ui.ListAt { first: 0, end: 1, anchor: 0, top: -at, sticky: .None, count: 1 }) { mut v =>
-            jobs(s, mut v, w, wide, room)
-            v.on_input(|move e| wheel(move e, room))
-        }
-    } else {
-        v.col("talk", ui.Box { w: .Fill, h: .Fixed(room), justify: .End, style: clip }) { mut v =>
-            jobs(s, mut v, w, wide, room)
-            v.on_input(|move e| wheel(move e, room))
+    // The page holds on to where the newest answer begins. What's added below it, and what's folded above, moves nothing.
+    let slid: f32 = v.spring("at", s.stands(room), if s.glide { ui.motion.REFLOW } else { BY_HAND })
+    let at: f32 = if s.glide { slid } else { s.stands(room) }
+    let low: bool = s.tail && !s.glide
+    // Reading further up, it holds on to the top instead, so what's opened there stays under the mouse.
+    let above: bool = !low && !s.glide && at > 1.0
+    let hold: ui.ListAt = ui.ListAt { first: 0, end: 3, anchor: if low { 2 } else if above { 0 } else { 1 }, top: if low { room } else if above { at - s.tall.before } else { at }, sticky: .None, count: 3 }
+    let more: bool = s.more_below(room)
+    v.stack("hall", ui.Box { w: .Fill, h: .Fixed(room) }) { mut v =>
+        v.list("talk", ui.Box { w: .Fill, h: .Fixed(room), style: clip }, hold) { mut v => jobs(s, mut v, w, wide, room) }
+        // Where there's more, the words fade into the page instead of being cut in half.
+        if more {
+            v.col("edge", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+                v.rect("fade", ui.Box { w: .Fill, h: .Fixed(FADE_H), style: v.style(ui.Style { gradient: .Some(ui.Gradient { from: wall_ink().with_alpha(0.0), to: wall_ink(), vertical: true }), fade_enter: true }) })
+            }
+            v.decorative()
         }
     }
+    v.on_input(|move e| wheel(move e, room))
 }
 
 priv fn wheel(move e: ui.InputEvent, room: f32) -> ui.Reply<Msg> {
     match e.kind {
-        .Wheel { dx: _, dy, .. } => .Send(.Roll(dy, e.rect.h, room)),
+        .Wheel { dx: _, dy, .. } => .Send(.Roll(dy, room)),
         _ => .Pass,
+    }
+}
+
+/// While it writes, what it's doing. Otherwise the way back, or to the rest of a long answer.
+priv fn strip(s: State, mut v: ui.View<Msg>, wide: f32, room: f32) needs { Skin } {
+    v.row("strip", ui.Box { w: .Fixed(wide), h: .Fixed(STRIP_H), align: .Center, gap: 9.0, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        if s.phase() == .Write {
+            let (word, real): (str, str) = s.ponders()
+            v.row("busy", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 9.0, style: v.style(ui.Style { fade_enter: true, snap_children: true }) }) { mut v =>
+                if s.with_reaper() { if s.shape.fit.icon("reaper").is_empty() { reaper(mut v, "lens", 24.0, s.reaper, s.reaper.big, BIG_STEPS, true) } else { mark(s, mut v, "lens", "reaper", "", 19.0, hot_ink()) } }
+                v.text(word, "$word…", v.style(ui.Style { font: ui.Font.sized(13.5, cut_of(ui.FACE_SEMIBOLD)), color: .Some(glow_ink()), fade_enter: true }))
+                v.text("r", trimmed(real, wide * 0.45, 12.0, 1), say(mut v, 12.0, ui.FACE_REGULAR, faint_ink()))
+            }
+        }
+        v.space()
+        if s.stands(room) > 1.0 { push(mut v, "end", "Back to the newest", .Bare, .Latest) } else if s.more_below(room) { push(mut v, "more", "More below", .Bare, .Further(room)) }
+    }
+}
+
+/// Nothing of the answer is there yet: the reaper in the middle of the page, a word for the mood, and below it what's really
+/// going on.
+priv fn pondering(s: State, mut v: ui.View<Msg>, wide: f32) needs { Skin } {
+    let (word, real): (str, str) = s.ponders()
+    v.col("ponder", ui.Box { w: .Fill, align: .Center, gap: 8.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 22.0, bottom: 6.0 }, style: v.style(ui.Style { fade_enter: true, fade_exit: true }) }) { mut v =>
+        if s.with_reaper() { if s.shape.fit.icon("reaper").is_empty() { reaper(mut v, "lens", WAIT_BIG, s.reaper, s.reaper.big, BIG_STEPS, true) } else { v.row("lens", ui.Box { w: .Fill, h: .Fixed(WAIT_BIG), align: .End, justify: .Center }) { mut v => mark(s, mut v, "own", "reaper", "", WAIT_BIG * 0.8, hot_ink()) } } }
+        v.row("word", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center, justify: .Center, style: v.style(ui.Style { snap_children: true }) }) { mut v =>
+            v.text(word, "$word…", v.style(ui.Style { font: ui.Font.sized(28.0, ui.FACE_USER), color: .Some(text_ink()), fade_enter: true, enter_dy: 7.0 }))
+        }
+        v.row("real", ui.Box { w: .Fill, h: .Fixed(18.0), align: .Center, justify: .Center }) { mut v => v.text("w", trimmed(real, wide - 80.0, 12.5, 1), say(mut v, 12.5, ui.FACE_REGULAR, soft_ink())) }
     }
 }
 
@@ -216,23 +272,27 @@ priv fn jobs(s: State, mut v: ui.View<Msg>, w: f32, wide: f32, room: f32) needs 
     for i in 0..s.chat.turns.len() {
         if s.chat.turns[i].mine || i == 0 { starts.push(i) }
     }
-    v.col("said", ui.Box { w: .Fill, min_h: room, gap: 8.0, pad: ui.Insets { left: side, right: side, top: 10.0, bottom: 18.0 } }) { mut v =>
-        for j in 0..starts.len() {
-            let from: u64 = starts[j]
-            let to: u64 = if j + 1 < starts.len() { starts[j + 1] } else { s.chat.turns.len() }
-            let old: bool = j + OPEN_JOBS < starts.len()
-            let key: str = "job$from"
-            if old && !s.unfolded.contains(key) {
-                folded_job(s, mut v, from, to, key, wide)
-                continue
-            }
-            v.col_ix(from, ui.Box { w: .Fill, gap: 11.0, pad: ui.Insets { left: 0.0, right: 0.0, top: if j == 0 { 0.0 } else { 14.0 }, bottom: 0.0 } }) { mut v =>
-                for i in from..to {
-                    let t: view Turn = s.chat.turns[i]
-                    if t.mine { asked_line(s, mut v, i, t, wide, if old { key } else { "" }) } else { sheet(s, mut v, i, t, wide) }
-                }
-            }
+    let n: u64 = starts.len()
+    v.col("before", ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets { left: side, right: side, top: if n > 1 { 10.0 } else { 0.0 }, bottom: if n > 1 { SHADE_H } else { 0.0 } } }) { mut v =>
+        for j in 0..n - 1 {
+            let key: str = "job${starts[j]}"
+            let old: bool = j + OPEN_JOBS < n
+            if old && !s.unfolded.contains(key) { folded_job(s, mut v, starts[j], starts[j + 1], key, wide); continue }
+            v.col_ix(starts[j], ui.Box { w: .Fill, gap: 11.0, pad: ui.Insets { left: 0.0, right: 0.0, top: if j == 0 { 0.0 } else { 14.0 }, bottom: 0.0 } }) { mut v => one_job(s, mut v, starts[j], starts[j + 1], wide, if old { key } else { "" }) }
         }
+    }
+    // The newest has the page to itself: in its middle when it's short, from the top when it's long.
+    let down: f32 = JOB_TOP + (s.held ?? 0.0)
+    v.col("last", ui.Box { w: .Fill, min_h: room, justify: if s.held.is_some() { .Start } else { .Center }, pad: ui.Insets { left: side, right: side, top: down, bottom: JOB_END } }) { mut v =>
+        v.col("job", ui.Box { w: .Fill, gap: 11.0, style: v.style(ui.Style { transition: .Curve(ui.motion.REFLOW.enter) }) }) { mut v => one_job(s, mut v, starts[n - 1], s.chat.turns.len(), wide, "") }
+    }
+    v.spacer("end", .Fill, .Fixed(0.0))
+}
+
+priv fn one_job(s: State, mut v: ui.View<Msg>, from: u64, to: u64, wide: f32, key: str) needs { Skin } {
+    for i in from..to {
+        let t: view Turn = s.chat.turns[i]
+        if t.mine { asked_line(s, mut v, i, t, wide, key) } else if i + 1 == s.chat.turns.len() && s.phase() == .Ponder { pondering(s, mut v, wide) } else { sheet(s, mut v, i, t, wide) }
     }
 }
 
@@ -263,14 +323,21 @@ priv fn folded_job(s: State, mut v: ui.View<Msg>, from: u64, to: u64, key: str, 
 
 /// What the user asked for, above the sheet it led to.
 priv fn asked_line(s: State, mut v: ui.View<Msg>, i: u64, t: Turn, wide: f32, key: str) needs { Skin } {
+    let words: str = label_of(t.text())
+    // A line of its own stands in the middle, like a title. More than that reads better from the left.
+    let short: bool = key.is_empty() && !words.contains("\n") && v.measure_text(words, ui.Font.sized(14.5, cut_of(ui.FACE_SEMIBOLD))) < wide - 40.0
     v.col_ix(i, ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
-        if !t.repos.is_empty() { repo_links(s, mut v, t.repos, wide - 8.0) }
+        if !t.repos.is_empty() { repo_links(s, mut v, t.repos, wide - 8.0, short) }
+        if short {
+            v.row("m", ui.Box { w: .Fill, justify: .Center }) { mut v => v.text("w", words, say(mut v, 14.5, ui.FACE_SEMIBOLD, glow_ink())) }
+            return
+        }
         v.row("l", ui.Box { w: .Fill, gap: 9.0 }) { mut v =>
             if !key.is_empty() {
                 v.on_click(.Fold(key.clone()))
                 v.col("c", ui.Box { w: .Hug, pad: ui.Insets { left: 0.0, right: 0.0, top: 2.0, bottom: 0.0 } }) { mut v => sign(mut v, "s", "chevron.down", 9.0, faint_ink()) }
             }
-            v.text_box("w", label_of(t.text()), .Fill, .Hug, say(mut v, 14.5, ui.FACE_SEMIBOLD, glow_ink()))
+            v.text_box("w", words, .Fill, .Hug, say(mut v, 14.5, ui.FACE_SEMIBOLD, glow_ink()))
         }
     }
 }
@@ -310,15 +377,13 @@ const MOST_PIECES: u64 = 3
 
 priv fn sheet(s: State, mut v: ui.View<Msg>, i: u64, t: Turn, wide: f32) needs { Skin } {
     let last: bool = i + 1 == s.chat.turns.len()
-    let going: bool = last && s.talker == s.chat.id && !s.talker.is_empty()
-    let x: Sheet = sheet_of(answer_of(t), going)
+    let going: bool = last && s.going()
+    let x: Sheet = sheet_of(s.said_so_far(i), going)
     let room: f32 = wide - 2.0 * SHEET_X
     let done: u64 = 0
-    let now: str = ""
-    for b in t.bits {
-        if b.step is .Some(k) { if k.ended { done += 1 } else { now = step_words(k) } }
-    }
-    let st = v.style(ui.Style { bg: .Some(card_ink()), border_w: 1.0, border: .Some(line_ink()), radius: bent(14.0), pad: ui.Insets { left: SHEET_X, right: SHEET_X, top: 22.0, bottom: 14.0 }, shadow_blur: 18.0, shadow_dy: 5.0, shadow_alpha: 0.28 })
+    for b in t.bits { if b.step is .Some(k) && k.ended { done += 1 } }
+    let how: str = done_words(t, i)
+    let st = v.style(ui.Style { bg: .Some(card_ink()), border_w: 1.0, border: .Some(line_ink()), radius: bent(14.0), pad: ui.Insets { left: SHEET_X, right: SHEET_X, top: 22.0, bottom: 14.0 }, shadow_blur: 18.0, shadow_dy: 5.0, shadow_alpha: 0.28, fade_enter: true, enter_dy: 12.0 })
     v.col_ix(i, ui.Box { w: .Fill, gap: 14.0, style: st }) { mut v =>
         if !x.head.is_empty() { v.text_box("head", x.head, .Fill, .Hug, say(mut v, 29.0, ui.FACE_USER, text_ink())) }
         let named: Vec<str> = named_parts(s, answer_of(t))
@@ -336,30 +401,32 @@ priv fn sheet(s: State, mut v: ui.View<Msg>, i: u64, t: Turn, wide: f32) needs {
                 }
             }
         } else {
-            for r in 0..x.rows.len() { sheet_row(s, mut v, i, r, x.rows[r], room, !pieces) }
+            // What was asked for to look at or to play with comes first, and the words about it below.
+            let at: u64 = show_after(x)
+            for r in 0..x.rows.len() {
+                if r == at { to_look_at(s, mut v, i, t, room) }
+                sheet_row(s, mut v, i, r, x.rows[r], room, !pieces)
+            }
+            if at >= x.rows.len() { to_look_at(s, mut v, i, t, room) }
         }
         if pieces && !going {
             v.row("pieces", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
-                for id in named { if s.part(id) is .Some(at) { part_card(mut v, at, s.parts[at], (room - 24.0) / 3.0, false, .SeePart(id.clone())) } }
+                for id in named { if s.part(id) is .Some(at) { thing_card(s, mut v, at, s.parts[at], (room - 24.0) / 3.0) } }
             }
         }
+        if x.is_ladder() { to_look_at(s, mut v, i, t, room) }
         made(s, mut v, i, t, room)
         if !going && !x.checks.is_empty() { check_cards(s, mut v, i, x.checks, room) }
-        if going {
-            v.row("live", ui.Box { w: .Fill, min_h: 34.0, align: .Center, gap: 11.0 }) { mut v =>
-                reaper(mut v, "lens", 32.0, s.reaper, s.reaper.big, BIG_STEPS, true)
-                v.text_box("w", trimmed(if !now.is_empty() { "$now…" } else if x.rows.is_empty() && x.head.is_empty() { "Having a look…" } else { "Writing it up…" }, room - 60.0, 13.5, 2), .Fill, .Hug, say(mut v, 13.5, ui.FACE_MEDIUM, soft_ink()))
-            }
-        }
         if t.stopped { v.text("stopped", "You stopped this one.", say(mut v, 12.5, ui.FACE_REGULAR, faint_ink())) }
         if !t.trouble.is_empty() { note(mut v, "trouble", t.trouble, false, true) }
         if !going {
             v.row("after", ui.Box { w: .Fill, h: .Fixed(26.0), align: .Center }) { mut v =>
+                if done == 0 && !how.is_empty() { v.text("how", how, say(mut v, 11.5, ui.FACE_REGULAR, faint_ink())) }
                 if done > 0 {
                     v.row("steps", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 6.0 }) { mut v =>
                         v.on_click(.Fold("steps$i"))
                         sign(mut v, "s", if s.unfolded.contains("steps$i") { "chevron.down" } else { "chevron.right" }, 8.0, faint_ink())
-                        v.text("w", workshop.count(done, "step"), v.style(ui.Style { font: ui.Font.sized(11.5, cut_of(ui.FACE_REGULAR)), color: .Some(faint_ink()), hover_color: .Some(soft_ink()) }))
+                        v.text("w", if how.is_empty() { workshop.count(done, "step") } else { "$how · ${workshop.count(done, "step")}" }, v.style(ui.Style { font: ui.Font.sized(11.5, cut_of(ui.FACE_REGULAR)), color: .Some(faint_ink()), hover_color: .Some(soft_ink()) }))
                     }
                 }
                 v.space()
@@ -377,7 +444,7 @@ priv fn next_moves(mut v: ui.View<Msg>, all: Vec<str>, wide: f32) needs { Skin }
     let needs: Vec<f32> = []
     for m in all { needs.push(v.measure_text(m, ui.Font.sized(12.5, cut_of(ui.FACE_SEMIBOLD))) + 36.0) }
     let lines: Vec<Vec<u64>> = wrapped(needs, wide)
-    v.col("next", ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
+    v.col("next", ui.Box { w: .Fill, gap: 7.0, style: v.style(ui.Style { fade_enter: true }) }) { mut v =>
         for l in 0..lines.len() {
             v.row_ix(l, ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
                 for k in lines[l] { push(mut v, "m$k", all[k], if k == 0 { .Warm } else { .Quiet }, .SayNow(all[k].clone())) }
@@ -394,7 +461,7 @@ priv fn sheet_row(s: State, mut v: ui.View<Msg>, i: u64, r: u64, row: (str, str)
     let whole: Vec<Block> = blocks(without_owners(s, row.1))
     let (some, more) = first_blocks(whole, if lone { 520 } else { 260 })
     let open: bool = s.unfolded.contains(key)
-    v.col_ix(1000 + r, ui.Box { w: .Fill, gap: 13.0 }) { mut v =>
+    v.col_ix(1000 + r, ui.Box { w: .Fill, gap: 13.0, style: v.style(ui.Style { fade_enter: true }) }) { mut v =>
         if !lone { v.rect("line", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(line_ink()) }) }) }
         if beside {
             v.row("r", ui.Box { w: .Fill, gap: 18.0 }) { mut v =>
@@ -467,7 +534,7 @@ pub fn drawn_blocks(mut v: ui.View<Msg>, bs: Vec<Block>, pt: f32) needs { Skin }
 }
 
 /// Repos by name; a click opens them on the Discover page.
-priv fn repo_links(s: State, mut v: ui.View<Msg>, rs: Vec<workshop.Repo>, wide: f32) needs { Skin } {
+priv fn repo_links(s: State, mut v: ui.View<Msg>, rs: Vec<workshop.Repo>, wide: f32, mid: bool = false) needs { Skin } {
     if rs.is_empty() {
         return
     }
@@ -476,7 +543,7 @@ priv fn repo_links(s: State, mut v: ui.View<Msg>, rs: Vec<workshop.Repo>, wide: 
     let lines: Vec<Vec<u64>> = wrapped(needs, wide)
     v.col("repos", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
         for l in 0..lines.len() {
-            v.row_ix(l, ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+            v.row_ix(l, ui.Box { w: .Fill, gap: 6.0, justify: if mid { .Center } else { .Start } }) { mut v =>
                 for i in lines[l] { repo_tag(s, mut v, rs[i]) }
             }
         }
@@ -550,6 +617,8 @@ priv fn step_sign(tool: str) -> str {
         "check_repo" => "checkmark.shield.fill",
         "read_project" => "doc.text.fill",
         "write_file" => "pencil",
+        "open_project" => "folder.fill",
+        "put_in_project" => "square.and.arrow.down.fill",
         "test_project" => "testtube.2",
         "repo_signals" => "chart.bar.xaxis",
         "save_forecast" | "my_forecasts" => "scope",
@@ -580,10 +649,10 @@ priv fn made(s: State, mut v: ui.View<Msg>, i: u64, t: Turn, room: f32) needs { 
     let bricks: Vec<Step> = []
     let built: Option<Step> = .None
     let tried: Option<Step> = .None
+    let put: Option<Step> = .None
     let told: Vec<Step> = []
     let asked_back: bool = false
     let table: Option<Step> = .None
-    let charts: Vec<workshop.ChartAsk> = []
     for b in t.bits {
         let .Some(x) = b.step else { continue }
         if !x.ended || x.bad { continue }
@@ -596,13 +665,9 @@ priv fn made(s: State, mut v: ui.View<Msg>, i: u64, t: Turn, room: f32) needs { 
             "build_project" => built = .Some(x.clone()),
             "make_brick" => if x.works && !x.ids.is_empty() && s.part(x.ids[0]).is_some() && bricks.len() < 3 { bricks.push(x.clone()) },
             "test_project" => tried = .Some(x.clone()),
+            "put_in_project" => if !x.build.is_empty() { put = .Some(x.clone()) },
             "save_forecast" => if x.forecast.is_some() && told.len() < 3 { told.push(x.clone()) },
             "my_forecasts" => asked_back = true,
-            "show_chart" => if x.chart is .Some(c) {
-                // The same again in another way takes the place of the one before.
-                charts.retain { d => d.title != c.title || d.measure != c.measure || d.repos != c.repos }
-                charts.push(c.clone())
-            },
             "ask_repos" => if x.total > 0 && !x.kind.is_empty() && s.shape.widgets.any({ w => w.survey == x.kind }) { table = .Some(x.clone()) },
             _ => {},
         }
@@ -616,8 +681,6 @@ priv fn made(s: State, mut v: ui.View<Msg>, i: u64, t: Turn, room: f32) needs { 
         let x: view Step = bricks[k]
         thing(mut v, "brick$k", "puzzlepiece.fill", "${short_name(x.ids[0])}: a brick now, ${x.said}", "See it", .SeePart(x.ids[0].clone()))
     }
-    for k in 0..charts.len() { drawn_chart(s, mut v, "chart$k", charts[k], room) }
-    for m in s.made_here() { if m.0 == i && s.life(m.1) is .Some(l) { stage_card(s, mut v, l, room) } }
     if table is .Some(x) { thing(mut v, "table", "tablecells", "${x.what}: ${workshop.count(x.total, "project")} compared", "See the table", .Go(.Board)) }
     if found is .Some(x) {
         let rs: Vec<workshop.Repo> = x.repos.clone()
@@ -658,15 +721,40 @@ priv fn made(s: State, mut v: ui.View<Msg>, i: u64, t: Turn, room: f32) needs { 
             }
         }
     }
+    if put is .Some(x) { graft_card(s, mut v, x) }
     for k in 0..told.len() {
         if told[k].forecast is .Some(f) {
             // As it stands now, if it was checked since.
             let now: workshop.Forecast = f.clone()
             for z in s.forecasts { if z.file() == f.file() { now = z.clone() } }
-            v.col("told$k", ui.Box { w: .Fill }) { mut v => claim_rows(mut v, now, room) }
+            v.col("told$k", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                // With an idea, the question didn't say which repos these are about.
+                if told.len() > 1 { v.text("r", halves(f.repo).1, say(mut v, 12.5, ui.FACE_SEMIBOLD, soft_ink())) }
+                claim_rows(mut v, now, room)
+            }
         }
     }
     if asked_back || !told.is_empty() { v.row("fc", ui.Box { w: .Fill, justify: .End }) { mut v => push(mut v, "go", "All forecasts", .Bare, .Go(.Forecasts)) } }
+}
+
+/// The row that charts and pages come before: the second when the first is a sentence without a label, which belongs to the
+/// headline.
+fn show_after(x: Sheet) -> u64 { if !x.rows.is_empty() && x.rows[0].0.is_empty() { 1 } else { 0 } }
+
+/// The charts and the pages of one's own that an answer made.
+priv fn to_look_at(s: State, mut v: ui.View<Msg>, i: u64, t: Turn, room: f32) needs { Skin } {
+    let charts: Vec<workshop.ChartAsk> = []
+    for b in t.bits {
+        let .Some(x) = b.step else { continue }
+        if !x.ended || x.bad || x.tool != "show_chart" { continue }
+        if x.chart is .Some(c) {
+            // The same again in another way takes the place of the one before.
+            charts.retain { d => d.title != c.title || d.measure != c.measure || d.repos != c.repos }
+            charts.push(c.clone())
+        }
+    }
+    for k in 0..charts.len() { drawn_chart(s, mut v, "chart$k", charts[k], room) }
+    for m in s.made_here() { if m.0 == i && s.life(m.1) is .Some(l) { stage_card(s, mut v, l, room) } }
 }
 
 /// One thing that was made, and the button that leads to it.

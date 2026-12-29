@@ -20,6 +20,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
         let runs = std.sync.Channel.unbounded<app.Job>()
         let lives = std.sync.Channel.unbounded<app.Job>()
         let news = std.sync.Channel.unbounded<app.News>()
+        let beats: Vec<Beat> = []
+        let until: u64 = 0
+        let real: Option<app.Question> = .None
         let s = app.State { now: app.now_s(), waiting: 1, prefs: repolen.read_prefs(), lessons: repolen.read_lessons() }
         let shelf: str = repolen.shelf_dir() ?? ""
         s.lives_in(repolen.read_lives(shelf), true)
@@ -35,6 +38,42 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 }
                 let what: str = if bits.len() > 1 { bits[1].clone() } else { "" }
                 // "drag=x0,y0,x1,y1": pressed at the first place after a moment, moved to the second, and let go there; "hold" keeps it.
+                // "act=3,1500": the answer to the third question of the open chat comes again, and the picture is taken after 1.5 s.
+                if bits[0] == "act" {
+                    let cut: Vec<str> = []
+                    for c in what.split(",") { cut.push(c.clone()) }
+                    let n: u64 = std.num.parse_u64(cut[0]) ?? 1
+                    until = if cut.len() > 1 { std.num.parse_u64(cut[1]) ?? 1000 } else { 1000 }
+                    let k: u64 = std.num.min(n * 2 - 1, s.chat.turns.len() - 1)
+                    beats = beats_of(s.chat.turns[k])
+                    s.chat.turns = s.chat.turns.slice(0, k)
+                    s.chat.turns.push(app.Turn { mine: false })
+                    s.talker = s.chat.id.clone()
+                    s.talk_since = s.now
+                    s.waiting = 1
+                    // "act=3,9000,2000,-300,4": and the wheel turns by -300 four times from 2 s on.
+                    if cut.len() > 4 {
+                        let at: u64 = std.num.parse_u64(cut[2]) ?? 0
+                        let up: bool = cut[3].starts_with("-")
+                        let from: u64 = if up { 1 } else { 0 }
+                        let by: i32 = (std.num.parse_u64(cut[3][from..cut[3].len()]) ?? 0).to_i32()
+                        s.mouse.push((at, 1, 700, 300))
+                        for k in 0..std.num.parse_u64(cut[4]) ?? 1 { s.mouse.push((at + 40 + k * 40, 4, 0, if up { 0 - by } else { by })) }
+                    }
+                    s.mouse.push((until, 3, 0, 0))
+                    continue
+                }
+                // "ask=9000,what is this?": real words from a real AI, as they come in, and the picture after 9 s.
+                if bits[0] == "ask" && std.sys.Env.var("REPOLEN_SHOT_CLAUDE") == .Some("yes") {
+                    let cut: Vec<str> = []
+                    for c in what.split(",") { cut.push(c.clone()) }
+                    app.update(mut s, .Say(cut[1].clone()))
+                    app.update(mut s, .Send)
+                    for j in s.outbox { if j is .Talk { question } { real = .Some(question.clone()) } }
+                    s.outbox = []
+                    s.mouse.push((std.num.parse_u64(cut[0]) ?? 9000, 3, 0, 0))
+                    continue
+                }
                 if bits[0] == "wait" { s.mouse.push(((std.num.parse_u64(what) ?? 1) * 1000, 3, 0, 0)) } else if bits[0] == "drag" || bits[0] == "held" {
                     let ps: Vec<i32> = []
                     for x in what.split(",") { ps.push((std.num.parse_u64(x) ?? 0).to_i32()) }
@@ -50,12 +89,12 @@ pub fn main() -> u8 needs { std.sys.Host } {
                     s.outbox = []
                     for j in jobs {
                         // Nor does it change anything of the user's: it only writes into a folder made for pictures.
-                        let keeps: bool = j is .KeepShape { .. } || j is .UndoShape || j is .KeepPrefs { .. } || j is .KeepLessons { .. } || j is .KeepKept { .. } || j is .Keep { .. } || j is .KeepBuild { .. } || j is .DropBuild { .. } || j is .KeepKey { .. } || j is .DropKey { .. } || j is .AddTools || j is .DropForecast { .. } || j is .Judge { .. } || j is .JudgeBundle { .. }
+                        let keeps: bool = j is .KeepShape { .. } || j is .UndoShape || j is .AimAt { .. } || j is .KeepPrefs { .. } || j is .KeepLessons { .. } || j is .KeepKept { .. } || j is .Keep { .. } || j is .KeepBuild { .. } || j is .DropBuild { .. } || j is .KeepKey { .. } || j is .DropKey { .. } || j is .AddTools || j is .DropForecast { .. } || j is .Judge { .. } || j is .JudgeBundle { .. }
                         // Stars are the user's own, whatever folder this writes into.
                         if j is .Star { .. } { continue }
                         if keeps && (std.sys.Env.var("REPOLEN_HOME") ?? "").is_empty() { continue }
                         // A picture never costs anything: Claude is only asked when that was said in so many words.
-                        let asks: bool = j is .Talk { .. } || j is .Make { .. } || j is .Problems { .. } || j is .BuildIdea { .. } || j is .LookUp { .. } || j is .TestHard { .. } || j is .Rewrite { .. } || j is .Workshop { .. } || j is .ForgeSpec { .. }
+                        let asks: bool = j is .Talk { .. } || j is .NameParts { .. } || j is .AimLook { .. } || j is .Make { .. } || j is .Problems { .. } || j is .BuildIdea { .. } || j is .LookUp { .. } || j is .TestHard { .. } || j is .Rewrite { .. } || j is .Workshop { .. } || j is .ForgeSpec { .. }
                         if asks && std.sys.Env.var("REPOLEN_SHOT_CLAUDE") != .Some("yes") { continue }
                         if j is .Talk { question } {
                             let end: app.Heard = app.converse(question, talks, news) catch { rl.Thrown { msg } => .Over { bad: true, said: msg } }
@@ -98,7 +137,21 @@ pub fn main() -> u8 needs { std.sys.Host } {
             "tall" => ui.app.Size { w: 1240.0, h: 2000.0 },
             _ => ui.app.Size { w: 1240.0, h: 800.0 },
         }
-        let code: u8 = app.window(s, size, quick, slow, finds, talks, runs, runs, runs, finds, lives, lives, lives, lives, news)
+        let code: u8 = 0
+        let id: str = s.chat.id.clone()
+        let env: std.sys.EnvMap = std.sys.Env.snapshot()
+        scope {
+        let acts = fork { play(id, beats, until, news) }
+        // The app's own worker, so what's seen here is what the app does. Without a question it has nothing to do.
+        let asks = fork { app.talk_work(talks, news, env) }
+        if real is .Some(question) { let _ = talks.send(.Talk { question: question.clone() }) }
+        code = app.window(s, size, quick, slow, finds, talks, runs, runs, runs, finds, lives, lives, lives, lives, news)
+        // The window is gone, so nobody waits for the rest.
+        let _ = talks.send(.Hush)
+        talks.close()
+        acts.join_ok()
+        asks.join_ok()
+        }
         quick.release()
         slow.release()
         finds.release()
@@ -238,6 +291,20 @@ priv fn asked_for(step: str, what: str) -> app.Msg {
         "check" => .CheckForecasts(""),
         "buildfor" => .BuildFor(list[0].clone(), if list.len() > 1 { list[1].clone() } else { "" }),
         "shelf" => .Go(.Shelf),
+        "wall" => .Go(.Wall),
+        "need" => .Need(.Type { text: what.clone() }),
+        "findit" => .Need(.Find),
+        "ahead" => .Need(.Ahead { on: true }),
+        "myproject" => .Aim(.Folder { path: what.clone() }),
+        "lookagain" => .Aim(.Again),
+        "putit" => .Graft(.Start { part: what.clone() }),
+        "whatelse" => .Aim(.Rest),
+        "home" => .Need(.Home),
+        "worth" => .Need(.More),
+        "repo" => .SeeRepo(what.clone()),
+        "seepart" => .SeePart(what.clone()),
+        "open" => .Deeper(.Part { id: what.clone() }),
+        "esc" => .Escape,
         "map" => if what.is_empty() { .Go(.Map) } else { .SeeMap(what.clone()) },
         "inside" => .Spot(app.Spot { inside: .Some(std.num.parse_u64(what) ?? 0) }),
         "lit" => .Lit(std.num.parse_u64(what) ?? 0),
@@ -303,7 +370,9 @@ priv fn asked_for(step: str, what: str) -> app.Msg {
         "mark" => .Write(.Go(.Word, true, true)),
         "page" => .OpenLive(what.clone()),
         "chat" => .OpenChat(what.clone()),
-        "roll" => if list.len() > 2 { .Roll(0.0 - (std.num.parse_u64(list[0]) ?? 0).to_f32(), (std.num.parse_u64(list[1]) ?? 0).to_f32(), (std.num.parse_u64(list[2]) ?? 0).to_f32()) } else { .Roll(-600.0, 2000.0, 600.0) },
+        "roll" => .Roll(0.0 - (std.num.parse_u64(list[0]) ?? 60).to_f32(), 600.0),
+        "further" => .Further(600.0),
+        "newest" => .Latest,
         "seefound" => .LastTrend,
         _ => .Go(.Chat),
     }

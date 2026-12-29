@@ -1,0 +1,200 @@
+namespace repolen
+
+// Reads the user's project and asks their AI what would help it (aim.blood). It only reads there; changing a project is
+// graft_run.blood's work, and takes a click of its own.
+
+/// How much of a project the AI gets to see at a time, and of one file when it's the one in question.
+const PROJECT_ROOM: u64 = 110000
+const FILE_ROOM: u64 = 30000
+const PIECE_ROOM: u64 = 3500
+
+pub fn read_aims(shelf: str) -> Aims needs { std.sys.Fs } { aims_from(std.sys.Fs.read_text(aims_path(shelf)) ?? "{}") }
+
+/// Whether this folder can be somebody's project. Says it in full, or fails with why not.
+pub fn project_folder(typed: str, home: str, shelf: str) -> str needs { std.sys.Fs } fails { rl.Thrown } {
+    let at: str = std.sys.Fs.resolve(typed) catch { _ => fail thrown("there's no folder $typed") }
+    let there: std.sys.Stat = std.sys.Fs.stat(at) catch { _ => fail thrown("there's no folder $typed") }
+    if there.kind != .Dir { fail thrown("$typed is a file. It has to be the project's folder") }
+    // The same folder can have two names.
+    let me: str = std.sys.Fs.resolve(home) ?? home.clone()
+    let own: str = std.sys.Fs.resolve(workshop.folder_of(shelf)) ?? workshop.folder_of(shelf)
+    if at == "/" || workshop.folder_of(at) == "/Users" || "$me/".starts_with("$at/") || "$at/".starts_with("$own/") { fail thrown("$typed isn't a project") }
+    at
+}
+
+/// Takes this folder as the user's project from now on; "" for none.
+pub fn aim_at(typed: str, home: str, shelf: str) -> Aims needs { std.sys.Fs } fails { rl.Thrown } {
+    let a: Aims = read_aims(shelf)
+    if typed.is_empty() {
+        a.now = ""
+    } else {
+        let at: str = project_folder(typed, home, shelf)?
+        let name: str = workshop.file_name(at)
+        let top: Vec<str> = []
+        for e in std.sys.Fs.list(at) ?? [] { top.push(e.name.clone()) }
+        let paths: Vec<str> = []
+        walk(at, "", mut paths, 6000)
+        let kind: str = trade_of(top, std.sys.Fs.read_text("$at/package.json") ?? "", paths, false, false).kind
+        if kind.is_empty() { fail thrown("$name isn't written in JavaScript, TypeScript or Python, and so far only those can take parts") }
+        let x: Aim = Aim { path: at.clone() }
+        for y in a.all { if y.path == at { x = y.clone() } }
+        x.name = name
+        // In another language, nothing that was said holds any more.
+        if x.kind != kind { x.looks = [] }
+        x.kind = kind
+        a.now = at
+        a.keep(x)
+    }
+    write_whole(aims_path(shelf), a.json())?
+    a
+}
+
+/// Notes that these parts are in that project now, or out again.
+pub fn aim_has(shelf: str, project: str, ids: Vec<str>, inside: bool) needs { std.sys.Fs } {
+    let a: Aims = read_aims(shelf)
+    for x in a.all {
+        if x.path != project { continue }
+        let y: Aim = x.clone()
+        y.has = []
+        for id in x.has { if !ids.contains(id) { y.has.push(id.clone()) } }
+        if inside { for id in ids { y.has.push(id.clone()) } }
+        a.keep(y)
+        let _ = try write_whole(aims_path(shelf), a.json())
+        return
+    }
+}
+
+struct Own { code: Vec<str>, readme: str }
+
+fn own_of(a: Aim) -> Own needs { std.sys.Fs } fails { rl.Thrown } {
+    if !(std.sys.Fs.exists(a.path) ?? false) { fail thrown("${a.path} isn't there any more") }
+    let paths: Vec<str> = []
+    walk(a.path, "", mut paths, 6000)
+    let open: Vec<str> = []
+    let readme: str = ""
+    for p in paths {
+        if keeps_private(workshop.file_name(p)) { continue }
+        open.push(p.clone())
+        if readme.is_empty() && std.text.ascii_lower_str(p) == "readme.md" { readme = std.sys.Fs.read_text("${a.path}/$p") ?? "" }
+    }
+    let code: Vec<str> = own_code(open, a.kind)
+    if code.is_empty() { fail thrown("there's no code of its own in ${a.name}") }
+    Own { code, readme }
+}
+
+/// Whole files, as far as they fit.
+fn some_of(a: Aim, files: Vec<str>, each: u64) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let left: u64 = PROJECT_ROOM
+    for f in files {
+        if left < 1500 { break }
+        let t: str = cut_at(std.sys.Fs.read_text("${a.path}/$f") ?? "", std.num.min(each, left))
+        if t.trim().is_empty() { continue }
+        left -= std.num.min(left, t.len())
+        out.push((f.clone(), t))
+    }
+    out
+}
+
+/// The project as a whole: a good piece of each of its biggest files, those near the top first.
+fn overview(a: Aim, o: Own) -> str needs { std.sys.Fs } {
+    let rows: Vec<(u64, u64, str)> = []
+    for f in o.code {
+        let size: u64 = if (try std.sys.Fs.stat("${a.path}/$f")) is .Ok(s) { s.len } else { 0 }
+        rows.push((20000 - std.num.min(size, 20000), f.count("/"), f.clone()))
+    }
+    rows.sort_by { x, y => if x.0 != y.0 { x.0.cmp(y.0) } else if x.1 != y.1 { x.1.cmp(y.1) } else { x.2.cmp(y.2) } }
+    let files: Vec<str> = []
+    for r in rows { files.push(r.2.clone()) }
+    project_words(a.name, o.code, o.readme, some_of(a, files, std.num.max(2500, PROJECT_ROOM / std.num.clamp(files.len(), 1, 20))))
+}
+
+/// Parts of the shelf that may fix one of these places.
+fn for_places(places: Vec<Spot>, a: Aim, shelf: str) -> Vec<workshop.Part> needs { std.sys.Fs } {
+    let asked: Vec<Vec<str>> = []
+    for p in places { asked.push(p.find.clone()) }
+    let (found, _) = find_pieces(shelf, asked, 24, 8)
+    let out: Vec<workshop.Part> = []
+    for f in found {
+        let n: u64 = 0
+        for l in [f.0.clone(), f.1.clone()] { for p in l {
+            if n >= 7 || !a.takes(p) || a.has.contains(p.id) || out.any({ y => y.id == p.id }) { continue }
+            n += 1
+            out.push(p.clone())
+        } }
+    }
+    out
+}
+
+/// Has the AI look for what would help the project at `path`: on the whole shelf (`about` is ""), in one repo, or among the answers
+/// to a question (`?words`, with their `ids`). What came of it is kept. `why` nothing did, or "".
+pub fn aim_look(path: str, about: str, mark: str, ids: Vec<str>, shelf: str, token: str) -> (Aims, PlainBook, str) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let why: str = try {
+        let .Some(ai) = near_ai() else { fail thrown("no AI is connected") }
+        let .Some(a) = read_aims(shelf).of(path) else { fail thrown("no project is picked") }
+        let room: str = "${workshop.folder_of(shelf)}/chats"
+        let own: Own = own_of(a)?
+        let whole: str = overview(a, own)
+        let from: Vec<workshop.Part> = []
+        let picked: Vec<(u64, Pick)> = []
+        if about.starts_with("?") {
+            for id in ids { if part_by(shelf, id) is .Some(p) { from.push(p.clone()) } }
+            for i in 0..from.len() { picked.push((i, Pick { id: from[i].id.clone() })) }
+        } else {
+            let words: str = ""
+            if about.is_empty() {
+                let .Some(r) = ask_alone(ai, WHERE_BETTER, whole, 3, room, "low", || true)? else { fail thrown("it was stopped") }
+                let places: Vec<Spot> = places_from(r.text)
+                from = for_places(places, a, shelf)
+                words.push("\n# Where it could be better\n")
+                for p in places { words.push("- ${p.file}: ${p.gap}\n") }
+            } else if read_one(shelf, about) is .Some(s) {
+                let fit: Vec<workshop.Part> = []
+                for p in s.teardown.parts { if a.takes(p) && !a.has.contains(p.id) { fit.push(p.clone()) } }
+                from = worth_a_look(fit, about, 400)
+            }
+            if !from.is_empty() {
+                let .Some(r) = ask_alone(ai, CHOOSE, "$whole$words\n# The pieces${if about.is_empty() { "" } else { " of $about" }}\n${piece_lines(from, about.is_empty())}", 3, room, "low", || true)? else { fail thrown("it was stopped") }
+                picked = chosen_from(r.text, from, own.code)
+            }
+        }
+        let picks: Vec<Pick> = []
+        let names: Vec<Plain> = []
+        if !picked.is_empty() {
+            let parts: Vec<workshop.Part> = []
+            for x in picked { parts.push(from[x.0].clone()) }
+            let codes: Vec<str> = codes_of(parts, shelf, token, PIECE_ROOM)
+            // The files in question in full; with a question of the user's own, nobody knows yet which those are.
+            let files: Vec<str> = []
+            let ideas: str = ""
+            for i in 0..picked.len() {
+                if picked[i].1.file.is_empty() { continue }
+                workshop.add_once(mut files, picked[i].1.file.clone())
+                ideas.push("- Piece ${i + 1} may help in ${picked[i].1.file}: ${picked[i].1.why}\n")
+            }
+            let project: str = if files.is_empty() { whole.clone() } else { project_words(a.name, own.code, cut_at(own.readme, 2000), some_of(a, files, FILE_ROOM)) }
+            let rules: str = "$CLOSE${if about.starts_with("?") { CLOSE_ANSWERS } else { CLOSE_PICKED }}"
+            let more: str = if ideas.is_empty() { "" } else { "\n# Ideas somebody had who hasn't read the code of the pieces\n$ideas" }
+            let .Some(r) = ask_alone(ai, rules, "$project$more\n# The pieces\n\n${plain_words(parts, codes)}", 3, room, "low", || true)? else { fail thrown("it was stopped") }
+            picks = helps_from(r.text, parts, own.code)
+            names = plain_from(r.text, parts)
+        }
+        if !names.is_empty() {
+            let b: PlainBook = read_plain(shelf)
+            b.take_in(names, .None)
+            write_whole(plain_path(shelf), b.json())?
+        }
+        // Read again: something may have gone into the project meanwhile, or another one was picked.
+        let all: Aims = read_aims(shelf)
+        for x in all.all {
+            if x.path != a.path { continue }
+            let y: Aim = x.clone()
+            y.take_in(Glance { about: about.clone(), mark: mark.clone(), picks })
+            all.keep(y)
+            write_whole(aims_path(shelf), all.json())?
+            break
+        }
+        ""
+    } catch { rl.Thrown { msg } => msg }
+    (read_aims(shelf), read_plain(shelf), why)
+}

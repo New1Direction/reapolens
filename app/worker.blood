@@ -35,6 +35,13 @@ pub enum Job {
     DrawStamps { all: Vec<(str, str)>, ink: u32 },
     KeepShape { shape: repolen.AppShape },
     UndoShape,
+    /// Take a part out of the user's project again.
+    Ungraft { id: str },
+    /// Take this folder as the user's project; "" for none.
+    AimAt { path: str },
+    ReadAim,
+    /// Have the AI look for what would help it.
+    AimLook { path: str, about: str, mark: str, ids: Vec<str> },
     /// Work out what a widget shows.
     /// Asks the projects of a survey again.
     AskSurvey { n: u64, widget: repolen.Widget },
@@ -59,8 +66,9 @@ pub enum Job {
     Devs { language: str, since: str },
     /// What a repo does well.
     Habits { repo: str },
-    /// Open a repo all the way: its features, a piece of it, or a step of that. `wish`: what's looked for in it.
-    OpenPiece { n: u64, repo: str, piece: Option<u64>, steps: Vec<u64>, wish: str },
+    /// Open a repo all the way: its features, a piece of it, or a step of that. `wish`: what's looked for in it. `part`: the
+    /// piece that this part on the shelf is, when its number isn't known yet.
+    OpenPiece { n: u64, repo: str, piece: Option<u64>, steps: Vec<u64>, wish: str, part: str },
     /// Put a piece on the shelf as a part.
     TakePiece { n: u64, repo: str, piece: u64 },
     Search { n: u64, words: str, sift: workshop.Sift, language: str, page: u64 },
@@ -73,6 +81,10 @@ pub enum Job {
     Take { what: str },
     /// Which parts go with this one?
     Match { id: str },
+    /// Find what does this on the shelf.
+    Seek { n: u64, words: str },
+    /// Have the AI say what these parts do in plain words. With `best` they're all from that repo, and it chooses first.
+    NameParts { ids: Vec<str>, best: str },
     ReadForecasts,
     /// Ask GitHub how open predictions turned out, for one repo or, with "", for all.
     CheckForecasts { repo: str },
@@ -159,6 +171,8 @@ pub struct Mate {
 }
 
 pub enum News {
+    /// It's out again; `why` not, or "".
+    Ungrafted { id: str, said: str, why: str },
     /// The numbers of one repo; they may come twice, first those that were quick.
     Tracked { track: workshop.Track },
     /// All of them are here. `lost`: those that couldn't be read, and why.
@@ -269,6 +283,13 @@ pub enum News {
     /// A level of an opened repo, or why there's none.
     Opened { n: u64, sheet: Option<repolen.PieceSheet>, why: str },
     TookPiece { n: u64, id: str, why: str },
+    Sought { n: u64, ids: Vec<str>, sure: bool },
+    /// What parts are called in plain words. `asked`: the AI was asked for some of them just now.
+    Named { book: repolen.PlainBook, asked: bool },
+    /// The project was picked, or `why` it can't be.
+    AimSet { aims: repolen.Aims, why: str },
+    /// What helps the user's projects. `about`: the look that just ended.
+    AimSeen { aims: repolen.Aims, book: Option<repolen.PlainBook>, about: Option<str>, why: str },
 }
 
 /// Says the engine's progress lines to the window instead of the terminal.
@@ -342,6 +363,10 @@ pub fn do_job(job: Job, mut d: Desk, news: std.sync.Channel<News>) needs { std.t
         .KeepPrefs { prefs } => try { repolen.keep_prefs(prefs)? } catch { rl.Thrown { msg } => tell(news, .Said { line: sentence(msg) }) },
         .KeepLessons { all } => try { repolen.keep_lessons(all)? } catch { rl.Thrown { msg } => tell(news, .Said { line: sentence(msg) }) },
         .OpenLive { .. } | .SayLive { .. } | .KeepLive { .. } | .AskPlugin { .. } | .SavePicture { .. } | .DrawStamps { .. } => live_job(job, news),
+        .Ungraft { id } => graft_job(id, news),
+        .AimAt { path } => aim_at_job(path, news),
+        .ReadAim => aim_read_job(news),
+        .AimLook { path, about, mark, ids } => aim_look_job(path, about, mark, ids, news),
         .ReadShape | .KeepShape { .. } | .UndoShape | .ShowWidget { .. } | .AskSurvey { .. } => board_job(job, news),
         .Tracks { repos } => {
             let lost: Vec<(str, str)> = repolen.read_tracks(repos, token(), repolen.shelf_dir() ?? "", |t: workshop.Track| tell(news, .Tracked { track: t.clone() }))
@@ -371,6 +396,8 @@ pub fn do_job(job: Job, mut d: Desk, news: std.sync.Channel<News>) needs { std.t
             let feed: repolen.Feed = repolen.feed_from(std.sys.Fs.read_text(repolen.feed_path(repolen.shelf_dir() ?? "")) ?? "{}")
             let who: Option<repolen.Ai> = repolen.near_ai()
             tell(news, .Bonds { all: repolen.read_bonds(repolen.shelf_dir() ?? "") })
+            tell(news, .Named { book: repolen.read_plain(repolen.shelf_dir() ?? ""), asked: false })
+            aim_read_job(news)
             tell(news, .Shelf { all: d.all.clone(), bad, feed, ai: if who is .Some(a) { .Some(a.brain) } else { .None }, bill: if who is .Some(a) { a.bill() } else { "" }, chats: chat_names(), trend: repolen.trend_from(std.sys.Fs.read_text(repolen.trend_path(repolen.shelf_dir() ?? "")) ?? "{}"), forecasts: repolen.read_forecasts(repolen.shelf_dir() ?? ""), builds: repolen.build_names(repolen.shelf_dir() ?? "") })
             tell_made(d.parts, false, news)
             tell(news, .Judged { all: judged(repolen.shelf_dir() ?? "") })
@@ -394,7 +421,7 @@ pub fn do_job(job: Job, mut d: Desk, news: std.sync.Channel<News>) needs { std.t
             let key: str = trend_key(language, since)
             try { tell(news, .DevsCame { key: key.clone(), devs: repolen.look_at_devs(language, since)?, why: "" }) } catch { rl.Thrown { msg } => tell(news, .DevsCame { key: key.clone(), devs: repolen.Devs {}, why: sentence(msg) }) }
         },
-        .OpenPiece { n, repo, piece, steps, wish } => dig_job(n, repo, piece, steps, wish, mut d, news),
+        .OpenPiece { n, repo, piece, steps, wish, part } => dig_job(n, repo, piece, steps, wish, part, mut d, news),
         .TakePiece { n, repo, piece } => take_piece_job(n, repo, piece, mut d, news),
         .Habits { repo } => try {
             tell(news, .HabitsCame { repo: repo.clone(), list: repolen.habits_of(repo, repolen.read_settings_cli())?, why: "" })
@@ -483,6 +510,8 @@ pub fn do_job(job: Job, mut d: Desk, news: std.sync.Channel<News>) needs { std.t
             let t: Option<workshop.Thought> = if at is .Some(i) { workshop.thought(d.parts, i, all[way % all.len()], gambit, nth, bonds) } else { .None }
             tell(news, .Thought { part: if at is .Some(i) { d.parts[i].id.clone() } else { "" }, way, gambit, nth, thought: t })
         },
+        .Seek { n, words } => seek_job(n, words, news),
+        .NameParts { ids, best } => name_job(ids, best, news),
         .Match { id } => tell(news, .Mates { id: id.clone(), mates: mates_of(d.parts, [id.clone()], 6) }),
         .Fits { n, flow, after, into, asked } => tell(news, .Fitting { n, fits: workshop.next_bricks(flow, d.parts, after, into, asked, 10) }),
         .KeepBuild { id, flow, at } => try { repolen.keep_build(repolen.shelf_dir()?, id, flow, at)? } catch { rl.Thrown { msg } => tell(news, .Said { line: sentence(msg) }) },

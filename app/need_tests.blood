@@ -1,0 +1,141 @@
+namespace app
+
+priv fn asking() -> State { let s: State = opened(); update(mut s, .Go(.Shelf)); let _ = sent(mut s); s }
+
+priv fn named(ids: Vec<str>, best: str) -> repolen.PlainBook {
+    let b = repolen.PlainBook {}
+    let new: Vec<repolen.Plain> = []
+    for x in shelf() { for p in x.teardown.parts { if ids.contains(p.id) { for y in repolen.plain_from("{\"pieces\":[{\"n\":1,\"title\":\"Does it for ${p.name}\",\"does\":\"In plain words.\"}]}", [p.clone()]) { new.push(y.clone()) } } } }
+    b.take_in(new, if best.is_empty() { .None } else { .Some(repolen.Best { repo: best.clone(), commit: "c0ffee", ids: ids.clone() }) })
+    b
+}
+
+test "what's needed is looked for once it's sent, and an answer to an older question is let go" {
+    let s: State = asking()
+    update(mut s, .Need(.Type { text: "  " }))
+    update(mut s, .Need(.Find))
+    assert sent(mut s) == [] && s.need.asked.is_empty()
+    update(mut s, .Need(.Type { text: " draw a circle " }))
+    assert sent(mut s) == []
+    update(mut s, .Need(.Find))
+    assert s.need.asked == "draw a circle" && s.need.busy && sent(mut s) == ["seek"]
+    let old: u64 = s.need.n
+    update(mut s, .Need(.Type { text: "count things" }))
+    update(mut s, .Need(.Find))
+    let _ = sent(mut s)
+    hear(mut s, .Sought { n: old, ids: ["B/two#draw"], sure: true })
+    assert s.need.busy && s.need.found.is_empty()
+    hear(mut s, .Sought { n: s.need.n, ids: ["a/one#count"], sure: true })
+    assert !s.need.busy && s.need.found == ["a/one#count"]
+    // A link is something to take apart.
+    let _ = sent(mut s)
+    update(mut s, .Need(.Type { text: "https://github.com/x/y" }))
+    update(mut s, .Need(.Find))
+    assert sent(mut s) == ["take"] && s.need.typed.is_empty()
+}
+
+test "names in plain words are asked for once, for what's on the page, and never without an AI" {
+    let s: State = asking()
+    s.need.asked = "x"
+    hear(mut s, .Sought { n: s.need.n, ids: ["a/one#read", "B/two#draw"], sure: true })
+    assert sent(mut s) == ["name-parts"] && s.need.naming == .Some("")
+    let i: u64 = s.part("a/one#read") ?? 9
+    assert s.title_of(s.parts[i]) == "Does read" && s.more_of(s.parts[i]).is_empty()
+    // It couldn't: the old words stay, and nobody asks a second time.
+    hear(mut s, .Named { book: repolen.PlainBook {}, asked: true })
+    assert sent(mut s) == [] && s.need.naming.is_none()
+    hear(mut s, .Named { book: named(["a/one#read"], ""), asked: false })
+    assert s.title_of(s.parts[i]) == "Does it for read" && s.more_of(s.parts[i]) == "In plain words."
+    let t: State = asking()
+    t.ai = .None
+    update(mut t, .SeeRepo("a/one"))
+    assert sent(mut t) == [] && !t.choosing() && t.need.list.len() == 2
+}
+
+test "a repo's best things are chosen the first time, and come first from then on" {
+    let s: State = asking()
+    update(mut s, .SeeRepo("a/one"))
+    assert s.choosing() && sent(mut s) == ["name-parts"]
+    hear(mut s, .Named { book: named(["a/one#count"], "a/one"), asked: true })
+    assert !s.choosing() && s.need.list == ["a/one#count", "a/one#read"]
+    // The one that wasn't chosen gets its words, too, since it shows.
+    assert sent(mut s) == ["name-parts"]
+    hear(mut s, .Named { book: named(["a/one#count", "a/one#read"], "a/one"), asked: true })
+    update(mut s, .Need(.Home))
+    update(mut s, .SeeRepo("a/one"))
+    assert sent(mut s) == [] && !s.choosing()
+}
+
+test "a repo waits for its choice while the AI is busy with other names, and shows what there is when that fails" {
+    let s: State = asking()
+    s.need.asked = "x"
+    hear(mut s, .Sought { n: s.need.n, ids: ["B/two#draw"], sure: true })
+    update(mut s, .SeeRepo("a/one"))
+    assert sent(mut s) == ["name-parts"] && s.choosing()
+    hear(mut s, .Named { book: repolen.PlainBook {}, asked: true })
+    assert sent(mut s) == ["name-parts"] && s.choosing() && s.need.naming == .Some("a/one")
+    hear(mut s, .Named { book: repolen.PlainBook {}, asked: true })
+    assert !s.choosing() && s.need.list.len() == 2
+}
+
+test "escape goes back one step at a time, and the button of the page to its beginning" {
+    let s: State = asking()
+    update(mut s, .SeeRepo("a/one"))
+    update(mut s, .Show("a/one#read"))
+    // What goes with it is only looked up where it shows.
+    assert s.open == "a/one#read" && !sent(mut s).contains("match")
+    update(mut s, .Deeper(.Part { id: "a/one#read" }))
+    assert s.page == .Pieces && sent(mut s) == ["open-piece"]
+    hear(mut s, .Opened { n: s.down.n, sheet: .Some(dug_sheet("read", 2)), why: "" })
+    // From here its number is known.
+    assert s.down.trail[0].piece == .Some(4)
+    update(mut s, .Escape)
+    assert s.page == .Shelf && s.open == "a/one#read"
+    update(mut s, .Escape)
+    assert s.open.is_empty() && s.only == "a/one"
+    update(mut s, .Escape)
+    assert s.only.is_empty() && s.page == .Shelf
+    update(mut s, .SeePart("B/two#draw"))
+    update(mut s, .Go(.Shelf))
+    assert s.open.is_empty() && s.only.is_empty()
+    // Coming from another page, one is where one was.
+    update(mut s, .SeeRepo("a/one"))
+    update(mut s, .Go(.Chat))
+    update(mut s, .Go(.Shelf))
+    assert s.only == "a/one"
+}
+
+test "the box, the repos, the things and their buttons can be reached with the mouse" {
+    for size in [(980.0f32, 620.0f32), (1240.0, 800.0)] {
+        let s: State = asking()
+        s.need.typed = "draw"
+        let seen: Vec<str> = []
+        for m in click_all(s, size.0, size.1) { match m { .Need(.Find) => seen.push("find"), .SeeRepo(r) => seen.push(r.clone()), _ => {} } }
+        s.need.asked = "draw"
+        s.need.found = ["a/one#read"]
+        for m in click_all(s, size.0, size.1) { match m { .Show(_) => seen.push("show"), .Graft(.Start { .. }) => seen.push("put"), .AskShelf => seen.push("chat"), .Need(.Home) => seen.push("back"), _ => {} } }
+        s.need.found = []
+        for m in click_all(s, size.0, size.1) { if m is .Show(_) { seen.push("nothing to show") } }
+        update(mut s, .SeeRepo("a/one"))
+        hear(mut s, .Named { book: named(["a/one#count"], "a/one"), asked: true })
+        for m in click_all(s, size.0, size.1) { match m { .Deeper(.Repo { .. }) => seen.push("all the way"), _ => {} } }
+        update(mut s, .Show("a/one#read"))
+        for m in click_all(s, size.0, size.1) { match m { .PlayWith(_) => seen.push("play"), .Deeper(.Part { .. }) => seen.push("inside"), .Open(_) => seen.push("code"), _ => {} } }
+        for x in ["find", "a/one", "B/two", "show", "put", "chat", "back", "all the way", "play", "inside", "code"] { assert seen.contains(x) }
+        assert !seen.contains("nothing to show")
+    }
+}
+
+test "what can go into a project comes first, and no name comes twice" {
+    let all: Vec<workshop.Part> = []
+    for x in shelf() { for p in x.teardown.parts { all.push(p.clone()) } }
+    let c: workshop.Part = workshop.Part { id: "c/c#read2", name: "ring", repo: "c/c", files: [workshop.PartFile { path: "a.c", lines: 3 }], ..all[0].clone() }
+    let twin: workshop.Part = workshop.Part { id: "z/z#read", repo: "z/z", ..all[0].clone() }
+    let a = repolen.ShelfAnswer { parts: [c, all[0].clone(), twin, all[2].clone()], fits: [90, 80, 70, 60], sure: true, of: 9 }
+    assert in_order(a) == ["a/one#read", "B/two#draw", "c/c#read2"]
+}
+
+test "the first sentence is the title, and the rest comes after it" {
+    assert in_two("Hides keys. Give it a text.") == ("Hides keys", "Give it a text.")
+    assert in_two("Hides keys.") == ("Hides keys", "") && in_two("").0.is_empty()
+}

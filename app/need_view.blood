@@ -1,0 +1,231 @@
+namespace app
+
+// The Shelf: one box, your repos under it, and never more than a few things at a time.
+
+/// How wide the things on it get.
+const SHELF_W: f32 = 780.0
+
+pub fn shelf_view(s: State, mut v: ui.View<Msg>, w: f32, h: f32) needs { Skin } {
+    let page: ui.Box = page_box(mut v)
+    let room: f32 = w - 56.0
+    let wide: f32 = std.num.min(room, SHELF_W)
+    let open: Option<u64> = if s.open.is_empty() { .None } else { s.part(s.open) }
+    // A page of its own for each, so that a new one starts at the top.
+    let key: str = if open.is_some() { "part-${s.open}" } else if !s.only.is_empty() { "repo-${s.only}" } else { "home-${s.need.asked}" }
+    v.col("page", page) { mut v =>
+        v.scroll(key, ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets { left: 28.0, right: 28.0, top: 26.0, bottom: 34.0 } }) { mut v =>
+            if shelf_tabs(s).len() > 1 { big_tabs(mut v, shelf_tabs(s), 24.0) }
+            if open is .Some(i) { thing_page(s, mut v, s.parts[i], wide) } else if !s.only.is_empty() { repo_page(s, mut v, wide) } else { shelf_home(s, mut v, room, wide) }
+        }
+    }
+}
+
+// ---- What do you need? ----
+
+priv fn shelf_home(s: State, mut v: ui.View<Msg>, room: f32, wide: f32) needs { Skin } {
+    if s.parts.is_empty() {
+        if s.loaded { v.col("first", ui.Box { w: .Fixed(room), align: .Center, pad: ui.Insets { left: 0.0, right: 0.0, top: 120.0, bottom: 0.0 } }) { mut v => starter_row(s, mut v, std.num.min(room - 40.0, 520.0)) } }
+        return
+    }
+    let ahead: bool = s.need.ahead
+    v.text("t", if ahead { "Where's it going?" } else { "What do you need?" }, say(mut v, 34.0, ui.FACE_USER, text_ink()))
+    v.row("ask", ui.Box { w: .Fixed(room), h: .Fixed(46.0), align: .Center, gap: 8.0 }) { mut v =>
+        box_field(mut v, "q", if ahead { "A repo, a link or an idea, like voice agents" } else { "Hide passwords in my logs" }, s.need.typed, .Fixed(std.num.min(wide, 560.0) - 48.0), 44.0, |move x| .Need(.Type { text: x }))
+        v.on_key(.Enter, ui.Mods {}, .Need(.Find))
+        round_button(mut v, "go", "arrow.up", if ahead { "Ask" } else { "Find it" }, 40.0, if s.need.typed.trim().is_empty() || (if ahead { !s.talker.is_empty() } else { s.need.busy }) { .Off } else { .Hot }, .Need(.Find))
+        // Until then it says what the author wrote.
+        if !ahead && s.need.naming.is_some() && !s.need.asked.is_empty() && room > 700.0 { note(mut v, "plain", "Putting it in plain words…", true, false) }
+    }
+    ahead_choice(s, mut v)
+    for i in 0..std.num.min(s.bad.len(), 2) { note(mut v, "bad$i", s.bad[i], false, true) }
+    if ahead { v.spacer("ga", .Fill, .Fixed(8.0)); ahead_list(s, mut v, wide); return }
+    if s.need.asked.is_empty() { for_project(s, mut v, room, wide) }
+    v.spacer("g", .Fill, .Fixed(8.0))
+    if s.need.asked.is_empty() { repo_grid(s, mut v, room) } else { answers(s, mut v, wide) }
+}
+
+/// What on the whole shelf would help the user's project.
+priv fn for_project(s: State, mut v: ui.View<Msg>, room: f32, wide: f32) needs { Skin } {
+    v.spacer("g0", .Fill, .Fixed(2.0))
+    aim_bar(s, mut v, room)
+    let .Some(a) = s.aim_now() else { return }
+    if s.aim_waits() { aim_wait(s, mut v, wide, "Going through your shelf for what would help ${a.name}. About 20 seconds…"); return }
+    let .Some(all) = s.aim_picks() else { return }
+    if !pick_rows(s, mut v, all, wide, true) { v.text("none", "Nothing on your shelf would help it yet.", say(mut v, 14.0, ui.FACE_REGULAR, soft_ink())) }
+}
+
+/// The picks that are still on the shelf. False when there are none.
+priv fn pick_rows(s: State, mut v: ui.View<Msg>, all: Vec<repolen.Pick>, wide: f32, from: bool) -> bool needs { Skin } {
+    let at: Vec<u64> = []
+    for x in all { if s.part(x.id) is .Some(i) { at.push(i) } }
+    if at.is_empty() { return false }
+    v.col("picks", ui.Box { w: .Fixed(wide), gap: 9.0 }) { mut v => for i in 0..at.len() { thing_row(s, mut v, i, s.parts[at[i]], wide, from) } }
+    true
+}
+
+priv fn answers(s: State, mut v: ui.View<Msg>, wide: f32) needs { Skin } {
+    if s.need.busy { note(mut v, "busy", "Looking…", true, false); return }
+    let none: bool = s.need.found.is_empty()
+    if none || !s.need.sure { v.text("near", if none { "Nothing on your shelf does that." } else { "Nothing on your shelf does exactly that. These come closest." }, say(mut v, 14.0, ui.FACE_REGULAR, soft_ink())) }
+    v.col("list", ui.Box { w: .Fixed(wide), gap: 9.0 }) { mut v =>
+        for i in 0..s.need.found.len() { if s.part(s.need.found[i]) is .Some(at) { thing_row(s, mut v, i, s.parts[at], wide, true) } }
+    }
+    v.row("else", ui.Box { w: .Fixed(wide), h: .Fixed(34.0), align: .Center, gap: 6.0 }) { mut v =>
+        if s.ai.is_some() { push(mut v, "chat", if none { "Ask in the chat" } else { "None of these? Ask in the chat" }, if none { .Hot } else if s.need.sure { .Bare } else { .Quiet }, .AskShelf) }
+        push(mut v, "back", "Back to your repos", .Bare, .Need(.Home))
+    }
+}
+
+/// The repos on the shelf, by name.
+priv fn repo_grid(s: State, mut v: ui.View<Msg>, room: f32) needs { Skin } {
+    let order: Vec<(str, u64)> = []
+    for i in 0..s.all.len() { if !s.all[i].teardown.parts.is_empty() { order.push((std.text.ascii_lower_str(halves(s.all[i].teardown.repo).1), i)) } }
+    order.sort_by { a, b => a.0.cmp(b.0) }
+    v.text("l", "Or take something from your repos", say(mut v, 13.0, ui.FACE_SEMIBOLD, soft_ink()))
+    let gap: f32 = 10.0
+    let columns: u64 = std.num.clamp(((room + gap) / 280.0).to_u64(), 1, 4)
+    let each: f32 = ((room - (columns - 1).to_f32() * gap) / columns.to_f32()).floor()
+    v.col("grid", ui.Box { w: .Fill, gap }) { mut v =>
+        for r in 0..(order.len() + columns - 1) / columns {
+            v.row_ix(r, ui.Box { w: .Fill, gap }) { mut v =>
+                for k in r * columns..std.num.min((r + 1) * columns, order.len()) { repo_tile(s, mut v, k, s.all[order[k].1].teardown, each) }
+            }
+        }
+    }
+}
+
+priv fn repo_tile(s: State, mut v: ui.View<Msg>, i: u64, t: workshop.Teardown, w: f32) needs { Skin } {
+    let st = v.style(ui.Style { bg: .Some(card_ink()), hover_bg: .Some(lift_ink()), border_w: 1.0, border: .Some(line_ink()), hover_border: .Some(faint_ink()), radius: bent(10.0), pad: ui.Insets.xy(13.0, 0.0), transition: .Curve(ui.motion.SWIFT.enter), clip_children: true })
+    v.row_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(62.0), align: .Center, gap: 12.0, style: st }) { mut v =>
+        v.on_click(.SeeRepo(t.repo.clone()))
+        if !workshop.repo_meant(t.repo).is_empty() { carry(s, mut v, s.known_repo(t.repo) ?? workshop.Repo { name: t.repo.clone() }, .Some(.SeeRepo(t.repo.clone()))) }
+        face(s, mut v, "face", t.repo, 34.0)
+        v.col("w", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            v.text("n", trimmed(halves(t.repo).1, w - 76.0, 14.5, 1), say(mut v, 14.0, ui.FACE_SEMIBOLD, text_ink()))
+            if !t.about.is_empty() { one_line(mut v, "a", plain(t.about), 12.0, ui.FACE_REGULAR, faint_ink()) }
+        }
+    }
+}
+
+// ---- What a repo has to give ----
+
+priv fn repo_page(s: State, mut v: ui.View<Msg>, wide: f32) needs { Skin } {
+    let about: str = ""
+    for x in s.all { if x.teardown.repo == s.only { about = plain(x.teardown.about) } }
+    crumbs(mut v, [("Shelf", .Some(.Need(.Home))), (halves(s.only).1.clone(), .None)], s.need.naming.is_some() && !s.choosing())
+    v.row("who", ui.Box { w: .Fixed(wide), align: .Center, gap: 14.0 }) { mut v =>
+        face(s, mut v, "face", s.only, 48.0)
+        v.col("w", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+            v.text("n", trimmed(halves(s.only).1, wide - 70.0, 30.0, 1), say(mut v, 32.0, ui.FACE_USER, text_ink()))
+            if !about.is_empty() { v.text_box("a", trimmed(about, wide - 70.0, 13.4, 2), .Fill, .Hug, say(mut v, 13.5, ui.FACE_REGULAR, soft_ink())) }
+        }
+    }
+    v.spacer("g", .Fill, .Fixed(4.0))
+    if s.aim_now() is .Some(a) {
+        if s.aim_waits() { aim_wait(s, mut v, wide, "Checking what in ${halves(s.only).1} would help ${a.name}…"); return }
+        if s.aim_picks() is .Some(all) {
+            if !all.is_empty() { v.text("l", "For ${a.name}", say(mut v, 13.0, ui.FACE_SEMIBOLD, soft_ink())) }
+            if !pick_rows(s, mut v, all, wide, false) { v.text("none", "Nothing in here would help ${a.name}.", say(mut v, 15.0, ui.FACE_MEDIUM, soft_ink())) }
+            v.row("else", ui.Box { w: .Fixed(wide), h: .Fixed(34.0), align: .Center, gap: 8.0 }) { mut v =>
+                push(mut v, "rest", "What else is in it?", .Quiet, .Aim(.Rest))
+                push(mut v, "all", "Open it all the way", .Bare, .Deeper(.Repo { repo: s.only.clone() }))
+            }
+            return
+        }
+    }
+    if s.choosing() {
+        v.row("wait", ui.Box { w: .Fixed(wide), h: .Fixed(60.0), align: .Center, gap: 13.0 }) { mut v =>
+            reaper(mut v, "lens", 40.0, s.reaper, s.reaper.big, BIG_STEPS, true)
+            v.text("w", "Picking the best things to take…", say(mut v, 14.0, ui.FACE_MEDIUM, soft_ink()))
+        }
+        return
+    }
+    v.text("l", "Worth taking", say(mut v, 13.0, ui.FACE_SEMIBOLD, soft_ink()))
+    v.col("list", ui.Box { w: .Fixed(wide), gap: 9.0 }) { mut v =>
+        for i in 0..s.need.list.len() { if s.part(s.need.list[i]) is .Some(at) { thing_row(s, mut v, i, s.parts[at], wide, false) } }
+    }
+    v.row("else", ui.Box { w: .Fixed(wide), h: .Fixed(34.0), align: .Center, gap: 8.0 }) { mut v =>
+        if s.need.left { push(mut v, "more", "Show more", .Quiet, .Need(.More)) }
+        push(mut v, "all", "Open it all the way", .Bare, .Deeper(.Repo { repo: s.only.clone() }))
+    }
+}
+
+/// One thing that can be taken: what it does, and the button that puts it to work. `from`: the page doesn't say yet which repo it's from.
+priv fn thing_row(s: State, mut v: ui.View<Msg>, i: u64, p: workshop.Part, w: f32, from: bool) needs { Skin } {
+    let st = v.style(ui.Style { bg: .Some(card_ink()), hover_bg: .Some(lift_ink()), border_w: 1.0, border: .Some(line_ink()), hover_border: .Some(faint_ink()), radius: bent(11.0), pad: ui.Insets { left: 17.0, right: 14.0, top: 13.0, bottom: 13.0 }, transition: .Curve(ui.motion.SWIFT.enter) })
+    let put: bool = s.can_graft(p)
+    let mid: f32 = w - 31.0 - (if put { 180.0 } else { 34.0 })
+    // What it does for the user's own project says more than what it does.
+    let why: str = s.why_of(p.id)
+    let more: str = if why.is_empty() { s.more_of(p) } else if s.need.asked.is_empty() { why.clone() } else { "For ${s.aim_name()}: $why" }
+    v.row_ix(i, ui.Box { w: .Fill, align: .Center, gap: 16.0, style: st }) { mut v =>
+        v.on_click(.Show(p.id.clone()))
+        v.col("w", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            v.text_box("t", trimmed(s.title_of(p), mid, 15.6, 2), .Fill, .Hug, say(mut v, 15.0, ui.FACE_SEMIBOLD, text_ink()))
+            if !more.is_empty() { v.text_box("m", trimmed(more, mid, 13.2, if why.is_empty() { 2 } else { 4 }), .Fill, .Hug, say(mut v, 13.0, ui.FACE_REGULAR, if why.is_empty() { soft_ink() } else { text_ink() })) }
+            v.text("n", trimmed(if from { "${p.name}, from ${halves(p.repo).1}" } else { p.name }, mid, 11.8, 1), say(mut v, 11.5, ui.FACE_REGULAR, faint_ink()))
+        }
+        if s.has_it(p.id) { in_it(mut v) } else if put { push(mut v, "put", "Put it in my project", if s.talker.is_empty() { .Quiet } else { .Off }, .Graft(.Start { part: p.id.clone() })) } else { sign(mut v, "go", "chevron.right", 11.0, faint_ink()) }
+    }
+}
+
+/// The same on a small card, for under an answer in the chat.
+pub fn thing_card(s: State, mut v: ui.View<Msg>, i: u64, p: workshop.Part, w: f32) needs { Skin } {
+    let st = v.style(ui.Style { bg: .Some(card_ink()), hover_bg: .Some(lift_ink()), border_w: 1.0, border: .Some(line_ink()), hover_border: .Some(faint_ink()), radius: bent(10.0), pad: ui.Insets.xy(15.0, 12.0), transition: .Curve(ui.motion.SWIFT.enter), clip_children: true })
+    v.col_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(98.0), gap: 5.0, style: st }) { mut v =>
+        v.on_click(.SeePart(p.id.clone()))
+        v.text_box("t", trimmed(s.title_of(p), w - 30.0, 13.8, 2), .Fill, .Hug, say(mut v, 13.5, ui.FACE_SEMIBOLD, text_ink()))
+        v.space()
+        v.text("n", trimmed("${p.name}, from ${halves(p.repo).1}", w - 30.0, 11.5, 1), say(mut v, 11.5, ui.FACE_REGULAR, faint_ink()))
+    }
+}
+
+// ---- One thing ----
+
+priv fn thing_page(s: State, mut v: ui.View<Msg>, p: workshop.Part, wide: f32) needs { Skin } {
+    let title: str = s.title_of(p)
+    let repo: (str, Option<Msg>) = if !s.need.asked.is_empty() && s.only.is_empty() { ("“${s.need.asked}”", .Some(.Hide)) } else { (halves(p.repo).1.clone(), .Some(.SeeRepo(p.repo.clone()))) }
+    crumbs(mut v, [("Shelf", .Some(.Need(.Home))), repo, (p.name.clone(), .None)], s.need.naming.is_some())
+    v.text_box("t", trimmed(title, wide, 30.0, 3), .Fixed(wide), .Hug, say(mut v, 32.0, ui.FACE_USER, text_ink()))
+    let more: str = s.more_of(p)
+    if !more.is_empty() { v.text_box("m", trimmed(more, wide, 14.5, 5), .Fixed(wide), .Hug, say(mut v, 14.5, ui.FACE_REGULAR, soft_ink())) }
+    if s.aim_now() is .Some(a) { if a.about(p.id) is .Some(x) { v.text_box("why", trimmed("For ${a.name}: ${x.why}", wide, 14.5, 5), .Fixed(wide), .Hug, say(mut v, 14.5, ui.FACE_REGULAR, text_ink())) } }
+    let put: bool = s.can_graft(p)
+    v.row("do", ui.Box { w: .Fixed(wide), h: .Fixed(40.0), align: .Center, gap: 8.0 }) { mut v =>
+        let free: bool = s.talker.is_empty()
+        if s.has_it(p.id) { in_it(mut v) } else if put { push(mut v, "put", "Put it in my project", if free { .Hot } else { .Off }, .Graft(.Start { part: p.id.clone() })) }
+        if s.ai.is_some() { push(mut v, "play", "Play with it", if free { .Quiet } else { .Off }, .PlayWith(p.id.clone())) }
+        push(mut v, "in", "Look inside", .Quiet, .Deeper(.Part { id: p.id.clone() }))
+    }
+    if !put && s.ai.is_some() { v.text("lang", "This one is written in ${p.lang.label()}. So far, only JavaScript, TypeScript and Python can go into a project.", say(mut v, 12.5, ui.FACE_REGULAR, faint_ink())) }
+    // One that gives back what it got shows nothing.
+    if !p.proof.is_empty() && !p.gave.is_empty() && p.bricks.is_empty() && !p.proof.contains(p.gave) {
+        let st = v.style(ui.Style { bg: .Some(floor_ink()), radius: bent(9.0), pad: ui.Insets.xy(16.0, 13.0), clip_children: true })
+        v.col("eg", ui.Box { w: .Fixed(wide), gap: 7.0, style: st }) { mut v =>
+            v.text("l", "For example", say(mut v, 12.0, ui.FACE_SEMIBOLD, faint_ink()))
+            v.text_box("p", trimmed(p.proof, wide - 34.0, 14.6, 3), .Fill, .Hug, say(mut v, 12.5, ui.FACE_MONO, soft_ink()))
+            v.text_box("g", trimmed("gives ${p.gave}", wide - 34.0, 14.6, 3), .Fill, .Hug, say(mut v, 12.5, ui.FACE_MONO, text_ink()))
+        }
+    }
+    v.row("from", ui.Box { w: .Fixed(wide), h: .Fixed(30.0), align: .Center, gap: 8.0 }) { mut v =>
+        v.text("w", "From ${p.repo}", say(mut v, 12.5, ui.FACE_REGULAR, faint_ink()))
+        push(mut v, "code", "See the code", .Bare, .Open(address(s, p)))
+    }
+    if !s.hides("details") { v.col("details", ui.Box { w: .Fixed(std.num.min(wide, 340.0)), gap: 16.0 }) { mut v => part_details(s, mut v, p) } }
+}
+
+/// Where you are, each step a way back.
+pub fn crumbs(mut v: ui.View<Msg>, all: Vec<(str, Option<Msg>)>, busy: bool) needs { Skin } {
+    v.row("way", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, gap: 8.0 }) { mut v =>
+        for i in 0..all.len() {
+            v.row_ix(i, ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                if i > 0 { sign(mut v, "gt", "chevron.right", 9.0, dim_ink()) }
+                let words: str = trimmed(all[i].0, 220.0, 13.0, 1)
+                if all[i].1 is .Some(m) {
+                    v.button_box("b", words, .Hug, .Fixed(24.0), v.style(ui.Style { font: ui.Font.sized(13.0, cut_of(ui.FACE_MEDIUM)), color: .Some(faint_ink()), hover_color: .Some(text_ink()), bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(0.0, 0.0) }), m.clone())
+                } else { v.text("on", words, say(mut v, 13.0, ui.FACE_MEDIUM, soft_ink())) }
+            }
+        }
+        if busy { turning(mut v, "turn", 14.0) }
+    }
+}

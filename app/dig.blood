@@ -4,7 +4,8 @@ namespace app
 // left out, and any piece can be taken out from here. It's opened when the user asks for it, not before.
 
 /// One level of the way down.
-pub struct Level { pub name: str, pub piece: Option<u64> = .None, pub steps: Vec<u64> = [] }
+/// `part`: the piece that a part on the shelf is. Its number comes with the answer.
+pub struct Level { pub name: str, pub piece: Option<u64> = .None, pub steps: Vec<u64> = [], pub part: str = "" }
 
 pub struct Digging {
     pub repo: str = "",
@@ -22,11 +23,15 @@ pub struct Digging {
     pub took: str = "",
     /// It's taken out to be played with, so it goes to the chat once it's out.
     pub play: bool = false,
+    /// The same, for the user's project.
+    pub put: bool = false,
 }
 
 pub enum Deeper {
     /// Open this repo, or go on where it was left.
     Repo { repo: str },
+    /// Look inside a part of the shelf.
+    Part { id: str },
     Into { piece: u64, name: str },
     Step { at: u64 },
     /// Back to a level; 0 is the repo.
@@ -36,6 +41,8 @@ pub enum Deeper {
     Take,
     /// Take it out and have a small live page made around it.
     Play,
+    /// Take it out and put it into the user's project.
+    Put,
 }
 
 /// How many rows one level shows.
@@ -49,6 +56,18 @@ pub fn State.dig_for(mut s: State, d: Deeper) {
             if which.is_empty() || (which == s.down.repo && s.down.failed.is_empty()) { return }
             s.only = which.clone()
             s.down = Digging { repo: which.clone(), n: s.down.n }
+            s.dig_now()
+        },
+        .Part { id } => {
+            let .Some(i) = s.part(id) else { return }
+            let (repo, name): (str, str) = (s.parts[i].repo.clone(), s.parts[i].name.clone())
+            s.page = .Pieces
+            // Where the user was in it before doesn't matter now.
+            if s.down.repo != repo { s.only = repo.clone(); s.down = Digging { repo, n: s.down.n } }
+            if s.down.trail.len() == 1 && s.down.trail[0].part == id && s.down.failed.is_empty() { return }
+            s.down.asked = ""
+            s.down.found = ""
+            s.down.trail = [Level { name, part: id.clone() }]
             s.dig_now()
         },
         .Into { piece, name } => {
@@ -81,6 +100,7 @@ pub fn State.dig_for(mut s: State, d: Deeper) {
             let .Some(g) = s.down.trail[s.down.trail.len() - 1].piece else { return }
             s.down.taking = true
             s.down.play = false
+            s.down.put = false
             s.down.failed = ""
             s.down.n += 1
             s.send(.TakePiece { n: s.down.n, repo: s.down.repo.clone(), piece: g })
@@ -89,6 +109,11 @@ pub fn State.dig_for(mut s: State, d: Deeper) {
             if s.ai.is_none() || !s.talker.is_empty() || s.down.trail.is_empty() { return }
             if s.down.took.is_empty() { s.dig_for(.Take) }
             if s.down.taking { s.down.play = true } else if !s.down.took.is_empty() { s.play_with(s.down.took.clone()) }
+        },
+        .Put => {
+            if s.ai.is_none() || !s.talker.is_empty() || s.down.trail.is_empty() { return }
+            if s.down.took.is_empty() || s.part(s.down.took).is_none() { s.dig_for(.Take) }
+            if s.down.taking { s.down.put = true } else if !s.down.took.is_empty() { s.graft_for(.Start { part: s.down.took.clone() }) }
         },
     }
 }
@@ -102,12 +127,13 @@ fn State.play_with(mut s: State, id: str) {
 
 priv fn State.dig_now(mut s: State) {
     s.down.play = false
+    s.down.put = false
     s.down.n += 1
     s.down.busy = true
     s.down.failed = ""
     s.down.took = ""
-    let (piece, steps): (Option<u64>, Vec<u64>) = if s.down.trail.is_empty() { (.None, []) } else { (s.down.trail[s.down.trail.len() - 1].piece, s.down.trail[s.down.trail.len() - 1].steps.clone()) }
-    s.send(.OpenPiece { n: s.down.n, repo: s.down.repo.clone(), piece, steps, wish: s.down.found.clone() })
+    let at: Level = if s.down.trail.is_empty() { Level { name: "" } } else { s.down.trail[s.down.trail.len() - 1].clone() }
+    s.send(.OpenPiece { n: s.down.n, repo: s.down.repo.clone(), piece: at.piece, steps: at.steps, wish: s.down.found.clone(), part: if at.piece.is_none() { at.part } else { "" } })
 }
 
 pub fn State.dug_up(mut s: State, news: News) {
@@ -117,7 +143,11 @@ pub fn State.dug_up(mut s: State, news: News) {
             if n != s.down.n { return }
             s.down.busy = false
             s.down.failed = why.clone()
-            if sheet is .Some(x) { s.down.sheet = .Some(x.clone()) }
+            if sheet is .Some(x) {
+                s.down.sheet = .Some(x.clone())
+                let end: u64 = s.down.trail.len()
+                if end > 0 && s.down.trail[end - 1].piece.is_none() && x.this is .Some(p) { s.down.trail[end - 1].piece = .Some(p.at) }
+            }
         },
         .TookPiece { n, id, why } => {
             s.answered()
@@ -128,7 +158,8 @@ pub fn State.dug_up(mut s: State, news: News) {
             s.down.failed = why.clone()
             s.down.took = id.clone()
             // Only while they're still here: an answer that starts by itself on another page would be a surprise.
-            if s.down.play && !id.is_empty() && s.page == .Pieces && s.talker.is_empty() { s.play_with(id) }
+            if id.is_empty() || s.page != .Pieces || !s.talker.is_empty() { return }
+            if s.down.play { s.play_with(id) } else if s.down.put { s.down.put = false; s.where_to(id) }
         },
         _ => {},
     }
@@ -136,11 +167,12 @@ pub fn State.dug_up(mut s: State, news: News) {
 
 // ---- Beside the window ----
 
-pub fn dig_job(n: u64, repo: str, piece: Option<u64>, steps: Vec<u64>, wish: str, mut d: Desk, news: std.sync.Channel<News>) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+pub fn dig_job(n: u64, repo: str, piece: Option<u64>, steps: Vec<u64>, wish: str, part: str, mut d: Desk, news: std.sync.Channel<News>) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
     let got = try {
         open_on_desk(repo, mut d)?
         let .Some(u) = d.open else { fail rl.Thrown { msg: "it couldn't be opened" } }
-        if piece is .Some(g) { u.piece_sheet(g, steps, MOST_LISTED) } else { u.top_sheet(wish, MOST_LISTED, if wish.is_empty() { repolen.read_settings() } else { repolen.with_jev(repolen.read_settings()) }) }
+        let at: Option<u64> = if piece.is_none() && !part.is_empty() { .Some(repolen.piece_of_part(u, part)?) } else { piece }
+        if at is .Some(g) { u.piece_sheet(g, steps, MOST_LISTED) } else { u.top_sheet(wish, MOST_LISTED, if wish.is_empty() { repolen.read_settings() } else { repolen.with_jev(repolen.read_settings()) }) }
     }
     let _ = match got {
         .Ok(x) => news.send(.Opened { n, sheet: .Some(x), why: "" }),

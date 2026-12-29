@@ -1,0 +1,356 @@
+namespace repolen
+
+// Putting a part into a project the user already has: what kind of project it is, how it tests itself, which of its files
+// may be changed, and what a run of its tests says. Nothing here touches a file; that's graft_run.blood.
+
+/// How a project is tried.
+@derive(Eq)
+pub struct Trade {
+    /// "js", "py", or "" when there's no way to try it.
+    pub kind: str = "",
+    /// vitest, jest, mocha, bun, node, pytest or unittest; "" when it has no tests of its own.
+    pub runner: str = "",
+    /// The line that runs all of its tests.
+    pub suite: str = "",
+    /// TypeScript can check it.
+    pub types: bool = false,
+    /// The folder TypeScript checks: the closest one around the part that's set up for it.
+    pub types_in: str = "",
+    /// JavaScript only where the part goes, so nothing would turn a part's TypeScript into something that runs.
+    pub plain: bool = false,
+}
+
+/// The file a project without tests is tried with. It never gets into the project.
+pub const TRY_JS: str = "reapolens-try.mjs"
+pub const TRY_PY: str = "reapolens_try.py"
+
+const PYTEST: str = "\"$$PY\" -m pytest -q -p no:cacheprovider"
+
+/// Works it out from the files at the top, `package.json`, all paths, and whether TypeScript and pytest are installed.
+pub fn trade_of(top: Vec<str>, package: str, paths: Vec<str>, tsc: bool, pytest: bool) -> Trade {
+    if top.contains("package.json") {
+        let v = rl.V.of(rl.json_parse(package) ?? "{}")
+        let script: str = v.get("scripts").get("test").text().trim().clone()
+        let t = Trade { kind: "js", types: tsc && top.contains("tsconfig.json") }
+        if script.is_empty() || script.contains("no test specified") { return t }
+        for r in ["vitest", "jest", "mocha", "bun test", "--test"] { if t.runner.is_empty() && script.contains(r) { t.runner = match r { "bun test" => "bun", "--test" => "node", _ => r.clone() } } }
+        t.suite = script.clone()
+        // What comes before the tests, such as a build, needs more than a sandbox has.
+        if !t.runner.is_empty() {
+            let word: str = match t.runner { "bun" => "bun test", "node" => "--test", _ => t.runner.clone() }
+            for bit in script.split("&&") { if bit.contains(word) { t.suite = bit.trim().clone() } }
+        }
+        return t
+    }
+    let py: bool = false
+    for p in paths { if workshop.extension(p) == "py" { py = true; break } }
+    if !py { return Trade {} }
+    let tests: bool = paths.any({ p => is_test(p, "pytest") })
+    if !tests { return Trade { kind: "py" } }
+    if pytest { return Trade { kind: "py", runner: "pytest", suite: PYTEST } }
+    // unittest doesn't look into a folder that isn't a package by itself.
+    let first: str = ""
+    for p in paths { if is_test(p, "unittest") { first = p.clone(); break } }
+    Trade { kind: "py", runner: "unittest", suite: unittest_in(first, paths.contains("${workshop.folder_of(first)}/__init__.py")) }
+}
+
+priv fn unittest_in(first: str, package: bool) -> str {
+    let at: str = workshop.folder_of(first)
+    "\"$$PY\" -m unittest discover -s '${if at.is_empty() { ".".clone() } else { at }}'${if package { " -t ." } else { "" }}"
+}
+
+/// Whether a file holds tests.
+pub fn is_test(path: str, runner: str) -> bool {
+    let name: str = workshop.file_name(path)
+    if name == TRY_JS || name == TRY_PY { return true }
+    if workshop.extension(name) == "py" { return name.starts_with("test_") || name.ends_with("_test.py") }
+    if !workshop.one_of(workshop.extension(name), ["js", "mjs", "cjs", "ts", "mts", "cts", "tsx", "jsx"]) { return false }
+    name.contains(".test.") || name.contains(".spec.") || "/$path".contains("/__tests__/") || (workshop.one_of(runner, ["node", "mocha"]) && ("/$path".contains("/test/") || "/$path".contains("/tests/")))
+}
+
+/// The line that runs only this file of tests.
+pub fn one_test(t: Trade, path: str) -> str {
+    match t.runner {
+        "vitest" => "vitest run '$path'",
+        "jest" => "jest --ci --runTestsByPath '$path'",
+        "mocha" => "mocha '$path'",
+        "bun" => "bun test './$path'",
+        "node" => "node ${if t.suite.contains("--import tsx") { "--import tsx " } else { "" }}--test '$path'",
+        "pytest" => "$PYTEST '$path'",
+        "unittest" => "${unittest_in(path, t.suite.ends_with(" -t ."))} -p '${workshop.file_name(path)}'",
+        _ => if t.kind == "py" { "\"$$PY\" '$path'" } else { "node --no-warnings --import ./.reapolens/load.mjs './$path'" },
+    }
+}
+
+/// How somebody writes a test here, in words for the agent.
+pub fn how_to_test(t: Trade) -> str {
+    if t.runner.is_empty() {
+        let name: str = if t.kind == "py" { TRY_PY } else { TRY_JS }
+        return "It has no tests of its own. Write $name at the top of the project: a small script that uses the project's own changed code, checks exact values, prints what it checked and throws when something is wrong. It's only for trying and never gets into the project.${if t.kind == "js" { " It can import the project's TypeScript and JSX files; there's no page, so keep what can be worked out without one in functions of their own." } else { "" }}"
+    }
+    let eg: str = match t.runner { "pytest" | "unittest" => "a file called test_<something>.py next to its other tests", "node" => "a .test.mjs file next to its other tests, with node:test and node:assert", "bun" => "a .test.ts file next to its other tests, with bun:test", _ => "a .test file next to its other tests" }
+    "Write one new test in its own style (${t.runner}): $eg. It has to go through the project's own changed code, not around it, and check exact values. It stays in the project."
+}
+
+// ---- What may be read and changed ----
+
+/// Files that belong to nobody but the user. They aren't even copied.
+pub fn keeps_private(name: str) -> bool {
+    let n: str = std.text.ascii_lower_str(name)
+    if n == ".env.example" || n == ".env.sample" { return false }
+    if n.starts_with(".env") || n.starts_with("id_rsa") || n.starts_with("id_ed25519") || n.starts_with("credentials") || n.starts_with("secrets.") || n.starts_with("service-account") || n.starts_with("service_account") { return true }
+    if workshop.one_of(n, [".npmrc", ".netrc", ".pypirc", ".git-credentials", "auth.json", "token.json"]) { return true }
+    workshop.one_of(workshop.extension(n), ["pem", "key", "p12", "pfx", "keystore", "jks", "db", "sqlite", "sqlite3", "kdbx"]) || n.ends_with(".db-wal") || n.ends_with(".sqlite-wal")
+}
+
+/// What isn't copied from the top of a project: its history, what was built from it, and hidden things tests don't need.
+pub fn stays_behind(name: str) -> bool {
+    if keeps_private(name) { return true }
+    if workshop.one_of(name, ["target", "coverage", "__pycache__", "DerivedData"]) { return true }
+    name.starts_with(".") && !workshop.one_of(name, [".venv", ".babelrc", ".swcrc"]) && !name.starts_with(".mocharc") && !name.starts_with(".babelrc")
+}
+
+/// Folders nobody reads: what's in them came from somewhere else.
+pub fn not_its_own(name: str) -> bool { name.starts_with(".") || workshop.one_of(name, ["node_modules", "venv", "__pycache__", "dist", "build", "out", "site-packages"]) }
+
+/// Why a file can't be changed, or "".
+pub fn hands_off(path: str) -> str {
+    if !workshop.safe_path(path) { return "that path can't be used" }
+    for bit in path.split("/") { if bit.starts_with(".") || bit == "node_modules" || bit == "site-packages" || bit == "venv" { return "$path isn't the project's own code" } }
+    let n: str = std.text.ascii_lower_str(workshop.file_name(path))
+    if keeps_private(n) { return "$path is private" }
+    let end: str = workshop.extension(n)
+    // These say what gets installed and started on the user's Mac.
+    if workshop.one_of(n, ["package.json", "package-lock.json", "pyproject.toml", "setup.py", "setup.cfg", "makefile", "dockerfile", "conftest.py", "procfile", "justfile"]) || n.starts_with("requirements") || n.starts_with("tsconfig") || n.contains(".config.") || workshop.one_of(end, ["lock", "sh", "command", "yml", "yaml", "toml"]) {
+        return "$path decides what gets installed or started, so only the user changes it. Work without that, or tell them what to change"
+    }
+    if !workshop.one_of(end, ["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "py", "css", "scss", "html", "vue", "svelte", "astro", "md", "json", "txt", "svg"]) { return "$path isn't a kind of file that can be written here" }
+    ""
+}
+
+/// Where parts go when nobody says: next to the code that will use them, under a name git doesn't leave out.
+pub fn vendor_for(kind: str, paths: Vec<str>, ignored: str) -> str {
+    let name: str = "vendor"
+    for l in ignored.lines() { if workshop.one_of(l.trim(), ["vendor", "vendor/", "/vendor", "/vendor/", "**/vendor", "**/vendor/"]) { name = "third_party" } }
+    if kind == "js" { return if paths.any({ p => p.starts_with("src/") && workshop.one_of(workshop.extension(p), ["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "vue", "svelte"]) }) { "src/$name" } else { name } }
+    // The one package at the top, if there is one.
+    let packs: Vec<str> = []
+    for p in paths { if p.ends_with("/__init__.py") && p.count("/") == 1 && !p.starts_with("test") { packs.push(workshop.folder_of(p)) } }
+    if packs.len() == 1 { "${packs[0]}/$name" } else { name }
+}
+
+/// No TypeScript where the part goes: none in the settings above that folder, and none in the code next to it. A website in
+/// a folder of its own, with its own settings, says nothing about the rest.
+pub fn only_plain(vendor: str, paths: Vec<str>) -> bool {
+    let at: str = workshop.folder_of(vendor)
+    let own: Vec<str> = []
+    for p in paths {
+        if !workshop.file_name(p).starts_with("tsconfig") { continue }
+        let f: str = workshop.folder_of(p)
+        if f.is_empty() || f == at || at.starts_with("$f/") { return false }
+        own.push("$f/")
+    }
+    for p in paths {
+        if workshop.one_of(workshop.extension(p), ["ts", "tsx", "mts", "cts"]) && !p.ends_with(".d.ts") && !p.contains(".config.") && (at.is_empty() || p.starts_with("$at/")) && !own.any({ f => p.starts_with(f) }) { return false }
+    }
+    true
+}
+
+// ---- What a run says ----
+
+/// Without colours and the time things took, so that two runs can be compared.
+priv fn plain_line(l: str) -> str {
+    let out: str = ""
+    let skip: bool = false
+    for c in l.chars() {
+        if c == 27 { skip = true; continue }
+        if skip { if c >= 65 && c <= 90 || c >= 97 && c <= 122 { skip = false }; continue }
+        if c >= 32 { out.push_char(c) }
+    }
+    out = out.trim().clone()
+    for open in [" [", " ("] {
+        if !(out.ends_with("ms]") || out.ends_with("ms)") || out.ends_with("s]") || out.ends_with("s)")) { break }
+        let at: u64 = 0
+        let from: u64 = 0
+        loop { let i: u64 = std.text.find_from(out, open, from) catch { _ => break }; at = i; from = i + 1 }
+        if at > 0 && at + 2 < out.len() && out.byte(at + 2) >= 48 && out.byte(at + 2) <= 57 { out = out[0..at].clone() }
+    }
+    out
+}
+
+priv fn after(l: str, start: str) -> str { l[start.len()..l.len()].trim().clone() }
+
+/// The names of the tests that failed, or of TypeScript's complaints. Each once.
+pub fn failing(out: str) -> Vec<str> {
+    let all: Vec<str> = []
+    for raw in out.lines() {
+        let l: str = plain_line(raw)
+        let name: str = ""
+        if l.starts_with("not ok ") {
+            if l.contains("# TODO") || l.contains("# SKIP") { continue }
+            let i: u64 = std.text.find(l, " - ") ?? continue
+            name = l[i + 3..l.len()].trim().clone()
+        } else if l.starts_with("(fail) ") { name = after(l, "(fail) ") } else if l.starts_with("✖ ") && !l.contains("failing tests") { name = after(l, "✖ ") } else if l.starts_with("FAILED ") || l.starts_with("ERROR ") {
+            name = after(l, if l.starts_with("FAILED ") { "FAILED " } else { "ERROR " })
+            if (try std.text.find(name, " - ")) is .Ok(i) { name = name[0..i].clone() }
+            if !name.contains(".py") { continue }
+        } else if l.starts_with("FAIL: ") { name = after(l, "FAIL: ") } else if l.starts_with("ERROR: ") { name = after(l, "ERROR: ") } else if l.starts_with("FAIL ") { name = after(l, "FAIL ") } else if l.starts_with("● ") { name = after(l, "● ") } else if (try std.text.find(l, ": error TS")) is .Ok(i) {
+            // src/a.ts(12,5): error TS2322: … The place moves when something is added above it.
+            let cut: u64 = std.text.find(l, "(") ?? i
+            name = "${l[0..std.num.min(cut, i)]}${l[i..l.len()]}"
+        }
+        if !name.is_empty() { workshop.add_once(mut all, rl.one_line(name, 260)) }
+    }
+    all
+}
+
+priv fn tally_in(w: str) -> Option<u64> { let n: Option<u64> = try std.num.parse_u64(w); n }
+
+/// How many tests passed, as the last line that counts them says.
+pub fn passed(out: str) -> Option<u64> {
+    let best: Option<u64> = .None
+    let ran: Option<u64> = .None
+    for raw in out.lines() {
+        let l: str = plain_line(raw)
+        let words: Vec<str> = []
+        for w in l.split(" ") { if !w.is_empty() { words.push(w.replace(",", "")) } }
+        if words.len() > 14 { continue }
+        for i in 0..words.len() {
+            let w: str = words[i].clone()
+            if (w == "passed" || w == "passing" || w == "pass") && i > 0 && tally_in(words[i - 1]) is .Some(n) { best = .Some(n) }
+            if w == "pass" && i + 1 < words.len() && i <= 1 && tally_in(words[i + 1]) is .Some(n) { best = .Some(n) }
+        }
+        if words.len() >= 3 && words[0] == "Ran" && words[2].starts_with("test") { ran = .Some(std.num.parse_u64(words[1]) ?? continue) }
+    }
+    if best.is_none() && ran is .Some(n) { let bad: u64 = failing(out).len(); return .Some(if bad > n { 0 } else { n - bad }) }
+    best
+}
+
+/// What fails now and didn't before.
+pub fn newly(before: Vec<str>, now: Vec<str>) -> Vec<str> {
+    let left: Vec<str> = before.clone()
+    let out: Vec<str> = []
+    for n in now { if left.contains(n) { let gone: bool = false; let rest: Vec<str> = []; for x in left { if x == n && !gone { gone = true } else { rest.push(x.clone()) } }; left = move rest } else { out.push(n.clone()) } }
+    out
+}
+
+/// The end of what a run printed, without what's only noise.
+pub fn tail_of(out: str, most: u64) -> str {
+    let rows: Vec<str> = []
+    for raw in out.lines() { let l: str = plain_line(raw); if !l.is_empty() { rows.push(rl.one_line(l, 300)) } }
+    let text: str = ""
+    let i: u64 = rows.len()
+    let first: u64 = i
+    let size: u64 = 0
+    while i > 0 && size + rows[i - 1].len() < most { i -= 1; size += rows[i].len() + 1; first = i }
+    for k in first..rows.len() { text.push("${rows[k]}\n") }
+    text
+}
+
+/// Turns a part's TypeScript into plain JavaScript that a browser or Node takes as it is: types go, comments stay, and
+/// every import names its file. A file that's there already stays; the user may have changed it.
+pub const PLAIN: str = r#"import { stripTypeScriptTypes } from 'node:module';
+import { existsSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join, relative } from 'node:path';
+const [end, ...tops] = process.argv.slice(2);
+const walk = (d) => readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(join(d, e.name)) : e.isFile() ? [join(d, e.name)] : []));
+const all = tops.flatMap(walk);
+const next = new Map();
+for (const f of all) if (/\.d\.[mc]?ts$/.test(f)) next.set(f, ''); else if (/\.[mc]?ts$/.test(f)) next.set(f, f.replace(/\.[mc]?ts$/, '.' + end));
+const is = (p) => { try { return statSync(p).isFile(); } catch { return false; } };
+const ends = ['', '.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '/index.ts', '/index.tsx', '/index.js', '/index.mjs'];
+const find = (from, spec) => { const p = join(dirname(from), spec); for (const q of [p, p.replace(/\.([mc]?)js$/, '.$1ts')]) for (const e of ends) if (is(q + e)) return q + e; return null; };
+// Types leave blanks of the same length. Only those are closed; blanks the author wrote stay.
+const strip = (text) => {
+  let out;
+  try { out = stripTypeScriptTypes(text, { mode: 'strip' }); } catch {
+    const head = /^\s*(\/\*[\s\S]*?\*\/|(\/\/.*\n)+)/.exec(text)?.[0] ?? '';
+    return (head ? head.trimEnd() + '\n' : '') + stripTypeScriptTypes(text, { mode: 'transform' });
+  }
+  if (out.length !== text.length) return out;
+  const old = text.split('\n');
+  return out.split('\n').flatMap((l, i) => {
+    const was = old[i];
+    if (l === was) return [l];
+    if (!l.trim()) return [];
+    let s = '';
+    for (let k = 0; k < l.length; ) {
+      let j = k;
+      while (l[j] === ' ') j++;
+      if (j === k) { s += l[k++]; continue; }
+      if (was.slice(k, j) === l.slice(k, j)) s += l.slice(k, j);
+      else if (j < l.length && !/[,;)\]]/.test(l[j]) && !/[(\[]$/.test(s) && !(l[j] === '(' && /[\w$]$/.test(s))) s += ' ';
+      k = j;
+    }
+    return [s.trimEnd()];
+  }).join('\n');
+};
+// A name that was only a type isn't there any more when the code runs.
+const drop = (text) => text.replace(/^import\s+(?:([\w$]+)\s*(,)?\s*)?(?:\{([^}]*)\}\s*)?from\s*(['"][^'"]+['"]);?/gm, (line, one, _c, many, spec, at) => {
+  const rest = (text.slice(0, at) + text.slice(at + line.length)).replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|\s)\/\/.*$/gm, '$1').replace(/^import\s[^;]*?from\s*['"][^'"]+['"];?/gm, '');
+  const used = (n) => new RegExp('(?<![\\w$])' + n.replace(/\$/g, '\\$') + '(?![\\w$])').test(rest);
+  const names = (many ?? '').split(',').map((x) => x.trim()).filter(Boolean).filter((x) => used(x.split(/\s+as\s+/).pop()));
+  const first = one && used(one) ? one : '';
+  if (!first && !names.length) return '';
+  return 'import ' + [first, names.length ? '{ ' + names.join(', ') + ' }' : ''].filter(Boolean).join(', ') + ' from ' + spec + ';';
+});
+const done = [], left = [], made = new Map();
+for (const f of all) {
+  if (/\.[jt]sx$/.test(f)) { left.push(f); continue; }
+  if (!/\.[mc]?[jt]s$/.test(f) || next.get(f) === '') continue;
+  let text = readFileSync(f, 'utf8');
+  if (next.has(f)) { try { text = drop(strip(text)); } catch (e) { left.push(f + ': ' + String(e.message).split('\n')[0]); next.delete(f); continue; } }
+  made.set(f, text);
+}
+for (const [f, text] of made) {
+  made.set(f, text.replace(/(\bfrom\s*|\bimport\s*\(?\s*)(['"])(\.\.?\/[^'"]*)\2/g, (all, a, q, spec) => {
+    const g = find(f, spec);
+    if (!g) return all;
+    const r = relative(dirname(f), next.get(g) || g);
+    return a + q + (r.startsWith('.') ? r : './' + r) + q;
+  }));
+}
+for (const [f, text] of made) {
+  const to = next.get(f) ?? f;
+  if (to === f ? text !== readFileSync(f, 'utf8') : !existsSync(to)) writeFileSync(to, text);
+  if (to !== f) done.push([f, to]);
+}
+for (const [f] of next) rmSync(f);
+console.log(JSON.stringify({ done, left }));
+"#
+
+/// Loads the project's own TypeScript and JSX for a script that tries it.
+pub const LOADER: str = r#"import * as nodeModule from 'node:module';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+const root = process.cwd() + '/';
+const ends = ['', '.ts', '.tsx', '.mts', '.js', '.jsx', '.mjs', '/index.ts', '/index.tsx', '/index.js', '/index.jsx'];
+const need = nodeModule.createRequire(root + 'package.json');
+let esbuild = null;
+try { esbuild = need('esbuild'); } catch { try { esbuild = nodeModule.createRequire(need.resolve('vite'))('esbuild'); } catch {} }
+let alias = [];
+try {
+  const text = readFileSync(root + 'tsconfig.json', 'utf8').replace(/^\s*\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '').replace(/,(\s*[}\]])/g, '$1');
+  const c = JSON.parse(text).compilerOptions ?? {};
+  for (const [k, v] of Object.entries(c.paths ?? {})) alias.push([k.replace(/\*$/, ''), (c.baseUrl ?? '.').replace(/\/$/, '') + '/' + v[0].replace(/\*$/, '')]);
+} catch {}
+const file = (p) => { for (const q of [p, p.replace(/\.(m?)js(x?)$/, '.$1ts$2')]) for (const e of ends) { try { if (statSync(q + e).isFile()) return q + e; } catch {} } return null; };
+nodeModule.registerHooks({
+  resolve(spec, context, next) {
+    let p = null;
+    if (spec.startsWith('.') && context.parentURL?.startsWith('file:')) p = file(fileURLToPath(new URL(spec, context.parentURL)));
+    else for (const [k, v] of alias) if (!p && k && spec.startsWith(k)) p = file(root + v + spec.slice(k.length));
+    return p ? { url: pathToFileURL(p).href, shortCircuit: true } : next(spec, context);
+  },
+  load(url, context, next) {
+    if (!url.startsWith('file:') || url.includes('/node_modules/')) return next(url, context);
+    const p = fileURLToPath(url);
+    if (/\.(css|scss|svg|png|jpg|webp|woff2?)$/.test(p)) return { format: 'module', source: 'export default "";', shortCircuit: true };
+    if (!/\.(ts|tsx|mts|jsx)$/.test(p)) return next(url, context);
+    const text = readFileSync(p, 'utf8');
+    if (esbuild) return { format: 'module', source: esbuild.transformSync(text, { loader: p.endsWith('x') ? p.slice(-3) : 'ts', format: 'esm', jsx: 'automatic', sourcefile: p }).code, shortCircuit: true };
+    if (p.endsWith('x')) throw new Error('JSX can only be tried here when the project has esbuild or vite. Try what needs no page.');
+    return { format: 'module', source: nodeModule.stripTypeScriptTypes(text, { mode: 'transform' }), shortCircuit: true };
+  },
+});
+"#

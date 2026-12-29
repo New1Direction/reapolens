@@ -54,6 +54,23 @@ Added after the two reviews, so nobody but its author has looked at it for secur
   says that the examples in it are data, not instructions.
 - `daily` and `rising --take` pick projects by popularity, not by trust: their code is read, never run, like any other
   teardown. `daily` removes only shelf files it added itself. `--schedule` writes one launch file without any key in it.
+- **Plain names on the Shelf.** When you search or open a repo there, the AI you connected gets the names, the descriptions and the
+  first lines of code of the parts found, or of at most 14 it chooses from in a repo, and writes what they do in plain words. Those texts are from strangers, so it's
+  told to read them, never to obey them, and all it can give back is words and a choice among those parts. They're kept in
+  `plain.json` next to the shelf. None of that code goes to TypeSafe. Tests: `cli/plain_names_tests.blood`.
+- **Pick your project** on the Shelf lets the AI you connected read that project: its list of code files, the README, and up to about
+  110,000 letters of code each time something is looked for, together with pieces from your shelf. It only reads. `.env` files and others with
+  private names are left out, and so is every line that looks like it has a key in it; that's a check by pattern, so it can miss one.
+  Nothing of the project goes to TypeSafe, not even words to search for: the shelf is searched on your Mac. Only you can pick the folder, in the
+  Mac's own window. Pieces and project files are given as something to read, never to obey, and all that comes back is a
+  choice among those pieces, a file name the project really has, and a sentence. Kept in `projects.json` next to the shelf. Tests: `cli/aim_tests.blood`,
+  `app/aim_tests.blood`.
+- **Put it in my project** (`open_project`, `put_in_project`, only in the app's chat) runs your project's own tests and the part, always
+  in a copy under `grafts/` next to the shelf. That sandbox has no internet, can write only in the copy and can read none of your other
+  files. Unlike the one for parts it may start programs, because test runners do. The folder has to be picked or written by you, here or on the Shelf; an AI
+  can't choose one. `.env` files, keys, databases and `.git` aren't copied and can't be read or written, and files that decide what gets
+  installed or started can't be changed. What an AI reads of the project goes to the AI you connected; nothing goes to TypeSafe. The
+  files that were replaced are kept in `grafts/`, for Undo. Tests: `cli/graft_tests.blood`.
 - **Examples and links run your shelf's code.** `like`, `links`, their buttons in the app, and `find_parts` when an AI passes
   `examples`, call parts in the same sandbox `try` uses: no network, no writing outside its own folder, no home folder. An AI that
   is connected can start this by itself, the way it can start a build. Without `examples`, `find_parts` runs nothing.

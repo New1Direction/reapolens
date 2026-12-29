@@ -1,0 +1,87 @@
+namespace app
+
+fn put(id: str, works: bool = true) -> Step { Step { id: "s$id", tool: "put_in_project", what: "app", ended: true, folder: "/x/app", build: id.clone(), works, said: "1 file changed, 5 new" } }
+
+test "the button asks for a folder, and what's picked goes to a new chat as the user's own words" {
+    let s: State = opened()
+    let id: str = s.parts[0].id.clone()
+    s.chat = Chat { id: "old", turns: [Turn { mine: true }] }
+    update(mut s, .Graft(.Start { part: "no/such#part" }))
+    assert !s.graft.pick
+    update(mut s, .Graft(.Start { part: id.clone() }))
+    assert s.graft.pick && s.graft.part == id && s.chat.id == "old"
+    update(mut s, .Graft(.Folder { path: "/Users/me/my app" }))
+    assert s.page == .Chat && s.chat.id != "old" && s.graft.near == "/Users/me"
+    let said: str = s.chat.turns[0].text()
+    assert said.contains("`$id`") && repolen.user_named(said, "/Users/me/my app", "/Users/me")
+    assert s.chat.title.ends_with(" into my app") && !s.chat.title.contains("`")
+    assert sent(mut s).contains("talk")
+    // Nothing is waiting for a folder any more.
+    update(mut s, .Graft(.Folder { path: "/Users/me/other" }))
+    assert !sent(mut s).contains("talk")
+}
+
+test "only parts that can be tried get the button, and only when there's an AI" {
+    let s: State = opened()
+    for yes in ["a/b.ts", "a.jsx", "x.mjs", "a.py"] { assert fits_a_project(yes) }
+    for no in ["a.rs", "a.cpp", "README.md", "a"] { assert !fits_a_project(no) }
+    let p: workshop.Part = s.parts[0].clone()
+    p.files = [workshop.PartFile { path: "src/a.ts", lines: 1 }]
+    assert s.can_graft(p)
+    s.ai = .None
+    assert !s.can_graft(p)
+    update(mut s, .Graft(.Start { part: p.id.clone() }))
+    assert !s.graft.pick
+}
+
+test "undo runs once, marks the answer, and is kept with the chat" {
+    let s: State = opened()
+    s.chat = Chat { id: "7", turns: [Turn { mine: true }, Turn { mine: false, bits: [Bit { words: "", step: .Some(put("12")) }, Bit { words: "", step: .Some(put("13")) }] }] }
+    update(mut s, .Graft(.Undo { id: "12" }))
+    update(mut s, .Graft(.Undo { id: "12" }))
+    assert sent(mut s) == ["ungraft"] && s.graft.undoing == "12"
+    hear(mut s, .Ungrafted { id: "12", said: "app is as it was", why: "" })
+    assert s.graft.undoing.is_empty() && sent(mut s).contains("keep")
+    assert s.graft_now(put("12")).said == "app is as it was" && !s.graft_now(put("12")).works && s.graft_now(put("13")).works
+    let back: Chat = chat_from(chat_json(s.chat)) ?? Chat {}
+    assert back.turns[1].bits[0].step is .Some(x) && !x.works && x.build == "12" && x.folder == "/x/app"
+    // When it can't be undone, the card stays as it is and says why.
+    update(mut s, .Graft(.Undo { id: "13" }))
+    hear(mut s, .Ungrafted { id: "13", said: "", why: "It's gone." })
+    assert s.graft_now(put("13")).works && s.line == "It's gone."
+}
+
+test "what the tools answer becomes the card" {
+    let s = Step { id: "1", tool: "put_in_project", what: "app" }
+    s.settle(false, r#"{"project":"app","folder":"/x/app","undo":"99","changed":["a.js"],"added":[],"result":"1 file changed, 5 new"}"#)
+    assert s.works && s.build == "99" && s.folder == "/x/app" && s.said == "1 file changed, 5 new"
+    let out = Step { id: "2", tool: "put_in_project", what: "back" }
+    out.settle(false, r#"{"project":"app","folder":"/x/app","undo":"99","takenOut":true,"result":"app is as it was"}"#)
+    assert !out.works && out.build == "99"
+}
+
+test "a piece that isn't on the shelf yet is taken out first, then the folder is asked for" {
+    let s: State = opened()
+    update(mut s, .Deeper(.Repo { repo: "a/one" }))
+    hear(mut s, .Opened { n: s.down.n, sheet: .Some(dug_sheet("", 0)), why: "" })
+    update(mut s, .Deeper(.Into { piece: 4, name: "read" }))
+    hear(mut s, .Opened { n: s.down.n, sheet: .Some(dug_sheet("read", 2)), why: "" })
+    let _ = sent(mut s)
+    update(mut s, .Deeper(.Put))
+    assert sent(mut s) == ["take-piece"] && s.down.taking && !s.graft.pick
+    hear(mut s, .TookPiece { n: s.down.n, id: "a/one#fresh", why: "" })
+    assert s.graft.pick && s.graft.part == "a/one#fresh" && !s.down.put
+    // Somebody who left the page in the meantime isn't asked for anything.
+    s.graft = Grafts {}
+    s.down.took = ""
+    update(mut s, .Deeper(.Put))
+    s.page = .Discover
+    hear(mut s, .TookPiece { n: s.down.n, id: "a/one#fresh", why: "" })
+    assert !s.graft.pick
+    // When it can't be taken out, that's all that happens.
+    s.page = .Pieces
+    s.down.took = ""
+    update(mut s, .Deeper(.Put))
+    hear(mut s, .TookPiece { n: s.down.n, id: "", why: "It couldn't be written." })
+    assert !s.graft.pick && s.down.failed == "It couldn't be written."
+}

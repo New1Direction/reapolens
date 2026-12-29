@@ -122,20 +122,32 @@ const CHAT_TOOLS: str = """
     "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": true }
   },
   {
+    "name": "open_project",
+    "description": "Start putting parts into a project the user has. It makes a copy of the project, puts the parts in there, runs the project's own tests once, and says how to import the parts and how to test. The project itself isn't touched. JavaScript, TypeScript and Python. The user has to have picked or written the folder in this chat. After this, read_project, write_file and test_project work on that copy by the project's name.",
+    "inputSchema": { "type": "object", "properties": { "folder": { "type": "string", "description": "Full path of the project" }, "parts": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 3, "description": "Part ids" }, "into": { "type": "string", "description": "The folder in the project the parts go into. Leave it out for a good one" } }, "required": ["folder", "parts"], "additionalProperties": false },
+    "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": true }
+  },
+  {
+    "name": "put_in_project",
+    "description": "Put what was changed in the copy into the user's real project. Only after test_project said it works, and then right away. Everything it replaces is kept. With undo it's all taken out again.",
+    "inputSchema": { "type": "object", "properties": { "project": { "type": "string", "description": "The project's name" }, "undo": { "type": "boolean", "description": "Take it out again" } }, "required": ["project"], "additionalProperties": false },
+    "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false }
+  },
+  {
     "name": "read_project",
-    "description": "Look into a project ReapoLens built. Without a file: its own files, the parts in it, what still says todo, and how code and tests are written here. With a file: its code.",
-    "inputSchema": { "type": "object", "properties": { "project": { "type": "string", "description": "The project's folder name, such as golden-hour" }, "file": { "type": "string", "description": "A path in the project, such as src/main.js" }, "fromLine": { "type": "number", "description": "Go on from this line of a long file" } }, "required": ["project"], "additionalProperties": false },
+    "description": "Look into a project ReapoLens built, or the copy of the user's own that open_project made. Without a file: its files, and for one that was built also what still says todo and how code and tests are written there. With a file: its code. With find: every line in the user's project that has this text.",
+    "inputSchema": { "type": "object", "properties": { "project": { "type": "string", "description": "The project's folder name, such as golden-hour" }, "file": { "type": "string", "description": "A path in the project, such as src/main.js" }, "fromLine": { "type": "number", "description": "Go on from this line of a long file" }, "find": { "type": "string", "description": "Text to look for, only in a project from open_project" } }, "required": ["project"], "additionalProperties": false },
     "annotations": { "readOnlyHint": true, "openWorldHint": false }
   },
   {
     "name": "write_file",
-    "description": "Write the project's own code: files in src/ and tests/, index.html, main.py and README.md. Give text for a whole file, or old and new to change one place in it. The parts, the packages and the check can't be changed.",
+    "description": "Write a project's own code. In one ReapoLens built: files in src/ and tests/, index.html, main.py and README.md. In the copy of the user's own: any of its code and tests, but not what decides about packages or what gets started. Give text for a whole file, or old and new to change one place in it.",
     "inputSchema": { "type": "object", "properties": { "project": { "type": "string", "description": "The project's folder name" }, "file": { "type": "string", "description": "A path in the project" }, "text": { "type": "string", "description": "The whole file" }, "old": { "type": "string", "description": "Text that is in the file exactly once" }, "new": { "type": "string", "description": "What goes in its place" } }, "required": ["project", "file"], "additionalProperties": false },
     "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false }
   },
   {
     "name": "test_project",
-    "description": "Try a project in a sandbox: every part, its own code and its tests. No network, nothing written, 40 seconds at most. Says if it works and what is left. This is the only way to run anything.",
+    "description": "Try a project in a sandbox without internet: its parts, its own code and its tests. For the user's own project also whether everything that worked before still does. Says if it works and what is left. This is the only way to run anything.",
     "inputSchema": { "type": "object", "properties": { "project": { "type": "string", "description": "The project's folder name" } }, "required": ["project"], "additionalProperties": false },
     "annotations": { "readOnlyHint": true, "openWorldHint": false }
   },
@@ -427,9 +439,12 @@ pub fn chat_tool(name: str, args: rl.V, set: Settings, rules: ChatRules) -> str 
             o.text("next", if b.kind.is_empty() { "ReapoLens can't write or test this language yet, so the rest is for the user." } else { "This is a first draft. Finish it now: read_project shows what's there and what still says todo, write_file fills it in and adds tests, test_project tries it in a sandbox. Go on until it works." })
             o.done()
         },
-        "read_project" => read_project(args, rules)?,
-        "write_file" => write_file(args, rules)?,
-        "test_project" => test_project(args, rules)?,
+        "open_project" => open_project(args, set, rules)?,
+        "put_in_project" => put_in_project(args, set, rules)?,
+        // The user's own project, by its name, as long as it's open.
+        "read_project" => if open_graft(args.get("project").text(), set.shelf, rules.chat) is .Some(g) && !g.done { graft_read(g, args, set)? } else { read_project(args, rules)? },
+        "write_file" => if open_graft(args.get("project").text(), set.shelf, rules.chat) is .Some(g) && !g.done { graft_write(g, args, set)? } else { write_file(args, rules)? },
+        "test_project" => if open_graft(args.get("project").text(), set.shelf, rules.chat) is .Some(g) && !g.done { graft_test(g, set, rules.ways)? } else { test_project(args, rules)? },
         "rising" => rising_text(args, set)?,
         "search_github" => search_tool(args, set)?,
         "trending" => trending_tool(args, set)?,
@@ -739,7 +754,7 @@ fn piece(code: str, from: u64, room: u64) -> Piece {
     p
 }
 
-priv fn part_code(s: Shelved, path: str, token: str) -> str needs { http.Client, std.sys.Fs } fails { rl.Thrown } {
+fn part_code(s: Shelved, path: str, token: str) -> str needs { http.Client, std.sys.Fs } fails { rl.Thrown } {
     if !workshop.safe_path(path) {
         fail thrown("that file can't be read")
     }

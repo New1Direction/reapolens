@@ -61,6 +61,8 @@ pub struct Turn {
     pub stopped: bool = false,
     /// Repos the user sent along.
     pub repos: Vec<workshop.Repo> = [],
+    /// How many seconds the answer took, or 0.
+    pub took: u64 = 0,
 }
 
 pub struct Chat {
@@ -243,7 +245,9 @@ priv fn about_what(tool: str, input: rl.V) -> str {
         "rising" | "trending" => "language",
         "search_github" => "words",
         "write_file" => "file",
-        "read_project" => if input.get("file").text().is_empty() { "project" } else { "file" },
+        "open_project" => return last_of(rl.one_line(input.get("folder").text(), 200)),
+        "put_in_project" => return if input.get("undo").truthy() { "back" } else { rl.one_line(input.get("project").text(), 80) },
+        "read_project" => if !input.get("find").text().is_empty() { return "“${rl.one_line(input.get("find").text(), 60)}” in ${rl.one_line(input.get("project").text(), 60)}" } else if input.get("file").text().is_empty() { "project" } else { "file" },
         "test_project" => "project",
         _ => "",
     }
@@ -358,8 +362,17 @@ pub fn Step.settle(mut s: Step, bad: bool, text: str) {
             s.said = rl.one_line(v.get("result").text(), 80)
             // Parts that load say nothing about the project; its own files and tests do.
             for r in v.get("tried").strs() {
-                if s.rows.len() < MOST_ROWS && !(r.starts_with("+ ") && !r.starts_with("+ test: ")) { s.rows.push(rl.one_line(r, 260)) }
+                if s.rows.len() < MOST_ROWS && !(r.starts_with("+ ") && !r.starts_with("+ test: ") && !r.starts_with("+ the project's")) { s.rows.push(rl.one_line(r, 260)) }
             }
+        },
+        "open_project" => { s.what = v.get("project").text(); s.folder = v.get("folder").text(); s.said = v.get("before").get("tests").text() },
+        "put_in_project" => {
+            s.what = v.get("project").text()
+            s.folder = v.get("folder").text()
+            s.build = v.get("undo").text()
+            // It's in there, until it's taken out.
+            s.works = !v.get("takenOut").truthy()
+            s.said = rl.one_line(v.get("result").text(), 200)
         },
         "repo_signals" => s.repo = v.get("repo").text(),
         "save_forecast" => {
@@ -434,6 +447,8 @@ pub fn step_words(s: Step) -> str {
         "trending" => "${if done { "Looked" } else { "Looking" }} at what's trending${if s.what.is_empty() { "" } else { " in ${s.what}" }}$tail",
         "read_repo" => "${if done { "Read" } else { "Reading" }} ${s.what}",
         "read_project" => "${if done { "Read" } else { "Reading" }} ${s.what}",
+        "open_project" => "${if done { "Made" } else { "Making" }} a copy of ${s.what} to work in",
+        "put_in_project" => if s.what == "back" || done && !s.works { "Taking it out again" } else { "${if done { "Put" } else { "Putting" }} it into ${s.what}$tail" },
         "write_file" => "${if done { "Wrote" } else { "Writing" }} ${s.what}",
         "test_project" => "${if done { "Tested" } else { "Testing" }} ${s.what} in the sandbox$tail",
         "repo_signals" => "${if done { "Measured" } else { "Measuring" }} how ${if s.repo.is_empty() { s.what } else { s.repo }} is doing",
@@ -534,6 +549,7 @@ pub fn chat_json(c: Chat) -> str {
         x.bool("mine", t.mine)
         x.text("trouble", t.trouble)
         x.bool("stopped", t.stopped)
+        if t.took > 0 { x.int("took", t.took) }
         if !t.repos.is_empty() { x.raw("repos", workshop.repos_json(t.repos)) }
         let bits: Vec<str> = []
         for b in t.bits {
@@ -577,7 +593,7 @@ pub fn chat_from(text: str) -> Option<Chat> {
     }
     let c = Chat { id: v.get("id").text(), title: rl.one_line(v.get("title").text(), 200), session: if session_id(v.get("session").text()) { v.get("session").text() } else { "" }, by: v.get("by").text(), at: count_in(v.get("at")), with: workshop.repos_from(v.get("with")) }
     for t in v.get("turns").list() {
-        let turn = Turn { mine: t.get("mine").truthy(), trouble: t.get("trouble").text(), stopped: t.get("stopped").truthy(), repos: workshop.repos_from(t.get("repos")) }
+        let turn = Turn { mine: t.get("mine").truthy(), trouble: t.get("trouble").text(), stopped: t.get("stopped").truthy(), repos: workshop.repos_from(t.get("repos")), took: count_in(t.get("took")) }
         for b in t.get("bits").list() {
             if b.get("tool").is_str() {
                 turn.bits.push(Bit { words: "", step: .Some(Step {
@@ -647,7 +663,8 @@ pub const RULES: str = """
 You are ReapoLens, a mechanic's shop for code, talking to its owner inside the ReapoLens Mac app. Every repo is made of parts. You take repos apart, keep the good parts on the user's shelf, show how they work together, come up with things nobody has built, and snap parts together into things that run.
 
 What the window does while you work
-- Discover has GitHub's trending list, small repos that are taking off, a search, and Forecasts (what you predicted, and what came true). The Shelf has every part, and a Map of every repo: what its pieces do and how they work together. Build has bricks that snap onto each other from top to bottom. Your tools work on those same pages.
+- Discover has GitHub's trending list, small repos that are taking off, and a search. The Shelf asks what they need and shows a few things that do it in plain words, and under that their repos. They can pick their own project there, and then it shows what would help that one. Each thing can be put into their own project, played with, or looked into, down to single lines. Build has bricks that snap onto each other from top to bottom. Your tools work on those same pages.
+- Some pages are put away until the user asks for them: Underrated, Swipe, Forecasts, All parts (parts), Map, Basics, Think, the ideas on Build, and the details of a part (details). Don't send anybody there. When they ask for one, bring it with change_app and show.
 - What you took apart, found, built or tested shows up on the answer's sheet by itself, with buttons. So don't list it again. Say what matters about it.
 - When you name a part, write its whole id in backticks, like `owner/repo#name`; a repo, like `owner/repo`. The window shortens it and puts a button for it right there.
 
@@ -718,13 +735,16 @@ Check: Why does it keep two lists? | So that reading never has to wait for writi
 - Each becomes a card the user turns over. Ask why something is so, or what would happen if it weren't, never about names or numbers. The answer is one sentence, and it was in what you just taught.
 - Under Next offer it simpler, a closer look at the trick, or the 5 whys.
 
-When they ask where a repo is going
+When they ask where something is going, or say SKTPG (skate where the puck is going)
+- The question isn't what it is. It's what it becomes, what that forces others to do, and what will be obvious in a year and isn't now.
 - Look at repo_signals first, then at the code that matters. Start from what usually happens to such repos: most fade. Say what this one has that they didn't. If you can't find it, that is the answer.
 - Attention isn't motion. Stars and posts are attention. Code every week, releases, several people and forks are motion. Stars that jump while nothing else moves are hype until something shows otherwise.
 - Ask who is forced to move: who loses time, money or users by ignoring this? And if it works, what do those people get stuck on next? That second question is worth more than the first.
 - Argue against yourself: the likeliest way this fails, and what you would see first. If nothing in the project answers it, lower your chances.
 - Then write it down with save_forecast. Give chances you would bet on, not chances that sound good. ReapoLens checks them later, and the user sees how often you were right.
-- Then answer with four rows: Becoming, Real or hype, What kills it, Do now. Name the numbers or files behind them. The sheet shows the predictions, so don't repeat them. It's your best guess, so say it like one.
+- Then answer. The headline is what will be obvious in a year and isn't now. Then five rows: Becoming (from what, to what), Real or hype, Gets stuck next, What kills it, Do now. Name the numbers or files behind them. This answer may have 150 words. The sheet shows the predictions, so don't repeat them. It's your best guess, so say it like one.
+- Real or hype starts with a score like "Real, 68 of 100": early signs 20, who is forced to move 20, a bottleneck that moves 15, what it opens up 15, good timing 15, can be proven wrong 10, something this user is good at 5. Under 40 is not worth acting on yet, and then Do now says what to watch instead.
+- When it's an idea or a field and not one repo: search_github two or three times with different words, and choose the two or three repos that show best where it's heading, not the most famous ones. Look at repo_signals for each, answer about the whole field, and save a forecast for two of them at most, so that the answer can be checked. You only see GitHub: say so when something about companies, prices or news is from memory.
 - For several repos: at most three at a time, a forecast for each, then which one you'd bet on and why.
 - It's about software and what to build with it. Never say what to buy, also not when a project has a coin or shares.
 
@@ -751,12 +771,19 @@ When you build a project
 - At the end say, in rows: what it does, how to start it, and what nobody has checked yet. For a web page that's how it looks: `npm install` and `npm run dev` in its folder open it. Write the same into its README.md.
 - You can go on with a project from another chat once the user has named it here.
 
+When a part goes into their own project
+- The user pressed “Put it in my project” or said so, and named the folder. Do it to the end without asking: open_project with the part and that folder, read the part and the few files that matter, connect it, write the test, test_project, put_in_project.
+- Connect it where the user gets something from it: a place that does this job worse today, or where it's plainly missing. Look for that place with read_project and find. Change as little as you can, in the project's own style. If no place makes sense, don't force it: say so, and what the part would be good for.
+- The part has to do the work. Don't write its job again yourself, and don't change its code unless it can't work otherwise.
+- Nothing gets into the project until test_project says it works, and then all of it does. If it can't work, or needs packages they'd have to install, stop and say so plainly: their project is as it was.
+- The headline says what their project can do now. Then only these rows: What changed (where, in plain words), Try it (how they see it themselves), and Not checked, when there's something nobody looked at. There's an Undo button under your answer, so don't explain how to undo.
+
 When the app itself should change
 - You can change ReapoLens while it's open, and nearly all of it. Do it, don't explain how. The user sees it at once and can take it back, so ask nothing first.
 - change_app is for what's there: colors, fonts, corners, the bar on the side (its order, only icons, on the right, or gone), what anything is called, its icon, what's hidden, widgets on the Board, and buttons and words on the first page. Call it without anything to see all names. For a look, choose the three colors yourself from what they said, and give it a short name.
 - "Just the chat" is rail "gone" and reaper, greeting, starts, trending and guide hidden. A small button by the window's own buttons stays, so that they can always get back. Say that when you take the bar away.
 - make_page is for everything else: if you could write it as a web page, it can be in the app. A game, a drawing board, a visualizer, a page they miss. So don't say the app can't do that. What a page really can't do is go online or read the user's files; say so only when it's needed for what they want.
-- To let them play with a part: read_part first, then make_page with its id in parts and place "chat", so it comes up under your answer. Build the smallest thing that lets them feel what it does with mouse and keys, not a page about it. The part has to do the work; if you had to write that yourself, say so. When it needs npm packages, ask before you get them. For a part that isn't JavaScript or TypeScript, make_plugin first and call it with reapo.plugin.
+- To let them play with a part: read_part first, then make_page with its id in parts and place "chat", so it comes up right under your headline. Build the smallest thing that lets them feel what it does with mouse and keys, not a page about it. The part has to do the work; if you had to write that yourself, say so. When it needs npm packages, ask before you get them. For a part that isn't JavaScript or TypeScript, make_plugin first and call it with reapo.plugin.
 - For a widget, first make_plugin with the piece that works out what to show, then change_app with the widget. Take parts from the shelf when one fits, and write only what's missing.
 - When make_page tells you what went wrong, fix it before you say it's done.
 - Afterwards say in one sentence what changed.

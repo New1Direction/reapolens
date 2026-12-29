@@ -90,6 +90,23 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
 }
 
+/// How tall the conversation came out, so that it can be scrolled. Whether that changed.
+priv fn gauge(mut r: ui.app.Runner<Win, Msg>, mut s: State) -> bool {
+    if s.page != .Chat || s.chat.turns.is_empty() { return false }
+    let .Some(ix) = r.find_slot(.Main) else { return false }
+    let taken = r.take_slot(ix)
+    let was: Tall = s.tall.clone()
+    if move taken is .Some(w) {
+        s.tall = Tall { before: tall_in(w.session.scene, talk_id().child("before")), last: tall_in(w.session.scene, talk_id().child("last")), inner: tall_in(w.session.scene, talk_id().child("last").child("job")) }
+        r.restore_slot(ix, move w)
+    }
+    s.regauge(was)
+    for x in [was.before - s.tall.before, was.last - s.tall.last, was.inner - s.tall.inner] { if x > 0.5 || x < -0.5 { return true } }
+    false
+}
+
+priv fn tall_in(w: ui.Scene<Msg>, id: ui.Id) -> f32 { if w.rect_of(id) is .Some(x) { x.h } else { 0.0 } }
+
 /// Opens the window on a state and keeps it going until it's closed.
 pub fn window(move start: State, size: ui.app.Size, quick: std.sync.Channel<Job>, slow: std.sync.Channel<Job>, finds: std.sync.Channel<Job>, talks: std.sync.Channel<Job>, runs: std.sync.Channel<Job>, tries: std.sync.Channel<Job>, makes: std.sync.Channel<Job>, digs: std.sync.Channel<Job>, l1: std.sync.Channel<Job>, l2: std.sync.Channel<Job>, l3: std.sync.Channel<Job>, l4: std.sync.Channel<Job>, news: std.sync.Channel<News>) -> u8 needs { Stage, Drops, ui.WindowHost, std.sys.Clock, std.sys.Env, ui.desktop.Host, std.sys.Fs } {
     let s: State = move start
@@ -212,6 +229,27 @@ pub fn window(move start: State, size: ui.app.Size, quick: std.sync.Channel<Job>
                 r.invalidate(.Main)
             }
         }
+        if s.graft.pick {
+            s.graft.pick = false
+            let ask = ui.desktop.OpenFileOptions { title: .Some("Pick your project"), prompt: .Some("Put it in here"), directory: if s.graft.near.is_empty() { .None } else { .Some(s.graft.near.clone()) }, can_choose_files: false, can_choose_directories: true }
+            if (ui.desktop.open_files(ask) ?? .None) is .Some(paths) && !paths.is_empty() {
+                update(mut s, .Graft(.Folder { path: paths[0].clone() }))
+                for j in s.outbox { let _ = if j is .Talk { .. } || j is .Hush { talks.send(j.clone()) } else { quick.send(j.clone()) } }
+                s.outbox = []
+                r.invalidate(.Main)
+            }
+        }
+        if s.aim.pick {
+            s.aim.pick = false
+            let near: str = if s.aim.all.now.is_empty() { s.graft.near.clone() } else { workshop.folder_of(s.aim.all.now) }
+            let ask = ui.desktop.OpenFileOptions { title: .Some("Pick your project"), prompt: .Some("This one"), directory: if near.is_empty() { .None } else { .Some(near) }, can_choose_files: false, can_choose_directories: true }
+            if (ui.desktop.open_files(ask) ?? .None) is .Some(paths) && !paths.is_empty() {
+                update(mut s, .Aim(.Folder { path: paths[0].clone() }))
+                for j in s.outbox { let _ = quick.send(j.clone()) }
+                s.outbox = []
+                r.invalidate(.Main)
+            }
+        }
         for i in 0..s.stamps.len() {
             if s.stamps[i].pic.dots.is_empty() { continue }
             let p: Pic = s.stamps[i].pic.clone()
@@ -230,6 +268,7 @@ pub fn window(move start: State, size: ui.app.Size, quick: std.sync.Channel<Job>
             for f in [(ui.FACE_REGULAR, 0u8), (ui.FACE_MEDIUM, 1u8), (ui.FACE_SEMIBOLD, 2u8), (ui.FACE_BOLD, 3u8)] { if !small.is_empty() { r.font(ui.FACE_USER + 1 + f.0, small, f.1) } }
             r.invalidate(.Main)
         }
+        if gauge(mut r, mut s) { r.invalidate(.Main) }
         if s.stage < 0 { s.stage = Stage.start() }
         put_pages(mut r, mut s)
         if s.door < 0 { s.door = Drops.start() }
@@ -240,6 +279,8 @@ pub fn window(move start: State, size: ui.app.Size, quick: std.sync.Channel<Job>
                 s.mouse = s.mouse.slice(1, s.mouse.len())
                 // 3 is the end: the picture is taken then.
                 if how == 3 { r.request_quit(); continue }
+                // 4 is the wheel, by y.
+                if how == 4 { let _ = r.with_window(.Main, |mut w| { let _ = w.post_event(ui.engine.EV_SCROLL, 0, 0, 0 - y * 16) }); continue }
                 let _ = r.with_window(.Main, |mut w| { let _ = w.post_event(if how == 0 { ui.engine.EV_DOWN } else if how == 1 { ui.engine.EV_MOVE } else { ui.engine.EV_UP }, 0, x * 16, y * 16) })
             }
             r.invalidate(.Main)
@@ -335,14 +376,14 @@ priv fn put_pages(mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { Stage, u
 
 priv fn is_quick(j: Job) -> bool {
     match j {
-        .Load | .SayLive { .. } | .KeepLive { .. } | .DrawStamps { .. } | .ReadShape | .KeepShape { .. } | .UndoShape | .KeepPrefs { .. } | .KeepLessons { .. } | .KeepKept { .. } | .AskMac | .Ring | .Match { .. } | .Fits { .. } | .KeepBuild { .. } | .ReadBuild { .. } | .DropBuild { .. } | .ShareBuild { .. } | .ReadShared { .. } | .Open { .. } | .Keep { .. } | .ReadChat { .. } | .ReadForecasts | .ReadMade | .Judge { .. } | .JudgeBundle { .. } | .DropForecast { .. } => true,
+        .Load | .SayLive { .. } | .KeepLive { .. } | .DrawStamps { .. } | .ReadShape | .KeepShape { .. } | .UndoShape | .Ungraft { .. } | .AimAt { .. } | .ReadAim | .KeepPrefs { .. } | .KeepLessons { .. } | .KeepKept { .. } | .AskMac | .Ring | .Match { .. } | .Fits { .. } | .KeepBuild { .. } | .ReadBuild { .. } | .DropBuild { .. } | .ShareBuild { .. } | .ReadShared { .. } | .Open { .. } | .Keep { .. } | .ReadChat { .. } | .ReadForecasts | .ReadMade | .Judge { .. } | .JudgeBundle { .. } | .DropForecast { .. } => true,
         _ => false,
     }
 }
 
 priv fn is_find(j: Job) -> bool {
     match j {
-        .CheckLinks | .OpenLive { .. } | .AskPlugin { .. } | .SavePicture { .. } | .Tracks { .. } | .ShowWidget { .. } | .AddTools | .KeepKey { .. } | .DropKey { .. } | .KeepJev { .. } | .DropJev | .Trend { .. } | .Visit { .. } | .Likes { .. } | .Nods | .Devs { .. } | .Habits { .. } | .Search { .. } | .Readme { .. } | .Faces { .. } | .Cover { .. } | .Star { .. } | .CheckForecasts { .. } | .Who { .. } | .Radar { .. } => true,
+        .CheckLinks | .OpenLive { .. } | .AskPlugin { .. } | .SavePicture { .. } | .Tracks { .. } | .ShowWidget { .. } | .AddTools | .KeepKey { .. } | .DropKey { .. } | .KeepJev { .. } | .DropJev | .Trend { .. } | .Visit { .. } | .Likes { .. } | .Nods | .Devs { .. } | .Habits { .. } | .Search { .. } | .Seek { .. } | .NameParts { .. } | .AimLook { .. } | .Readme { .. } | .Faces { .. } | .Cover { .. } | .Star { .. } | .CheckForecasts { .. } | .Who { .. } | .Radar { .. } => true,
         _ => false,
     }
 }

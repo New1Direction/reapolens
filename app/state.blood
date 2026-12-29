@@ -4,7 +4,7 @@ namespace app
 // jobs go into the outbox, and `main` hands them to the workers.
 
 @derive(Copy, Eq)
-pub enum Page { Chat, Discover, Shelf, Map, Pieces, Roots, Think, Build, Forecasts, Settings, Person, Board, Live }
+pub enum Page { Chat, Discover, Shelf, Wall, Map, Pieces, Roots, Think, Build, Forecasts, Settings, Person, Board, Live }
 
 /// A repo on its way to the shelf.
 pub struct Taking {
@@ -138,7 +138,7 @@ pub struct State {
     /// Something from another app hangs over the window, and what wakes the window for it.
     pub guest: bool = false,
     pub door: i32 = -1,
-    /// Only for pictures of things that move: when (in ms), down, moved or up (0, 1, 2), and where the mouse is.
+    /// Only for pictures of things that move: when (in ms), down, moved, up, the end or the wheel (0 to 4), and where the mouse is.
     pub mouse: Vec<(u64, u8, i32, i32)> = [],
     /// Owners whose picture was asked for, pictures on their way to the graphics card, and those there.
     pub face_asked: Vec<str> = [],
@@ -270,8 +270,18 @@ pub struct State {
     pub writing: bool = false,
     /// The mouse is selecting in it.
     pub pulling: bool = false,
-    /// How far down the conversation is scrolled; `None` stays with the newest words.
+    /// Where the newest answer begins, from the top of the page's middle; `None` is at rest (ponder.blood).
     pub back: Option<f32> = .None,
+    /// The page goes along with the end of what's being written.
+    pub tail: bool = false,
+    /// The conversation moves there by itself, and not with the wheel.
+    pub glide: bool = false,
+    /// Something was opened up in the last answer, so it stays this far down.
+    pub held: Option<f32> = .None,
+    pub tall: Tall = Tall {},
+    /// When the question was asked, and how much of its answer is written out.
+    pub talk_since: u64 = 0,
+    pub inked: u64 = 0,
     /// The answer that was copied last, counted from one.
     pub copied: u64 = 0,
     /// What was opened up in the conversation: older jobs, long rows, lists of steps.
@@ -289,6 +299,11 @@ pub struct State {
     pub open_failed: str = "",
     /// The user wants to pick a shared build from their files. `main` shows the Mac's window for that.
     pub pick_file: bool = false,
+    pub graft: Grafts = Grafts {},
+    pub need: Need = Need {},
+    pub aim: Aiming = Aiming {},
+    /// All questions about the repos in the chat show, not only the first few.
+    pub asks_open: bool = false,
 }
 
 pub const PAGE_OF_CARDS: u64 = 48
@@ -347,6 +362,7 @@ pub enum Msg {
     DropPicks,
     /// Ask one of the questions about the picked repos, right away.
     AskPicks(u64),
+    MoreAsks,
     /// The same about this one repo.
     AskOne(workshop.Repo, u64),
     /// Let Claude look for what the search box says.
@@ -424,6 +440,13 @@ pub enum Msg {
     Say(str),
     /// Send this right away. What's in the message box stays there.
     SayNow(str),
+    Graft(Grafting),
+    /// Something on the Shelf.
+    Need(Needing),
+    /// The user's own project, which the Shelf looks for.
+    Aim(Aimed),
+    /// Ask for something to touch that shows what this part does.
+    PlayWith(str),
     /// Open something up in the conversation, or close it again.
     Fold(str),
     /// Show or hide the languages.
@@ -432,8 +455,10 @@ pub enum Msg {
     Hush,
     NewChat,
     OpenChat(str),
-    /// Scroll the conversation by this much; how tall it is, and how much of that shows.
-    Roll(f32, f32, f32),
+    /// Scroll the conversation by this much; how much of it shows.
+    Roll(f32, f32),
+    /// Almost a page further down.
+    Further(f32),
     Latest,
     /// Copy this answer.
     CopyTurn(u64),
@@ -453,21 +478,6 @@ pub fn State.part(s: State, id: str) -> Option<u64> {
         }
     }
     .None
-}
-
-/// Whether builds can use a repo's code, in a few words, and whether that's good news. On the shelf it's known.
-pub fn State.fit(s: State, r: workshop.Repo) -> (str, bool) {
-    let want: str = std.text.ascii_lower_str(r.name)
-    let all: u64 = 0
-    let run: u64 = 0
-    for p in s.parts {
-        if std.text.ascii_lower_str(p.repo) != want { continue }
-        all += 1
-        if p.runs() { run += 1 }
-    }
-    if run > 0 { return (if run == 1 { "1 part runs" } else { "${workshop.grouped(run)} parts run" }, true) }
-    if all > 0 { return ("${workshop.count(all, "part")} on your shelf", false) }
-    (workshop.fit_tag(r.language), workshop.fit_of(r.language) == .Builds)
 }
 
 /// The project with this name, in any spelling of capitals.
@@ -627,6 +637,16 @@ priv fn State.take(mut s: State, typed: str) {
     s.send(.Take { what })
 }
 
+/// The shelf is about this repo from now on, however its name is written.
+priv fn State.at_repo(mut s: State, repo: str) {
+    s.asked = ""
+    s.only = ""
+    s.aim.rest = false
+    for x in s.all { if std.text.ascii_lower_str(x.teardown.repo) == std.text.ascii_lower_str(repo) { s.only = x.teardown.repo.clone() } }
+    s.open = ""
+    s.sift()
+}
+
 priv fn State.forget(mut s: State, what: str) {
     let kept: Vec<Taking> = []
     for t in s.takes {
@@ -647,7 +667,10 @@ pub fn update(mut s: State, msg: Msg) {
         .AtTheStage => {},
         .Go(p) => {
             if p == .Settings && s.page != .Settings { s.before = s.page; s.look_at_links() }
+            // The button of the page one is on leads to its beginning.
+            if p == .Shelf && (s.page == .Shelf || s.page == .Pieces) { s.need_for(.Home) }
             s.page = p
+            if p == .Shelf { s.shelf_faces(); s.list_worth(); s.name_now() }
             s.want_keys = p == .Chat
             if p == .Discover && s.tab == .Trending { s.ask_trend(false) }
             if p == .Discover && s.tab == .Swipe { update(mut s, .Tab(.Swipe)) }
@@ -705,6 +728,7 @@ pub fn update(mut s: State, msg: Msg) {
                 s.ask()
             }
         },
+        .MoreAsks => s.asks_open = true,
         .AskOne(x, i) => {
             if s.talker.is_empty() && s.ai.is_some() && s.picks.is_empty() {
                 s.add_pick(x)
@@ -732,8 +756,9 @@ pub fn update(mut s: State, msg: Msg) {
             }
         },
         .AskShelf => {
-            if !s.asked.trim().is_empty() {
-                update(mut s, .SayNow("Which of my parts can do this: ${s.asked.trim()}\nLook for what it does, not only for these words, and read the likely ones before you say so."))
+            let words: str = if s.page == .Wall { s.asked.trim().clone() } else { s.need.asked.clone() }
+            if !words.is_empty() {
+                update(mut s, .SayNow("Which of my parts can do this: $words\nLook for what it does, not only for these words, and read the likely ones before you say so."))
             }
         },
         .Teach(repo, i) => s.teach(repo, i),
@@ -757,7 +782,8 @@ pub fn update(mut s: State, msg: Msg) {
             s.page = .Chat
             s.want_keys = true
         },
-        .Poll | .Glance | .Quit => {},
+        .Poll => s.write_on(),
+        .Glance | .Quit => {},
         .Board(d) => s.board_does(d),
         .Take(what) => s.take(what),
         .Forget(what) => s.forget(what),
@@ -815,13 +841,18 @@ pub fn update(mut s: State, msg: Msg) {
             } else {
                 s.open = id.clone()
                 s.mates = []
-                s.matching = true
-                s.send(.Match { id: id.clone() })
+                if s.page == .Wall || !s.hides("details") {
+                    s.matching = true
+                    s.send(.Match { id: id.clone() })
+                }
+                s.name_now()
             }
         },
         .Hide => s.open = "",
         .SeePart(id) => {
             s.page = .Shelf
+            // It comes from somewhere else, so what was asked here before has nothing to do with it.
+            if !s.need.found.contains(id) { s.need.asked = ""; s.need.typed = "" }
             if s.open != id {
                 update(mut s, .Show(id.clone()))
             }
@@ -830,26 +861,25 @@ pub fn update(mut s: State, msg: Msg) {
         .Lit(i) => s.spot.lit = .Some(i),
         .Deeper(d) => s.dig_for(d),
         .SeeRoots(repo) => {
-            update(mut s, .SeeRepo(repo.clone()))
+            s.at_repo(repo)
             s.page = .Roots
         },
         .SeeMap(repo) => {
-            update(mut s, .SeeRepo(repo.clone()))
+            if s.hides("map") { update(mut s, .SeeRepo(repo.clone())); return }
+            s.at_repo(repo)
             s.spot = Spot {}
             s.page = .Map
         },
         .SeeRepo(repo) => {
             s.page = .Shelf
-            s.asked = ""
-            s.only = ""
-            for x in s.all {
-                if std.text.ascii_lower_str(x.teardown.repo) == std.text.ascii_lower_str(repo) {
-                    s.only = x.teardown.repo.clone()
-                }
-            }
-            s.open = ""
-            s.sift()
+            s.at_repo(repo)
+            s.need.more = 0
+            s.shelf_faces()
+            s.list_worth()
+            s.name_now()
         },
+        .Need(x) => s.need_for(x),
+        .PlayWith(id) => if s.ai.is_some() && s.talker.is_empty() { s.play_with(id) },
         .TestIt(x) => {
             if s.proving.is_empty() && !x.folder.is_empty() {
                 s.proving = x.folder.clone()
@@ -858,6 +888,8 @@ pub fn update(mut s: State, msg: Msg) {
             }
         },
         .Craft(c) => s.craft(c),
+        .Graft(g) => s.graft_for(g),
+        .Aim(x) => s.aim_for(x),
         .Make(m) => s.make(m),
         .Brick(b) => s.rewrite(b),
         .Write(pen) => s.write(pen),
@@ -880,6 +912,7 @@ pub fn update(mut s: State, msg: Msg) {
             }
         },
         .Fold(key) => {
+            if s.page == .Chat { s.hold() }
             let kept: Vec<str> = []
             for k in s.unfolded { if k != key { kept.push(k.clone()) } }
             if kept.len() == s.unfolded.len() { kept.push(key.clone()) }
@@ -898,18 +931,15 @@ pub fn update(mut s: State, msg: Msg) {
                 let with: Vec<workshop.Repo> = c.with.clone()
                 s.chat = c.clone()
                 s.aside = .None
-                s.back = .None
+                s.rest(false)
                 s.bring(with, along)
                 return
             }
             s.send(.ReadChat { id: id.clone() })
         },
-        .Roll(by, tall, view) => {
-            let last: f32 = std.num.max(tall - view, 0.0)
-            let at: f32 = std.num.clamp((s.back ?? last) + by, 0.0, last)
-            s.back = if at >= last - 1.0 { .None } else { .Some(at) }
-        },
-        .Latest => s.back = .None,
+        .Roll(by, room) => s.roll(by, room),
+        .Further(room) => { s.roll(room * 0.85, room); s.glide = true },
+        .Latest => s.rest(true),
         .CopyTurn(i) => {
             if i < s.chat.turns.len() {
                 s.clip = .Give { text: s.chat.turns[i].text() }
@@ -926,9 +956,13 @@ pub fn update(mut s: State, msg: Msg) {
                 s.peek = .None
             } else if s.page == .Person {
                 if s.peek.is_some() { s.peek = .None } else { s.folk_does(.Back) }
+            } else if s.page == .Pieces {
+                if s.down.trail.is_empty() { update(mut s, .SeeRepo(s.down.repo.clone())) } else if s.down.trail.len() == 1 && !s.down.trail[0].part.is_empty() { update(mut s, .SeePart(s.down.trail[0].part.clone())) } else { s.dig_for(.Up { to: s.down.trail.len() - 1 }) }
+            } else if s.page == .Shelf {
+                let _ = s.need_back()
             } else if !s.open.is_empty() {
                 s.open = ""
-            } else if s.page == .Shelf && !s.asked.is_empty() {
+            } else if s.page == .Wall && !s.asked.is_empty() {
                 s.asked = ""
                 s.sift()
             }
@@ -958,7 +992,7 @@ priv fn State.set_aside(mut s: State) {
     if !s.talker.is_empty() && s.chat.id == s.talker {
         s.aside = .Some(s.chat.clone())
     }
-    s.back = .None
+    s.rest(false)
     s.unfolded = []
     s.marks = []
     s.copied = 0
@@ -1021,7 +1055,9 @@ priv fn State.ask(mut s: State) {
     // The answer needs the room now. A click on the chart's row brings it back.
     if !s.picks.is_empty() { s.glass.folded = true }
     s.want_keys = true
-    s.back = .None
+    s.rest(false)
+    s.talk_since = s.now
+    s.inked = 0
     s.copied = 0
     s.keep(s.chat.clone())
     s.send(.Talk { question: q })
@@ -1037,7 +1073,7 @@ priv fn State.has_chat(s: State, id: str) -> bool {
 }
 
 /// Writes a chat down, and moves it to the top of the list.
-priv fn State.keep(mut s: State, c: Chat) {
+fn State.keep(mut s: State, c: Chat) {
     let all: Vec<ChatName> = [ChatName { id: c.id.clone(), title: c.title.clone(), at: c.at }]
     for x in s.chats {
         if x.id != c.id {
@@ -1087,12 +1123,17 @@ priv fn State.listen(mut s: State, id: str, h: Heard) {
             c.turns[c.turns.len() - 1].stopped = true
             s.hushed = false
         }
+        if s.talk_since > 0 && s.now > s.talk_since { c.turns[c.turns.len() - 1].took = s.now - s.talk_since }
         c.at = s.now
     }
+    // What it said on its way is gone once a step begins, so what comes next is written from its first letter.
+    if h is .Doing { .. } { s.inked = std.num.min(s.inked, answer_of(c.turns[c.turns.len() - 1]).len()) }
     if here { s.chat = c.clone() } else { s.aside = if over { .None } else { .Some(c.clone()) } }
     s.follow(h, c)
     if over {
         s.keep(c)
+        // It may be in the user's project now.
+        if !s.aim.all.now.is_empty() && !c.turns.is_empty() && c.turns[c.turns.len() - 1].bits.any({ b => if b.step is .Some(x) { x.tool == "put_in_project" } else { false } }) { s.send(.ReadAim) }
     }
 }
 
@@ -1132,7 +1173,10 @@ pub fn hear(mut s: State, news: News) {
         .Links { .. } | .ToolsAdded { .. } | .KeyKept { .. } | .JevKept { .. } | .MacLook { .. } => s.linked(news),
         .Covered { .. } | .Starred { .. } => s.swiped(news),
         .Opened { .. } | .TookPiece { .. } => s.dug_up(news),
+        .Sought { .. } | .Named { .. } => s.need_heard(news),
+        .AimSet { .. } | .AimSeen { .. } => s.aim_heard(news),
         .Said { line } => s.line = line.clone(),
+        .Ungrafted { id, said, why } => s.ungrafted(id, said, why),
         .Tracked { track } => s.tracked(track),
         .TracksRead { repos, lost } => { s.answered(); s.tracks_over(repos, lost) },
         .Shaped { shape, mark, undo, lives } => { s.answered(); s.lives_in(lives, false); s.wear(shape, mark, undo) },
@@ -1170,6 +1214,8 @@ pub fn hear(mut s: State, news: News) {
             let more: u64 = s.shown
             s.sift()
             s.shown = more
+            s.list_worth()
+            s.name_now()
             // A bigger shelf may have something that fits.
             if s.page == .Build { s.ask_fits() }
             if first && s.page == .Chat {

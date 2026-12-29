@@ -101,7 +101,8 @@ is a piece, and each line of code is in exactly one of them.
 - **Taking one out.** `--take <folder>` copies it with everything it needs and the license. It's on your shelf from then on, too,
   and stays there when the project is cut again. What its author kept to the file is handed out with one extra line that says so.
 
-In the Mac app it's **Shelf > Pieces**, and agents have `open_up`. With a TypeSafe key [Jev](../mcp/README.md#jev-the-judge) picks
+In the Mac app, click a repo on the **Shelf** and press **Open it all the way**, or **Look inside** on one thing. Agents have
+`open_up`. With a TypeSafe key [Jev](../mcp/README.md#jev-the-judge) picks
 the pieces when you look for something.
 
 What it can't do: a tangled piece brings half the project, and one that reads settings its project puts in while building
@@ -132,6 +133,19 @@ Parts from every project you took apart, in `~/.repolen/shelf` (one file per pro
 project). Search it by what a part should do, in your own words: "shorten text to fit" also finds what's called `clip` or
 `truncate`. The words of a part's own code count too, for less than its name and what it does. When nothing does all of what
 you asked, it says so and shows the few that come closest.
+
+In the Mac app the **Shelf** is one box, "What do you need?", with your repos under it. An answer is at most five things, those
+that can go into a project first. A repo shows the six things most worth taking. What they do is said in plain words by your own
+AI, once for each: it reads the name, the description and the first lines of those found, or of at most 14 it chooses from in a repo, and what it says is
+kept in `~/.repolen/plain.json`. Without an AI you see what the author wrote. The wall with every part, and how a part plugs in,
+are put away: "show all parts" and "show the details of parts" in the chat bring them back.
+
+**Pick your project** there, once, and the Shelf looks for that project: at most three things on it that would help, each with what's
+wrong or missing in your code now and what it's like afterwards. A repo you open shows the same instead of its six things ("What else is
+in it?" brings those), and an answer says when it would help. Often nothing does, and then it says that. Your AI reads the
+README and code of the project, looks for pieces that fit, and then reads those pieces and your file closely before it says anything. It
+can still be wrong, so the button tries a part in a copy first, as always. Only JavaScript, TypeScript and Python projects can be picked,
+because only those can take parts. What came of it is kept in `~/.repolen/projects.json`, and "Look again" asks once more.
 
 You can name a part by its full id (`Tonejs/Tone.js#timeline`), a short one (`Tone.js#timeline`) or its name, if only
 one part has it.
@@ -168,8 +182,8 @@ box still goes by words. What it sends, and what never leaves your Mac, is in [t
 ### Finding a part by an example
 
 Type what should happen instead of what it's called: `a-b -> aB`. ReapoLens then runs the parts with `a-b` and shows the ones
-that really give `aB`, whatever they're called and whatever is written about them. In the app, type it into the Shelf's
-search box and press **Run every part with it**. In the terminal it's `repolen like "a-b -> aB"`, and an AI passes `examples` to
+that really give `aB`, whatever they're called and whatever is written about them. In the app, ask for "all parts" in the chat, type it
+into the search box there and press **Run every part with it**. In the terminal it's `repolen like "a-b -> aB"`, and an AI passes `examples` to
 `find_parts`. Values are written as in JSON; plain words count as text.
 
 One example fits many parts by chance. A second one, with something odd in it, sorts most of them out. Only functions that take a
@@ -177,7 +191,7 @@ few plain values can be asked this way, in the languages builds run. A part that
 
 ### Links between parts
 
-`repolen links`, or **Find links** on the Shelf, gives every function that takes one plain value the same ten values and
+`repolen links`, or **Find links** with "all parts" shown on the Shelf, gives every function that takes one plain value the same ten values and
 compares what comes back. From that it says three things, each with the values that show it:
 
 - **does the same as**: the same answer every time, from two different projects.
@@ -591,7 +605,10 @@ and puts their parts on your shelf. Ideas then have fresh material. It runs when
 ## The Mac app
 
 `./dev.sh app` makes `ReapoLens.app`: the same workshop in a window, on the same shelf. It has four pages: **Chat**,
-**Discover** (with Trending, Rising and Forecasts), **Shelf** (with your parts, the map, the basics of each repo and ways to think) and **Build**.
+**Discover** (Trending and Rising), **Shelf** (say what you need, or take something from your repos) and **Build**.
+
+Underrated, Swipe, Forecasts, All parts, the details of parts, Map, Basics, Think, the ideas on Build and the numbers next to the
+pages are put away, so that there's less to look at. They work as described here once you ask for them in the chat: "bring the map back". "Put the map away" hides it again.
 
 - **Chat** is the first page. Send a repo, or ask for anything in the shop, and an agent does it with ReapoLens's own
   tools: search GitHub, read its trending list, read a repo's README and code, take apart, search the shelf, read a part's
@@ -686,7 +703,30 @@ and puts their parts on your shelf. Ideas then have fresh material. It runs when
 | `REPOLEN_PROJECTS` | Where new projects go |
 | `REPOLEN_CLAUDE` | Which `claude` to use, if it isn't found by itself |
 
+### Put it in my project
+
+A piece of JavaScript, TypeScript or Python has the button **Put it in my project**, and so has a part on the shelf. You pick
+the folder (or it goes to the project you picked on the Shelf), and the AI of the app does the rest. You can also say it: "put `owner/repo#part` into /Users/me/my-app".
+
+1. ReapoLens copies your project next to its shelf, without `.git`, `.env` files, keys and databases. On a Mac's disk the copy
+   takes no room. The project's own tests run there once, so that it's known what failed before.
+2. The part goes into `vendor` (or `src/vendor`), with its license and where it's from in `NOTICE.md`. Where a project has no
+   TypeScript, a TypeScript part is turned into plain JavaScript.
+3. The AI looks for the place that gets something from it, connects it, and writes a test that goes through your code.
+4. It counts as working only when the new test passes, the same test fails with the part taken away, TypeScript has no new
+   errors, and every test that passed before still passes. A test that fails is run twice, because some fail now and then.
+5. Only then the changed files go into your project. If you changed one of them in the meantime, nothing goes in.
+
+**Undo** under the answer puts everything back. Files you changed since stay as you left them, and it tells you which.
+
+If it doesn't work, or no place for it makes sense, your project stays as it was and you're told why. ReapoLens installs no
+packages and changes no `package.json`, lock files, settings or scripts; when a part needs a package, you get the line to run.
+
 ### Where is it going?
+
+On the Shelf, choose **Where's it going?** under the search box and type a repo, a link or only an idea, like "voice agents". Typing
+`sktpg voice agents` does the same, on Discover too, and results of a search there have the button as well. For an idea it looks at two or three
+repos on GitHub that show where it's heading; it can't read the news.
 
 **Where's it going?** asks the agent what a repo is becoming, whether it's real or hype, what could kill it and what to do
 now. The way of thinking comes from the SKTPG skill ("skate where the puck is going"): look for motion, not attention;

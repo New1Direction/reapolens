@@ -1,0 +1,204 @@
+namespace app
+
+// The user's own project, picked once: from then on the Shelf shows what would help that one (cli/aim_run.blood), and the
+// button puts a part straight into it.
+
+pub struct Aiming {
+    pub all: repolen.Aims = repolen.Aims {},
+    /// What the AI is looking at now, by the name of the look; "-" for nothing.
+    pub busy: str = "-",
+    /// Another project was picked during a look, so the whole shelf is next.
+    pub due: bool = false,
+    /// What didn't work once isn't tried again until the user says so.
+    pub tried: Vec<str> = [],
+    /// `main` shows the Mac's window for a folder while this is on.
+    pub pick: bool = false,
+    /// The folder is being looked at.
+    pub setting: bool = false,
+    pub why: str = "",
+    /// The open repo shows everything worth taking, not only what helps the project.
+    pub rest: bool = false,
+}
+
+pub enum Aimed {
+    Pick,
+    Folder { path: str },
+    Drop,
+    Again,
+    Rest,
+}
+
+/// The project that's picked, as long as there's an AI that can look at it.
+pub fn State.aim_now(s: State) -> Option<repolen.Aim> { if s.ai.is_none() { .None } else { s.aim.all.current() } }
+
+pub fn State.aim_for(mut s: State, x: Aimed) {
+    match x {
+        .Pick => if s.ai.is_some() && !s.aim.setting { s.aim.pick = true },
+        .Folder { path } => {
+            if path.is_empty() { return }
+            s.aim.why = ""
+            s.aim.setting = true
+            s.send(.AimAt { path: path.clone() })
+        },
+        .Drop => { s.aim.all.now = ""; s.aim.why = ""; s.send(.AimAt { path: "" }) },
+        .Again => { s.aim.why = ""; s.aim.tried = []; s.aim_send("", "", []) },
+        .Rest => { s.aim.rest = !s.aim.rest; s.name_now() },
+    }
+}
+
+/// One look at a time: each reads a good part of the project.
+priv fn State.aim_send(mut s: State, about: str, mark: str, ids: Vec<str>) {
+    if s.aim.busy != "-" { return }
+    s.aim.busy = about.clone()
+    s.aim.tried.push("$about|$mark")
+    s.send(.AimLook { path: s.aim.all.now.clone(), about: about.clone(), mark: mark.clone(), ids: ids.clone() })
+}
+
+priv fn State.aim_due(mut s: State) {
+    if !s.aim.due || s.aim.busy != "-" { return }
+    s.aim.due = false
+    s.aim_send("", "", [])
+}
+
+/// Whether anything of the open repo could go into the project at all.
+priv fn State.any_for(s: State, a: repolen.Aim) -> bool { for p in s.parts { if p.repo == s.only && a.takes(p) { return true } }; false }
+
+/// What the page is about, for the project: the name of the look, its version and the parts in question. None when the page has
+/// nothing to do with it.
+pub fn State.aim_page(s: State) -> Option<(str, str, Vec<str>)> {
+    let .Some(a) = s.aim_now() else { return .None }
+    if s.page != .Shelf || !s.open.is_empty() { return .None }
+    if !s.only.is_empty() { return if s.aim.rest || !s.any_for(a) { .None } else { .Some((s.only.clone(), s.commit_of(s.only), [])) } }
+    if s.need.asked.is_empty() { return .Some(("", "", [])) }
+    if s.need.busy || !s.need.found.any({ id => if s.part(id) is .Some(i) { a.takes(s.parts[i]) } else { false } }) { return .None }
+    .Some(("?${std.text.ascii_lower_str(s.need.asked)}", std.text.join(s.need.found, " "), s.need.found.clone()))
+}
+
+/// What came of the look this page is about, or None when nobody looked yet.
+pub fn State.aim_picks(s: State) -> Option<Vec<repolen.Pick>> {
+    let .Some(p) = s.aim_page() else { return .None }
+    let .Some(a) = s.aim_now() else { return .None }
+    a.look(p.0, p.1)
+}
+
+/// Whether the page still waits for what helps the project.
+pub fn State.aim_waits(s: State) -> bool {
+    let .Some(p) = s.aim_page() else { return false }
+    // The whole shelf is only gone through when the user picks a project or says so.
+    if p.0.is_empty() { return s.aim.busy.is_empty() || s.aim.due }
+    s.aim_picks().is_none() && (s.aim.busy == p.0 || !s.aim.tried.contains("${p.0}|${p.1}"))
+}
+
+/// Has the project looked at, if this page needs that. True while the names on it are that look's business.
+pub fn State.aim_look_now(mut s: State) -> bool {
+    if !s.aim_waits() { return false }
+    let .Some(p) = s.aim_page() else { return false }
+    if p.0.is_empty() || s.aim.busy != "-" { return false }
+    s.aim_send(p.0, p.1, p.2)
+    true
+}
+
+/// Why this part would help the project, if the page says so.
+pub fn State.why_of(s: State, id: str) -> str {
+    let .Some(all) = s.aim_picks() else { return "" }
+    for x in all { if x.id == id { return x.why.clone() } }
+    ""
+}
+
+/// Where a part goes: into the project that's picked, or the Mac's window asks.
+pub fn State.where_to(mut s: State, id: str) {
+    s.graft.part = id.clone()
+    if s.aim_now() is .Some(a) { if s.part(id) is .Some(i) { if a.takes(s.parts[i]) { s.graft_for(.Folder { path: a.path.clone() }); return } } }
+    s.graft.pick = true
+}
+
+pub fn State.aim_heard(mut s: State, news: News) {
+    match news {
+        .AimSet { aims, why } => {
+            s.answered()
+            s.aim.setting = false
+            s.aim.why = if why.is_empty() { "" } else { sentence(why) }
+            if !why.is_empty() { return }
+            s.aim.all = aims.clone()
+            s.aim.tried = []
+            s.aim.due = if s.aim_now() is .Some(a) { a.look("", "").is_none() } else { false }
+            s.aim_due()
+            s.name_now()
+        },
+        .AimSeen { aims, book, about, why } => {
+            // Without `about` it's only what stood in the file.
+            if about is .Some(x) {
+                s.answered()
+                s.aim.busy = "-"
+                if x.is_empty() && !why.is_empty() { s.aim.why = sentence(why) }
+            }
+            // Which one is picked is for the user to say, and they may have said something else since.
+            let now: str = if about.is_some() { s.aim.all.now.clone() } else { aims.now.clone() }
+            s.aim.all = aims.clone()
+            s.aim.all.now = now
+            s.aim_due()
+            if book is .Some(b) { s.need.book = b.clone(); s.list_worth() }
+            s.name_now()
+        },
+        _ => {},
+    }
+}
+
+// ---- Beside the window ----
+
+pub fn aim_at_job(path: str, news: std.sync.Channel<News>) needs { std.sys.Fs, std.sys.Env } {
+    let r = try { repolen.aim_at(path, std.sys.Env.var("HOME") ?? "", repolen.shelf_dir()?)? }
+    match r {
+        .Ok(aims) => { let _ = news.send(.AimSet { aims, why: "" }) },
+        .Err(e) => { let _ = news.send(.AimSet { aims: repolen.Aims {}, why: e.msg }) },
+    }
+}
+
+pub fn aim_look_job(path: str, about: str, mark: str, ids: Vec<str>, news: std.sync.Channel<News>) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+    let (aims, book, why) = repolen.aim_look(path, about, mark, ids, repolen.shelf_dir() ?? "", repolen.resolve_github_token())
+    let _ = news.send(.AimSeen { aims, book: .Some(book), about: .Some(about.clone()), why })
+}
+
+pub fn aim_read_job(news: std.sync.Channel<News>) needs { std.sys.Fs, std.sys.Env } {
+    let _ = news.send(.AimSeen { aims: repolen.read_aims(repolen.shelf_dir() ?? ""), book: .None, about: .None, why: "" })
+}
+
+// ---- On the Shelf ----
+
+/// Whose project it is, with a way to another one. Before one is picked, what that's good for.
+pub fn aim_bar(s: State, mut v: ui.View<Msg>, room: f32) needs { Skin } {
+    if s.ai.is_none() { return }
+    v.row("aim", ui.Box { w: .Fixed(room), h: .Fixed(34.0), align: .Center, gap: 8.0 }) { mut v =>
+        if s.aim_now() is .Some(a) {
+            v.text("l", trimmed("For ${a.name}", room - 260.0, 14.0, 1), say(mut v, 13.0, ui.FACE_SEMIBOLD, soft_ink()))
+            if s.aim.busy.is_empty() { return }
+            push(mut v, "other", "Change", .Bare, .Aim(.Pick))
+            push(mut v, "again", "Look again", .Bare, .Aim(.Again))
+            push(mut v, "drop", "Clear", .Bare, .Aim(.Drop))
+        } else {
+            push(mut v, "pick", "Pick your project", if s.aim.setting { .Off } else { .Quiet }, .Aim(.Pick))
+            v.text("w", trimmed("and see what here would help it. ${if s.ai is .Some(b) { b.name() } else { "" }} reads some of its code for that.", room - 170.0, 13.0, 1), say(mut v, 12.5, ui.FACE_REGULAR, faint_ink()))
+        }
+    }
+    if !s.aim.why.is_empty() { note(mut v, "aim-bad", s.aim.why, false, true) }
+}
+
+/// The reaper goes through it. Takes a while, so it says how long.
+pub fn aim_wait(s: State, mut v: ui.View<Msg>, wide: f32, words: str) needs { Skin } {
+    v.row("aim-wait", ui.Box { w: .Fixed(wide), h: .Fixed(60.0), align: .Center, gap: 13.0 }) { mut v =>
+        reaper(mut v, "lens", 40.0, s.reaper, s.reaper.big, BIG_STEPS, true)
+        v.text("w", trimmed(words, wide - 60.0, 14.0, 1), say(mut v, 14.0, ui.FACE_MEDIUM, soft_ink()))
+    }
+}
+
+pub fn State.aim_name(s: State) -> str { if s.aim_now() is .Some(a) { a.name.clone() } else { "" } }
+
+/// Whether this part was put into the user's project already.
+pub fn State.has_it(s: State, id: str) -> bool { if s.aim_now() is .Some(a) { a.has.contains(id) } else { false } }
+
+pub fn in_it(mut v: ui.View<Msg>) needs { Skin } {
+    v.row("has", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, gap: 7.0 }) { mut v =>
+        sign(mut v, "s", "checkmark.circle.fill", 12.0, good_ink())
+        v.text("w", "In your project", say(mut v, 13.0, ui.FACE_MEDIUM, soft_ink()))
+    }
+}

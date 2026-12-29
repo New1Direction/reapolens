@@ -1,0 +1,230 @@
+namespace app
+
+// The Shelf, as somebody uses it who needs something: say what it should do, or look at what a repo has to give. A few answers
+// at a time, in plain words (cli/plain_names.blood). The wall with every part is put away (shelf_view.blood).
+
+pub struct Need {
+    pub typed: str = "",
+    /// The box asks where something is going, instead of looking for a part (ahead.blood).
+    pub ahead: bool = false,
+    /// What the answers are for; "" for none.
+    pub asked: str = "",
+    /// Counts the questions, so that a late answer to an old one is let go.
+    pub n: u64 = 0,
+    pub busy: bool = false,
+    /// Parts, best first.
+    pub found: Vec<str> = [],
+    /// They do it; else they only come closest.
+    pub sure: bool = false,
+    /// What's worth taking from the open repo, and whether there's more than that.
+    pub list: Vec<str> = [],
+    pub left: bool = false,
+    pub more: u64 = 0,
+    pub book: repolen.PlainBook = repolen.PlainBook {},
+    /// The AI is writing names: for this repo, of which it picks the best first, or with "" for what's on the page.
+    pub naming: Option<str> = .None,
+    /// What it was asked already. What didn't work once isn't asked again until the app starts anew.
+    pub tried: Vec<str> = [],
+}
+
+pub enum Needing {
+    Type { text: str },
+    Find,
+    /// The quick select under the box.
+    Ahead { on: bool },
+    /// Ask where this is going.
+    Going { words: str },
+    /// The first page of the Shelf.
+    Home,
+    More,
+}
+
+/// How many answers there are at most.
+pub const MOST_ANSWERS: u64 = 5
+
+/// The version of a repo that's on the shelf.
+fn State.commit_of(s: State, repo: str) -> str {
+    for x in s.all { if x.teardown.repo == repo { return x.teardown.commit.clone() } }
+    ""
+}
+
+pub fn State.need_for(mut s: State, x: Needing) {
+    match x {
+        .Type { text } => s.need.typed = text.clone(),
+        .Find => {
+            let words: str = s.need.typed.trim().clone()
+            if s.ai.is_some() && ahead_words(words) is .Some(x) {
+                if x.is_empty() { s.need.ahead = true; s.need.typed = "" } else { s.look_ahead(x) }
+                return
+            }
+            if s.need.ahead { s.look_ahead(words); return }
+            if words.is_empty() { update(mut s, .Need(.Home)); return }
+            // A link isn't something to look for. It's something to take apart.
+            if words.starts_with("https://github.com/") || words.starts_with("github.com/") {
+                s.need.typed = ""
+                update(mut s, .Take(words))
+                return
+            }
+            s.open = ""
+            s.only = ""
+            s.need.asked = words.clone()
+            s.need.found = []
+            s.need.busy = true
+            s.need.n += 1
+            s.send(.Seek { n: s.need.n, words })
+        },
+        .Ahead { on } => s.need.ahead = on && s.ai.is_some(),
+        .Going { words } => s.look_ahead(words),
+        .Home => {
+            s.page = .Shelf
+            s.open = ""
+            s.only = ""
+            s.need.typed = ""
+            s.need.asked = ""
+            s.need.found = []
+            s.need.busy = false
+            // An answer that's still on its way has nowhere to go any more.
+            s.need.n += 1
+            s.sift()
+        },
+        .More => { s.need.more += repolen.MOST_WORTH; s.list_worth(); s.name_now() },
+    }
+}
+
+/// One step back on the Shelf. False when there's nowhere to go back to.
+fn State.need_back(mut s: State) -> bool {
+    if !s.open.is_empty() { s.open = ""; s.name_now(); return true }
+    if !s.only.is_empty() { s.only = ""; s.sift(); return true }
+    if s.need.ahead { s.need.ahead = false; return true }
+    if !s.need.asked.is_empty() { s.need_for(.Home); return true }
+    false
+}
+
+/// The pictures of who made the repos. A folder of the user's own has none, and nobody is asked about it.
+pub fn State.shelf_faces(mut s: State) {
+    let rs: Vec<workshop.Repo> = []
+    for x in s.all { if x.source.is_empty() { rs.push(workshop.Repo { name: x.teardown.repo.clone() }) } }
+    s.ask_faces(rs)
+}
+
+/// Works out what the open repo has to give. Kept, since it's a look at every part of the shelf.
+pub fn State.list_worth(mut s: State) {
+    s.need.list = []
+    s.need.left = false
+    if s.only.is_empty() { return }
+    let most: u64 = repolen.MOST_WORTH + s.need.more
+    if s.need.book.best_of(s.only, s.commit_of(s.only)) is .Some(ids) { for id in ids { if s.part(id).is_some() { s.need.list.push(id.clone()) } } }
+    for p in repolen.worth_a_look(s.parts, s.only, most * 2 + 1) {
+        if s.need.list.contains(p.id) { continue }
+        if s.need.list.len() >= most { s.need.left = true; break }
+        s.need.list.push(p.id.clone())
+    }
+}
+
+/// Whether the AI still has to choose what to show of the open repo, also while it's busy with something else.
+pub fn State.choosing(s: State) -> bool {
+    if s.only.is_empty() || s.ai.is_none() || s.need.book.best_of(s.only, s.commit_of(s.only)).is_some() { return false }
+    s.need.naming == .Some(s.only.clone()) || !s.need.tried.contains("best ${s.only}")
+}
+
+/// Has the AI say what's on the page in plain words, if nobody did yet. One question at a time, and only for the few that show.
+pub fn State.name_now(mut s: State) {
+    if s.page != .Shelf || s.ai.is_none() { return }
+    // With a project picked, one look says what helps it and what things are called.
+    if s.aim_look_now() || s.aim_waits() || s.need.naming.is_some() { return }
+    let ids: Vec<str> = []
+    let best: str = ""
+    let picks: Option<Vec<repolen.Pick>> = s.aim_picks()
+    if !s.open.is_empty() { ids.push(s.open.clone()) } else if picks.is_some() && s.need.asked.is_empty() {
+        for x in picks ?? [] { ids.push(x.id.clone()) }
+    } else if !s.only.is_empty() {
+        if s.need.book.best_of(s.only, s.commit_of(s.only)).is_none() {
+            let key: str = "best ${s.only}"
+            if !s.need.tried.contains(key) {
+                best = s.only.clone()
+                for p in repolen.worth_a_look(s.parts, s.only, repolen.TO_CHOOSE) { ids.push(p.id.clone()) }
+            }
+        }
+        if best.is_empty() { ids = s.need.list.clone() }
+    } else { ids = s.need.found.clone() }
+    let bare: Vec<str> = []
+    for id in ids { if s.part(id) is .Some(i) { if !best.is_empty() || s.need.book.of(s.parts[i]).is_none() { bare.push(id.clone()) } } }
+    if bare.is_empty() { return }
+    let key: str = if best.is_empty() { std.text.join(bare, " ") } else { "best $best" }
+    if s.need.tried.contains(key) { return }
+    s.need.tried.push(key)
+    s.need.naming = .Some(best.clone())
+    s.send(.NameParts { ids: bare, best })
+}
+
+pub fn State.need_heard(mut s: State, news: News) {
+    match news {
+        .Sought { n, ids, sure } => {
+            s.answered()
+            if n != s.need.n { return }
+            s.need.busy = false
+            s.need.found = ids.clone()
+            s.need.sure = sure
+            s.name_now()
+        },
+        .Named { book, asked } => {
+            if asked { s.answered(); s.need.naming = .None }
+            s.need.book = book.clone()
+            s.list_worth()
+            s.name_now()
+        },
+        _ => {},
+    }
+}
+
+/// What a part does, in a few words: the ones written for it, or its author's first sentence.
+pub fn State.title_of(s: State, p: workshop.Part) -> str {
+    if s.need.book.of(p) is .Some(x) { return x.title.clone() }
+    let t: str = in_two(about_part(p)).0
+    if t.is_empty() { p.name.clone() } else { t }
+}
+
+/// The first sentence, without its full stop, and what comes after it.
+pub fn in_two(t: str) -> (str, str) {
+    let at: u64 = std.text.find(t, ". ") ?? t.len()
+    let first: str = t[0..at].clone()
+    while first.ends_with(".") { first = first[0..first.len() - 1].clone() }
+    (first, if at + 2 <= t.len() { t[at + 2..t.len()].clone() } else { "" })
+}
+
+/// The sentence or two below that. "" when the title says all there is.
+pub fn State.more_of(s: State, p: workshop.Part) -> str {
+    if s.need.book.of(p) is .Some(x) { return x.does.clone() }
+    in_two(about_part(p)).1
+}
+
+// ---- Beside the window ----
+
+/// Those that do it, with the ones first that can go into a project, and no two of the same name.
+fn in_order(a: repolen.ShelfAnswer) -> Vec<str> {
+    let (first, then, last): (Vec<workshop.Part>, Vec<workshop.Part>, Vec<workshop.Part>) = ([], [], [])
+    // Without a judge only the first few are good for sure.
+    let good: u64 = if a.fits.is_empty() { MOST_ANSWERS * 2 } else { a.fits.len() }
+    for i in 0..a.parts.len() {
+        let p: workshop.Part = a.parts[i].clone()
+        if !a.sure || i >= good { last.push(p.clone()) } else if !p.files.is_empty() && repolen.goes_in_projects(p.files[0].path) { first.push(p.clone()) } else { then.push(p.clone()) }
+    }
+    let ids: Vec<str> = []
+    let had: Vec<str> = []
+    for l in [first, then, last] { for p in l {
+        let name: str = std.text.ascii_lower_str(p.name)
+        if ids.len() < MOST_ANSWERS && !had.contains(name) { had.push(name); ids.push(p.id.clone()) }
+    } }
+    ids
+}
+
+pub fn seek_job(n: u64, words: str, news: std.sync.Channel<News>) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+    let a: repolen.ShelfAnswer = repolen.ask_shelf([words.clone()], 20, repolen.with_jev(repolen.read_settings()))
+    let _ = news.send(.Sought { n, ids: in_order(a), sure: a.sure })
+}
+
+pub fn name_job(ids: Vec<str>, best: str, news: std.sync.Channel<News>) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+    // Without new names the old words stay, and those say something, too.
+    let (book, _) = repolen.name_parts(ids, best, repolen.shelf_dir() ?? "", repolen.resolve_github_token())
+    let _ = news.send(.Named { book, asked: true })
+}

@@ -1,0 +1,119 @@
+namespace app
+
+priv fn aimed() -> repolen.Aims { let a = repolen.Aims { now: "/Users/me/app" }; a.keep(repolen.Aim { path: "/Users/me/app", name: "app", kind: "js" }); a }
+
+/// The Shelf with every part in TypeScript, so they can go into a project.
+priv fn bench() -> State {
+    let s: State = opened()
+    for i in 0..s.parts.len() { s.parts[i].files = [workshop.PartFile { path: "src/a.ts", lines: 9 }] }
+    for i in 0..s.all.len() { for j in 0..s.all[i].teardown.parts.len() { s.all[i].teardown.parts[j].files = [workshop.PartFile { path: "src/a.ts", lines: 9 }] } }
+    update(mut s, .Go(.Shelf))
+    let _ = sent(mut s)
+    s
+}
+
+priv fn seen(about: str, mark: str, ids: Vec<str>) -> repolen.Aims {
+    let a: repolen.Aims = aimed()
+    let x: repolen.Aim = a.current() ?? repolen.Aim { path: "" }
+    let picks: Vec<repolen.Pick> = []
+    for id in ids { picks.push(repolen.Pick { id: id.clone(), file: "src/a.ts", why: "It loses the last line. This keeps it." }) }
+    x.take_in(repolen.Glance { about: about.clone(), mark: mark.clone(), picks })
+    a.keep(x)
+    a
+}
+
+test "a project is picked once, and the whole shelf is gone through for it" {
+    let s: State = bench()
+    assert !s.aim_waits() && s.aim_page().is_none()
+    update(mut s, .Aim(.Pick))
+    assert s.aim.pick
+    s.aim.pick = false
+    update(mut s, .Aim(.Folder { path: "/Users/me/app" }))
+    assert sent(mut s) == ["aim-at"] && s.aim.setting
+    hear(mut s, .AimSet { aims: aimed(), why: "" })
+    assert sent(mut s) == ["aim-look"] && s.aim_waits() && s.aim.busy.is_empty()
+    hear(mut s, .AimSeen { aims: seen("", "", ["a/one#read"]), book: .Some(repolen.PlainBook {}), about: .Some(""), why: "" })
+    assert !s.aim_waits() && (s.aim_picks() ?? []).len() == 1 && s.why_of("a/one#read").contains("keeps it") && s.aim.why.is_empty()
+    // Coming back asks nobody again, but a look that failed says so.
+    let _ = sent(mut s)
+    update(mut s, .Go(.Chat))
+    update(mut s, .Go(.Shelf))
+    assert !sent(mut s).contains("aim-look")
+    update(mut s, .Aim(.Again))
+    assert sent(mut s) == ["aim-look"]
+    hear(mut s, .AimSeen { aims: aimed(), book: .None, about: .Some(""), why: "Claude is out for lunch" })
+    assert s.aim.why.contains("lunch") && !s.aim_waits()
+}
+
+test "a folder that can't be a project leaves the one that's picked" {
+    let s: State = bench()
+    s.aim.all = aimed()
+    update(mut s, .Aim(.Folder { path: "/Users/me" }))
+    hear(mut s, .AimSet { aims: repolen.Aims {}, why: "/Users/me isn't a project" })
+    assert s.aim.why.contains("isn't a project") && s.aim_name() == "app" && !s.aim.setting
+}
+
+test "a repo is looked at for the project once, and shows the rest when that's wanted" {
+    let s: State = bench()
+    s.aim.all = seen("", "", [])
+    update(mut s, .SeeRepo("a/one"))
+    assert sent(mut s) == ["aim-look"] && s.aim_waits()
+    hear(mut s, .AimSeen { aims: seen("a/one", "c0ffee", []), book: .Some(repolen.PlainBook {}), about: .Some("a/one"), why: "" })
+    assert !s.aim_waits() && (s.aim_picks() ?? [repolen.Pick { id: "?" }]).is_empty()
+    assert sent(mut s) == []
+    update(mut s, .Aim(.Rest))
+    assert s.aim_picks().is_none() && s.choosing() && sent(mut s) == ["name-parts"]
+    // The next repo starts with the project again.
+    update(mut s, .SeeRepo("B/two"))
+    assert !s.aim.rest
+}
+
+test "a look that failed isn't tried again and again, and the page shows what it showed before" {
+    let s: State = bench()
+    s.aim.all = seen("", "", [])
+    update(mut s, .SeeRepo("a/one"))
+    let _ = sent(mut s)
+    hear(mut s, .AimSeen { aims: seen("", "", []), book: .None, about: .Some("a/one"), why: "no" })
+    assert !s.aim_waits() && s.aim_picks().is_none()
+    assert sent(mut s) == ["name-parts"]
+}
+
+test "another project during a look waits for its turn, and a late answer doesn't switch back" {
+    let s: State = bench()
+    s.aim.all = seen("", "", [])
+    update(mut s, .SeeRepo("a/one"))
+    let _ = sent(mut s)
+    let other: repolen.Aims = aimed()
+    other.keep(repolen.Aim { path: "/Users/me/other", name: "other", kind: "js" })
+    other.now = "/Users/me/other"
+    hear(mut s, .AimSet { aims: other.clone(), why: "" })
+    assert sent(mut s) == [] && s.aim_name() == "other"
+    let late: repolen.Aims = other.clone()
+    late.now = "/Users/me/app"
+    hear(mut s, .AimSeen { aims: late, book: .None, about: .Some("a/one"), why: "" })
+    assert s.aim_name() == "other" && s.aim.busy.is_empty() && sent(mut s) == ["aim-look"]
+}
+
+test "the button puts a part straight into the project that's picked, and asks when it can't go there" {
+    let s: State = bench()
+    s.aim.all = seen("", "", ["a/one#read"])
+    update(mut s, .Graft(.Start { part: "a/one#read" }))
+    assert !s.graft.pick && s.page == .Chat && s.chat.turns[0].text().contains("/Users/me/app") && sent(mut s).contains("talk")
+    // What the AI wrote about it isn't put into the user's mouth.
+    assert !s.chat.turns[0].text().contains("keeps it")
+    let t: State = bench()
+    t.aim.all = aimed()
+    for i in 0..t.parts.len() { if t.parts[i].id == "a/one#read" { t.parts[i].files = [workshop.PartFile { path: "a.py", lines: 9 }]; t.parts[i].lang = .Python } }
+    update(mut t, .Graft(.Start { part: "a/one#read" }))
+    assert t.graft.pick && t.page == .Shelf
+}
+
+test "without an AI there's no project to pick" {
+    let s: State = bench()
+    s.aim.all = aimed()
+    s.ai = .None
+    update(mut s, .Aim(.Pick))
+    assert !s.aim.pick && s.aim_now().is_none() && s.aim_name().is_empty() && !s.has_it("a/one#read")
+    update(mut s, .SeeRepo("a/one"))
+    assert sent(mut s) == []
+}

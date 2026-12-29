@@ -1,0 +1,97 @@
+namespace app
+
+// "Put it in my project": the button, the folder it goes into, and the card with Undo under the answer. The work itself is
+// done by the AI with open_project and put_in_project (cli/graft_run.blood).
+
+pub struct Grafts {
+    /// The part that waits for a folder. `main` shows the Mac's window for that while `pick` is on.
+    pub part: str = "",
+    pub pick: bool = false,
+    /// Where the last project was, so that the next look starts there.
+    pub near: str = "",
+    /// The one that's being taken out again.
+    pub undoing: str = "",
+}
+
+pub enum Grafting {
+    Start { part: str },
+    Folder { path: str },
+    Undo { id: str },
+}
+
+/// Only these can be tried in somebody's project so far.
+pub fn fits_a_project(path: str) -> bool { repolen.goes_in_projects(path) }
+
+/// Whether this part gets the button.
+pub fn State.can_graft(s: State, p: workshop.Part) -> bool { s.ai.is_some() && !p.files.is_empty() && fits_a_project(p.files[0].path) }
+
+pub fn State.graft_for(mut s: State, g: Grafting) {
+    match g {
+        .Start { part } => {
+            if s.ai.is_none() || !s.talker.is_empty() || s.part(part).is_none() { return }
+            s.where_to(part)
+        },
+        .Folder { path } => {
+            let part: str = s.graft.part.clone()
+            s.graft.part = ""
+            if part.is_empty() || path.is_empty() { return }
+            s.graft.near = workshop.folder_of(path)
+            update(mut s, .NewChat)
+            // What's said here counts as typed by the user. That's what lets the folder be opened.
+            update(mut s, .SayNow("Put `$part` into my project: $path"))
+            if !s.chat.id.is_empty() { s.chat.title = "${short_name(part)} into ${workshop.file_name(path)}"; s.keep(s.chat.clone()) }
+        },
+        .Undo { id } => {
+            if !s.graft.undoing.is_empty() { return }
+            s.graft.undoing = id.clone()
+            s.send(.Ungraft { id: id.clone() })
+        },
+    }
+}
+
+/// It's out again, or `why` not.
+pub fn State.ungrafted(mut s: State, id: str, said: str, why: str) {
+    s.answered()
+    s.graft.undoing = ""
+    if !s.aim.all.now.is_empty() { s.send(.ReadAim) }
+    if !why.is_empty() { s.line = why.clone(); return }
+    let hit: bool = false
+    for t in 0..s.chat.turns.len() {
+        for b in 0..s.chat.turns[t].bits.len() {
+            if s.chat.turns[t].bits[b].step is .Some(x) && x.tool == "put_in_project" && x.build == id {
+                let y: Step = x.clone()
+                y.works = false
+                y.said = said.clone()
+                s.chat.turns[t].bits[b].step = .Some(y)
+                hit = true
+            }
+        }
+    }
+    if hit { s.keep(s.chat.clone()) }
+}
+
+/// What became of it, by the last word on it: the AI can take it out again, too.
+fn State.graft_now(s: State, x: Step) -> Step {
+    let last: Step = x.clone()
+    for t in s.chat.turns { for b in t.bits { if b.step is .Some(y) && y.tool == "put_in_project" && y.ended && !y.bad && y.build == x.build { last = y.clone() } } }
+    last
+}
+
+/// The card under the answer.
+pub fn graft_card(s: State, mut v: ui.View<Msg>, asked: Step) needs { Skin } {
+    let x: Step = s.graft_now(asked)
+    v.row("graft", ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, gap: 8.0, style: v.style(ui.Style { bg: .Some(wall_ink()), radius: bent(9.0), pad: ui.Insets { left: 14.0, right: 7.0, top: 0.0, bottom: 0.0 } }) }) { mut v =>
+        sign(mut v, "s", if x.works { "checkmark.circle.fill" } else { "arrow.uturn.backward" }, 12.0, if x.works { good_ink() } else { faint_ink() })
+        one_line(mut v, "w", if x.works { "In ${x.what}: ${x.said}" } else { "Out again: ${x.said}" }, 13.5, ui.FACE_MEDIUM, text_ink())
+        if s.graft.undoing == x.build { turning(mut v, "turn", 14.0) } else if x.works { push(mut v, "undo", "Undo", .Quiet, .Graft(.Undo { id: x.build.clone() })) }
+        push(mut v, "go", "Open the folder", .Quiet, .Open(x.folder.clone()))
+    }
+}
+
+pub fn graft_job(id: str, news: std.sync.Channel<News>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let r = try { repolen.undo_graft(repolen.shelf_dir()?, id)? }
+    match r {
+        .Ok(said) => { let _ = news.send(.Ungrafted { id: id.clone(), said, why: "" }) },
+        .Err(e) => { let _ = news.send(.Ungrafted { id: id.clone(), said: "", why: sentence(e.msg) }) },
+    }
+}

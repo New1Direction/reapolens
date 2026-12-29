@@ -1,0 +1,182 @@
+namespace app
+
+// What the chat shows while an answer is on its way: a word that changes every few seconds and fits what the AI does right now,
+// what that really is, and for how long. chat_view.blood draws it.
+
+@derive(Copy, Eq) pub enum Busy { Think, Look, Read, Cut, Make, Try, Weigh, Write }
+
+/// Where the newest answer is.
+@derive(Copy, Eq) pub enum Phase { Rest, Ponder, Write }
+
+/// A word stays this many seconds.
+const A_WORD: u64 = 3
+
+/// From here on it's a long one, and every third word says so.
+const LONG_WAIT: u64 = 45
+
+const THINK: [str; 24] = [
+    "Pondering", "Sharpening the scythe", "Lurking", "Soul searching", "Consulting the spirits", "Brooding", "Rattling some chains", "Staring into the void",
+    "Reaping", "Cackling quietly", "Levitating", "Overthinking it", "Lighting a candle", "Skulking", "Waking up dead code", "Plotting", "Tapping bony fingers",
+    "Hexing", "Flickering the lights", "Mulling it over", "Dusting off the cloak", "Moonwalking", "Summoning brain cells", "Floating through walls",
+]
+
+const LOOK: [str; 10] = ["Haunting GitHub", "Prowling", "Sniffing around", "Grave digging", "Peeking behind tombstones", "Following footprints", "Checking under the bed", "Treasure hunting", "Creeping about", "Shaking the trees"]
+
+const READ: [str; 9] = ["Turning dusty pages", "Squinting", "Reading by candlelight", "Deciphering runes", "Boning up", "Reading between the lines", "Checking the fine print", "Following every thread", "Nose in the code"]
+
+const CUT: [str; 8] = ["Dissecting", "Swinging the scythe", "Decomposing", "Unscrewing everything", "Popping the hood", "Counting the bones", "Splitting it open", "Sorting the pieces"]
+
+const MAKE: [str; 9] = ["Stitching it together", "Soldering", "Frankensteining", "Tightening bolts", "Hammering", "Casting the spell", "Gluing bones", "Bringing it to life", "Tinkering"]
+
+const TRY: [str; 7] = ["Poking it", "Crossing bony fingers", "Kicking the tires", "Trying to break it", "Shaking it", "Holding my breath", "Pulling the lever"]
+
+const WEIGH: [str; 8] = ["Skating to the puck", "Gazing into the crystal ball", "Checking its pulse", "Counting stars", "Weighing its soul", "Reading tea leaves", "Listening for a heartbeat", "Shuffling the tarot"]
+
+const WRITE: [str; 8] = ["Carving it in stone", "Scribbling", "Dipping the quill", "Spilling the beans", "Inking it", "Choosing my words", "Writing it up", "Blowing off the dust"]
+
+const DEEP: [str; 6] = ["Still digging", "This one's buried deep", "Deep in the crypt", "Six feet in", "Lighting another candle", "Going down another tunnel"]
+
+/// How an answer came about, once it's there.
+const DONE: [str; 10] = ["Reaped", "Unearthed", "Conjured", "Dug up", "Brewed", "Exhumed", "Harvested", "Summoned", "Haunted", "Carved"]
+
+/// What kind of work a tool is.
+pub fn busy_with(tool: str) -> Busy {
+    match tool {
+        "search_github" | "trending" | "rising" | "find_parts" | "find_bricks" | "look_up" | "ask_repos" | "real_problems" | "places" | "problems" | "combine" => .Look,
+        "read_repo" | "read_part" | "read_original" | "read_map" | "read_project" | "read_build" | "read_up" | "explain_repo" | "questions" => .Read,
+        "take_apart" => .Cut,
+        "make_brick" | "make_build" | "make_page" | "make_plugin" | "build_project" | "write_file" | "open_project" | "put_in_project" | "change_app" | "change_repos" | "show_chart" | "spark_ideas" | "finish" => .Make,
+        "run_build" | "test_project" | "check_repo" | "check_asked" | "show_idea" => .Try,
+        "repo_signals" | "save_forecast" | "my_forecasts" | "judge" | "pitch" | "choose" => .Weigh,
+        _ => .Think,
+    }
+}
+
+/// The word for this moment. `seed` keeps two answers from starting with the same one.
+pub fn ponder_word(b: Busy, gone: u64, seed: u64) -> str {
+    let k: u64 = gone / A_WORD
+    if gone >= LONG_WAIT && k % 3 == 0 { return DEEP[(seed + k / 3) % DEEP.len()].clone() }
+    let at: u64 = seed + k
+    match b {
+        .Think => THINK[at % THINK.len()],
+        .Look => LOOK[at % LOOK.len()],
+        .Read => READ[at % READ.len()],
+        .Cut => CUT[at % CUT.len()],
+        .Make => MAKE[at % MAKE.len()],
+        .Try => TRY[at % TRY.len()],
+        .Weigh => WEIGH[at % WEIGH.len()],
+        .Write => WRITE[at % WRITE.len()],
+    }.clone()
+}
+
+/// "45 s" or "2 min 5 s".
+pub fn lasted(secs: u64) -> str { if secs < 60 { "$secs s" } else if secs % 60 == 0 { "${secs / 60} min" } else { "${secs / 60} min ${secs % 60} s" } }
+
+/// "Reaped in 45 s", under a finished answer. "" when nobody looked at the clock.
+pub fn done_words(t: Turn, seed: u64) -> str { if t.took == 0 || t.stopped || !t.trouble.is_empty() { "" } else { "${DONE[(seed + t.took) % DONE.len()]} in ${lasted(t.took)}" } }
+
+/// The first `n` letters of a text, up to the last whole word in them.
+pub fn whole_words(text: str, n: u64) -> str {
+    if n >= text.len() { return text.clone() }
+    let to: u64 = n
+    while to > 0 && !std.text.is_ascii_space(text.byte(to)) { to -= 1 }
+    text[0..to].clone()
+}
+
+/// The step it's at: the last one, also for the moment between two of them, or the line would come and go.
+pub fn step_now(t: Turn) -> Option<Step> {
+    let o: Option<Step> = .None
+    let runs: bool = false
+    for b in t.bits { if b.step is .Some(x) && (!x.ended || !runs) { o = .Some(x.clone()); runs = !x.ended } }
+    o
+}
+
+/// Whether the answer to the last question is still on its way, in the chat on the page.
+pub fn State.going(s: State) -> bool { !s.talker.is_empty() && s.talker == s.chat.id && !s.chat.turns.is_empty() && !s.chat.turns[s.chat.turns.len() - 1].mine }
+
+/// What of the last answer is on the page: it's written out at an even pace, however it arrives.
+pub fn State.said_so_far(s: State, i: u64) -> str {
+    let all: str = answer_of(s.chat.turns[i])
+    if i + 1 == s.chat.turns.len() && s.going() { whole_words(all, s.inked) } else { all }
+}
+
+/// Until its headline is there, or so much text that it can only be the answer, it still thinks. What it says on its way
+/// would only come and go.
+pub fn State.phase(s: State) -> Phase {
+    if !s.going() { return .Rest }
+    let said: str = s.said_so_far(s.chat.turns.len() - 1).trim().clone()
+    if (said.starts_with("# ") && said.len() > 3) || said.len() > 260 { .Write } else { .Ponder }
+}
+
+/// The word, and what's really going on: "Reading ada/engine · 12 s".
+pub fn State.ponders(s: State) -> (str, str) {
+    let t: view Turn = s.chat.turns[s.chat.turns.len() - 1]
+    let gone: u64 = if s.talk_since > 0 && s.now > s.talk_since { s.now - s.talk_since } else { 0 }
+    let step: Option<Step> = step_now(t)
+    // Once it writes, only what's still running counts.
+    if s.phase() == .Write && step is .Some(x) && x.ended { step = .None }
+    let b: Busy = if step is .Some(x) { busy_with(x.tool) } else if s.phase() == .Write { .Write } else { .Think }
+    let real: Vec<str> = []
+    if step is .Some(x) {
+        // "Reading", also for the moment before the next step begins.
+        let y: Step = x.clone()
+        y.ended = false
+        real.push(step_words(y))
+    }
+    if gone >= A_WORD { real.push(lasted(gone)) }
+    (ponder_word(b, gone, s.talk_since + s.chat.turns.len()), std.text.join(real, " · "))
+}
+
+/// A little more of the answer. The more there's to catch up with, the quicker.
+pub fn State.write_on(mut s: State) {
+    if !s.going() { return }
+    let all: u64 = answer_of(s.chat.turns[s.chat.turns.len() - 1]).len()
+    s.inked = if s.inked >= all { all } else { std.num.min(s.inked + 5 + (all - s.inked) / 6, all) }
+}
+
+// ---- Where the conversation stands ----
+
+/// How tall it came out: the jobs before, the last one with the room it's given, and what's in that.
+pub struct Tall { pub before: f32 = 0.0, pub last: f32 = 0.0, pub inner: f32 = 0.0 }
+
+/// Above and below the last job.
+pub const JOB_TOP: f32 = 10.0
+pub const JOB_END: f32 = 14.0
+
+/// Where the last job begins, from the top of the page's middle. 0 is at rest: a short answer is in the middle then, and a long
+/// one starts with its headline.
+pub fn State.stands(s: State, room: f32) -> f32 {
+    let low: f32 = room - std.num.max(s.tall.last, room)
+    if s.tail { return low }
+    if s.back is .Some(at) { std.num.clamp(at, low, std.num.max(s.tall.before, 0.0)) } else { 0.0 }
+}
+
+/// Whether there's more of the answer below what can be seen.
+pub fn State.more_below(s: State, room: f32) -> bool { s.stands(room) > room - s.tall.last + 40.0 }
+
+pub fn State.roll(mut s: State, by: f32, room: f32) {
+    let low: f32 = room - std.num.max(s.tall.last, room)
+    let at: f32 = std.num.clamp(s.stands(room) - by, low, std.num.max(s.tall.before, 0.0))
+    s.glide = false
+    // At its end while it's being written, the page goes along.
+    s.tail = s.going() && by > 0.0 && low < -1.0 && at <= low + 1.0
+    s.back = if at < 1.0 && at > -1.0 { .None } else { .Some(at) }
+}
+
+/// Back to where the newest answer begins.
+pub fn State.rest(mut s: State, glide: bool) {
+    s.back = .None
+    s.tail = false
+    s.glide = glide
+    s.held = .None
+}
+
+/// What's opened up stays under the mouse: from now on it doesn't move to the middle any more.
+pub fn State.hold(mut s: State) {
+    if s.held.is_none() && s.tall.inner > 0.0 { s.held = .Some(std.num.max((s.tall.last - JOB_TOP - JOB_END - s.tall.inner) / 2.0, 0.0)) }
+}
+
+/// After measuring: whoever reads further up stays where they are when something above the newest answer grows or shrinks.
+pub fn State.regauge(mut s: State, was: Tall) {
+    if s.back is .Some(at) && at > 1.0 && was.before > 0.0 && s.tall.before > 0.0 { s.back = .Some(std.num.max(at + s.tall.before - was.before, 0.0)) }
+}

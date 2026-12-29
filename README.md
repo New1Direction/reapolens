@@ -24,7 +24,7 @@ For Macs with an M chip and macOS 15 or newer. Free, MIT, written in [Blood](htt
 2. **Finds the ones that work.** It runs the parts in a sandbox on your Mac and marks the ones that run.
 3. **Clicks them together.** Snap parts from different repos into something new, by hand or with your AI.
 
-![The shelf: parts from six public repos, each with what goes in and what comes out](docs/images/shelf.jpg)
+![The shelf: say what you need, and get parts from public repos that do it](docs/images/shelf.jpg)
 
 ## Make it yours
 
@@ -37,8 +37,8 @@ The chat works with the Claude, ChatGPT or Gemini you already have. Say what you
 
 **Drag repos into the chat** and a chart of their stars, commits, downloads and benchmarks is there at once.
 
-**Open a repo down to single functions** under **Shelf > Pieces**, take out what you want with everything it needs, or press
-**Play with it** on a piece in JavaScript or TypeScript.
+**Say what you need** on the **Shelf**, like *hide passwords in my logs*, and get a few things that do it, in plain words. Or
+click a repo to see what's worth taking from it, and go down to single functions with **Open it all the way**.
 
 ## Use it from Claude Code
 

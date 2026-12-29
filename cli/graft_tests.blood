@@ -1,0 +1,207 @@
+namespace repolen
+
+test "a project's own way of testing is found" {
+    let vite: Trade = trade_of(["package.json", "tsconfig.json"], "{\"scripts\":{\"test\":\"tsc -b && vitest run && npm run lint\"}}", ["src/a.ts"], true, false)
+    assert vite.kind == "js" && vite.runner == "vitest" && vite.suite == "vitest run" && vite.types
+    let node: Trade = trade_of(["package.json"], "{\"scripts\":{\"test\":\"node --test tests/*.mjs && npm --prefix web run check\"}}", ["a.mjs"], true, false)
+    assert node.runner == "node" && node.suite == "node --test tests/*.mjs" && !node.types
+    assert trade_of(["package.json"], "{\"scripts\":{\"test\":\"bun test packages/a\"}}", [], false, false).runner == "bun"
+    for none in ["{}", "{\"scripts\":{\"test\":\"echo \\\"Error: no test specified\\\" && exit 1\"}}", "not json"] { assert trade_of(["package.json"], none, ["a.js"], false, false) == Trade { kind: "js" } }
+    assert trade_of(["main.py"], "", ["main.py"], false, true) == Trade { kind: "py" }
+    assert trade_of(["tests"], "", ["a/b.py", "tests/test_b.py"], false, true).runner == "pytest"
+    // unittest finds nothing in a folder that isn't a package, unless it's told where to look.
+    assert trade_of(["tests"], "", ["a/b.py", "tests/test_b.py"], false, false).suite.ends_with("-s 'tests'")
+    assert trade_of(["tests"], "", ["tests/__init__.py", "tests/test_b.py"], false, false).suite.ends_with("-s 'tests' -t .")
+    assert trade_of(["Cargo.toml"], "", ["src/main.rs"], false, false).kind.is_empty()
+}
+
+test "one new test can be run by itself" {
+    assert one_test(Trade { kind: "py", runner: "unittest", suite: "x -s 'tests'" }, "tests/test_b.py").ends_with("discover -s 'tests' -p 'test_b.py'")
+    assert one_test(Trade { kind: "js", runner: "node", suite: "node --test" }, "tests/b.test.mjs") == "node --test 'tests/b.test.mjs'"
+    assert one_test(Trade { kind: "js" }, TRY_JS).contains(TRY_JS) && one_test(Trade { kind: "py" }, TRY_PY).contains(TRY_PY)
+    for yes in [("a/b.test.ts", "vitest"), ("tests/b.mjs", "node"), ("x/__tests__/b.js", "jest"), ("tests/test_a.py", "pytest"), (TRY_JS, "")] { assert is_test(yes.0, yes.1) }
+    for no in [("src/latest.ts", "vitest"), ("src/contest.py", "pytest"), ("tests/data.json", "node"), ("tests/helper.js", "vitest")] { assert !is_test(no.0, no.1) }
+}
+
+test "what decides about installing and starting, and what's private, can't be written" {
+    for no in ["package.json", "web/package.json", ".github/workflows/x.yml", ".env", "../x.js", "/etc/x.js", "node_modules/a/b.js", "vite.config.ts", "setup.py", "tests/conftest.py", "run.sh", "Makefile", "a/.git/hooks/pre-commit", "bun.lock", "id_rsa", "server.pem", "x.exe"] { assert !hands_off(no).is_empty() }
+    for yes in ["src/app.ts", "a/b/c.py", "index.html", "web/style.css", "docs/x.md", "tests/a.test.mjs", "src/configure.ts"] { assert hands_off(yes).is_empty() }
+    for gone in [".env", ".env.local", ".git", ".npmrc", "key.pem", "app.sqlite", "target", ".claude"] { assert stays_behind(gone) }
+    for kept in ["src", "node_modules", ".venv", "package.json", ".env.example"] { assert stays_behind(kept) == (kept == ".env.example") }
+}
+
+test "parts go next to the code that uses them" {
+    assert vendor_for("js", ["src/a.ts"], "") == "src/vendor" && vendor_for("js", ["src/main.rs", "a.mjs"], "") == "vendor"
+    assert vendor_for("js", ["src/a.js"], "node_modules\nvendor/\n") == "src/third_party"
+    assert vendor_for("py", ["tool/__init__.py", "tool/a.py", "tests/__init__.py"], "") == "tool/vendor" && vendor_for("py", ["a.py"], "") == "vendor"
+    // A website with its own settings says nothing about the plain code next to it.
+    assert only_plain("src/vendor", ["src/a.js", "website/tsconfig.json", "website/a.ts"])
+    assert only_plain("vendor", ["a.js", "website/tsconfig.json", "website/a.ts", "vite.config.ts", "types.d.ts"])
+    assert !only_plain("src/vendor", ["src/a.ts"]) && !only_plain("packages/a/src/vendor", ["packages/a/tsconfig.json"]) && !only_plain("src/vendor", ["tsconfig.json", "src/a.js"])
+}
+
+test "the runners' words are understood" {
+    let e: str = "\u{1b}"
+    assert failing("TAP version 13\n# Subtest: adds\nnot ok 1 - adds\n  ---\nok 2 - takes\nnot ok 3 - later # TODO\n# pass 1\n# fail 1\n") == ["adds"]
+    assert passed("# tests 2\n# pass 1\n# fail 1\n") == .Some(1)
+    assert failing("(fail) shop > adds [12.44ms]\n(pass) shop > takes [0.1ms]\n 366 pass\n 44 fail\n") == ["shop > adds"] && passed(" 366 pass\n 44 fail\n") == .Some(366)
+    assert failing("$e[31m FAIL $e[0m tests/a.test.js > adds up\n FAIL  tests/a.test.js > adds up\n") == ["tests/a.test.js > adds up"]
+    assert passed(" Test Files  1 failed | 2 passed (3)\n      Tests  1 failed | 1,005 passed (1006)\n") == .Some(1005)
+    assert failing("FAILED tests/test_a.py::test_b - assert 1 == 2\n1 failed, 3 passed in 0.1s\n") == ["tests/test_a.py::test_b"] && passed("1 failed, 3 passed in 0.1s\n") == .Some(3)
+    assert failing("FAIL: test_b (test_a.T.test_b)\nRan 24 tests in 0.1s\nFAILED (failures=1)\n") == ["test_b (test_a.T.test_b)"] && passed("FAIL: test_b (x)\nRan 24 tests in 0.1s\n") == .Some(23)
+    // TypeScript's complaints stay the same when lines above them are added.
+    assert failing("src/a.ts(12,5): error TS2322: no\n") == failing("src/a.ts(14,5): error TS2322: no\n")
+    assert newly(["a", "b"], ["b", "c", "b"]) == ["c", "b"] && newly(["a"], []).is_empty()
+    assert passed("nothing here").is_none() && failing("all good, 0 failed").is_empty()
+}
+
+test "what's kept about a part on its way comes back" {
+    let g = Graft { id: "1798561512898", project: "/x/app", name: "app", chat: "7", trade: Trade { kind: "js", runner: "node", suite: "node --test", plain: true }, parts: ["a/b#c"], vendor: "vendor", piece: "a-b", wrote: [("src/a.js", "12"), ("n.js", "")], failed: ["one"], passed: 3, ran: true, goes: 2, works: true, done: true, put: [("src/a.js", "34")] }
+    assert graft_from(graft_json(g)) is .Some(b) && graft_json(b) == graft_json(g) && b.trade == g.trade
+    for no in ["", "{}", "{\"id\":\"../x\",\"project\":\"/a\"}", "{\"id\":\"12\",\"project\":\"a\"}"] { assert graft_from(no).is_none() }
+}
+
+fn put_step(name: str, args: str, home: str, said: str) -> str needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    let set = Settings { github_token: "", provider: "", keys: [], models: [], model_timeout_ms: 1000, report_dir: "", chosen_dir: false, open_reports: false, shelf: "$home/shelf", me: [] }
+    match try chat_tool(name, rl.V.of(args), set, ChatRules { said: said.clone(), home: "/Users/nobody", projects: "$home/projects", chat: "7", ways: ways() }) { .Ok(s) => s, .Err(e) => "NO: ${e.msg}" }
+}
+
+fn all_below(dir: str, at: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    for e in std.sys.Fs.list("$dir$at") ?? [] { if e.kind == .Dir { out.push("$at/${e.name}/"); all_below(dir, "$at/${e.name}", mut out) } else { out.push("$at/${e.name}=${sum_of_bytes(std.sys.Fs.read("$dir$at/${e.name}") ?? [])}") } }
+}
+
+fn as_it_is(dir: str) -> Vec<str> needs { std.sys.Fs } { let out: Vec<str> = []; all_below(dir, "", mut out); out.sort(); out }
+
+test "a part goes into a project only when it works, touches nothing else, and comes out again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live } {
+        if std.os.target() != .MacOs || find_program("node", ways()).is_none() { return }
+        let home: str = bench_home("graft")?
+        let app: str = "$home-app"
+        defer { let _ = try std.sys.Fs.remove_tree(home); let _ = try std.sys.Fs.remove_tree(app) }
+        for f in [("package.json", "{\"type\":\"module\",\"scripts\":{\"test\":\"node --test tests/greet.test.mjs\"}}\n"), ("src/greet.js", "export const greet = (name) => 'hi ' + name;\n"), (".env", "KEY=mine\n"),
+            ("tests/greet.test.mjs", "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { greet } from '../src/greet.js';\ntest('greets', () => assert.match(greet('Bo'), /bo/i));\n")] { write_whole("$app/${f.0}", f.1)? }
+        write_whole("$home/secret.txt", "mine")?
+        let first: Vec<str> = as_it_is(app)
+        let ask: str = "{\"folder\":${rl.jstr(app)},\"parts\":[\"local/say#shout\"]}"
+
+        // Only a folder the user named, and never ReapoLens's own.
+        assert put_step("open_project", ask, home, "put it somewhere").starts_with("NO: only the user")
+        assert put_step("open_project", "{\"folder\":${rl.jstr(home)},\"parts\":[\"local/say#shout\"]}", home, "into $home").contains("isn't a project")
+        let open: str = put_step("open_project", ask, home, "Put it into $app")
+        assert open.contains("\"tests\":\"all 1 pass\"") && open.contains("\"partIsIn\":\"src/vendor/local-say\"") && !open.contains(".env")
+        assert as_it_is(app) == first
+
+        // Nothing goes in before it's known to work.
+        assert put_step("put_in_project", "{\"project\":\"$app\"}", home, "").contains("Call test_project first")
+        let me: str = "{\"project\":\"${workshop.file_name(app)}\""
+        assert put_step("test_project", "$me}", home, "").contains("nothing of the project uses the part yet")
+        for no in ["package.json", "../x.js", ".env", "node_modules/x.js"] { assert put_step("write_file", "$me,\"file\":\"$no\",\"text\":\"x\"}", home, "").starts_with("NO: ") }
+        assert put_step("read_project", "$me,\"file\":\".env\"}", home, "").starts_with("NO: ")
+        assert put_step("read_project", "$me,\"find\":\"'hi '\"}", home, "").contains("src/greet.js:1:")
+
+        // Written, but the new test doesn't notice whether the part is there.
+        let head: str = "import test from 'node:test';\\nimport assert from 'node:assert/strict';\\n"
+        assert !put_step("write_file", "$me,\"file\":\"tests/loud.test.mjs\",\"text\":\"${head}test('true', () => assert.ok(true));\\n\"}", home, "").starts_with("NO: ")
+        assert !put_step("write_file", "$me,\"file\":\"src/greet.js\",\"text\":\"// vendor/local-say\\nexport const greet = (name) => 'hi ' + name;\\n\"}", home, "").starts_with("NO: ")
+        assert put_step("test_project", "$me}", home, "").contains("never reaches the part")
+
+        // The sandbox: no other file of this Mac, nothing written elsewhere, no internet.
+        let probe: str = "import { readFileSync, writeFileSync } from 'node:fs';\\nimport { greet } from '../src/greet.js';\\ntest('loud', async () => {\\n  assert.equal(greet('Bo'), 'HI BO!');\\n  assert.throws(() => readFileSync('$home/secret.txt'));\\n  assert.throws(() => writeFileSync('$app/evil.txt', 'x'));\\n  await assert.rejects(fetch('http://1.1.1.1/'));\\n});\\n"
+        assert !put_step("write_file", "$me,\"file\":\"tests/loud.test.mjs\",\"text\":\"$head$probe\"}", home, "").starts_with("NO: ")
+        assert !put_step("write_file", "$me,\"file\":\"src/greet.js\",\"text\":\"import { shout } from './vendor/local-say/src/shout.js';\\nexport const greet = (name) => shout('hi ' + name);\\n\"}", home, "").starts_with("NO: ")
+        let went: str = put_step("test_project", "$me}", home, "")
+        assert went.contains("\"works\":true") && went.contains("without it, the new test fails") && went.contains("own tests: 1 pass")
+        assert as_it_is(app) == first
+
+        // The user worked on the same file meanwhile: nothing goes in.
+        write_whole("$app/src/greet.js", "export const greet = (name) => 'hello ' + name;\n")?
+        assert put_step("put_in_project", "$me}", home, "").contains("the user worked on src/greet.js")
+        write_whole("$app/src/greet.js", "export const greet = (name) => 'hi ' + name;\n")?
+        let put: str = put_step("put_in_project", "$me}", home, "")
+        let v = rl.V.of(put)
+        assert v.get("changed").strs() == ["src/greet.js"] && v.get("added").strs() == ["tests/loud.test.mjs"]
+        assert (std.sys.Fs.read_text("$app/src/greet.js") ?? "").contains("shout(") && (std.sys.Fs.exists("$app/src/vendor/local-say/src/shout.js") ?? false) && !(std.sys.Fs.exists("$app/.reapolens") ?? true)
+        let id: str = v.get("undo").text()
+
+        // What the user changed since stays, and everything else goes.
+        let mine: str = "${std.sys.Fs.read_text("$app/src/greet.js") ?? ""}// mine\n"
+        write_whole("$app/src/greet.js", mine)?
+        assert undo_graft("$home/shelf", id)?.contains("except src/greet.js")
+        assert (std.sys.Fs.read_text("$app/src/greet.js") ?? "") == mine && !(std.sys.Fs.exists("$app/src/vendor") ?? true)
+        write_whole("$app/src/greet.js", mine.replace("// mine\n", ""))?
+        assert undo_graft("$home/shelf", id)?.contains("is as it was")
+        assert as_it_is(app) == first && undo_graft("$home/shelf", id)?.contains("already")
+        assert (try undo_graft("$home/shelf", "../1")).is_err()
+    }
+}
+
+test "a TypeScript part becomes plain JavaScript where there's no TypeScript, and a second one joins it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live } {
+        if std.os.target() != .MacOs || find_program("node", ways()).is_none() { return }
+        let home: str = bench_home("plain")?
+        let app: str = "$home-app"
+        defer { let _ = try std.sys.Fs.remove_tree(home); let _ = try std.sys.Fs.remove_tree(app) }
+        for f in [("LICENSE", "MIT License\n\nCopyright someone\n"), ("src/kinds.ts", "export type Loud = string\nexport enum How { Very = 2 }\n"),
+            ("src/yell.ts", "import { Loud, How } from './kinds'\n/** Yells. */\nexport function yell(text: string, n: number = How.Very): Loud { return text.toUpperCase() + '!'.repeat(n) }\n"),
+            ("src/calm.ts", "import type { Loud } from './kinds'\n/** Calms. */\nexport const calm = (text: Loud): string => text.toLowerCase()\n")] { write_whole("$home/code/${f.0}", f.1)? }
+        let rows: Vec<str> = []
+        for n in ["yell", "calm"] { rows.push("{\"id\":\"local/say#$n\",\"name\":\"$n\",\"repo\":\"local/say\",\"language\":\"JavaScript\",\"about\":\"$n\",\"license\":\"MIT\",\"offers\":[{\"name\":\"$n\",\"slot\":\"$n\",\"kind\":\"function\",\"signature\":\"$n(text)\",\"line\":1}],\"files\":[{\"path\":\"src/$n.ts\",\"lines\":3},{\"path\":\"src/kinds.ts\",\"lines\":2}],\"removal\":\"easy\"}") }
+        write_whole("$home/shelf/local__say.json", "{\"source\":${rl.jstr("$home/code")},\"repo\":\"local/say\",\"commit\":\"\",\"license\":\"MIT\",\"parts\":[${std.text.join(rows, ",")}]}")?
+        for f in [("package.json", "{\"type\":\"module\"}\n"), ("main.js", "export const say = (t) => t;\n")] { write_whole("$app/${f.0}", f.1)? }
+        let me: str = "{\"project\":\"${workshop.file_name(app)}\""
+        for x in [("yell", "'hey') !== 'HEY!!'", "1 file changed, 4 new"), ("calm", "'HEY') !== 'hey'", "3 files changed, 1 new")] {
+            let open: str = put_step("open_project", "{\"folder\":${rl.jstr(app)},\"parts\":[\"local/say#${x.0}\"]}", home, "Put it into $app")
+            assert open.contains("local-say/src/${x.0}.js") && open.contains(TRY_JS) && open.contains("it has none")
+            assert !put_step("write_file", "$me,\"file\":\"main.js\",\"text\":\"export { ${x.0} as say } from './vendor/local-say/src/${x.0}.js';\\n\"}", home, "").starts_with("NO: ")
+            assert !put_step("write_file", "$me,\"file\":\"$TRY_JS\",\"text\":\"import { say } from './main.js';\\nif (say(${x.1}) throw new Error(say('x'));\\nconsole.log('ok');\\n\"}", home, "").starts_with("NO: ")
+            assert put_step("test_project", "$me}", home, "").contains("\"works\":true")
+            let put: str = put_step("put_in_project", "$me}", home, "")
+            assert put.contains("\"changed\":[\"main.js\"]") && put.contains(x.2)
+        }
+        let there: Vec<str> = []
+        for l in as_it_is(app) { if !l.ends_with("/") { there.push(l[0..std.text.find(l, "=") ?? l.len()].clone()) } }
+        assert there == ["/main.js", "/package.json", "/vendor/NOTICE.md", "/vendor/local-say/src/calm.js", "/vendor/local-say/src/kinds.js", "/vendor/local-say/src/yell.js", "/vendor/parts.json"]
+        assert (std.sys.Fs.read_text("$app/vendor/NOTICE.md") ?? "").contains("Copyright someone") && (std.sys.Fs.read_text("$app/vendor/local-say/src/yell.js") ?? "").contains("/** Yells. */")
+        assert home_now("$app/vendor") == "all there, as copied"
+    }
+}
+
+test "undo also clears what Python left of the files that go, and nothing else" {
+    provide { std.sys.Host } {
+        let home: str = bench_home("cache")?
+        let app: str = "$home-app"
+        defer { let _ = try std.sys.Fs.remove_tree(home); let _ = try std.sys.Fs.remove_tree(app) }
+        for f in ["main.py", "__pycache__/main.cpython-314.pyc", "tests/__pycache__/test_old.cpython-314.pyc"] { write_whole("$app/$f", "x")? }
+        let first: Vec<str> = as_it_is(app)
+        for f in ["vendor/kit/a.py", "vendor/kit/__pycache__/a.cpython-314.pyc", "tests/test_a.py", "tests/__pycache__/test_a.cpython-314.pyc"] { write_whole("$app/$f", "y")? }
+        let sum: str = sum_of_bytes(std.bytes.of_str("y"))
+        write_whole("$home/grafts/77/graft.json", "{\"id\":\"77\",\"project\":${rl.jstr(app)},\"name\":\"app\",\"chat\":\"1\",\"done\":true,\"wrote\":[[\"vendor/kit/a.py\",\"\"],[\"tests/test_a.py\",\"\"]],\"put\":[[\"vendor/kit/a.py\",\"$sum\"],[\"tests/test_a.py\",\"$sum\"]]}")?
+        assert undo_graft("$home/shelf", "77")?.contains("is as it was")
+        assert as_it_is(app) == first
+    }
+}
+
+test "in a project of several packages, TypeScript checks the one that gets the part" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live } {
+        if std.os.target() != .MacOs || find_program("node", ways()).is_none() { return }
+        let home: str = bench_home("packs")?
+        let app: str = "$home-app"
+        defer { let _ = try std.sys.Fs.remove_tree(home); let _ = try std.sys.Fs.remove_tree(app) }
+        write_whole("$home/code/src/loud.ts", "/** Loud. */\nexport function loud(text: string): string { return text.toUpperCase() }\n")?
+        write_whole("$home/shelf/local__say.json", "{\"source\":${rl.jstr("$home/code")},\"repo\":\"local/say\",\"commit\":\"\",\"license\":\"MIT\",\"parts\":[{\"id\":\"local/say#loud\",\"name\":\"loud\",\"repo\":\"local/say\",\"language\":\"JavaScript\",\"about\":\"loud\",\"license\":\"MIT\",\"offers\":[{\"name\":\"loud\",\"slot\":\"loud\",\"kind\":\"function\",\"signature\":\"loud(text)\",\"line\":1}],\"files\":[{\"path\":\"src/loud.ts\",\"lines\":2}],\"removal\":\"easy\"}]}")?
+        for f in [("package.json", "{\"workspaces\":[\"packages/*\"]}"), ("packages/a/package.json", "{\"name\":\"a\"}"), ("packages/a/src/main.ts", "export const a = 1\n"), ("packages/b/package.json", "{\"name\":\"b\"}"), ("packages/b/tsconfig.json", "{}"), ("packages/b/src/main.ts", "export const b = 1\n"),
+            // Stands in for TypeScript: it finds something wrong only in the folder it's started in.
+            ("node_modules/.bin/tsc", "#!/bin/sh\nif grep -q WRONG src/main.ts; then echo \"src/main.ts(1,1): error TS2322: it's wrong\"; exit 2; fi\n")] { write_whole("$app/${f.0}", f.1)? }
+        let _ = run_short("/bin/chmod", ["755", "$app/node_modules/.bin/tsc"], app, 5)?
+        let part: str = "{\"folder\":${rl.jstr(app)},\"parts\":[\"local/say#loud\"]"
+        assert put_step("open_project", "$part}", home, "Put it into $app").contains("several packages")
+        assert !put_step("open_project", "$part,\"into\":\"packages/a/src/vendor\"}", home, "Put it into $app").contains("typescript")
+        assert put_step("open_project", "$part,\"into\":\"packages/b/src/vendor\"}", home, "Put it into $app").contains("\"typescript\":\"no errors\"")
+        let me: str = "{\"project\":\"${workshop.file_name(app)}\""
+        assert !put_step("write_file", "$me,\"file\":\"$TRY_JS\",\"text\":\"import { b } from './packages/b/src/main.ts';\\nif (b('x') !== 'X') throw new Error('no');\\nconsole.log('ok');\\n\"}", home, "").starts_with("NO: ")
+        for x in [(" // WRONG", false), ("", true)] {
+            assert !put_step("write_file", "$me,\"file\":\"packages/b/src/main.ts\",\"text\":\"import { loud } from './vendor/local-say/src/loud';\\nexport const b = (t: string) => loud(t);${x.0}\\n\"}", home, "").starts_with("NO: ")
+            assert put_step("test_project", "$me}", home, "").contains("\"works\":true") == x.1
+        }
+    }
+}
