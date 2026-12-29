@@ -17,12 +17,14 @@ priv fn has_true(n: std.json.DocNode, key: str) -> bool {
 
 priv fn has_whole(n: std.json.DocNode, key: str) -> u64 {
     let .Some(x) = n.get(key) else { return 0 }
+    if x.as_u64() is .Some(k) && k < 9000000000000000 { return k }
     whole(rl.V.of(std.text.from_utf8_lossy(x.raw_bytes())))
 }
 
 priv fn has_texts(n: std.json.DocNode, key: str) -> Vec<str> {
     let out: Vec<str> = []
     let .Some(x) = n.get(key) else { return out }
+    if x.len() > 0 { out = Vec.with_capacity(x.len()) }
     let it = x.elems()
     while it.next(x) is .Some(e) { out.push(e.as_str() ?? rl.V.of(std.text.from_utf8_lossy(e.raw_bytes())).show()) }
     out
@@ -41,6 +43,8 @@ priv fn port_at(n: std.json.DocNode, key: str) -> Port {
 priv fn ports_at(n: std.json.DocNode, key: str) -> Vec<Port> {
     let out: Vec<Port> = []
     let .Some(x) = n.get(key) else { return out }
+    // Thousands of short lists: room that's never used would be most of the memory a shelf takes.
+    if x.len() > 0 { out = Vec.with_capacity(x.len()) }
     let it = x.elems()
     while it.next(x) is .Some(e) { out.push(port_in(e)) }
     out
@@ -49,6 +53,7 @@ priv fn ports_at(n: std.json.DocNode, key: str) -> Vec<Port> {
 priv fn give_in(n: std.json.DocNode) -> Give {
     let ways: Vec<Way> = []
     if n.get("methods") is .Some(x) {
+        if x.len() > 0 { ways = Vec.with_capacity(x.len()) }
         let it = x.elems()
         while it.next(x) is .Some(w) { ways.push(Way { name: has_text(w, "name"), takes: ports_at(w, "takes"), gives: port_at(w, "gives"), field: has_true(w, "field"), direct: has_true(w, "direct") }) }
     }
@@ -61,14 +66,34 @@ priv fn give_in(n: std.json.DocNode) -> Give {
 priv fn files_at(n: std.json.DocNode, key: str) -> Vec<PartFile> {
     let out: Vec<PartFile> = []
     let .Some(x) = n.get(key) else { return out }
+    if x.len() > 0 { out = Vec.with_capacity(x.len()) }
     let it = x.elems()
     while it.next(x) is .Some(f) { out.push(PartFile { path: has_text(f, "path"), lines: has_whole(f, "lines") }) }
     out
 }
 
-priv fn part_in(n: std.json.DocNode, verdict: str) -> Part {
+/// What `Part.along` says about these files, without taking in their names.
+priv fn along_at(n: std.json.DocNode, key: str) -> Along {
+    let a = Along {}
+    let .Some(x) = n.get(key) else { return a }
+    a.files = x.len()
+    let it = x.elems()
+    while it.next(x) is .Some(f) {
+        a.lines += has_whole(f, "lines")
+        if a.page { continue }
+        if f.get("path") is .Some(p) {
+            let raw: [u8] = p.raw_bytes()
+            // Nearly none end like that, and only those are worth a closer look.
+            if raw.len() > 5 && (raw[raw.len() - 2] == 120 || raw[raw.len() - 2] == 101) { a.page = one_of(extension(has_text(f, "path")), PAGE_FILES) }
+        }
+    }
+    a
+}
+
+priv fn part_in(n: std.json.DocNode, verdict: str, light: bool = false) -> Part {
     let gives: Vec<Give> = []
     if n.get("offers") is .Some(x) {
+        if x.len() > 0 { gives = Vec.with_capacity(x.len()) }
         let it = x.elems()
         while it.next(x) is .Some(g) { gives.push(give_in(g)) }
     }
@@ -80,7 +105,7 @@ priv fn part_in(n: std.json.DocNode, verdict: str) -> Part {
     Part {
         id: has_text(n, "id"), name: has_text(n, "name"), repo: has_text(n, "repo"), lang: lang_named(has_text(n, "language")), about: has_text(n, "about"),
         telling: split_words(has_text(n, "words")), does: has_texts(n, "looksLike"), field: has_text(n, "field"), license: has_text(n, "license"), gives, files: files_at(n, "files"),
-        carries: files_at(n, "brings"), packs, touches: has_texts(n, "uses"), assets: has_texts(n, "assets"), tests: has_texts(n, "tests"),
+        carries: if light { [] } else { files_at(n, "brings") }, short: if light { .Some(along_at(n, "brings")) } else { .None }, packs, touches: has_texts(n, "uses"), assets: has_texts(n, "assets"), tests: has_texts(n, "tests"),
         used_by: has_whole(n, "usedBy"), removal: has_text(n, "removal"), why: has_texts(n, "why"), cut: has_true(n, "cut"), asked: has_true(n, "asked"), verdict: verdict.clone(),
     }
 }
@@ -116,6 +141,42 @@ pub fn read_teardown(text: str) -> Option<(Teardown, str)> {
         verdict, verdict_why: has_text(n, "verdictWhy"), found: has_text(n, "found"), day: has_whole(n, "day"), map: repo_map_from(rl.V.of(map)),
     }
     .Some((t, has_text(n, "source")))
+}
+
+/// The same as `read_teardown` with every part made light, see `Part.lighten`. It goes through the text part by part, so
+/// it never needs more room than the largest one takes.
+pub fn read_light(text: [u8]) -> Option<(Teardown, str)> {
+    let c = std.json.Cursor.new(text)
+    let parts: Vec<Part> = []
+    let listed: bool = false
+    // Everything that isn't a part is short: that's read as a teardown of its own.
+    let rest: str = "{\"parts\":[]"
+    let d = std.json.Doc.new()
+    let broken: bool = false
+    loop {
+        let .Some(f) = (c.next_field() catch { _ => { broken = true; .None } }) else { break }
+        let key: str = f.key_str() ?? ""
+        if key == "parts" {
+            let all = f.value
+            loop {
+                let .Some(p) = (all.next_elem() catch { _ => { broken = true; .None } }) else { break }
+                let .Ok(raw) = try p.raw() else { return .None }
+                let .Ok(_) = try d.parse_bytes_into(raw) else { return .None }
+                parts.push(part_in(d.root(), "", true))
+            }
+            listed = true
+        } else {
+            let .Ok(raw) = try f.value.raw() else { return .None }
+            rest.push(",${rl.jstr(key)}:")
+            rest.push(std.text.from_utf8_lossy(raw))
+        }
+    }
+    if broken || !listed { return .None }
+    rest.push("}")
+    let (t, source) = read_teardown(rest)?
+    for i in 0..parts.len() { parts[i].verdict = t.verdict.clone() }
+    t.parts = move parts
+    .Some((t, source))
 }
 
 /// Where each part of a teardown is in its text: from which byte to which. Nothing when the text isn't one.

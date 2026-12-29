@@ -181,15 +181,19 @@ pub struct Shelved {
     pub teardown: workshop.Teardown,
     /// The folder a local repo came from; "" for GitHub.
     pub source: str,
+    /// How many parts it has, for a list that keeps the parts somewhere else.
+    pub many: u64 = 0,
 }
 
+pub fn Shelved.size(s: Shelved) -> u64 { std.num.max(s.many, s.teardown.parts.len()) }
+
 /// Everything on the shelf, by name. Files it can't read are left out and named in `bad`. To find a few parts, ask
-/// `find_on_shelf`: that doesn't read all of it.
-pub fn read_shelf(dir: str, mut bad: Vec<str>) -> Vec<Shelved> needs { std.sys.Fs } {
+/// `find_on_shelf`: that doesn't read all of it. `light`: the parts are only looked at, see `Part.lighten`.
+pub fn read_shelf(dir: str, mut bad: Vec<str>, light: bool = false) -> Vec<Shelved> needs { std.sys.Fs } {
     let out: Vec<Shelved> = []
     let bricks: Vec<workshop.Rewrite> = read_rewrites(dir)
     for n in shelf_files(dir) {
-        let .Some((t, source)) = workshop.read_teardown(std.sys.Fs.read_text("$dir/$n") ?? "") else {
+        let .Some((t, source)) = (if light { light_file("$dir/$n") } else { workshop.read_teardown(std.sys.Fs.read_text("$dir/$n") ?? "") }) else {
             bad.push(n.clone())
             continue
         }
@@ -200,12 +204,36 @@ pub fn read_shelf(dir: str, mut bad: Vec<str>) -> Vec<Shelved> needs { std.sys.F
     out
 }
 
+/// Looked at where it is, not taken in: these files are large, and macOS holds on to memory that was large once.
+priv fn light_file(path: str) -> Option<(workshop.Teardown, str)> needs { std.sys.Fs } {
+    let .Ok(m) = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) else { return .None }
+    let out: Option<(workshop.Teardown, str)> = workshop.read_light(m.view_of())
+    let _ = try m.close()
+    out
+}
+
 /// The user's own projects first, then what they took apart, then the daily finds, newest first.
-pub fn by_interest(shelf: Vec<Shelved>) -> Vec<Shelved> {
-    let out: Vec<Shelved> = shelf.clone()
+pub fn by_interest(move shelf: Vec<Shelved>) -> Vec<Shelved> {
+    let out: Vec<Shelved> = move shelf
     out.sort_by { a, b => rank_of(a).cmp(rank_of(b)) }
     out
 }
+
+/// The projects without their parts, and all parts in one list. A large shelf is a lot of memory, so nothing is copied.
+pub fn laid_out(move shelf: Vec<Shelved>) -> (Vec<Shelved>, Vec<workshop.Part>) {
+    let all: Vec<Shelved> = move shelf
+    let many: u64 = 0
+    for x in all { many += x.teardown.parts.len() }
+    let parts: Vec<workshop.Part> = Vec.with_capacity(many)
+    for i in 0..all.len() {
+        all[i].many = all[i].size()
+        parts.append_move(std.mem.take(mut all[i].teardown.parts))
+    }
+    (all, parts)
+}
+
+/// Every part on the shelf.
+pub fn every_part(dir: str, mut bad: Vec<str>) -> Vec<workshop.Part> needs { std.sys.Fs } { laid_out(read_shelf(dir, mut bad)).1 }
 
 priv fn rank_of(s: Shelved) -> u64 {
     if !s.source.is_empty() {

@@ -191,7 +191,7 @@ pub enum News {
     Stamped { name: str, ink: u32, pic: Pic },
     WidgetCame { name: str, n: u64, seen: Seen, pic: Pic },
     /// `claude`: whether the chat can run.
-    Shelf { all: Vec<repolen.Shelved>, bad: Vec<str>, feed: repolen.Feed, ai: Option<repolen.Brain>, bill: str, chats: Vec<ChatName>, trend: repolen.Trend, forecasts: Vec<workshop.Forecast>, builds: Vec<repolen.BuildName> },
+    Shelf { all: Vec<repolen.Shelved>, parts: Vec<workshop.Part>, bad: Vec<str>, feed: repolen.Feed, ai: Option<repolen.Brain>, bill: str, chats: Vec<ChatName>, trend: repolen.Trend, forecasts: Vec<workshop.Forecast>, builds: Vec<repolen.BuildName> },
     /// `asked`: GitHub was asked about them. `done`: how many it looked at, and `why` it couldn't do the rest.
     Forecasts { all: Vec<workshop.Forecast>, asked: bool, done: u64, why: str },
     Heard { chat: str, heard: Heard },
@@ -322,9 +322,19 @@ pub fn tidy_line(s: str) -> str {
 /// Works through jobs until one says stop. `env` is a copy of the environment, taken before the workers started.
 pub fn work(jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>, env: std.sys.EnvMap) needs { std.tasks.Tasks, http.Client, http.HostLookup, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     provide { Telling(news), std.sys.Env.Fixed(env.clone()) } {
-        let desk = Desk { all: [], parts: [] }
+        let desk = Desk {}
         loop {
-            let job: Job = jobs.recv() catch { _ => return }
+            let job: Job = if desk.parts.is_empty() { jobs.recv() catch { _ => return } } else {
+                match jobs.recv_timeout(DESK_NS) {
+                    .Ok(j) => j,
+                    .Err(why) => {
+                        if why != .Timeout { return }
+                        desk.parts = []
+                        let _ = std.mem.trim_heap()
+                        continue
+                    },
+                }
+            }
             if job is .Stop {
                 return
             }
@@ -333,30 +343,39 @@ pub fn work(jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>, env: std.
     }
 }
 
+/// How long the parts stay on a worker's desk when nobody asks for them. The window has them already, and twice is a lot.
+const DESK_NS: u64 = 20_000_000_000
+
 /// What this worker has in front of it.
-pub struct Desk { all: Vec<repolen.Shelved>, parts: Vec<workshop.Part>, open: Option<repolen.OpenedUp> = .None }
+pub struct Desk { parts: Vec<workshop.Part> = [], open: Option<repolen.OpenedUp> = .None }
 
 priv fn tell(news: std.sync.Channel<News>, move n: News) { let _ = news.send(move n) }
 
-priv fn fill_desk(mut d: Desk) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
-    let bad: Vec<str> = []
+/// Everything on the shelf, as it is now.
+priv fn whole_shelf(mut bad: Vec<str>, light: bool = false) -> Vec<repolen.Shelved> needs { std.sys.Fs, std.sys.Env } {
     let dir: str = repolen.shelf_dir() ?? ""
-    if !dir.is_empty() {
-        d.all = repolen.by_interest(repolen.read_shelf(dir, mut bad))
-        d.parts = repolen.all_parts(d.all)
-    }
-    bad
+    if dir.is_empty() { [] } else { repolen.by_interest(repolen.read_shelf(dir, mut bad, light)) }
 }
+
+/// The parts as they are now, for a job that needs them, and for the next one if it comes soon.
+priv fn fill_desk(mut d: Desk) needs { std.sys.Fs, std.sys.Env } {
+    let bad: Vec<str> = []
+    d.parts = []
+    d.parts = repolen.laid_out(whole_shelf(mut bad, true)).1
+}
+
+/// The same when the ones from a moment ago are good enough.
+priv fn keep_desk(mut d: Desk) needs { std.sys.Fs, std.sys.Env } { if d.parts.is_empty() { fill_desk(mut d) } }
 
 priv fn token() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } { repolen.resolve_github_token() }
 
 pub fn do_job(job: Job, mut d: Desk, news: std.sync.Channel<News>) needs { std.tasks.Tasks, http.Client, http.HostLookup, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     match job {
         .Stop | .Talk { .. } | .Hush | .RunBuild { .. } | .StopRun | .StartLive { .. } | .StopLive { .. } | .GetPacks { .. } | .TryParts { .. } | .StopTry | .FindBonds | .LikeThis { .. } | .Make { .. } | .Problems { .. } | .BuildIdea { .. } | .LookUp { .. } | .Rewrite { .. } | .TestHard { .. } | .StopMake | .Workshop { .. } | .ForgeSpec { .. } => {},
-        .Judge { id, kind } => judge_job(id, kind, d.parts, news),
+        .Judge { id, kind } => { keep_desk(mut d); judge_job(id, kind, d.parts, news) },
         .JudgeBundle { id, title, kind } => judge_bundle_job(id, title, kind, news),
         .Who { id } => {
-            let _ = fill_desk(mut d)
+            fill_desk(mut d)
             who_job(id, d.parts, news)
         },
         .Radar { domain } => radar_job(domain, news),
@@ -392,18 +411,23 @@ pub fn do_job(job: Job, mut d: Desk, news: std.sync.Channel<News>) needs { std.t
         .Keep { chat } => keep_chat(chat),
         .ReadChat { id } => tell(news, .ChatRead { chat: read_chat(id) }),
         .Load => {
-            let bad: Vec<str> = fill_desk(mut d)
+            d.parts = []
+            let bad: Vec<str> = []
+            let (all, parts) = repolen.laid_out(whole_shelf(mut bad, true))
+            let made: Vec<News> = made_news(parts, false)
             let feed: repolen.Feed = repolen.feed_from(std.sys.Fs.read_text(repolen.feed_path(repolen.shelf_dir() ?? "")) ?? "{}")
             let who: Option<repolen.Ai> = repolen.near_ai()
             tell(news, .Bonds { all: repolen.read_bonds(repolen.shelf_dir() ?? "") })
             tell(news, .Named { book: repolen.read_plain(repolen.shelf_dir() ?? ""), asked: false })
             aim_read_job(news)
-            tell(news, .Shelf { all: d.all.clone(), bad, feed, ai: if who is .Some(a) { .Some(a.brain) } else { .None }, bill: if who is .Some(a) { a.bill() } else { "" }, chats: chat_names(), trend: repolen.trend_from(std.sys.Fs.read_text(repolen.trend_path(repolen.shelf_dir() ?? "")) ?? "{}"), forecasts: repolen.read_forecasts(repolen.shelf_dir() ?? ""), builds: repolen.build_names(repolen.shelf_dir() ?? "") })
-            tell_made(d.parts, false, news)
+            tell(news, .Shelf { all, parts, bad, feed, ai: if who is .Some(a) { .Some(a.brain) } else { .None }, bill: if who is .Some(a) { a.bill() } else { "" }, chats: chat_names(), trend: repolen.trend_from(std.sys.Fs.read_text(repolen.trend_path(repolen.shelf_dir() ?? "")) ?? "{}"), forecasts: repolen.read_forecasts(repolen.shelf_dir() ?? ""), builds: repolen.build_names(repolen.shelf_dir() ?? "") })
+            for n in move made { tell(news, move n) }
+            // Reading it all leaves a lot of free memory behind.
+            let _ = std.mem.trim_heap()
             tell(news, .Judged { all: judged(repolen.shelf_dir() ?? "") })
             tell(news, .FoundBefore { finds: repolen.finds_from(std.sys.Fs.read_text(repolen.finds_path(repolen.shelf_dir() ?? "")) ?? "{}") })
         },
-        .ReadMade => tell_made(d.parts, true, news),
+        .ReadMade => { keep_desk(mut d); for n in made_news(d.parts, true) { tell(news, n.clone()) } },
         .Trend { language, since } => try {
             tell(news, .Trended { trend: repolen.look_at_trending(repolen.shelf_dir() ?? "", language, since)? })
         } catch {
@@ -502,6 +526,7 @@ pub fn do_job(job: Job, mut d: Desk, news: std.sync.Channel<News>) needs { std.t
             tell(news, .Forecasts { all: repolen.read_forecasts(dir), asked: false, done: 0, why: "" })
         },
         .Think { part, seed, way, gambit, nth } => {
+            keep_desk(mut d)
             let bonds: Vec<workshop.Bond> = repolen.read_bonds(repolen.shelf_dir() ?? "")
             let at: Option<u64> = .None
             for i in 0..d.parts.len() { if d.parts[i].id == part { at = .Some(i) } }
@@ -512,38 +537,40 @@ pub fn do_job(job: Job, mut d: Desk, news: std.sync.Channel<News>) needs { std.t
         },
         .Seek { n, words } => seek_job(n, words, news),
         .NameParts { ids, best } => name_job(ids, best, news),
-        .Match { id } => tell(news, .Mates { id: id.clone(), mates: mates_of(d.parts, [id.clone()], 6) }),
-        .Fits { n, flow, after, into, asked } => tell(news, .Fitting { n, fits: workshop.next_bricks(flow, d.parts, after, into, asked, 10) }),
+        .Match { id } => { keep_desk(mut d); tell(news, .Mates { id: id.clone(), mates: mates_of(d.parts, [id.clone()], 6) }) },
+        .Fits { n, flow, after, into, asked } => { keep_desk(mut d); tell(news, .Fitting { n, fits: workshop.next_bricks(flow, d.parts, after, into, asked, 10) }) },
         .KeepBuild { id, flow, at } => try { repolen.keep_build(repolen.shelf_dir()?, id, flow, at)? } catch { rl.Thrown { msg } => tell(news, .Said { line: sentence(msg) }) },
         .ReadBuild { id } => {
             // The agent may have built with parts it has only just put on the shelf.
-            let _ = fill_desk(mut d)
+            fill_desk(mut d)
             tell(news, .BuildRead { id: id.clone(), flow: repolen.read_build(repolen.shelf_dir() ?? "", id, d.parts) })
         },
         .DropBuild { id } => repolen.drop_build(repolen.shelf_dir() ?? "", id),
         .KeepAsProject { flow } => try {
-            let _ = fill_desk(mut d)
+            let bad: Vec<str> = []
+            let all: Vec<repolen.Shelved> = whole_shelf(mut bad)
             let out: str = repolen.free_folder(repolen.projects_home(), repolen.project_name(workshop.flow_title(flow), []))?
-            let b: repolen.Built = repolen.keep_flow(repolen.with_home(flow, repolen.ways().home), d.all, out, token(), "")?
+            let b: repolen.Built = repolen.keep_flow(repolen.with_home(flow, repolen.ways().home), all, out, token(), "")?
             tell(news, .Kept { dir: b.dir.clone(), why: "" })
         } catch {
             rl.Thrown { msg } => tell(news, .Kept { dir: "", why: sentence(msg) }),
         },
         .ShareBuild { flow } => try {
-            let _ = fill_desk(mut d)
-            let (path, left) = repolen.share_build(flow, d.all, repolen.projects_home(), repolen.shelf_dir()?, token())?
+            let bad: Vec<str> = []
+            let (path, left) = repolen.share_build(flow, whole_shelf(mut bad), repolen.projects_home(), repolen.shelf_dir()?, token())?
             tell(news, .SharedOut { path, left, why: "" })
         } catch {
             rl.Thrown { msg } => tell(news, .SharedOut { path: "", left: [], why: sentence(msg) }),
         },
         .ReadShared { path } => try {
-            let _ = fill_desk(mut d)
+            fill_desk(mut d)
             tell(news, .SharedIn { flow: .Some(repolen.read_shared(path, d.parts)?), why: "" })
         } catch {
             rl.Thrown { msg } => tell(news, .SharedIn { flow: .None, why: sentence(msg) }),
         },
         .GetParts { lacks } => {
-            let why: str = try { repolen.get_parts(lacks, d.all, repolen.shelf_dir()?, token())?; "" } catch { rl.Thrown { msg } => sentence(msg) }
+            let bad: Vec<str> = []
+            let why: str = try { repolen.get_parts(lacks, whole_shelf(mut bad), repolen.shelf_dir()?, token())?; "" } catch { rl.Thrown { msg } => sentence(msg) }
             tell(news, .PartsHere { why })
         },
         .Prove { dir, kind } => try {

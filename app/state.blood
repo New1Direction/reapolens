@@ -84,6 +84,8 @@ pub struct State {
     pub loaded: bool = false,
     pub all: Vec<repolen.Shelved> = [],
     pub parts: Vec<workshop.Part> = [],
+    /// Where the parts are, sorted by their ids.
+    pub order: Vec<u64> = [],
     /// The parts ready to be searched; made at the first search after the shelf changed.
     pub catalog: Option<workshop.Catalog> = .None,
     pub bad: Vec<str> = [],
@@ -472,12 +474,29 @@ pub fn State.send(mut s: State, move job: Job, answers: u64 = 1) {
 
 /// The part with this id.
 pub fn State.part(s: State, id: str) -> Option<u64> {
+    // A shelf has thousands, and every picture of the chat asks for a few: so it's looked up in order, not gone through.
+    if s.order.len() == s.parts.len() {
+        let (from, to): (u64, u64) = (0, s.order.len())
+        while from < to {
+            let mid: u64 = (from + to) / 2
+            if s.parts[s.order[mid]].id < id { from = mid + 1 } else { to = mid }
+        }
+        return if from < s.order.len() && s.parts[s.order[from]].id == id { .Some(s.order[from]) } else { .None }
+    }
     for i in 0..s.parts.len() {
         if s.parts[i].id == id {
             return .Some(i)
         }
     }
     .None
+}
+
+/// Notes where each part is, for `State.part`. Of two with the same id, the first one counts.
+priv fn State.put_in_order(mut s: State) {
+    let order: Vec<u64> = Vec.with_capacity(s.parts.len())
+    for i in 0..s.parts.len() { order.push(i) }
+    order.sort_by { x, y => match s.parts[x].id.cmp(s.parts[y].id) { .Equal => x.cmp(y), other => other } }
+    s.order = move order
 }
 
 /// The project with this name, in any spelling of capitals.
@@ -1166,29 +1185,18 @@ priv fn named_shortly(rs: Vec<workshop.Repo>) -> str {
 }
 
 /// What a worker reports.
-pub fn hear(mut s: State, news: News) {
+pub fn hear(mut s: State, move news: News) {
     s.chime(news)
     s.react(news)
-    match news {
-        .Links { .. } | .ToolsAdded { .. } | .KeyKept { .. } | .JevKept { .. } | .MacLook { .. } => s.linked(news),
-        .Covered { .. } | .Starred { .. } => s.swiped(news),
-        .Opened { .. } | .TookPiece { .. } => s.dug_up(news),
-        .Sought { .. } | .Named { .. } => s.need_heard(news),
-        .AimSet { .. } | .AimSeen { .. } => s.aim_heard(news),
-        .Said { line } => s.line = line.clone(),
-        .Ungrafted { id, said, why } => s.ungrafted(id, said, why),
-        .Tracked { track } => s.tracked(track),
-        .TracksRead { repos, lost } => { s.answered(); s.tracks_over(repos, lost) },
-        .Shaped { shape, mark, undo, lives } => { s.answered(); s.lives_in(lives, false); s.wear(shape, mark, undo) },
-        .LiveCame { slot, name, mark, files, kept, why } => { s.answered(); s.live_came(slot, name, mark, files, kept, why) },
-        .PluginCame { slot, mark, n, ok, answer } => { s.answered(); s.plugin_came(slot, mark, n, ok, answer) },
-        .PictureSaved { at, why } => { s.answered(); s.offer_saved(at, why) },
-        .Stamped { name, ink, pic } => { s.answered(); s.stamped(name, ink, pic) },
-        .WidgetCame { name, n, seen, pic } => s.tile_came(name, n, seen, pic),
-        .Shelf { all, bad, feed, ai, bill, chats, trend, forecasts, builds } => {
+    match move news {
+        // The shelf is the biggest thing there is here, so it's handed over and never copied.
+        .Shelf { all, parts, bad, feed, ai, bill, chats, trend, forecasts, builds } => {
             s.answered()
-            s.all = all.clone()
-            s.parts = repolen.all_parts(s.all)
+            let (heads, more) = repolen.laid_out(move all)
+            s.all = move heads
+            s.parts = move parts
+            if !more.is_empty() { s.parts.append_move(move more) }
+            s.put_in_order()
             s.catalog = .None
             s.bad = bad.clone()
             s.forecasts = forecasts.clone()
@@ -1224,6 +1232,28 @@ pub fn hear(mut s: State, news: News) {
                 if s.life(named).is_some() { update(mut s, .OpenLive(named)) } else if start != .Chat { update(mut s, .Go(start)) } else if s.guided() { s.look_at_links() }
             }
         },
+        other => take_note(mut s, other),
+    }
+}
+
+priv fn take_note(mut s: State, news: News) {
+    match news {
+        .Links { .. } | .ToolsAdded { .. } | .KeyKept { .. } | .JevKept { .. } | .MacLook { .. } => s.linked(news),
+        .Covered { .. } | .Starred { .. } => s.swiped(news),
+        .Opened { .. } | .TookPiece { .. } => s.dug_up(news),
+        .Sought { .. } | .Named { .. } => s.need_heard(news),
+        .AimSet { .. } | .AimSeen { .. } => s.aim_heard(news),
+        .Said { line } => s.line = line.clone(),
+        .Ungrafted { id, said, why } => s.ungrafted(id, said, why),
+        .Tracked { track } => s.tracked(track),
+        .TracksRead { repos, lost } => { s.answered(); s.tracks_over(repos, lost) },
+        .Shaped { shape, mark, undo, lives } => { s.answered(); s.lives_in(lives, false); s.wear(shape, mark, undo) },
+        .LiveCame { slot, name, mark, files, kept, why } => { s.answered(); s.live_came(slot, name, mark, files, kept, why) },
+        .PluginCame { slot, mark, n, ok, answer } => { s.answered(); s.plugin_came(slot, mark, n, ok, answer) },
+        .PictureSaved { at, why } => { s.answered(); s.offer_saved(at, why) },
+        .Stamped { name, ink, pic } => { s.answered(); s.stamped(name, ink, pic) },
+        .WidgetCame { name, n, seen, pic } => s.tile_came(name, n, seen, pic),
+        .Shelf { .. } => {},
         .Forecasts { all, asked, done, why } => {
             s.answered()
             s.forecasts = all.clone()
