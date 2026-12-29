@@ -566,7 +566,7 @@ describe('workshop', () => {
     await open();
     const page = async (args) => { const r = await c.call('make_page', args); return `${r.isError ? 'ERROR ' : ''}${r.content[0].text}`; };
     const file = (n) => JSON.parse(readFileSync(join(home, `lens/live/${n}.json`), 'utf8'));
-    expect(JSON.parse(await page({})).pages.map((p) => p.name)).toEqual(['battle']);
+    expect(JSON.parse(await page({})).pages.map((p) => p.name)).toEqual([]);
     expect(await page({ name: 'dice' })).toMatch(/^ERROR .*no page called dice/);
     expect(await page({ name: 'chat', html: 'x' })).toMatch(/^ERROR .*already|^ERROR .*app itself/);
     // Nobody has the app open, and that is said instead of "it works".
@@ -578,10 +578,10 @@ describe('workshop', () => {
     await page({ name: 'dice', undo: true });
     expect(file('dice').html).toBe('<p>one</p><p>two</p>');
     await page({ name: 'dice', remove: true });
-    expect(JSON.parse(await page({})).pages).toHaveLength(1);
+    expect(JSON.parse(await page({})).pages).toHaveLength(0);
     await page({ name: 'dice', undo: true });
     expect(file('dice').title).toBe('Dice');
-    expect(await page({ name: 'battle', remove: true })).toMatch(/^ERROR .*came with the app/);
+    expect(await page({ name: 'battle', remove: true })).toMatch(/^ERROR .*no page called battle/);
 
     // Typed code of a part, with what it needs from other files, as modules a page can load.
     put('ink/package.json', '{"name":"ink","type":"module"}');

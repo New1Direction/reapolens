@@ -14,7 +14,7 @@ curl -fsSL https://new1direction.github.io/reapolens/install | sh
 
 For Macs with an M chip and macOS 15 or newer. Free, MIT, written in [Blood](https://github.com/anomalyco/blood).
 
-[Website](https://new1direction.github.io/reapolens/) · [Repo Battle](https://new1direction.github.io/reapolens/battle/) · [How it works](docs/WORKSHOP.md) · [Examples](examples/)
+[Website](https://new1direction.github.io/reapolens/) · [How it works](docs/WORKSHOP.md) · [Examples](examples/)
 
 </div>
 
@@ -35,9 +35,7 @@ The chat works with the Claude, ChatGPT or Gemini you already have. Say what you
 - *Make all the icons emojis and move the bar to the right.*
 - *Add a snake game I can open from the side.*
 
-**Drag repos into the chat** and a chart of their stars, commits, downloads and benchmarks is there at once. With two of them, press
-**Battle**: two reapers fight it out with the repos' real numbers. It [runs in your browser, too](https://new1direction.github.io/reapolens/battle/),
-for any two repos on GitHub.
+**Drag repos into the chat** and a chart of their stars, commits, downloads and benchmarks is there at once.
 
 **Open a repo down to single functions** under **Shelf > Pieces**, take out what you want with everything it needs, or press
 **Play with it** on a piece in JavaScript or TypeScript.
