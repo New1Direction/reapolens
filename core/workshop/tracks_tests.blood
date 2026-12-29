@@ -1,0 +1,128 @@
+namespace workshop.tracks_tests
+
+const NOW: u64 = 1798441200
+
+priv fn ramp(n: u64) -> Vec<u64> { let o: Vec<u64> = []; for i in 0..n { o.push(i + 1) }; o }
+
+test "days become weeks that end yesterday" {
+    let today: u64 = NOW / 86400
+    let w: Vec<u64> = workshop.by_week([(today, 9), (today - 1, 1), (today - 7, 2), (today - 8, 4), (today - 21, 8)], NOW)
+    assert w == [8, 4, 3]
+    assert workshop.by_week([], NOW).is_empty()
+}
+
+test "stars end at what it has now and start where they were" {
+    let t = workshop.Track { repo: "a/b", stars: 1000, today: 5, weeks: ramp(52) }
+    let c = t.curve(.Stars, 52) ?? workshop.Curve {}
+    assert c.ys.len() == workshop.SAMPLES && c.from == 0
+    assert c.ys[60] == 1000.0
+    // 2 + ... + 52 and the 5 of today came after the first week.
+    assert (c.ys[0] - 0.0).abs() < 0.01
+    let calm = workshop.Track { repo: "a/b", stars: 5000, today: 5, weeks: ramp(52) }
+    let k = calm.curve(.Stars, 52) ?? workshop.Curve {}
+    assert (k.ys[0] - (5000.0 - 1377.0 - 5.0)).abs() < 0.01
+    let young = workshop.Track { repo: "a/c", stars: 40, weeks: [10, 30] }
+    let y = young.curve(.Stars, 13) ?? workshop.Curve {}
+    // It wasn't there for most of the time.
+    assert y.from == 51 && y.ys[60] == 40.0
+    assert workshop.Track { repo: "a/d", stars: 3 }.curve(.Stars, 13).is_none()
+}
+
+test "counted things are added up, and a half known piece is left out" {
+    let ones: Vec<u64> = []
+    for _ in 0..52 { ones.push(1) }
+    let t = workshop.Track { repo: "a/b", commits: ones.clone(), pack: .Some(workshop.Packed { name: "b", weeks: ones }) }
+    let c = t.curve(.Commits, 52) ?? workshop.Curve {}
+    assert c.from == 0 && c.ys[0] == 4.0 && c.ys[60] == 4.0
+    // Downloads stay a week's worth.
+    assert (t.curve(.Downloads, 52) ?? workshop.Curve {}).ys[30] == 1.0
+    let young = workshop.Track { repo: "a/c", weeks: [5, 5, 5, 5, 5, 5, 5, 5, 5, 5] }
+    let y = young.curve(.NewStars, 52) ?? workshop.Curve {}
+    assert y.from == 55 && y.ys[60] == 20.0
+}
+
+test "a scale has round steps" {
+    assert workshop.scale_for(0.0, 138253.0) == (0.0, 150000.0, 50000.0)
+    assert workshop.scale_for(0.0, 0.0) == (0.0, 1.0, 1.0)
+    assert workshop.scale_for(0.0, 4.0) == (0.0, 4.0, 2.0)
+    // Far above zero the line starts near its lowest.
+    let (low, high, step) = workshop.scale_for(110000.0, 138000.0)
+    assert low == 110000.0 && high == 140000.0 && step == 10000.0
+}
+
+test "months and years on the time axis" {
+    // 28 December 2026.
+    assert workshop.day_named(NOW, NOW) == "28 Dec" && workshop.day_named(NOW - 400 * 86400, NOW).ends_with("2025")
+    let m: Vec<(f32, str)> = workshop.time_marks(NOW - 91 * 86400, NOW, 6)
+    assert m.len() == 3 && m[0].1 == "Oct" && m[2].1 == "Dec"
+    let y: Vec<(f32, str)> = workshop.time_marks(NOW - 1825 * 86400, NOW, 6)
+    assert y.len() >= 4 && y[0].1 == "2022"
+    for x in y { assert x.0 > 0.0 && x.0 < 1.0 }
+}
+
+test "npm's days" {
+    assert workshop.day_number("1971-01-01") == .Some(365) && workshop.day_number("2026-12-28") == .Some(NOW / 86400) && workshop.day_number("soon").is_none()
+    let rows: Vec<str> = []
+    for d in ["18", "19", "20", "21", "22", "23", "24", "25", "26"] { rows.push("{\"day\":\"2026-12-$d\",\"downloads\":2}") }
+    // The last day isn't counted yet, and the first two don't make a week.
+    rows.push("{\"day\":\"2026-12-27\",\"downloads\":0}")
+    assert workshop.npm_weeks(rl.V.of("{\"downloads\":${rl.json_arr(rows)}}")) == [14]
+    assert workshop.npm_weeks(rl.V.of("{}")).is_empty()
+}
+
+test "short numbers" {
+    assert workshop.short_number(13855674.0) == "13.9M" && workshop.short_number(999960.0) == "1M" && workshop.short_number(8412.0) == "8.4k" && workshop.short_number(37.0) == "37" && workshop.short_number(0.0823) == "0.0823"
+    assert workshop.size_words(713057) == "713 kB" && workshop.size_words(46802783) == "46.8 MB"
+}
+
+priv fn is(cell: str) -> str { if workshop.amount_in(cell) is .Some((x, u)) { "${std.f64.round(x).to_u64()} $u" } else { "-" } }
+
+test "what a cell measures" {
+    assert is("77,193") == "77193 " && is("~10x") == "10 x" && is("~5 GB") == "5 GB" && is("12.3 ± 0.4 ms") == "12 ms"
+    assert is("v4") == "-" && is("1.2.3") == "-" && is("2024-05-01") == "-" && is("N/A") == "-" && is("") == "-"
+    assert workshop.amount_in("0.082s (1.00x)") == .Some((0.082, "s")) && workshop.amount_in("0,5 ms") == .Some((0.5, "ms"))
+}
+
+test "benchmark tables in a README" {
+    let md: str = "# Fast\n\n## Benchmarks\n\n__Machine:__ EX41S\n\n| Framework | Version | Router? | Requests/sec |\n| :-- | :-- | :--: | --: |\n| Express | 4.17.3 | &#10003; | 14,200 |\n| **[Fastify](https://fastify.dev)** | **4.0.0** | x | **77,193** |\n\n## Options\n\n| Option | Default time |\n|---|---|\n| wait | 30 s |\n| poll | 5 s |\n\n```\n| a | time |\n|---|---|\n| b | 1 |\n| c | 2 |\n```\n"
+    let b: Vec<workshop.BenchTable> = workshop.benches_in(md)
+    assert b.len() == 1 && b[0].title == "Benchmarks" && b[0].what == "Requests/sec" && !b[0].less
+    assert b[0].rows == [workshop.BenchRow { name: "Express", said: "14,200", much: 14200.0 }, workshop.BenchRow { name: "Fastify", said: "77,193", much: 77193.0 }]
+    let t: Vec<workshop.BenchTable> = workshop.benches_in("Compared with grep:\n\n| Tool | Command | Line count | Time |\n|---|---|---|---|\n| rg | `rg -n x` | 536 | **0.082s** (1.00x) |\n| rg | `rg -a x` | 536 | 900 ms (3.34x) |\n")
+    assert t.len() == 1 && t[0].less && t[0].rows[0].name == "rg rg -n x" && t[0].rows[1].much == 0.9
+}
+
+test "a repo's numbers survive the disk" {
+    let t = workshop.Track { repo: "a/b", at: 5, born: 1, stars: 9, today: 1, weeks: [1, 2], commits: [3], releases: [4], missing: ["releases"], pack: .Some(workshop.Packed { name: "@a/b", version: "1.0.0", weeks: [7], size: 8, needs: 2 }), benches: [workshop.BenchTable { title: "T", what: "ms", less: true, rows: [workshop.BenchRow { name: "x", said: "1 ms", much: 0.001 }, workshop.BenchRow { name: "y", said: "2 ms", much: 0.002 }] }] }
+    assert workshop.track_from(rl.V.of(workshop.track_json(t))) == .Some(t)
+    assert workshop.track_from(rl.V.of("{}")).is_none()
+}
+
+test "one sentence above a chart" {
+    let a = workshop.Track { repo: "x/hono", weeks: [100, 200], commits: [5, 5], pack: .Some(workshop.Packed { name: "hono", size: 713057, weeks: [10, 13855674] }) }
+    let b = workshop.Track { repo: "y/koa", weeks: [1, 2], commits: [5, 5], pack: .Some(workshop.Packed { name: "koa", size: 90000, needs: 18, weeks: [10, 20] }) }
+    assert workshop.chart_says([a.clone(), b.clone()], .Stars, 52, NOW) == "hono got the most new stars in the last year: 300"
+    assert workshop.chart_says([a.clone()], .Downloads, 52, NOW) == "hono is downloaded 13.9M times a week"
+    assert workshop.chart_says([a.clone(), b.clone()], .Size, 52, NOW) == "koa is the smallest: 90 kB, plus 18 other packages"
+    assert workshop.chart_says([workshop.Track { repo: "x/hono", stars: 33707, weeks: [1] }, workshop.Track { repo: "y/koa", stars: 35733, weeks: [1] }], .Stars, 0, NOW) == "koa has the most stars: 35,733"
+    let often: Vec<u64> = []
+    for i in 0..100 { often.push(NOW - i * 1000) }
+    assert workshop.chart_says([workshop.Track { repo: "x/hono", releases: often }], .Releases, 52, NOW) == "hono had 100+ releases in the last year"
+    // Nobody wins when both did the same.
+    assert workshop.chart_says([a.clone(), b.clone()], .Commits, 52, NOW) == "" && workshop.chart_says([], .Stars, 52, NOW) == ""
+}
+
+priv fn ask(json: str) -> (workshop.ChartAsk, str) { workshop.chart_asked(rl.V.of(json)) }
+
+test "a chart an AI asks for" {
+    let (live, ok) = ask("{\"measure\":\"commits\",\"repos\":[\"https://github.com/honojs/hono\",\"HonoJS/Hono\",\"koajs/koa\"],\"months\":3}")
+    assert ok == "" && live.repos == ["honojs/hono", "koajs/koa"] && live.weeks == 13 && live.measure == .Some(.Commits)
+    assert workshop.chart_asked(rl.V.of(workshop.chart_json(live))) == (live, "")
+    let (own, fine) = ask("{\"title\":\"Startup\",\"kind\":\"bars\",\"labels\":[\"a\",\"b\"],\"series\":[{\"name\":\"ms\",\"values\":[1.5,2]}],\"unit\":\"ms\",\"less_is_better\":true,\"source\":\"its docs\"}")
+    assert fine == "" && own.bars && own.less && workshop.chart_asked(rl.V.of(workshop.chart_json(own))) == (own, "")
+    assert ask("{\"measure\":\"beauty\",\"repos\":[\"a/b\"]}").1.contains("stars, new_stars")
+    assert ask("{\"measure\":\"stars\"}").1 != "" && ask("{\"measure\":\"stars\",\"repos\":[\"nope\"]}").1.contains("no repo")
+    assert ask("{\"labels\":[\"a\",\"b\"],\"series\":[{\"name\":\"ms\",\"values\":[1]}],\"source\":\"x\"}").1.contains("2 labels")
+    assert ask("{\"labels\":[\"a\",\"b\"],\"series\":[{\"name\":\"ms\",\"values\":[1,\"fast\"]}],\"source\":\"x\"}").1.contains("number")
+    assert ask("{\"labels\":[\"a\",\"b\"],\"series\":[{\"name\":\"ms\",\"values\":[1,2]}]}").1.contains("source")
+}

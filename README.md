@@ -14,7 +14,7 @@ curl -fsSL https://new1direction.github.io/reapolens/install | sh
 
 For Macs with an M chip and macOS 15 or newer. Free, MIT, written in [Blood](https://github.com/anomalyco/blood).
 
-[Website](https://new1direction.github.io/reapolens/) · [How it works](docs/WORKSHOP.md) · [Examples](examples/)
+[Website](https://new1direction.github.io/reapolens/) · [Repo Battle](https://new1direction.github.io/reapolens/battle/) · [How it works](docs/WORKSHOP.md) · [Examples](examples/)
 
 </div>
 
@@ -25,6 +25,22 @@ For Macs with an M chip and macOS 15 or newer. Free, MIT, written in [Blood](htt
 3. **Clicks them together.** Snap parts from different repos into something new, by hand or with your AI.
 
 ![The shelf: parts from six public repos, each with what goes in and what comes out](docs/images/shelf.jpg)
+
+## Make it yours
+
+The chat works with the Claude, ChatGPT or Gemini you already have. Say what you want, and the app changes while you look at it.
+*Take it back* undoes it.
+
+- *Give me just the chat, nothing else.*
+- *Make all the icons emojis and move the bar to the right.*
+- *Add a snake game I can open from the side.*
+
+**Drag repos into the chat** and a chart of their stars, commits, downloads and benchmarks is there at once. With two of them, press
+**Battle**: two reapers fight it out with the repos' real numbers. It [runs in your browser, too](https://new1direction.github.io/reapolens/battle/),
+for any two repos on GitHub.
+
+**Open a repo down to single functions** under **Shelf > Pieces**, take out what you want with everything it needs, or press
+**Play with it** on a piece in JavaScript or TypeScript.
 
 ## Use it from Claude Code
 
@@ -46,10 +62,15 @@ It works with every program that speaks MCP. No AI key is needed: your agent doe
 part fits what you asked. On 120 test questions the right part came first 91 times instead of 34. It can also look on GitHub for
 what your shelf doesn't have. A search costs about 0.03 cents. Paste the key in **Settings**.
 
+**Ask hundreds of projects at once.** With the same key, ask in the chat or in Claude Code *what habit trackers are out there, and what do
+people still wish for?* Jev reads up to 300 READMEs and the open issues of the biggest ones, and you get a table on your **Board**: click
+a question to keep only the projects that say yes. That takes about half a minute and costs 5 to 8 cents.
+
 ## Good to know
 
 - **It stays on your Mac.** The app goes online only for what you ask, and has no account and no tracking.
-  If you switch Jev on, TypeSafe gets what you search for and descriptions of public parts, never code or anything private.
+  If you switch Jev on, TypeSafe gets what you search for and descriptions of public parts, and
+  when you ask many projects at once, their public READMEs and issues. Never code or anything private.
 - **Licences stay with the code.** Every part remembers its repo, its commit and its licence.
 - **Parts run from** JavaScript, TypeScript, Python, C, C++, Java, Go, Rust and Rattle. Many more languages can be taken apart and read.
 - **It's early.** Blood is brand new and nobody has audited its network code. "Runs" means a part ran, not that its answer is right. See [Security](docs/SECURITY.md).

@@ -1,0 +1,378 @@
+namespace app
+
+// Draws the charts: the one of the repos in the chat, and those in answers. When something changes, the old picture turns
+// into the new one in place, so that the eye can follow what happened.
+
+/// Six colours that can be told apart, also by people who see colours differently. Checked on the cards of both looks.
+/// The colours repos have in the chat, for a dark or a light window.
+pub fn slot_colours(light: bool) -> Vec<u32> { let o: Vec<u32> = []; for c in if light { SLOTS_LIGHT } else { SLOTS_DARK } { o.push(c) }; o }
+
+const SLOTS_DARK: [u32; 6] = [0x338ced, 0xe76624, 0x00a888, 0xd28e05, 0xe24d8b, 0x9887ef]
+
+const SLOTS_LIGHT: [u32; 6] = [0x257de0, 0xf47230, 0x00b894, 0xf2a600, 0xee7fac, 0x6a4ce2]
+
+const FLIP: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.4, bounce: 0.0 }, exit: ui.motion.Spring { duration: 0.4, bounce: 0.0 } }
+
+pub fn slot_ink(slot: u64, much: f32 = 1.0) -> ui.Color needs { Skin } { ui.Color.from_rgb(if Skin.light() { SLOTS_LIGHT[slot % 6] } else { SLOTS_DARK[slot % 6] }, much) }
+
+/// Folded away, only its row of buttons stays.
+pub const CARD_FOLDED: f32 = 44.0
+
+const HEAD_H: f32 = 30.0
+
+const NOTE_H: f32 = 24.0
+
+/// How tall the chart's card on the chat page wants to be.
+pub fn card_tall(s: State, h: f32) -> f32 { if s.picks.is_empty() || s.hides("charts") { 0.0 } else if s.glass.folded { CARD_FOLDED } else { open_tall(h) } }
+
+priv fn open_tall(h: f32) -> f32 { CARD_FOLDED + HEAD_H + NOTE_H + std.num.clamp(h * 0.27, 140.0, 230.0) + 8.0 }
+
+pub fn chart_card(s: State, mut v: ui.View<Msg>, wide: f32, tall: f32) needs { Skin } {
+    let st = v.style(ui.Style { bg: .Some(card_ink()), border_w: 1.0, border: .Some(line_ink()), radius: bent(14.0), clip_children: true, fade_enter: true })
+    v.col("chart", ui.Box { w: .Fixed(wide), h: .Fixed(tall), style: st }) { mut v =>
+        v.row("bar", ui.Box { w: .Fill, h: .Fixed(CARD_FOLDED - 2.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+            let ms: Vec<(str, Msg)> = []
+            let on: Option<u64> = .None
+            for i in 0..CHART_TABS.len() { ms.push((CHART_TABS[i].label(), .Chart(.Show(CHART_TABS[i])))); if CHART_TABS[i] == s.glass.measure && !s.glass.folded { on = .Some(i) } }
+            pills(mut v, "what", ms, on)
+            v.space()
+            if !s.glass.folded && s.glass.measure.runs() {
+                let bs: Vec<(str, Msg)> = []
+                let at: Option<u64> = .None
+                for i in 0..CHART_SPANS.len() {
+                    // Only stars go back further than a year.
+                    if CHART_SPANS[i].0 == 0 && s.glass.measure != .Stars { continue }
+                    if CHART_SPANS[i].0 == s.glass.weeks || (s.glass.weeks == 0 && s.glass.measure != .Stars && CHART_SPANS[i].0 == 52) { at = .Some(bs.len()) }
+                    bs.push((CHART_SPANS[i].1.clone(), .Chart(.Back(CHART_SPANS[i].0))))
+                }
+                pills(mut v, "far", bs, at)
+            }
+            if s.picks.len() > 1 && !s.hides("battle") { push(mut v, "battle", "Battle", .Warm, .OpenLive("battle")) }
+            small_button(mut v, "fold", if s.glass.folded { "chevron.up" } else { "chevron.down" }, if s.glass.folded { "Show the chart" } else { "Fold the chart away" }, .Chart(.Fold))
+        }
+        if tall < CARD_FOLDED + 40.0 { return }
+        let room: f32 = open_tall(v.height()) - CARD_FOLDED - 8.0
+        v.col("in", ui.Box { w: .Fill, h: .Fixed(room), pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            if s.glass.now.empty() { no_chart(s, mut v, room) } else {
+                graph_view(mut v, "live", s.glass.now, s.glass.before, s.glass.flips, wide - 32.0, room, s.glass.over, late_words(s), tables_of(s).0, tables_of(s).1)
+            }
+        }
+    }
+}
+
+/// Those whose numbers are still on their way.
+priv fn late_words(s: State) -> str {
+    if !s.chart_waits() { return s.lost_words() }
+    let names: Vec<str> = []
+    for r in s.picks { if s.glass.asked.contains(std.text.ascii_lower_str(r.name)) && s.track(r.name).is_none() { let name: str = halves(r.name).1; names.push(name) } }
+    if names.is_empty() { s.lost_words() } else { "Reading ${std.text.join(names, ", ")}…" }
+}
+
+priv fn State.lost_words(s: State) -> str { if s.glass.lost.is_empty() { "" } else { "${halves(s.glass.lost[0].0).1}: ${s.glass.lost[0].1}" } }
+
+/// How many benchmark tables there are to look through; 0 for everything else.
+priv fn tables_of(s: State) -> (u64, u64) {
+    if s.glass.measure != .Benches { return (0, 0) }
+    let ts: Vec<workshop.Track> = []
+    for r in s.picks { if s.track(r.name) is .Some(t) { ts.push(t) } }
+    let n: u64 = bench_tables(ts).len()
+    (if n == 0 { 0 } else { std.num.min(s.glass.table, n - 1) }, n)
+}
+
+/// Nothing to draw: it's coming, or there is none.
+priv fn no_chart(s: State, mut v: ui.View<Msg>, room: f32) needs { Skin } {
+    v.col("none", ui.Box { w: .Fill, h: .Fixed(room - 20.0), align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+        if !s.glass.asked.is_empty() {
+            // Most are here before anybody would read this.
+            if s.chart_waits() {
+                turning(mut v, "turn", 18.0)
+                v.text("w", "Reading GitHub and npm…", say(mut v, 12.5, ui.FACE_REGULAR, soft_ink()))
+            }
+            return
+        }
+        v.text("w", if !s.glass.now.foot.is_empty() { s.glass.now.foot.clone() } else { s.lost_words() }, say(mut v, 13.0, ui.FACE_REGULAR, soft_ink()))
+        if s.glass.measure == .Benches && s.ai.is_some() && s.talker.is_empty() {
+            let names: Vec<str> = []
+            for r in s.picks { names.push(r.name.clone()) }
+            push(mut v, "look", "Look for some in their docs", .Quiet, .SayNow("Find published benchmarks for ${std.text.join(names, ", ")} in their docs and benchmark folders and chart them."))
+        }
+    }
+}
+
+/// Buttons in a row with a light behind the chosen one that slides to the next.
+priv fn pills(mut v: ui.View<Msg>, key: str, all: Vec<(str, Msg)>, on: Option<u64>) needs { Skin } {
+    let ws: Vec<f32> = []
+    let xs: Vec<f32> = []
+    let x: f32 = 0.0
+    for a in all { let w: f32 = (v.measure_text(a.0, ui.Font.sized(12.0, cut_of(ui.FACE_MEDIUM))) + 20.0).ceil(); xs.push(x); ws.push(w); x += w }
+    v.stack(key, ui.Box { w: .Fixed(x), h: .Fixed(26.0) }) { mut v =>
+        if on is .Some(i) {
+            let left: f32 = v.spring("x", xs[i], ui.motion.SETTLE)
+            let w: f32 = v.spring("w", ws[i], ui.motion.SETTLE)
+            v.row("glow", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left, right: 0.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+                v.rect("p", ui.Box { w: .Fixed(w), h: .Fixed(26.0), style: v.style(ui.Style { bg: .Some(tone(.Picked, 0x3d1014, 0xfbe3e1)), border_w: 1.0, border: .Some(hot_ink()), corners: pill(), fade_enter: true }) })
+            }
+            v.decorative()
+        }
+        v.row("all", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            for i in 0..all.len() {
+                let mine: bool = on is .Some(k) && k == i
+                let st = v.style(ui.Style { font: ui.Font.aligned(12.0, cut_of(ui.FACE_MEDIUM), .Center), corners: pill(), bg: .Some(ui.Color.clear()), color: .Some(if mine { glow_ink() } else { soft_ink() }), hover_color: .Some(text_ink()), transition: .Curve(ui.motion.SWIFT.enter) })
+                v.button_box(all[i].0, all[i].0, .Fixed(ws[i]), .Fixed(26.0), st, all[i].1.clone())
+            }
+        }
+    }
+}
+
+// ---- The picture ----
+
+/// A place inside a stack.
+priv fn at(mut v: ui.View<Msg>, x: f32, y: f32) -> ui.Box { ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: std.num.max(x, 0.0), right: 0.0, top: std.num.max(y, 0.0), bottom: 0.0 } } }
+
+/// A chart with its sentence above and what's worth knowing below. `late` says what's still missing, `tables` which of how
+/// many this is.
+pub fn graph_view(mut v: ui.View<Msg>, key: str, g: Graph, before: Graph, flips: u64, w: f32, h: f32, over: Option<(str, u64)>, late: str = "", table: u64 = 0, tables: u64 = 0) needs { Skin } {
+    v.col(key, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Fixed(HEAD_H), align: .Center, gap: 12.0 }) { mut v =>
+            one_line(mut v, "says", if g.says.is_empty() { g.unit.clone() } else { g.says.clone() }, 14.5, ui.FACE_SEMIBOLD, text_ink())
+            if tables > 1 {
+                small_button(mut v, "prev", "chevron.left", "The table before", .Chart(.Table((table + tables - 1) % tables)))
+                v.text("n", "${table + 1} of ${tables}", say(mut v, 11.5, ui.FACE_REGULAR, soft_ink()))
+                small_button(mut v, "next", "chevron.right", "The next table", .Chart(.Table((table + 1) % tables)))
+            }
+            if !g.says.is_empty() { v.text("unit", trimmed(g.unit, w * 0.42, 11.5, 1), say(mut v, 11.5, ui.FACE_REGULAR, faint_ink())) }
+        }
+        let tall: f32 = h - HEAD_H - NOTE_H
+        if g.bars.is_empty() { graph_lines(mut v, key, g, before, flips, w, tall, over) } else { graph_bars(mut v, g, w, tall) }
+        v.row("foot", ui.Box { w: .Fill, h: .Fixed(NOTE_H), align: .Center, gap: 8.0 }) { mut v =>
+            // Which colour is what, when the bars don't say it themselves.
+            if !g.bars.is_empty() { for l in g.lines { v.row(l.key, ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v => dot(mut v, "d", slot_ink(l.slot)); v.text("w", trimmed(l.name, 120.0, 11.5, 1), say(mut v, 11.5, ui.FACE_MEDIUM, soft_ink())) } } }
+            let words: str = if !late.is_empty() { late.clone() } else if g.more > 0 { "${g.foot} ${workshop.count(g.more, "more row")} in it." } else { g.foot.clone() }
+            if late.starts_with("Reading ") { turning(mut v, "turn", 11.0) }
+            one_line(mut v, "w", words, 11.5, ui.FACE_REGULAR, faint_ink())
+        }
+    }
+}
+
+priv fn number_at(y: f64) -> str { number_words(if y.abs() >= 100.0 { y.round() } else { y }) }
+
+priv fn graph_lines(mut v: ui.View<Msg>, key: str, g: Graph, before: Graph, flips: u64, w: f32, h: f32, over: Option<(str, u64)>) needs { Skin } {
+    let t: f32 = std.num.clamp(v.spring("$key-flip", flips.to_f32(), FLIP) - flips.to_f32() + 1.0, 0.0, 1.0)
+    let small = ui.Font.sized(11.5, cut_of(ui.FACE_SEMIBOLD))
+    let ends: Vec<(str, str)> = []
+    let side: f32 = 60.0
+    for l in g.lines {
+        let (name, much) = (trimmed(l.name, 96.0, 11.5, 1), workshop.short_number(l.ys[l.ys.len() - 1]))
+        side = std.num.max(side, v.measure_text(name, small) + v.measure_text(much, small) + 24.0)
+        ends.push((name, much))
+    }
+    let left: f32 = 42.0
+    let top: f32 = 8.0
+    let low: f32 = 20.0
+    let across: f32 = w - left - side
+    let down: f32 = h - top - low
+    let high: f64 = g.high - g.low
+    v.stack("plot", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        // The scale: few lines, hardly there.
+        let steps: Vec<f64> = []
+        let y: f64 = g.low
+        while y <= g.high + g.step * 0.01 && steps.len() < 9 { steps.push(y); y += g.step }
+        let grid: ui.Color = line_ink()
+        v.canvas_static("grid", ui.Size { w, h }) { mut c =>
+            for x in steps {
+                let up: f32 = top + down * (1.0 - ((x - g.low) / high).to_f32())
+                c.line(ui.canvas.Pt.new(left, up), ui.canvas.Pt.new(left + across, up), ui.canvas.StrokeStyle { width: 1.0, ink: grid })
+            }
+        }
+        v.decorative()
+        for x in steps {
+            let up: f32 = top + down * (1.0 - ((x - g.low) / high).to_f32())
+            v.row("y${workshop.short_number(x)}", at(mut v, 0.0, up - 8.0)) { mut v => v.text_box("w", workshop.short_number(x), .Fixed(left - 9.0), .Fixed(16.0), v.style(ui.Style { font: ui.Font.aligned(11.0, cut_of(ui.FACE_REGULAR), .Right), color: .Some(faint_ink()) })) }
+            v.decorative()
+        }
+        for m in g.marks {
+            let wide: f32 = v.measure_text(m.1, ui.Font.sized(11.0, cut_of(ui.FACE_REGULAR)))
+            let x: f32 = std.num.clamp(left + across * m.0 - wide / 2.0, left - 6.0, left + across - wide)
+            v.row("x${m.1}", at(mut v, x, h - 16.0)) { mut v => v.text("w", m.1, say(mut v, 11.0, ui.FACE_REGULAR, faint_ink())) }
+            v.decorative()
+        }
+        // Where every line is now: on its way from the old picture, just coming, or just leaving.
+        let drawn: Vec<(Vec<(f32, f32)>, ui.Color, f32)> = []
+        for l in before.lines {
+            if g.lines.any({ n => n.key == l.key }) || t >= 0.5 { continue }
+            drawn.push((points(l, before, left, top, across, down), slot_ink(l.slot, 1.0 - t * 2.0), 1.0))
+        }
+        for l in g.lines {
+            let to: Vec<(f32, f32)> = points(l, g, left, top, across, down)
+            let old: Option<Vec<(f32, f32)>> = .None
+            for b in before.lines { if b.key == l.key && b.ys.len() == l.ys.len() { old = .Some(points(b, before, left, top, across, down)) } }
+            if old is .Some(from) {
+                // Lines that begin later than before have fewer points; both end today.
+                let less: u64 = std.num.min(from.len(), to.len())
+                for i in 0..less {
+                    let (a, b) = (from.len() - less + i, to.len() - less + i)
+                    to[b] = (to[b].0, from[a].1 + (to[b].1 - from[a].1) * t)
+                }
+                drawn.push((to, slot_ink(l.slot), 1.0))
+            } else {
+                drawn.push((to, slot_ink(l.slot), t))
+            }
+        }
+        let cross: Option<u64> = if over is .Some(o) && o.0 == key && o.1 < g.times.len() { .Some(o.1) } else { .None }
+        let card: ui.Color = card_ink()
+        let hair: ui.Color = faint_ink()
+        let n: u64 = if g.lines.is_empty() { 1 } else { g.lines[0].ys.len() }
+        v.canvas("lines", ui.Size { w, h }) { mut c, _ =>
+            if cross is .Some(i) {
+                let x: f32 = left + across * i.to_f32() / std.num.max(n - 1, 1).to_f32()
+                c.line(ui.canvas.Pt.new(x, top), ui.canvas.Pt.new(x, top + down), ui.canvas.StrokeStyle { width: 1.0, ink: hair })
+            }
+            for d in drawn {
+                // A new line runs in from the left.
+                let far: f32 = (d.0.len() - 1).to_f32() * d.2
+                for i in 1..d.0.len() {
+                    if i.to_f32() - 1.0 >= far { break }
+                    let part: f32 = std.num.min(far - (i - 1).to_f32(), 1.0)
+                    let (a, b) = (d.0[i - 1], d.0[i])
+                    c.line(ui.canvas.Pt.new(a.0, a.1), ui.canvas.Pt.new(a.0 + (b.0 - a.0) * part, a.1 + (b.1 - a.1) * part), ui.canvas.StrokeStyle { width: 2.0, ink: d.1, caps: ui.CAP_ROUND })
+                }
+                if d.2 >= 1.0 && !d.0.is_empty() { knob(mut c, d.0[d.0.len() - 1], d.1, card) }
+                if cross is .Some(i) && i + d.0.len() >= n && d.2 >= 1.0 { knob(mut c, d.0[i + d.0.len() - n], d.1, card) }
+            }
+        }
+        v.describe(0, spoken(g))
+        // Names at the ends, pushed apart when lines end close to each other.
+        let ys: Vec<f32> = []
+        for l in g.lines { ys.push(top + down * (1.0 - ((l.ys[l.ys.len() - 1] - g.low) / high).to_f32())) }
+        let place: Vec<f32> = apart(ys, 16.0, top + 4.0, top + down + 6.0)
+        for i in 0..g.lines.len() {
+            let y: f32 = v.spring("$key-end-${g.lines[i].key}", place[i], FLIP)
+            v.row("end-${g.lines[i].key}", at(mut v, left + across + 10.0, y - 8.0)) { mut v =>
+                v.row("e", ui.Box { w: .Hug, h: .Fixed(16.0), align: .Center, gap: 5.0, style: v.style(ui.Style { fade_enter: true }) }) { mut v =>
+                    v.text("n", ends[i].0, say(mut v, 11.5, ui.FACE_SEMIBOLD, text_ink()))
+                    v.text("m", ends[i].1, say(mut v, 11.5, ui.FACE_REGULAR, soft_ink()))
+                }
+            }
+            v.decorative()
+        }
+        if cross is .Some(i) { tip(mut v, g, i, left + across * i.to_f32() / std.num.max(n - 1, 1).to_f32(), w, h) }
+        v.on_input(|move e| pointed(e, key, left, across, n, g.snap, over))
+    }
+}
+
+/// The end of a line, with a rim so that it stays apart from the others.
+priv fn knob(mut c: ui.canvas.Ctx, p: (f32, f32), ink: ui.Color, rim: ui.Color) {
+    let m = ui.canvas.Pt.new(p.0, p.1)
+    c.arc(m, 3.0, 0.0, ui.motion.TAU, ui.canvas.StrokeStyle { width: 6.0, ink: rim })
+    c.arc(m, 2.0, 0.0, ui.motion.TAU, ui.canvas.StrokeStyle { width: 4.0, ink })
+}
+
+/// A line's points in the picture. It begins where there's something to draw.
+priv fn points(l: GraphLine, g: Graph, left: f32, top: f32, across: f32, down: f32) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    let last: f32 = std.num.max(l.ys.len() - 1, 1).to_f32()
+    for i in l.from..l.ys.len() { out.push((left + across * i.to_f32() / last, top + down * (1.0 - ((l.ys[i] - g.low) / (g.high - g.low)).to_f32()))) }
+    out
+}
+
+/// Moves labels as little as it takes for them to stand `gap` apart, between `top` and `low`.
+pub fn apart(ys: Vec<f32>, gap: f32, top: f32, low: f32) -> Vec<f32> {
+    let order: Vec<(f32, u64)> = []
+    for i in 0..ys.len() { order.push((ys[i], i)) }
+    // There are six at most.
+    for a in 0..order.len() { for b in a + 1..order.len() { if order[b].0 < order[a].0 { let x: (f32, u64) = order[a]; order[a] = order[b]; order[b] = x } } }
+    let out: Vec<f32> = ys.clone()
+    let at: f32 = top - gap
+    for o in order { at = std.num.max(at + gap, o.0); out[o.1] = at }
+    // Those that were pushed out at the bottom push back.
+    let most: f32 = low
+    for k in 0..order.len() { let i: u64 = order[order.len() - 1 - k].1; if out[i] > most { out[i] = most }; most = out[i] - gap }
+    out
+}
+
+/// Where on the time axis the mouse is.
+priv fn pointed(e: ui.InputEvent, key: str, left: f32, across: f32, n: u64, snap: u64, over: Option<(str, u64)>) -> ui.Reply<Msg> {
+    match e.kind {
+        .Move => {
+            let far: f32 = (e.x - left) / across
+            if far < -0.03 || far > 1.03 || n < 2 { return if over.is_some() { .Send(.Chart(.Off)) } else { .Pass } }
+            let i: u64 = (std.num.clamp(far, 0.0, 1.0) * (n - 1).to_f32() / snap.to_f32()).round().to_u64() * snap
+            if over is .Some(o) && o.0 == key && o.1 == i { .Pass } else { .Send(.Chart(.Over(key.clone(), std.num.min(i, n - 1)))) }
+        },
+        .Leave => if over.is_some() { .Send(.Chart(.Off)) } else { .Pass },
+        _ => .Pass,
+    }
+}
+
+/// All numbers of one moment, the biggest first.
+priv fn tip(mut v: ui.View<Msg>, g: Graph, i: u64, x: f32, w: f32, h: f32) needs { Skin } {
+    let rows: Vec<(f64, str, u64)> = []
+    for l in g.lines { if i >= l.from && i < l.ys.len() { rows.push((l.ys[i], l.name.clone(), l.slot)) } }
+    for a in 0..rows.len() { for b in a + 1..rows.len() { if rows[b].0 > rows[a].0 { let z: (f64, str, u64) = rows[a].clone(); rows[a] = rows[b].clone(); rows[b] = z } } }
+    let wide: f32 = v.measure_text(g.times[i], ui.Font.sized(11.0, cut_of(ui.FACE_REGULAR)))
+    for r in rows { wide = std.num.max(wide, v.measure_text(trimmed(r.1, 130.0, 12.0, 1), ui.Font.sized(12.0, cut_of(ui.FACE_REGULAR))) + v.measure_text(number_at(r.0), ui.Font.sized(12.0, cut_of(ui.FACE_SEMIBOLD))) + 34.0) }
+    wide = (wide + 24.0).ceil()
+    let tall: f32 = 30.0 + rows.len().to_f32() * 18.0
+    let left: f32 = if x + 14.0 + wide > w { x - 14.0 - wide } else { x + 14.0 }
+    v.col("tip", at(mut v, left, std.num.clamp((h - tall) * 0.3, 0.0, 40.0))) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(lift_ink()), border_w: 1.0, border: .Some(edge_ink()), radius: bent(9.0), shadow_blur: 18.0, shadow_dy: 5.0, shadow_alpha: 0.35, pad: ui.Insets.xy(12.0, 7.0), fade_enter: true })
+        v.col("b", ui.Box { w: .Fixed(wide), h: .Fixed(tall), style: st }) { mut v =>
+            v.text_box("t", g.times[i], .Fill, .Fixed(16.0), say(mut v, 11.0, ui.FACE_REGULAR, soft_ink()))
+            for k in 0..rows.len() {
+                v.row_ix(k, ui.Box { w: .Fill, h: .Fixed(18.0), align: .Center, gap: 7.0 }) { mut v =>
+                    dot(mut v, "d", slot_ink(rows[k].2))
+                    one_line(mut v, "n", rows[k].1, 12.0, ui.FACE_REGULAR, soft_ink())
+                    v.text("m", number_at(rows[k].0), say(mut v, 12.0, ui.FACE_SEMIBOLD, text_ink()))
+                }
+            }
+        }
+    }
+    v.decorative()
+}
+
+/// A chart in words, for those who can't see it.
+pub fn spoken(g: Graph) -> str {
+    let o: Vec<str> = []
+    if !g.says.is_empty() { o.push(g.says.clone()) }
+    for l in g.lines { if !l.ys.is_empty() { o.push("${l.name}: from ${number_at(l.ys[l.from])} to ${number_at(l.ys[l.ys.len() - 1])}") } }
+    for b in g.bars { o.push("${b.name} ${b.said}") }
+    std.text.join(o, ". ")
+}
+
+/// Bars from the left, with their numbers at the end. Nothing has to be pointed at.
+priv fn graph_bars(mut v: ui.View<Msg>, g: Graph, w: f32, h: f32) needs { Skin } {
+    let names: f32 = 40.0
+    let nums: f32 = 30.0
+    for b in g.bars {
+        names = std.num.max(names, std.num.min(v.measure_text(b.name, ui.Font.sized(12.5, cut_of(ui.FACE_MEDIUM))) + 4.0, w * 0.36))
+        nums = std.num.max(nums, v.measure_text(b.said, ui.Font.sized(12.0, cut_of(ui.FACE_SEMIBOLD))) + 12.0)
+    }
+    let room: f32 = std.num.max(w - names - std.num.min(nums, w * 0.36) - 16.0, 60.0)
+    let each: f32 = std.num.min(h / g.bars.len().to_f32(), 34.0)
+    let thick: f32 = std.num.clamp(each * 0.5, 6.0, 14.0)
+    v.col("bars", ui.Box { w: .Fill, h: .Fixed(h), justify: .Center }) { mut v =>
+        for i in 0..g.bars.len() {
+            let b: view GraphBar = g.bars[i]
+            v.row(b.key, ui.Box { w: .Fill, h: .Fixed(each), align: .Center, gap: 10.0, style: v.style(ui.Style { animate: true, fade_enter: true }) }) { mut v =>
+                v.text_box("n", trimmed(b.name, names, 12.5, 1), .Fixed(names), .Fixed(17.0), v.style(ui.Style { font: ui.Font.aligned(12.5, cut_of(ui.FACE_MEDIUM), .Right), color: .Some(if b.slot.is_some() { text_ink() } else { soft_ink() }) }))
+                let far: f32 = v.spring("far", std.num.max(room * b.much, 3.0), FLIP)
+                v.rect("b", ui.Box { w: .Fixed(far), h: .Fixed(thick), style: v.style(ui.Style { bg: .Some(if b.slot is .Some(k) { slot_ink(k) } else { edge_ink() }), radius: bent(4.0) }) })
+                v.text("m", b.said, say(mut v, 12.0, ui.FACE_SEMIBOLD, if b.slot.is_some() { text_ink() } else { soft_ink() }))
+            }
+        }
+    }
+    v.describe(0, spoken(g))
+}
+
+/// A chart in an answer.
+pub fn drawn_chart(s: State, mut v: ui.View<Msg>, key: str, c: workshop.ChartAsk, room: f32) needs { Skin } {
+    let g: Graph = s.graph_asked(c)
+    let tall: f32 = HEAD_H + NOTE_H + if g.bars.is_empty() { 170.0 } else { std.num.clamp(g.bars.len().to_f32() * 27.0, 60.0, 330.0) }
+    v.col(key, ui.Box { w: .Fill, h: .Fixed(tall + 16.0), pad: ui.Insets { left: 14.0, right: 14.0, top: 6.0, bottom: 8.0 }, style: v.style(ui.Style { bg: .Some(card_ink()), border_w: 1.0, border: .Some(line_ink()), radius: bent(11.0), fade_enter: true }) }) { mut v =>
+        if g.empty() {
+            v.row("w", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => if s.glass.asked.is_empty() { v.text("t", "Its numbers couldn't be read again.", say(mut v, 12.5, ui.FACE_REGULAR, soft_ink())) } else { turning(mut v, "turn", 16.0) } }
+        } else {
+            graph_view(mut v, key, g, Graph {}, 1, room - 30.0, tall, s.glass.over)
+        }
+    }
+}

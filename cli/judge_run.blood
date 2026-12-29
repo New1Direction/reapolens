@@ -34,19 +34,77 @@ pub fn like_a_jev_key(text: str) -> bool {
     true
 }
 
-/// How likely each of `many` things does what was asked, in percent.
-fn ask_jev(body: str, many: u64, key: str) -> Vec<u64> needs { http.Client } fails { rl.Thrown } {
-    let limits = http.ClientTimeout { connect_ms: 3000, headers_ms: JEV_MS, total_ms: JEV_MS, idle_ms: JEV_MS }
-    let req: http.ClientRequest = try { http.ClientRequest.post(workshop.JEV_URL).with_json_body(body).with_timeout(limits).with_bearer(key)? } catch { _ => fail thrown("the TypeSafe key has characters a request can't carry") }
-    // No redirects: following one could hand the key to somebody else.
-    let resp: http.ClientResponse = http.Client.execute(req) catch { e => fail thrown(if timed_out(e) { "Jev didn't answer in time" } else { "Jev couldn't be reached" }) }
+/// A question for Jev. `total_ms`: how long it may take, from when the first of its batch goes out.
+fn jev_request(body: str, key: str, total_ms: u64) -> http.ClientRequest fails { rl.Thrown } {
+    let limits = http.ClientTimeout { connect_ms: 3000, headers_ms: std.num.min(JEV_MS, total_ms), total_ms, idle_ms: JEV_MS }
+    try { http.ClientRequest.post(workshop.JEV_URL).with_json_body(body).with_timeout(limits).with_bearer(key)? } catch { _ => fail thrown("the TypeSafe key has characters a request can't carry") }
+}
+
+/// What Jev said, or why it didn't say anything.
+fn jev_reply(got: Result<http.ClientResponse, http.ClientError>) -> str fails { rl.Thrown } {
+    let resp: http.ClientResponse = match got { .Ok(r) => r, .Err(e) => fail thrown(if timed_out(e) { "Jev didn't answer in time" } else { "Jev couldn't be reached" }) }
     match resp.status {
-        200 => workshop.fits_in(std.text.from_utf8_lossy(resp.bytes()), many) ?? fail thrown("Jev's answer had holes in it"),
-        401 | 403 => fail thrown("Jev doesn't take the TypeSafe key"),
-        402 => fail thrown("the TypeSafe account has no credit left"),
+        200 => std.text.from_utf8_lossy(resp.bytes()),
+        401 | 403 => fail thrown(JEV_NO_KEY),
+        402 => fail thrown(JEV_NO_CREDIT),
         429 => fail thrown("Jev gets too many questions right now"),
         _ => fail thrown("Jev answered HTTP ${resp.status}"),
     }
+}
+
+/// Asking again won't help with these.
+const JEV_NO_KEY: str = "Jev doesn't take the TypeSafe key"
+const JEV_NO_CREDIT: str = "the TypeSafe account has no credit left"
+
+/// How likely each of `many` things does what was asked, in percent.
+fn ask_jev(body: str, many: u64, key: str) -> Vec<u64> needs { http.Client } fails { rl.Thrown } {
+    // No redirects: following one could hand the key to somebody else.
+    let said: str = jev_reply(try http.Client.execute(jev_request(body, key, JEV_MS)?))?
+    workshop.fits_in(said, many) ?? fail thrown("Jev's answer had holes in it")
+}
+
+/// So many questions are on their way at a time, and so many go out in one batch.
+const JEV_MANY: u64 = 8
+const JEV_BATCH: u64 = 48
+const JEV_BATCH_MS: u64 = 25000
+
+/// Hundreds of questions, with the answers in their order: "" for one that didn't come. What fails for a moment is asked
+/// again, and what won't get better stops the rest. The second is why some are missing, or "".
+fn ask_jev_all(bodies: Vec<str>, key: str, until: u64) -> (Vec<str>, str) needs { http.Client, std.sys.Clock } {
+    let out: Vec<str> = []
+    for _ in bodies { out.push("") }
+    let why: str = ""
+    // The first goes alone: when that one can't be asked, none can.
+    let left: Vec<u64> = []
+    for i in 0..bodies.len() { left.push(i) }
+    let size: u64 = 1
+    let tries: u64 = 0
+    while !left.is_empty() {
+        if now_s() >= until { why = "time ran out"; break }
+        let next: Vec<u64> = left.slice(0, std.num.min(size, left.len()))
+        let rest: Vec<u64> = left.slice(next.len(), left.len())
+        let reqs: Vec<http.ClientRequest> = []
+        for i in next { reqs.push(jev_request(bodies[i], key, JEV_BATCH_MS) catch { e => return (out, e.msg.clone()) }) }
+        let got: Vec<Result<http.ClientResponse, http.ClientError>> = http.Client.execute_all(reqs, JEV_MANY)
+        let came: u64 = 0
+        for n in 0..next.len() {
+            match try jev_reply(got[n].clone()) {
+                .Ok(said) => { out[next[n]] = said.clone(); came += 1 },
+                .Err(e) => {
+                    why = e.msg.clone()
+                    if why == JEV_NO_KEY || why == JEV_NO_CREDIT { return (out, why) }
+                    rest.push(next[n])
+                },
+            }
+        }
+        left = rest.clone()
+        if came == next.len() { size = JEV_BATCH; continue }
+        // Four rounds with something missing are enough.
+        tries += 1
+        if tries >= 4 { break }
+        std.sys.Clock.sleep(std.time.nanos(tries * 1500000000))
+    }
+    (out, if left.is_empty() { "" } else { why })
 }
 
 /// "" when the key works, else what's wrong. Costs next to nothing.

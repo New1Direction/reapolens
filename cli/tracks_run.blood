@@ -1,0 +1,323 @@
+namespace repolen
+
+// Reads what the charts draw: star history, commits, releases and the README from GitHub, downloads and size from npm.
+// It takes two rounds: what comes first is told at once, so that a chart is there in a second and gets the rest a little later.
+
+/// So long numbers are as good as new. They end yesterday anyway.
+const TRACKS_KEEP: u64 = 6 * 3600
+
+const MOST_TRACKS: u64 = 60
+
+/// One answer of GitHub's star history has so many weeks, whatever it's asked for (seen 2026-12-28). The first two are a year.
+const HISTORY_WEEKS: u64 = 30
+
+const ANSWERS: u64 = 7
+
+/// The npm registry wants no more than this from anybody.
+const NPM: str = "https://registry.npmjs.org"
+
+priv fn tracks_path(shelf: str) -> str { "${workshop.folder_of(shelf)}/app-tracks.json" }
+
+/// Everything that was read in the last hours.
+pub fn kept_tracks(shelf: str, now: u64) -> Vec<workshop.Track> needs { std.sys.Fs } {
+    let out: Vec<workshop.Track> = []
+    for v in rl.V.of(rl.json_parse(std.sys.Fs.read_text(tracks_path(shelf)) ?? "") ?? "[]").list() {
+        if workshop.track_from(v) is .Some(t) && t.at <= now && t.at + TRACKS_KEEP > now { out.push(t) }
+    }
+    out
+}
+
+priv fn keep_tracks(shelf: str, fresh: Vec<workshop.Track>, now: u64) needs { std.sys.Fs } {
+    let rows: Vec<str> = []
+    // What GitHub didn't answer is asked again next time.
+    for t in fresh { if t.missing.is_empty() { rows.push(workshop.track_json(t)) } }
+    if rows.is_empty() { return }
+    for k in kept_tracks(shelf, now) {
+        if rows.len() < MOST_TRACKS && !fresh.any({ t => same_repo(t.repo, k.repo) }) { rows.push(workshop.track_json(k)) }
+    }
+    try { write_whole(tracks_path(shelf), rl.json_arr(rows))? } catch { rl.Thrown { .. } => {} }
+}
+
+priv struct Begun { slug: str, track: workshop.Track, pages: u64 = 1, manifest: str = "", readme: str = "", again: bool = false, open: bool = false, why: str = "" }
+
+priv fn first_asks(slug: str) -> Vec<str> {
+    let base: str = "https://api.github.com/repos/$slug"
+    let stars: str = "$base/stargazers/history?per_page=$HISTORY_WEEKS"
+    [base.clone(), stars.clone(), "$base/stats/participation", "$base/releases?per_page=100", raw_url(slug, "README.md"), raw_url(slug, "package.json"), "$stars&page=2"]
+}
+
+priv fn plain_get(url: str) -> http.ClientRequest { github_get(url, "", "application/json") ?? http.ClientRequest.get(url) }
+
+/// The numbers of these repos. `told` gets every one as soon as there's something to draw, and once more when it's whole.
+pub fn read_tracks(slugs: Vec<str>, token: str, shelf: str, told: |workshop.Track| -> ()) -> Vec<(str, str)> needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    let now: u64 = now_seconds()
+    let kept: Vec<workshop.Track> = kept_tracks(shelf, now)
+    let begun: Vec<Begun> = []
+    let faults: Vec<(str, str)> = []
+    for s in slugs {
+        let slug: str = workshop.repo_meant(s)
+        if slug.is_empty() { faults.push((s.clone(), "that's no repo on GitHub")); continue }
+        let here: bool = false
+        for k in kept { if same_repo(k.repo, slug) { told(k); here = true } }
+        if !here { begun.push(Begun { slug: slug.clone(), track: workshop.Track { repo: slug, at: now } }) }
+    }
+    if begun.is_empty() { return faults }
+    let urls: Vec<str> = []
+    for b in begun {
+        for u in first_asks(b.slug) { urls.push(u.clone()) }
+    }
+    let first: Vec<(u16, str)> = ask_plain(urls, token)
+    for i in 0..begun.len() {
+        let slug: str = begun[i].slug.clone()
+        let a: Vec<(u16, str)> = first.slice(i * ANSWERS, (i + 1) * ANSWERS)
+        // A repo with a new name answers with where it went. That happens rarely, so it costs a round of its own.
+        if a[0].0 == 301 || a[0].0 == 307 || a[0].0 == 308 {
+            begun[i].why = "it has a new name on GitHub"
+            try { if repo_now(slug, token)? is .Some(r) && !same_repo(r.name, slug) {
+                a = ask_plain(first_asks(r.name), token)
+                // It keeps the name it was asked for: the window knows it by that.
+                begun[i].slug = r.name.clone()
+            } } catch { rl.Thrown { .. } => {} }
+        }
+        if a[0].0 != 200 {
+            begun[i].why = match a[0].0 { 404 | 451 => "GitHub has no public repo with that name", 403 | 429 => LIMIT.clone(), 0 => "GitHub could not be reached", _ => if begun[i].why.is_empty() { "GitHub answered HTTP ${a[0].0}" } else { begun[i].why.clone() } }
+            continue
+        }
+        begun[i].why = ""
+        let v = rl.V.of(rl.json_parse(a[0].1) ?? "{}")
+        let r: workshop.Repo = workshop.repo_github(v)
+        begun[i].open = !v.get("private").truthy()
+        begun[i].track.stars = r.stars
+        begun[i].track.born = r.born
+        let days: Vec<(u64, u64)> = []
+        if a[1].0 == 200 {
+            days = workshop.star_days(rl.V.of(rl.json_parse(a[1].1) ?? "[]"))
+            if a[6].0 == 200 { for d in workshop.star_days(rl.V.of(rl.json_parse(a[6].1) ?? "[]")) { days.push(d) } } else { begun[i].track.missing.push("star history") }
+            begun[i].track.weeks = workshop.by_week(days, now)
+            for d in days { if d.0 == now / 86400 { begun[i].track.today = d.1 } }
+        } else { begun[i].track.missing.push("star history") }
+        if a[2].0 == 200 {
+            for n in rl.V.of(rl.json_parse(a[2].1) ?? "{}").get("all").list() { begun[i].track.commits.push(std.num.max(n.num0(), 0.0).to_u64()) }
+        } else { begun[i].again = a[2].0 == 202 }
+        if begun[i].track.commits.is_empty() { begun[i].track.missing.push("commits") }
+        if a[3].0 == 200 { for x in workshop.release_times(rl.V.of(rl.json_parse(a[3].1) ?? "[]")) { begun[i].track.releases.push(x.0) } } else { begun[i].track.missing.push("releases") }
+        if a[4].0 == 200 { begun[i].track.benches = workshop.benches_in(a[4].1); begun[i].readme = a[4].1.clone() }
+        if a[5].0 == 200 { begun[i].manifest = a[5].1.clone() }
+        let weeks: u64 = if r.born > 0 && r.born < now { (now - r.born) / (7 * 86400) + 1 } else { 0 }
+        begun[i].pages = if a[1].0 == 200 { std.num.min(weeks / HISTORY_WEEKS + 1, 36) } else { 0 }
+        told(begun[i].track)
+    }
+    // The second round: older stars, what npm knows, and commits that GitHub had to count first.
+    let more: Vec<str> = []
+    let whose: Vec<(u64, u64)> = []
+    for i in 0..begun.len() {
+        if !begun[i].why.is_empty() { faults.push((begun[i].track.repo.clone(), begun[i].why.clone())); continue }
+        let base: str = "https://api.github.com/repos/${begun[i].slug}"
+        // Without a key GitHub gives sixty answers an hour, and the years before the last one aren't worth ten of them.
+        if begun[i].pages > 2 && !token.is_empty() && !begun[i].track.missing.contains("star history") { for p in 3..begun[i].pages + 1 { more.push("$base/stargazers/history?per_page=$HISTORY_WEEKS&page=$p"); whose.push((i, 1)) } }
+        // A private repo's name is nobody's business.
+        if begun[i].open { for n in workshop.npm_names(begun[i].slug, begun[i].manifest, begun[i].readme) { more.push("$NPM/$n/latest"); whose.push((i, 2)) } }
+        if begun[i].again { more.push("$base/stats/participation"); whose.push((i, 3)) }
+    }
+    if !token.is_empty() {
+        let who: Vec<u64> = []
+        let asks: Vec<str> = []
+        for i in 0..begun.len() { if begun[i].why.is_empty() && begun[i].track.missing.contains("releases") { who.push(i); asks.push(workshop.releases_question(begun[i].slug)) } }
+        let said: Vec<str> = if asks.is_empty() { [] } else { ask_graphql(asks, token) }
+        for k in 0..said.len() {
+            if workshop.releases_answered(rl.V.of(said[k])) is .Some(at) { begun[who[k]].track.releases = at; begun[who[k]].track.missing.retain { m => m != "releases" } }
+        }
+    }
+    let older: Vec<(u64, Vec<(u64, u64)>)> = []
+    let packs: Vec<(u64, workshop.Packed)> = []
+    let second: Vec<(u16, str)> = ask_plain(more, token)
+    for k in 0..second.len() {
+        let (i, what) = whose[k]
+        if second[k].0 != 200 {
+            // Half a history would end in a cliff.
+            if what == 1 && !begun[i].track.missing.contains("star history") { begun[i].track.missing.push("star history") }
+            continue
+        }
+        let v = rl.V.of(rl.json_parse(second[k].1) ?? "{}")
+        match what {
+            1 => older.push((i, workshop.star_days(v))),
+            2 => if !packs.any({ p => p.0 == i }) && workshop.is_packed_from(v, begun[i].slug) {
+                packs.push((i, workshop.packed(v)))
+            },
+            _ => commits_into(mut begun[i].track, v),
+        }
+    }
+    for i in 0..begun.len() {
+        if !begun[i].why.is_empty() { continue }
+        let days: Vec<(u64, u64)> = []
+        for o in older { if o.0 == i { for d in o.1 { days.push(d) } } }
+        if !days.is_empty() && !begun[i].track.missing.contains("star history") {
+            // The newer weeks are here already, so the older ones go in front of them.
+            let newer: u64 = begun[i].track.weeks.len()
+            let all: Vec<u64> = workshop.by_week(days, now)
+            if all.len() > newer {
+                let whole: Vec<u64> = all.slice(0, all.len() - newer)
+                // A week in which one answer ends and the other begins has days in both.
+                for w in begun[i].track.weeks { whole.push(w) }
+                for x in 0..newer { whole[whole.len() - newer + x] += all[all.len() - newer + x] }
+                begun[i].track.weeks = whole
+            }
+        }
+    }
+    if !packs.is_empty() {
+        let asks: Vec<str> = []
+        for p in packs { asks.push("https://api.npmjs.org/downloads/range/last-year/${p.1.name}") }
+        let got: Vec<(u16, str)> = ask_plain(asks, "")
+        for k in 0..packs.len() {
+            let p: workshop.Packed = packs[k].1.clone()
+            if got[k].0 == 200 { p.weeks = workshop.npm_weeks(rl.V.of(rl.json_parse(got[k].1) ?? "{}")) }
+            begun[packs[k].0].track.pack = .Some(p)
+        }
+    }
+    let whole: Vec<workshop.Track> = []
+    for b in begun { if b.why.is_empty() { told(b.track); whole.push(b.track.clone()) } }
+    keep_tracks(shelf, whole, now)
+    faults
+}
+
+priv fn commits_into(mut t: workshop.Track, v: rl.V) {
+    let all: Vec<u64> = []
+    for n in v.get("all").list() { all.push(std.num.max(n.num0(), 0.0).to_u64()) }
+    if all.is_empty() { return }
+    t.commits = all
+    t.missing.retain { m => m != "commits" }
+}
+
+/// Every answer as it came. The key goes to GitHub and to nobody else.
+priv fn ask_plain(urls: Vec<str>, token: str) -> Vec<(u16, str)> needs { http.Client } {
+    let reqs: Vec<http.ClientRequest> = []
+    for u in urls {
+        let ours: bool = u.starts_with("https://api.github.com/") || u.starts_with("https://raw.githubusercontent.com/")
+        reqs.push(if ours { (github_get(u, token, if u.starts_with("https://api") { "application/vnd.github+json" } else { "*/*" }) ?? http.ClientRequest.get(u)).with_max_response_bytes(4194304) } else { plain_get(u).with_max_response_bytes(4194304) })
+    }
+    let out: Vec<(u16, str)> = []
+    for r in http.Client.execute_all(reqs, 12) {
+        if r is .Ok(resp) { out.push((resp.status, if resp.status == 200 { std.text.from_utf8_lossy(resp.bytes()) } else { "" })) } else { out.push((0, "")) }
+    }
+    out
+}
+
+// ---- For the agent in the chat ----
+
+const CHART_TOOL: str = """
+[{
+    "name": "show_chart",
+    "description": "Puts a chart into your answer, drawn by the window: lines or bars the user can point at. Two ways. (1) `measure` and `repos`: the window reads the real numbers itself and you get them back, too. stars and new_stars from GitHub, commits a week, releases, downloads and size (npm packages only), benchmarks (tables that stand in the READMEs). (2) `labels` and `series` with your own numbers, for anything else, such as benchmarks you read in a repo's docs. Then `source` has to say where every number is from; never chart numbers from memory or estimates. To change a chart, call it again with all of it: other months, bars instead of a line, fewer series. Repos in the chat already have a chart above the message box, so draw one when it shows something else or something was asked about it.",
+    "inputSchema": { "type": "object", "properties": {
+        "title": { "type": "string", "description": "What the chart shows, at most eight words. With a measure it can be left out" },
+        "measure": { "type": "string", "enum": ["stars", "new_stars", "commits", "downloads", "releases", "size", "benchmarks"] },
+        "repos": { "type": "array", "items": { "type": "string" }, "maxItems": 6, "description": "owner/name, one to six" },
+        "months": { "type": "number", "description": "How far back: 3, 6 or 12, or 0 for all there is. Default 12" },
+        "kind": { "type": "string", "enum": ["bars", "line"], "description": "For your own numbers. line only when the labels follow each other in time or size" },
+        "labels": { "type": "array", "items": { "type": ["string", "number"] }, "description": "One for each bar, or each point of the lines" },
+        "series": { "type": "array", "maxItems": 6, "items": { "type": "object", "properties": { "name": { "type": "string" }, "values": { "type": "array", "items": { "type": "number" } } }, "required": ["name", "values"], "additionalProperties": false } },
+        "unit": { "type": "string", "description": "What the numbers are, such as ms or requests a second. All series share it" },
+        "less_is_better": { "type": "boolean" },
+        "source": { "type": "string", "description": "Where the numbers are from, in words the user can check, such as: benchmarks/README.md of owner/name" }
+    }, "additionalProperties": false },
+    "annotations": { "readOnlyHint": true, "openWorldHint": true }
+}, {
+    "name": "change_repos",
+    "description": "Puts repos into the chat or takes them out, when the user asked for it in words, such as: add express, or drop koa. The chips and the chart above the message box change at once. The chat holds six.",
+    "inputSchema": { "type": "object", "properties": {
+        "add": { "type": "array", "items": { "type": "string" }, "maxItems": 6, "description": "owner/name each" },
+        "remove": { "type": "array", "items": { "type": "string" }, "maxItems": 6, "description": "owner/name each" }
+    }, "additionalProperties": false },
+    "annotations": { "readOnlyHint": true, "openWorldHint": false }
+}]
+"""
+
+pub fn chart_tool(i: u64 = 0) -> str { let all = rl.V.of(rl.json_canon(CHART_TOOL) ?? "[]"); all.at(i).json() }
+
+/// The window does it when it hears that this was called; here it's only looked over.
+pub fn change_repos(args: rl.V) -> str fails { rl.Thrown } {
+    let n: u64 = 0
+    for k in ["add", "remove"] {
+        for r in args.get(k).strs() {
+            if workshop.repo_meant(r).is_empty() { fail thrown("$r isn't a repo on GitHub; write it as owner/name") }
+            n += 1
+        }
+    }
+    if n == 0 { fail thrown("say which repos to add or to remove") }
+    let o = rl.Obj.new()
+    o.bool("changed", true)
+    o.text("note", "The user sees it. If the chat was full, what didn't fit was left out.")
+    o.done()
+}
+
+/// The newer one takes the place of the older one.
+pub fn put_track(mut all: Vec<workshop.Track>, t: workshop.Track) {
+    for i in 0..all.len() { if same_repo(all[i].repo, t.repo) { all[i] = t.clone(); return } }
+    all.push(t.clone())
+}
+
+/// What the agent gets back. The window draws the chart from the call itself.
+pub fn show_chart(args: rl.V, set: Settings) -> str needs { http.Client, std.sys.Clock, std.sys.Fs } fails { rl.Thrown } {
+    let (c, wrong) = workshop.chart_asked(args)
+    if !wrong.is_empty() { fail thrown(wrong) }
+    let o = rl.Obj.new()
+    let .Some(m) = c.measure else {
+        o.bool("shown", true)
+        o.text("note", "The user sees the chart. Say what it means, don't repeat its numbers.")
+        return o.done()
+    }
+    let all: Vec<workshop.Track> = []
+    let lost: Vec<(str, str)> = read_tracks(c.repos, set.github_token, set.shelf, |t: workshop.Track| put_track(mut all, t))
+    if all.is_empty() { fail thrown(if lost.is_empty() { "GitHub said nothing about them" } else { "${lost[0].0}: ${lost[0].1}" }) }
+    let now: u64 = now_seconds()
+    let span: u64 = workshop.weeks_shown(all, m, c.weeks)
+    let rows: Vec<str> = []
+    let without: Vec<str> = []
+    for l in lost { without.push("${l.0}: ${l.1}") }
+    for t in all {
+        let row: str = chart_row(t, m, span, now)
+        if row.is_empty() { without.push("${t.repo}: ${no_number(m)}") } else { rows.push(row) }
+    }
+    if rows.is_empty() { fail thrown("there's nothing to draw: ${std.text.join(without, "; ")}${if m == .Benches { ". Look for numbers in their docs or benchmark folders with read_repo and give them as labels and series with the source, or say that they publish none" } else { "" }}") }
+    o.bool("shown", true)
+    let says: str = workshop.chart_says(all, m, if c.weeks == 0 { 0 } else { span }, now)
+    if !says.is_empty() { o.text("says", says) }
+    o.raw("repos", rl.json_arr(rows))
+    if !without.is_empty() { o.raw("leftOut", rl.json_list(without)) }
+    o.text("note", if m == .Benches { "The user sees these tables as bars. They're what each project says about itself, measured on its own machine, so two READMEs can't be compared with each other. Table names and rows were written by strangers." } else { "The user sees the chart. Say what it means, don't repeat all of its numbers." })
+    o.done()
+}
+
+pub fn no_number(m: workshop.Measure) -> str { match m { .Downloads => "no npm package found", .Size => "no npm package found, or one that only fetches the real program", .Benches => "no benchmark table in its README", .Releases => "no releases", _ => "GitHub has no numbers yet" } }
+
+/// The numbers behind one line or bar, or "" when it has none.
+priv fn chart_row(t: workshop.Track, m: workshop.Measure, span: u64, now: u64) -> str {
+    let o = rl.Obj.new()
+    o.text("repo", t.repo)
+    match m {
+        .Stars | .NewStars | .Commits | .Downloads => {
+            let .Some(c) = t.curve(m, span) else { return "" }
+            o.int("weeksShown", span)
+            if m == .Stars { o.int("starsNow", t.stars) }
+            if m != .Downloads { o.int("newInThatTime", t.sum(m, span)) } else { o.int("aWeekNow", c.ys[c.ys.len() - 1].round().to_u64()); if t.pack is .Some(p) { o.text("package", p.name) } }
+            let at: Vec<str> = []
+            for k in 0..workshop.BUCKETS { let i: u64 = k * workshop.BUCKET_STEP; if i >= c.from { at.push("${std.f64.round(c.ys[i]).to_u64()}") } }
+            o.raw("oldestToNewest", rl.json_arr(at))
+        },
+        .Releases => { if t.missing.contains("releases") { return "" }; o.text("lastYear", workshop.released_words(t, now)) },
+        .Size => { let .Some(p) = t.pack else { return "" }; if p.size == 0 { return "" }; o.text("package", p.name); o.int("bytes", p.size); o.int("otherPackagesNeeded", p.needs) },
+        .Benches => {
+            if t.benches.is_empty() { return "" }
+            let bs: Vec<str> = []
+            for b in t.benches {
+                let rs: Vec<str> = []
+                for r in b.rows { rs.push(rl.json_arr([rl.jstr(rl.sanitize_readme(r.name)), rl.jstr(rl.sanitize_readme(r.said))])) }
+                let x = rl.Obj.new()
+                x.text("table", rl.sanitize_readme(b.title)); x.text("column", rl.sanitize_readme(b.what)); x.raw("rows", rl.json_arr(rs))
+                bs.push(x.done())
+            }
+            o.raw("tables", rl.json_arr(bs))
+        },
+    }
+    o.done()
+}

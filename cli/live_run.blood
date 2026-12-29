@@ -1,0 +1,310 @@
+namespace repolen
+
+// Live pages: whatever can be written for a browser, running inside of the app's window. An agent writes one, the user
+// opens it like any other page, and both can change it. Each is one file in `~/.repolen/live`; the older versions, what a
+// page keeps for itself and what the app has to say about it lie in folders next to it.
+
+pub struct Live {
+    pub name: str,
+    pub title: str = "",
+    /// A Mac symbol, an emoji or an SVG.
+    pub icon: str = "",
+    pub html: str = "",
+    /// Parts of the shelf its code can import, and whether their packages may be fetched.
+    pub parts: Vec<str> = [],
+    pub packages: bool = false,
+    /// "page" for one of its own in the bar, "board" for a place on the Board, "chat" for only where it was made.
+    pub place: str = "page",
+    /// Its height in the chat and on the Board.
+    pub tall: u64 = 380,
+    /// It came with the app.
+    pub own: bool = false,
+    /// Changes with whatever is in it.
+    pub mark: str = "",
+}
+
+const MOST_LIVES: u64 = 40
+const MOST_PAGE: u64 = 600000
+const MOST_LIVE_KEPT: u64 = 200000
+
+pub fn lives_dir(shelf: str) -> str { "${workshop.folder_of(shelf)}/live" }
+
+pub fn live_from(v: rl.V) -> Option<Live> {
+    let name: str = workshop.plugin_name(v.get("name").text()) catch { _ => return .None }
+    if thing(name).is_some() || v.get("html").text().len() > MOST_PAGE { return .None }
+    let l = Live { name, title: rl.one_line(v.get("title").text(), 60), html: v.get("html").text(), packages: v.get("packages").truthy() }
+    if l.title.is_empty() { l.title = l.name.replace("_", " ") }
+    if v.get("icon").text().len() <= MOST_ICON { l.icon = v.get("icon").text().trim().clone() }
+    for p in v.get("parts").strs() { if l.parts.len() < 12 { workshop.add_once(mut l.parts, p) } }
+    if workshop.one_of(v.get("place").text(), ["page", "board", "chat"]) { l.place = v.get("place").text() }
+    if v.get("tall").num0() > 0.0 { l.tall = std.num.clamp(v.get("tall").num0(), 120.0, 900.0).to_u64() }
+    l.mark = sum_of("${l.title}\n${l.icon}\n${l.place} ${l.tall} ${l.packages}\n${std.text.join(l.parts, " ")}\n${l.html}")
+    .Some(l)
+}
+
+pub fn live_json(l: Live) -> str {
+    let o = rl.Obj.new()
+    o.text("name", l.name)
+    o.text("title", l.title)
+    if !l.icon.is_empty() { o.text("icon", l.icon) }
+    o.text("place", l.place)
+    o.int("tall", l.tall)
+    if !l.parts.is_empty() { o.raw("parts", rl.json_list(l.parts)) }
+    if l.packages { o.bool("packages", true) }
+    o.text("html", l.html)
+    o.done()
+}
+
+/// All of them, with those that came with the app unless somebody made their own out of one.
+pub fn read_lives(shelf: str) -> Vec<Live> needs { std.sys.Fs } {
+    let out: Vec<Live> = []
+    if !shelf.is_empty() {
+        for e in std.sys.Fs.list(lives_dir(shelf)) ?? [] {
+            if !e.name.ends_with(".json") || out.len() >= MOST_LIVES { continue }
+            let text: str = std.sys.Fs.read_text("${lives_dir(shelf)}/${e.name}") ?? continue
+            if live_from(rl.V.of(rl.json_parse(text) ?? continue)) is .Some(l) && "${l.name}.json" == e.name { out.push(l.clone()) }
+        }
+    }
+    for own in shipped_lives() {
+        let had: bool = false
+        for l in out { had = had || l.name == own.name }
+        if !had { out.push(own.clone()) }
+    }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    out
+}
+
+pub fn read_live(shelf: str, name: str) -> Option<Live> needs { std.sys.Fs } { for l in read_lives(shelf) { if l.name == name { return .Some(l.clone()) } }; .None }
+
+/// What they are called.
+fn live_names(shelf: str) -> Vec<str> needs { std.sys.Fs } { let out: Vec<str> = []; for l in read_lives(shelf) { out.push(l.name.clone()) }; out }
+
+/// Changes when any of them does. Looked at every second, so it's only a look at the folder.
+pub fn lives_mark(shelf: str) -> str needs { std.sys.Fs } {
+    let all: str = ""
+    for e in std.sys.Fs.list(lives_dir(shelf)) ?? [] {
+        if !e.name.ends_with(".json") { continue }
+        let s = std.sys.Fs.stat("${lives_dir(shelf)}/${e.name}") catch { _ => continue }
+        all.push("${e.name} ${s.modified.ns} ${s.len} ")
+    }
+    all
+}
+
+/// A page with something put in front of all of its scripts. It stays behind the doctype, or the browser falls back to how pages were read long ago.
+pub fn with_head(html: str, head: str) -> str {
+    if head.is_empty() { return html.clone() }
+    let at: u64 = html.len() - html.trim_start().len()
+    let start: str = html[at..std.num.min(at + 9, html.len())].clone()
+    let first: str = std.text.ascii_lower_str(start)
+    if first == "<!doctype" { let e: u64 = (std.text.find(html, ">") ?? 0) + 1; return "${html[0..e]}$head${html[e..html.len()]}" }
+    "$head$html"
+}
+
+/// What a page keeps for itself between two times it's open.
+pub fn live_kept(shelf: str, name: str) -> str needs { std.sys.Fs } {
+    let t: str = std.sys.Fs.read_text("${lives_dir(shelf)}/.kept/$name.json") ?? return "null"
+    rl.json_parse(t) ?? "null"
+}
+
+pub fn keep_for_live(shelf: str, name: str, json: str) needs { std.sys.Fs } {
+    if json.len() > MOST_LIVE_KEPT || (rl.json_parse(json) ?? "").is_empty() { return }
+    let _ = try std.sys.Fs.make_dir_all("${lives_dir(shelf)}/.kept")
+    let _ = try std.sys.Fs.write_atomic("${lives_dir(shelf)}/.kept/$name.json", std.bytes.of_str(json))
+}
+
+/// The app says what became of a page, for whoever wrote it.
+pub fn report_live(shelf: str, name: str, mark: str, trouble: Vec<str>) needs { std.sys.Fs } {
+    let o = rl.Obj.new()
+    o.text("mark", mark)
+    o.raw("trouble", rl.json_list(trouble))
+    let _ = try std.sys.Fs.make_dir_all("${lives_dir(shelf)}/.said")
+    let _ = try std.sys.Fs.write_atomic("${lives_dir(shelf)}/.said/$name.json", std.bytes.of_str(o.done()))
+}
+
+/// Waits a few seconds for that. None when no app is open to show it.
+priv fn heard_of(shelf: str, l: Live) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..24 {
+        let v = rl.V.of(rl.json_parse(std.sys.Fs.read_text("${lives_dir(shelf)}/.said/${l.name}.json") ?? "{}") ?? "{}")
+        if v.get("mark").is(l.mark) {
+            // What goes wrong right after the start counts, too.
+            std.sys.Clock.sleep(std.time.millis(700))
+            let late = rl.V.of(rl.json_parse(std.sys.Fs.read_text("${lives_dir(shelf)}/.said/${l.name}.json") ?? "{}") ?? "{}")
+            return .Some(if late.get("mark").is(l.mark) { late.get("trouble").strs() } else { v.get("trouble").strs() })
+        }
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+    .None
+}
+
+priv fn put_live(shelf: str, l: Live) needs { std.sys.Fs } fails { rl.Thrown } {
+    let at: str = "${lives_dir(shelf)}/${l.name}.json"
+    try {
+        std.sys.Fs.make_dir_all("${lives_dir(shelf)}/.old/${l.name}")?
+        let was: str = std.sys.Fs.read_text(at) ?? ""
+        if !was.is_empty() { std.sys.Fs.write_atomic("${lives_dir(shelf)}/.old/${l.name}/${older_lives(shelf, l.name) + 1}.json", std.bytes.of_str(was))? }
+        std.sys.Fs.write_atomic(at, std.bytes.of_str("${live_json(l)}\n"))?
+    } catch { e => fail thrown("could not keep the page: ${e.kind.message()}") }
+}
+
+/// The number of the newest version that was replaced.
+priv fn older_lives(shelf: str, name: str) -> u64 needs { std.sys.Fs } {
+    let top: u64 = 0
+    for e in std.sys.Fs.list("${lives_dir(shelf)}/.old/$name") ?? [] {
+        if !e.name.ends_with(".json") { continue }
+        let n: f64 = std.num.parse_f64(e.name[0..e.name.len() - 5]) catch { _ => continue }
+        top = std.num.max(top, n.to_u64())
+    }
+    top
+}
+
+/// `make_page`: writes a live page, changes one, or takes one back.
+pub fn make_page(args: rl.V, set: Settings) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { rl.Thrown } {
+    let shelf: str = set.shelf.clone()
+    let all: Vec<Live> = read_lives(shelf)
+    if args.get("name").nullish() {
+        let rows: Vec<str> = []
+        for l in all { let o = rl.Obj.new(); o.text("name", l.name); o.text("title", l.title); o.text("place", l.place); if l.own { o.bool("cameWithTheApp", true) }; rows.push(o.done()) }
+        let o = rl.Obj.new()
+        o.raw("pages", rl.json_arr(rows))
+        return o.done()
+    }
+    let name: str = workshop.plugin_name(args.get("name").text())?
+    if thing(name).is_some() { fail thrown("the app itself has something called $name. Take another name") }
+    let had: Option<Live> = .None
+    for l in all { if l.name == name { had = .Some(l.clone()) } }
+    let o = rl.Obj.new()
+    o.text("page", name)
+    if args.get("undo").truthy() {
+        let n: u64 = older_lives(shelf, name)
+        if n == 0 { fail thrown("there is no older version of $name") }
+        let at: str = "${lives_dir(shelf)}/.old/$name/$n.json"
+        try {
+            std.sys.Fs.write_atomic("${lives_dir(shelf)}/$name.json", std.sys.Fs.read(at)?)?
+            std.sys.Fs.remove(at)?
+        } catch { e => fail thrown("could not go back: ${e.kind.message()}") }
+        o.text("done", "It's the version before now.")
+        return o.done()
+    }
+    if args.get("remove").truthy() {
+        let .Some(l) = had else { fail thrown("there is no page called $name") }
+        if l.own { fail thrown("$name came with the app. Put it away with change_app: {\"hide\":[\"$name\"]}") }
+        put_live(shelf, l)?
+        try { std.sys.Fs.remove("${lives_dir(shelf)}/$name.json")? } catch { e => fail thrown("could not take it away: ${e.kind.message()}") }
+        o.text("done", "It's gone. undo: true brings it back.")
+        return o.done()
+    }
+    let changes: Vec<rl.V> = args.get("edits").list()
+    let says: bool = args.get("html").is_str() || !changes.is_empty()
+    for k in ["title", "icon", "parts", "packages", "place", "tall"] { says = says || !args.get(k).nullish() }
+    if !says {
+        let .Some(l) = had else { fail thrown("there is no page called $name. To make it, give its html") }
+        return live_json(l)
+    }
+    let new: Live = had ?? Live { name: name.clone(), title: name.replace("_", " ") }
+    if args.get("html").is_str() { new.html = args.get("html").text() }
+    if new.html.trim().is_empty() { fail thrown("a new page needs its html") }
+    for c in changes {
+        let (find, put): (str, str) = (c.get("find").text(), c.get("replace").text())
+        let n: u64 = if find.is_empty() { 0 } else { new.html.split(find).len() - 1 }
+        if n != 1 { fail thrown(if n == 0 { "“${rl.one_line(find, 80)}” isn't in the page, so nothing was changed. Call make_page with only the name to read it" } else { "“${rl.one_line(find, 80)}” is in the page $n times. Say more of what's around it" }) }
+        new.html = new.html.replace(find, put)
+    }
+    if new.html.len() > MOST_PAGE { fail thrown("a page can be up to ${MOST_PAGE / 1000} KB") }
+    if args.get("title").is_str() { new.title = args.get("title").text() }
+    if args.get("icon").is_str() { new.icon = args.get("icon").text().trim().clone(); if !new.icon.is_empty() && !is_svg(new.icon) && !is_emoji(new.icon) && !has_symbol(new.icon) { fail thrown("this Mac has no symbol called “${rl.one_line(new.icon, 60)}”. Take the name of an SF Symbol, an emoji, or an SVG") } }
+    if args.get("parts").is_list() { new.parts = args.get("parts").strs() }
+    if !args.get("packages").nullish() { new.packages = args.get("packages").truthy() }
+    if args.get("place").is_str() { if !workshop.one_of(args.get("place").text(), ["page", "board", "chat"]) { fail thrown("`place` is page, board or chat") }; new.place = args.get("place").text() }
+    if args.get("tall").num0() > 0.0 { new.tall = args.get("tall").num0().to_u64() }
+    // Read back the way the app will, so that both know it by the same mark.
+    let l: Live = live_from(rl.V.of(live_json(new))) ?? fail thrown("that page can't be kept")
+    if !l.parts.is_empty() {
+        let p: PackedParts = pack_parts(l, set)?
+        if !p.trouble.is_empty() { o.raw("aboutTheParts", rl.json_list(p.trouble)) }
+        o.raw("imports", rl.json_list(p.offers))
+        if !p.license.is_empty() { o.text("license", p.license) }
+    }
+    put_live(shelf, l)?
+    match heard_of(shelf, l) {
+        .None => o.text("done", "It's kept, and shows as soon as the ReapoLens app is open. The app isn't, so nobody has seen yet whether it runs."),
+        .Some(t) => if t.is_empty() { o.text("done", "It's in the app and started without an error.") } else { o.text("done", "It's in the app, but it ran into trouble. Fix that with `edits`."); o.raw("trouble", rl.json_list(t)) },
+    }
+    o.done()
+}
+
+// ---- Parts of the shelf in a page ----
+
+pub struct PackedParts {
+    pub files: Vec<(str, str)> = [],
+    /// What a page writes behind `from`, and the file that is.
+    pub imports: Vec<(str, str)> = [],
+    pub offers: Vec<str> = [],
+    pub trouble: Vec<str> = [],
+    pub license: str = "",
+}
+
+fn ask_for_packs(names: Vec<str>) -> str { "its parts need ${workshop.count(names.len(), "package")} from npm: ${std.text.join(names, ", ")}. If the user is fine with getting them, call it again with packages: true" }
+
+/// The modules of the parts a page uses. They are made once and then stay in a folder of the app.
+pub fn pack_parts(l: Live, set: Settings) -> PackedParts needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { rl.Thrown } {
+    let bad: Vec<str> = []
+    let shelf: Vec<Shelved> = read_shelf(set.shelf, mut bad)
+    let picked: Vec<workshop.Part> = []
+    let out = PackedParts {}
+    for id in l.parts {
+        let all: Vec<workshop.Part> = all_parts(shelf)
+        let at: u64 = workshop.part_named(all, id) ?? fail thrown("$id isn't on the shelf. Take it out with open_up or take_apart first")
+        if all[at].lang != .Js { fail thrown("$id is ${all[at].lang.label()}, and a page runs JavaScript and TypeScript. Make a plugin out of it: a page can call that with reapo.plugin") }
+        picked.push(all[at].clone())
+        let slots: Vec<str> = []
+        for g in all[at].gives { if g.kind != "type" && !g.slot.is_empty() { workshop.add_once(mut slots, g.slot) } }
+        out.offers.push("import { ${std.text.join(slots, ", ")} } from \"${all[at].id}\"")
+    }
+    let dir: str = "${runs_dir(set.shelf)}/pages/${parts_key(picked, shelf, false, ["page 1"])}"
+    let done: str = std.sys.Fs.read_text("$dir/packed.json") ?? ""
+    if done.is_empty() {
+        let full: str = make_folder(dir)?
+        let kit = workshop.Kit {}
+        let had: str = std.sys.Fs.read_text("$full/kit.json") ?? ""
+        if had.is_empty() {
+            // Getting a project can take a minute, and what its parts need is known before.
+            let wants: Vec<str> = []
+            for p in picked { for k in p.packs { workshop.add_once(mut wants, k.name) } }
+            if !l.packages && !wants.is_empty() { fail thrown(ask_for_packs(wants)) }
+            let (stocks, extras) = open_stocks(shelf, picked, set.github_token, kept_repos(set.shelf))?
+            let (plan, k) = workshop.flow_kits(picked, stocks, .Js)?
+            // A bundler reads files that have markup in them. This one does the same and is plain code itself.
+            if workshop.has_jsx(plan.files) { k.packs.push((workshop.Pack { name: "sucrase", version: "^3.35.0" }, "to read its JSX")) }
+            let _ = write_plan(full, plan, extras)?
+            write_below(full, "package.json", std.bytes.of_str(workshop.flow_package("page", k.packs, false)))?
+            write_below(full, "pack.mjs", std.bytes.of_str(workshop.pack_script(k, picked)))?
+            write_below(full, "kit.json", std.bytes.of_str(workshop.kit_json(k)))?
+            kit = k
+        } else { kit = workshop.kit_from(rl.V.of(rl.json_parse(had) ?? "{}")) }
+        let r = Ready { dir: full.clone(), kit: kit.clone(), missing: lacking(kit, full) }
+        if !r.missing.is_empty() {
+            if !l.packages { fail thrown(ask_for_packs(r.missing)) }
+            fetch_packs(r, set.ways)?
+        }
+        let node: str = tool_for(false, set.ways)?
+        let mark: str = "m${sum_of("$full ${std.sys.Process.pid()}")}"
+        let ran: Ran = run_short("/usr/bin/env", ["-i", "PATH=/usr/bin:/bin", "HOME=/var/empty", "LANG=en_US.UTF-8", "/usr/bin/sandbox-exec", "-p", run_cage(full, workshop.folder_of(workshop.folder_of(node)), set.ways.home, false, [])?, node, "--no-warnings", "$full/pack.mjs", "--for=$mark"], full, 40)?
+        let from: u64 = std.text.find(ran.out, "\n$mark") ?? fail thrown("could not get its parts ready for a page: ${rl.one_line(if ran.err.trim().is_empty() { "nothing came back" } else { ran.err }, 300)}")
+        let rest: str = ran.out[from + 1 + mark.len()..ran.out.len()].clone()
+        let line: str = rest[0..std.text.find(rest, "\n") ?? rest.len()].clone()
+        done = rl.json_parse(line) ?? fail thrown("could not get its parts ready for a page")
+        if rl.V.of(done).get("failed").is_str() { fail thrown("its parts can't go into a page: ${rl.one_line(rl.V.of(done).get("failed").text(), 400)}") }
+        let v = rl.V.of(done)
+        let o = rl.Obj.new()
+        for k in ["files", "imports", "trouble"] { o.val(k, v.get(k)) }
+        o.text("license", kit.license)
+        done = o.done()
+        write_below(full, "packed.json", std.bytes.of_str(done))?
+    }
+    let v = rl.V.of(done)
+    for k in v.get("files").keys() { out.files.push((k.clone(), v.get("files").get(k).text())) }
+    for k in v.get("imports").keys() { out.imports.push((k.clone(), v.get("imports").get(k).text())) }
+    out.trouble = v.get("trouble").strs()
+    out.license = v.get("license").text()
+    out
+}

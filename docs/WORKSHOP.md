@@ -607,6 +607,10 @@ and puts their parts on your shelf. Ideas then have fresh material. It runs when
   [`change_app`](../mcp/README.md#changing-the-app-itself).
 - **Board** is there once you have a widget. Each shows what a [plugin](#plugins-builds-that-others-use) gives, from what you type into it
   or from what the app already knows. It's worked out when you open the page, type, or press its arrow, and never asks the network.
+- **Ask hundreds of projects at once**, with a TypeSafe key: *what video downloaders are out there, and what do people wish for?* The table on
+  your Board has a column for each question. Click one, or several, to keep only the projects that say yes to all; click a project for
+  its README, or a wish for its issue. Its arrow asks everything again, for a few cents; nothing else does. How it works and what a yes
+  is worth is in [the MCP server's README](../mcp/README.md#asking-hundreds-of-projects-at-once).
 - **Discover** has four lists: **Trending** (GitHub's own page, for today, this week or this month, and by language),
   **Rising** and **Underrated** (section 7), and the results of the search at the top. The search takes plain words, `owner/repo` or an
   address, and sorts by best match, most stars, new, or hidden gems: 15 to 800 stars, and worked on in the last two months. Click a

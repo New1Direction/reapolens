@@ -1,0 +1,191 @@
+namespace app
+
+// Repos in the user's hand: every repo in the window can be dragged into the chat, and a chip out of it again. Links from
+// outside work, too, dropped or pasted.
+
+/// What other apps drag over the window. It's in `drops.m`.
+pub extern service Drops {
+    /// Something to wait on, or -1 while there's no window.
+    fn start() -> i32 = "reapo_drops_start"
+    /// What was dropped. -1 when it only came over the window, -2 when it left again.
+    fn take(mut out: [u8]) -> i32 = "reapo_drops_take"
+}
+
+pub struct Haul {
+    pub repo: workshop.Repo,
+    pub x: f32,
+    pub y: f32,
+    /// It was in the chat already, so letting go somewhere else takes it out.
+    pub out: bool,
+    /// Letting go here does something.
+    pub over: bool,
+}
+
+pub enum HaulDo { Move { repo: workshop.Repo, x: f32, y: f32, out: bool, over: bool }, Drop { repo: workshop.Repo, out: bool, over: bool }, Lose }
+
+/// Less than this is a click by a hand that isn't still.
+const STILL: f32 = 5.0
+
+/// So far a chip has to be pulled up or down to come off.
+const PULL: f32 = 44.0
+
+/// How tall the place at the bottom is that takes repos on the other pages.
+pub const TRAY_H: f32 = 118.0
+
+/// Makes what was just opened something to drag into the chat. Its click has to say here, too, what it does.
+pub fn carry(s: State, mut v: ui.View<Msg>, r: workshop.Repo, click: Option<Msg>, out: bool = false) {
+    let here: bool = s.page == .Chat
+    let h: f32 = v.height()
+    let bar: (f32, f32) = s.bar_at(v.width())
+    v.on_drag(|e| hauled(e, r, click, out, here, h, bar))
+}
+
+pub fn hauled(e: ui.DragEvent, r: workshop.Repo, click: Option<Msg>, out: bool, here: bool, h: f32, bar: (f32, f32)) -> Option<Msg> {
+    let still: bool = e.dx.abs() < STILL && e.dy.abs() < STILL
+    let over: bool = if out { e.dy.abs() < PULL } else if here { !(e.x > bar.0 && e.x < bar.1) } else { e.x > bar.0 && e.x < bar.1 || e.y > h - TRAY_H - 30.0 }
+    match e.kind {
+        .Move => if still { .None } else { .Some(.Haul(.Move { repo: r.clone(), x: e.x, y: e.y, out, over })) },
+        .End => if still { click.clone() } else { .Some(.Haul(.Drop { repo: r.clone(), out, over })) },
+        .Cancel => .Some(.Haul(.Lose)),
+        _ => .None,
+    }
+}
+
+pub fn State.haul_does(mut s: State, d: HaulDo) {
+    match d {
+        .Move { repo, x, y, out, over } => s.haul = .Some(Haul { repo: repo.clone(), x, y, out, over }),
+        .Drop { repo, out, over } => {
+            s.haul = .None
+            if out && !over { s.unpick(repo.name) } else if !out && over { s.add_pick(repo) }
+        },
+        .Lose => s.haul = .None,
+    }
+}
+
+/// A repo from elsewhere hangs over the chat now, and there's room for it.
+pub fn State.lands(s: State) -> bool { if s.haul is .Some(h) { h.over && !h.out && !s.picked(h.repo.name) && s.picks.len() < MOST_PICKS } else { s.guest } }
+
+/// Into the chat. Nothing happens when it's there or when there's no room.
+pub fn State.add_pick(mut s: State, r: workshop.Repo) {
+    if s.picks.any({ x => repolen.same_repo(x.name, r.name) }) || s.picks.len() >= MOST_PICKS { return }
+    s.pick(r)
+}
+
+pub fn names_of(rs: Vec<workshop.Repo>) -> Vec<str> { let o: Vec<str> = []; for r in rs { o.push(r.name.clone()) }; o }
+
+/// The repos in the chat that nothing was asked about yet.
+pub fn State.new_ones(s: State) -> Vec<workshop.Repo> {
+    let o: Vec<workshop.Repo> = []
+    for r in s.picks { if !s.sent.contains(r.name) { o.push(r.clone()) } }
+    o
+}
+
+/// The repos in the chat aren't the ones of the last message any more.
+pub fn State.fresh(s: State) -> bool { names_of(s.picks) != s.sent }
+
+/// Another chat comes onto the page with its repos. Those that nothing was asked about yet come along.
+pub fn State.bring(mut s: State, with: Vec<workshop.Repo>, along: Vec<workshop.Repo>) {
+    s.picks = with.clone()
+    s.sent = names_of(with)
+    for r in along { if s.picks.len() < MOST_PICKS && !s.picked(r.name) { s.picks.push(r.clone()) } }
+    s.new_picks()
+    s.glass.folded = along.is_empty() && !s.chat.turns.is_empty()
+}
+
+/// The repos that a text is made of: links to GitHub, or one `owner/name`. Empty when there's anything else in it.
+pub fn links_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bits: Vec<str> = []
+    for b in text.replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ") { if !b.is_empty() { bits.push(b.clone()) } }
+    for b in bits {
+        let link: bool = std.text.ascii_lower_str(b).contains("github.com/")
+        let name: str = workshop.repo_meant(b)
+        if name.is_empty() || (!link && (bits.len() > 1 || b.starts_with("/") || b.starts_with("~") || b.starts_with("."))) || (link && GITHUBS_OWN.any({ p => name.starts_with("$p/") })) { return [] }
+        if !out.contains(name) { out.push(name) }
+    }
+    out
+}
+
+/// Pages of GitHub's that look like somebody's repo.
+const GITHUBS_OWN: [str; 12] = ["topics", "trending", "orgs", "users", "search", "settings", "marketplace", "collections", "sponsors", "features", "apps", "login"]
+
+/// Something was pasted or dropped. Links to repos become chips, everything else goes into the message.
+pub fn State.handed(mut s: State, text: str, dropped: bool) {
+    let links: Vec<str> = links_in(text)
+    let bare: bool = links.len() == 1 && !std.text.ascii_lower_str(text).contains("github.com/")
+    if !links.is_empty() && (!bare || dropped || s.draft.text.trim().is_empty()) {
+        for l in links { s.add_pick(s.known_repo(l) ?? workshop.Repo { name: l.clone() }) }
+        s.ask_faces(s.picks.clone())
+        if dropped { s.page = .Chat }
+        if s.page == .Chat { s.want_keys = true }
+        return
+    }
+    if dropped { s.page = .Chat; s.want_keys = true }
+    s.draft.write(.Put(text.clone()))
+}
+
+/// The agent was asked to change what's in the chat: "+owner/name" or "-owner/name" each.
+pub fn State.told_to_change(mut s: State, rows: Vec<str>) {
+    // The answer has its own chart, so the one above the message stays as it was.
+    let folded: bool = s.glass.folded
+    for r in rows { if r.starts_with("-") { for p in s.picks.clone() { if repolen.same_repo(p.name, r[1..r.len()]) { s.unpick(p.name) } } } }
+    for r in rows { if r.starts_with("+") { let n: str = r[1..r.len()].clone(); s.add_pick(s.known_repo(n) ?? workshop.Repo { name: n.clone() }) } }
+    s.ask_faces(s.picks.clone())
+    // It was the last message that asked for them.
+    s.sent = names_of(s.picks)
+    s.glass.folded = folded && !s.picks.is_empty()
+}
+
+// ---- What it looks like ----
+
+/// The repo under the mouse, over everything else.
+/// The layer is always there: a drag ends when the page around it is put together differently.
+pub fn haul_view(s: State, mut v: ui.View<Msg>) needs { Skin } {
+    v.stack("air", ui.Box { w: .Fill, h: .Fill }) { mut v => in_the_air(s, mut v) }
+    v.decorative()
+}
+
+priv fn in_the_air(s: State, mut v: ui.View<Msg>) needs { Skin } {
+    let (w, h) = (v.width(), v.height())
+    let up: f32 = v.spring("tray", if s.page != .Chat && (s.guest || (s.haul is .Some(x) && !x.out)) { 1.0 } else { 0.0 }, ui.motion.SETTLE)
+    if up > 0.01 { tray(s, mut v, w, h, up) }
+    let .Some(x) = s.haul else { return }
+    let name: str = trimmed(halves(x.repo.name).1, 190.0, 13.0, 1)
+    let gone: bool = x.out && !x.over
+    let words: str = if gone { "Let go to take it out" } else if x.out { "" } else if s.picked(x.repo.name) { "It's in the chat" } else if s.picks.len() >= MOST_PICKS { "The chat is full" } else { "" }
+    let wide: f32 = std.num.max(v.measure_text(name, ui.Font.sized(13.0, cut_of(ui.FACE_SEMIBOLD))), if words.is_empty() { 0.0 } else { v.measure_text(words, ui.Font.sized(11.0, cut_of(ui.FACE_REGULAR))) }) + 56.0
+    // It hangs a little below the mouse and never leaves the window.
+    let left: f32 = std.num.clamp(x.x - 22.0, 4.0, std.num.max(w - wide - 4.0, 4.0))
+    let top: f32 = std.num.clamp(x.y - 14.0, 4.0, h - 52.0)
+    v.col("hand", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left, right: 0.0, top, bottom: 0.0 } }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(lift_ink()), border_w: 1.4, border: .Some(if gone || (x.over && !x.out) { hot_ink() } else { edge_ink() }), radius: bent(11.0), shadow_blur: 26.0, shadow_dy: 9.0, shadow_alpha: 0.45, opacity: if gone { 0.75 } else { 1.0 }, fade_enter: true, transition: .Curve(ui.motion.SWIFT.enter), pad: ui.Insets { left: 9.0, right: 13.0, top: 0.0, bottom: 0.0 } })
+        v.row("it", ui.Box { w: .Fixed(wide), h: .Fixed(if words.is_empty() { 40.0 } else { 46.0 }), align: .Center, gap: 9.0, style: st }) { mut v =>
+            face(s, mut v, "face", x.repo.name, 24.0)
+            v.col("w", ui.Box { w: .Hug, gap: 1.0 }) { mut v =>
+                v.text("n", name, say(mut v, 13.0, ui.FACE_SEMIBOLD, text_ink()))
+                if !words.is_empty() { v.text("s", words, say(mut v, 11.0, ui.FACE_REGULAR, soft_ink())) }
+            }
+        }
+    }
+    v.decorative()
+}
+
+/// Where repos go on every page but the chat's: it comes up from below while one is in the air.
+priv fn tray(s: State, mut v: ui.View<Msg>, w: f32, h: f32, up: f32) needs { Skin } {
+    let on: bool = s.lands()
+    let room: f32 = w - s.bar_out()
+    let wide: f32 = std.num.min(640.0, room - 40.0)
+    let words: str = if s.haul is .Some(x) && s.picked(x.repo.name) { "It's in the chat already" } else if s.picks.len() >= MOST_PICKS { "The chat is full. Take one out first." } else if s.guest { "Drop it to add it to the chat" } else { "Drop it here to add it to the chat" }
+    v.col("tray", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: s.page_x() + (room - wide) / 2.0, right: 0.0, top: h - TRAY_H * up, bottom: 0.0 } }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(if on { ui.Color.over_srgb(card_ink(), hot_ink(), 0.16) } else { card_ink() }), border_w: if on { 2.0 } else { 1.2 }, border: .Some(if on { hot_ink() } else { edge_ink() }), radius: bent(18.0), shadow_blur: 30.0, shadow_dy: 6.0, shadow_alpha: 0.4, transition: .Curve(ui.motion.SWIFT.enter) })
+        v.col("in", ui.Box { w: .Fixed(wide), h: .Fixed(TRAY_H - 18.0), align: .Center, justify: .Center, gap: 11.0, style: st }) { mut v =>
+            v.text("w", words, say(mut v, 15.0, ui.FACE_SEMIBOLD, if on { text_ink() } else { soft_ink() }))
+            if !s.picks.is_empty() {
+                v.row("there", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, gap: 7.0 }) { mut v =>
+                    for r in s.picks { v.row(r.name, ui.Box { w: .Hug, align: .Center, style: v.style(ui.Style { animate: true }) }) { mut v => face(s, mut v, "f", r.name, 24.0) } }
+                }
+            }
+        }
+    }
+    v.decorative()
+}

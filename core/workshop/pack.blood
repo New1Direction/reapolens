@@ -1,0 +1,152 @@
+namespace workshop
+
+// Code from the shelf in a page of the app. A page can load modules, but only plain JavaScript under exact addresses, so the
+// files of the parts are turned into that first: types out, old modules wrapped, every import pointing at a real file. It's
+// the same loader that runs them in a build, and nothing of the parts runs while it works.
+
+const PACKER: str = """
+import { existsSync, readFileSync, statSync, writeSync } from 'node:fs';
+import * as nodeModule from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { Worker } from 'node:worker_threads';
+@LOADER@
+const ENTRIES = @ENTRIES@;
+const MOST = 9000000;
+const files = {}, trouble = [], paths = new Map(), queue = [];
+let size = 0, jsx = null;
+const place = (url) => {
+  if (!paths.has(url)) {
+    paths.set(url, `m/$${paths.size}-$${fileURLToPath(url).split('/').pop().replace(/[^\\w.-]/g, '_')}.js`);
+    queue.push(url);
+  }
+  return paths.get(url);
+};
+const json = (path) => JSON.parse(readFileSync(path, 'utf8'));
+const pick = (x) => {
+  if (typeof x === 'string') return x;
+  if (Array.isArray(x)) return x.map(pick).find(Boolean);
+  for (const k of ['browser', 'import', 'module', 'production', 'default', 'require']) if (x?.[k]) { const y = pick(x[k]); if (y) return y; }
+  return null;
+};
+// A package as a browser would want it.
+const pack = (spec, parent) => {
+  const [, name, sub = ''] = /^((?:@[^/]+\\/)?[^/]+)(\\/.*)?$$/.exec(spec) ?? [];
+  if (!name) return null;
+  for (let dir = fileURLToPath(parent); dir.length > 1 && dir.startsWith(root.slice(0, -1)); dir = dir.slice(0, dir.lastIndexOf('/'))) {
+    const home = `$${dir}/node_modules/$${name}`;
+    if (!isFile(home + '/package.json')) continue;
+    const own = json(home + '/package.json');
+    let to = null;
+    if (own.exports) {
+      const all = typeof own.exports === 'string' || !Object.keys(own.exports)[0]?.startsWith('.') ? { '.': own.exports } : own.exports;
+      to = pick(all['.' + sub]);
+      if (!to) for (const k of Object.keys(all)) {
+        const [a, b] = k.split('*');
+        if (b !== undefined && ('.' + sub).startsWith(a) && ('.' + sub).endsWith(b)) to ??= pick(all[k])?.replace('*', ('.' + sub).slice(a.length, b.length ? -b.length : undefined));
+      }
+    }
+    to ??= sub ? '.' + sub : typeof own.browser === 'string' ? own.browser : own.module ?? own.main ?? 'index.js';
+    const found = find(pathToFileURL(`$${home}/$${to}`));
+    if (!found) return null;
+    const swap = typeof own.browser === 'object' ? own.browser['.' + found.slice(pathToFileURL(home).href.length)] : undefined;
+    return swap === false ? 'data:none' : typeof swap === 'string' ? find(pathToFileURL(`$${home}/$${swap}`)) : found;
+  }
+  return null;
+};
+const where = (spec, parent) => {
+  if (/^(data|blob|https?):/.test(spec)) return null;
+  if (nodeModule.isBuiltin(spec) && !pack(spec, parent)) return 'node:' + spec.replace(/^node:/, '');
+  if (Object.hasOwn(ALIAS, spec)) return find(new URL(ALIAS[spec], here));
+  if (/^\\.{0,2}\\//.test(spec) || /^\\.{1,2}$$/.test(spec)) return find(new URL(spec, parent));
+  return pack(spec, parent);
+};
+const EMPTY = 'm/nothing.js';
+const to = (spec, parent) => {
+  const url = where(spec, parent);
+  if (url === 'data:none') { files[EMPTY] = 'export default {};'; return '/' + EMPTY; }
+  if (url?.startsWith('node:')) { trouble.push(`it wants $${url}, which only a program outside of a page has`); files[EMPTY] = 'export default {};'; return '/' + EMPTY; }
+  if (!url) { trouble.push(`$${JSON.stringify(spec)} isn't there`); files[EMPTY] = 'export default {};'; return '/' + EMPTY; }
+  return '/' + place(url);
+};
+const SPEC = /((?:^|[;}\\s*/)])(?:import|export)\\b(?:[\\s\\w$$*,]|\\{[^{}]*\\})*?\\bfrom\\s*|(?:^|[;}\\s*/)])import\\s*|\\bimport\\s*\\(\\s*)(['"])([^'"\\n]+)\\2/g;
+const point = (code, url) => code.replace(SPEC, (all, before, q, spec) => `$${before}$${q}$${to(spec, url)}$${q}`).replace(/\\bimport\\.meta\\.env\\b/g, 'globalThis.__env');
+// The names an old module gives out, as far as its text says them.
+const names = (code, url, deep = 0) => {
+  const out = new Set([...code.matchAll(/\\bexports\\.([A-Za-z_$$][\\w$$]*)\\s*=[^=]/g)].map((m) => m[1]));
+  for (const m of code.matchAll(/defineProperty\\(exports,\\s*['"]([A-Za-z_$$][\\w$$]*)['"]/g)) out.add(m[1]);
+  for (const m of code.matchAll(/module\\.exports\\s*=\\s*require\\(\\s*['"]([^'"]+)['"]\\s*\\)/g)) {
+    const next = deep < 4 && where(m[1], url);
+    if (next?.startsWith('file:')) for (const n of names(readFileSync(fileURLToPath(next), 'utf8'), next, deep + 1)) out.add(n);
+  }
+  for (const m of code.matchAll(/module\\.exports\\s*=\\s*\\{([^{}]*)\\}/g)) for (const n of m[1].split(',')) if (/^\\s*[A-Za-z_$$][\\w$$]*\\s*(:|$$)/.test(n)) out.add(n.split(':')[0].trim());
+  return [...out].filter((n) => n !== 'default' && !/^(var|let|const|class|function|import|export|new|delete|in|do|if|for|try|this|null|true|false|void|with|enum|case|else|return|typeof|switch|throw|while|yield|await|static|super|catch|finally|break|continue|debugger|extends|instanceof|default)$$/.test(n));
+};
+const wrapped = (code, url) => {
+  const wants = [...new Set([...code.matchAll(/\\brequire\\(\\s*['"]([^'"\\n]+)['"]\\s*\\)/g)].map((m) => m[1]))];
+  const lines = wants.map((w, i) => `import * as __$${i} from $${JSON.stringify(to(w, url))};`);
+  const all = names(code, url).map((n, i) => `const __n$${i} = module.exports[$${JSON.stringify(n)}]; export { __n$${i} as $${n} };`);
+  return `$${lines.join('')}const __all = { $${wants.map((w, i) => `$${JSON.stringify(w)}: __$${i}`).join(', ')} };const require = (s) => { const x = __all[s]; if (!x) throw new Error('nothing is called ' + s); return x.__old ? x.default : x; };const module = { exports: {} };(function (module, exports, require) {$${code}\\n}).call(module.exports, module, module.exports, require);export const __old = true;export default module.exports;$${all.join('')}`;
+};
+const plain = (url) => {
+  const path = fileURLToPath(url), end = path.slice(path.lastIndexOf('.') + 1).toLowerCase();
+  if (end === 'json') return `export default $${readFileSync(path, 'utf8')};`;
+  if (end === 'css') return `const s = document.createElement('style'); s.textContent = $${JSON.stringify(readFileSync(path, 'utf8'))}; document.head.append(s); export default {};`;
+  if (['svg', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'woff', 'woff2', 'wasm'].includes(end)) return `export default "data:$${{ svg: 'image/svg+xml', jpg: 'image/jpeg', woff: 'font/woff', woff2: 'font/woff2', wasm: 'application/wasm' }[end] ?? `image/$${end}`};base64,$${readFileSync(path).toString('base64')}";`;
+  if (!/^(m?[jt]s|cjs|[jt]sx)$$/.test(end)) return 'export default {};';
+  if (/^[jt]sx$$/.test(end)) {
+    jsx ??= nodeModule.createRequire(root + 'pack.mjs')('sucrase').transform;
+    const code = jsx(readFileSync(path, 'utf8'), { transforms: end === 'tsx' ? ['typescript', 'jsx'] : ['jsx'], jsxRuntime: 'automatic', production: true, keepUnusedImports: false }).code;
+    return point(code, url);
+  }
+  const own = inside(url) && !path.includes('/node_modules/');
+  const code = own && /^m?ts$$/.test(end) ? String(hooks.load(url, {}, () => ({ source: '' })).source) : readFileSync(path, 'utf8');
+  const modern = end !== 'cjs' && (/^m/.test(end) || /(^|[;}\\n])\\s*(import\\s*['"{*\\w]|export\\s*[{*]|export\\s+(default|const|let|var|function|class|async)\\b)/.test(code));
+  return modern ? point(code, url) : wrapped(code, url);
+};
+const imports = {};
+try {
+  ENTRIES.forEach(({ id, offers }, i) => {
+    imports[id] = `/e/$${i}.js`;
+    files[`e/$${i}.js`] = offers.map(([slot, path]) => {
+      const url = find(new URL(path, here));
+      if (!url) throw new Error(`$${path} isn't there`);
+      return slot === 'default' ? `export { default } from '/$${place(url)}';` : `export { $${slot} } from '/$${place(url)}';`;
+    }).join('\\n');
+  });
+  while (queue.length) {
+    const url = queue.shift();
+    const code = plain(url);
+    size += code.length;
+    if (size > MOST) throw new Error('that is more code than a page should carry');
+    files[paths.get(url)] = code;
+  }
+  tell({ files, imports, trouble: [...new Set(trouble)].slice(0, 12) });
+} catch (e) {
+  tell({ failed: clean(e?.message ?? e) });
+}
+"""
+
+/// The script that turns laid out parts into modules for a page. `entries` are the parts and where their offers are.
+pub fn pack_script(k: Kit, picked: Vec<Part>) -> str {
+    let rows: Vec<str> = []
+    for p in picked {
+        let offers: Vec<str> = []
+        let seen: Vec<str> = []
+        for h in k.homes {
+            if !h.0.starts_with("${p.id}|") { continue }
+            let slot: str = h.0[p.id.len() + 1..h.0.len()].clone()
+            if one_of(slot, seen) { continue }
+            seen.push(slot.clone())
+            offers.push(rl.json_list([slot, h.1.clone()]))
+        }
+        let o = rl.Obj.new()
+        o.text("id", p.id)
+        o.raw("offers", rl.json_arr(offers))
+        rows.push(o.done())
+    }
+    let text: str = js_script(PACKER, k.types, k.alias).replace("nodeModule.registerHooks({\n  resolve", "const hooks = ({\n  resolve")
+    text.replace("@ENTRIES@", rl.json_arr(rows)).replace("clean(e?.message ?? e)", "String(e?.message ?? e).replaceAll(root, '').slice(0, 400)")
+}
+
+/// Whether these parts have files that need more than their types taken out.
+pub fn has_jsx(files: Vec<Source>) -> bool { for f in files { if f.path.ends_with(".tsx") || f.path.ends_with(".jsx") { return true } }; false }

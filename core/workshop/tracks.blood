@@ -1,0 +1,694 @@
+namespace workshop
+
+// What the charts draw: how repos did week by week, and what their READMEs measured. All of it comes from GitHub and npm as
+// it is. Nothing is guessed: a repo without a number is left out of that chart and named under it.
+
+/// Every line has so many points, whatever it's about, so one can turn into another.
+pub const SAMPLES: u64 = 61
+
+/// Things that are counted, like commits, are added up into so many pieces of the time that's shown.
+pub const BUCKETS: u64 = 13
+
+/// So many samples lie between two of those pieces.
+pub const BUCKET_STEP: u64 = 5
+
+const MOST_BENCHES: u64 = 6
+
+const MOST_BENCH_ROWS: u64 = 12
+
+@derive(Eq, Copy)
+pub enum Measure { Stars, NewStars, Commits, Downloads, Releases, Size, Benches }
+
+pub const MEASURES: [(Measure, str, str); 7] = [
+    (.Stars, "stars", "Stars"), (.NewStars, "new_stars", "New stars"), (.Commits, "commits", "Commits"), (.Downloads, "downloads", "Downloads"),
+    (.Releases, "releases", "Releases"), (.Size, "size", "Size"), (.Benches, "benchmarks", "Benchmarks"),
+]
+
+@derive(Eq)
+pub struct BenchRow { pub name: str, pub said: str, pub much: f64 }
+
+/// A column of measurements out of a README.
+@derive(Eq)
+pub struct BenchTable {
+    /// The heading it stands under, and what the numbers are.
+    pub title: str,
+    pub what: str,
+    /// Less is better.
+    pub less: bool = false,
+    pub rows: Vec<BenchRow> = [],
+}
+
+/// What npm knows about it.
+@derive(Eq)
+pub struct Packed {
+    pub name: str,
+    pub version: str = "",
+    /// Downloads a week, the oldest first.
+    pub weeks: Vec<u64> = [],
+    /// Its own files on disk, in bytes, and how many other packages it asks for.
+    pub size: u64 = 0,
+    pub needs: u64 = 0,
+}
+
+/// One repo, week by week. Every list has the oldest first and ends yesterday.
+@derive(Eq)
+pub struct Track {
+    pub repo: str,
+    pub at: u64 = 0,
+    pub born: u64 = 0,
+    pub stars: u64 = 0,
+    /// New stars a week, and those of today.
+    pub weeks: Vec<u64> = [],
+    pub today: u64 = 0,
+    pub commits: Vec<u64> = [],
+    /// When it released something.
+    pub releases: Vec<u64> = [],
+    pub pack: Option<Packed> = .None,
+    pub benches: Vec<BenchTable> = [],
+    /// What GitHub didn't answer.
+    pub missing: Vec<str> = [],
+}
+
+pub fn measure_of(word: str) -> Option<Measure> {
+    for m in MEASURES { if m.1 == word { return .Some(m.0) } }
+    .None
+}
+
+pub fn Measure.key(m: Measure) -> str { for x in MEASURES { if x.0 == m { return x.1.clone() } }; "" }
+
+pub fn Measure.label(m: Measure) -> str { for x in MEASURES { if x.0 == m { return x.2.clone() } }; "" }
+
+/// It's a line over time. The others are bars.
+pub fn Measure.runs(m: Measure) -> bool { m == .Stars || m == .NewStars || m == .Commits || m == .Downloads }
+
+// ---- Weeks ----
+
+/// Counts by day, (day since 1970, how many), as weeks that end yesterday, the oldest first.
+pub fn by_week(days: Vec<(u64, u64)>, now: u64) -> Vec<u64> {
+    let today: u64 = now / DAY_S
+    let back: u64 = 0
+    for d in days { if d.0 < today { back = std.num.max(back, (today - 1 - d.0) / 7 + 1) } }
+    let out: Vec<u64> = []
+    for _ in 0..back { out.push(0) }
+    for d in days { if d.0 < today { out[back - 1 - (today - 1 - d.0) / 7] += d.1 } }
+    out
+}
+
+/// Stars it had `ago` weeks before now. `None` before the first one that's known.
+priv fn Track.stars_at(t: Track, ago: u64) -> Option<u64> {
+    let n: u64 = t.weeks.len()
+    if ago > n { return .None }
+    let gone: u64 = if ago == 0 { 0 } else { t.today }
+    for k in 1..ago { gone += t.weeks[n - k] }
+    .Some(if t.stars > gone { t.stars - gone } else { 0 })
+}
+
+priv fn Track.counted(t: Track, m: Measure) -> Vec<u64> {
+    match m { .NewStars => t.weeks.clone(), .Commits => t.commits.clone(), .Downloads => if t.pack is .Some(p) { p.weeks.clone() } else { [] }, _ => [] }
+}
+
+/// How many weeks a chart shows. 0 means all there are.
+pub fn weeks_shown(ts: Vec<Track>, m: Measure, weeks: u64) -> u64 {
+    let most: u64 = 0
+    for t in ts { most = std.num.max(most, if m == .Stars { t.weeks.len() } else { t.counted(m).len() }) }
+    let all: u64 = std.num.max((most + BUCKETS - 1) / BUCKETS, 1) * BUCKETS
+    if weeks == 0 { all } else if m == .Commits || m == .Downloads { std.num.min(weeks, 52) } else { weeks }
+}
+
+@derive(Eq)
+pub struct Curve {
+    pub ys: Vec<f64> = [],
+    /// The first sample that means something: before it, the repo wasn't there.
+    pub from: u64 = 0,
+}
+
+/// The line of one repo over the last `span` weeks. `None` when there's nothing to draw.
+pub fn Track.curve(t: Track, m: Measure, span: u64) -> Option<Curve> {
+    let c = Curve {}
+    if m == .Stars {
+        if t.weeks.is_empty() { return .None }
+        c.from = SAMPLES
+        for i in 0..SAMPLES {
+            let ago: f64 = span.to_f64() * (SAMPLES - 1 - i).to_f64() / (SAMPLES - 1).to_f64()
+            let near: u64 = std.f64.floor(ago).to_u64()
+            let part: f64 = ago - near.to_f64()
+            let (a, b): (Option<u64>, Option<u64>) = (t.stars_at(near), if part > 0.0 { t.stars_at(near + 1) } else { t.stars_at(near) })
+            let known: Option<f64> = if a is .Some(x) { if b is .Some(y) { .Some(x.to_f64() * (1.0 - part) + y.to_f64() * part) } else { .None } } else { .None }
+            if known is .Some(y) && c.from == SAMPLES { c.from = i }
+            c.ys.push(known ?? 0.0)
+        }
+        return if c.from + 1 < SAMPLES { .Some(c) } else { .None }
+    }
+    let all: Vec<u64> = t.counted(m)
+    if all.is_empty() { return .None }
+    let each: u64 = std.num.max(span / BUCKETS, 1)
+    let sums: Vec<f64> = []
+    let first: u64 = BUCKETS
+    for b in 0..BUCKETS {
+        let sum: u64 = 0
+        let seen: u64 = 0
+        for k in 0..each {
+            let ago: u64 = (BUCKETS - b) * each - k
+            if ago <= all.len() { sum += all[all.len() - ago]; seen += 1 }
+        }
+        // A piece that's only half known would look like a dip.
+        if seen == each && first == BUCKETS { first = b }
+        sums.push(if seen < each { 0.0 } else if m == .Downloads { sum.to_f64() / each.to_f64() } else { sum.to_f64() })
+    }
+    if first + 1 >= BUCKETS { return .None }
+    c.from = first * BUCKET_STEP
+    for i in 0..SAMPLES {
+        let b: u64 = i / BUCKET_STEP
+        let part: f64 = (i % BUCKET_STEP).to_f64() / BUCKET_STEP.to_f64()
+        c.ys.push(if b + 1 < BUCKETS { sums[b] * (1.0 - part) + sums[b + 1] * part } else { sums[BUCKETS - 1] })
+    }
+    .Some(c)
+}
+
+/// "2026-12-27" as the day since 1970, or `None`.
+pub fn day_number(iso: str) -> Option<u64> {
+    if iso.len() < 10 { return .None }
+    let y: u64 = std.num.parse_u64(iso[0..4]) ?? return .None
+    let m: u64 = std.num.parse_u64(iso[5..7]) ?? return .None
+    let d: u64 = std.num.parse_u64(iso[8..10]) ?? return .None
+    if y < 1971 || y > 2200 || m < 1 || m > 12 || d < 1 || d > 31 { .None } else { .Some(month_start(y, m) / 86400 + d - 1) }
+}
+
+/// npm's downloads by day as weeks, the oldest first. What it hasn't counted yet at the end is no week without downloads.
+pub fn npm_weeks(v: rl.V) -> Vec<u64> {
+    let days: Vec<(u64, u64)> = []
+    let last: u64 = 0
+    for d in v.get("downloads").list() {
+        let .Some(day) = day_number(d.get("day").text()) else { continue }
+        let n: u64 = whole(d.get("downloads"))
+        days.push((day, n))
+        if n > 0 { last = std.num.max(last, day) }
+    }
+    if last == 0 { return [] }
+    let all: Vec<u64> = by_week(days, (last + 1) * DAY_S)
+    // The year doesn't come out in whole weeks.
+    if days.len() % 7 != 0 && all.len() > 1 { all.slice(1, all.len()) } else { all }
+}
+
+/// The days a sample stands for: from its first to its last, as seconds.
+pub fn sample_time(m: Measure, span: u64, i: u64, today: u64) -> (u64, u64) {
+    // A Mac whose clock stands at 1970 gets odd dates, not a crash.
+    let now: u64 = std.num.max(today, (std.num.max(span, BUCKETS) + 1) * 7 * DAY_S)
+    let yesterday: u64 = now / DAY_S * DAY_S
+    if m == .Stars {
+        let at: u64 = now - span * 7 * DAY_S * (SAMPLES - 1 - i) / (SAMPLES - 1)
+        return (at, at)
+    }
+    let each: u64 = std.num.max(span / BUCKETS, 1) * 7 * DAY_S
+    let end: u64 = yesterday - (BUCKETS - 1 - i / BUCKET_STEP) * each
+    (end - each, end - DAY_S)
+}
+
+/// The numbers for a scale from 0, or from `low` when everything is far above it: the lowest and the highest line, and the step.
+pub fn scale_for(low: f64, high: f64) -> (f64, f64, f64) {
+    if high <= 0.0 { return (0.0, 1.0, 1.0) }
+    let base: f64 = if low > high * 0.6 { low } else { 0.0 }
+    let raw: f64 = std.num.max((high - base) / 3.0, high * 0.0001)
+    let ten: f64 = std.f64.pow(10.0, std.f64.floor(std.f64.log10(raw)))
+    let step: f64 = ten * 10.0
+    for k in [1.0f64, 2.0, 2.5, 5.0] { if ten * k >= raw { step = ten * k; break } }
+    // Half a star makes no sense.
+    if high >= 3.0 && step < 1.0 { step = 1.0 }
+    (std.f64.floor(base / step) * step, std.f64.ceil(high / step) * step, step)
+}
+
+// ---- Days ----
+
+priv fn day_parts(s: u64) -> (u64, u64, u64) {
+    let d: str = date_of(s)
+    (std.num.parse_u64(d[0..4]) ?? 1970, std.num.parse_u64(d[5..7]) ?? 1, std.num.parse_u64(d[8..10]) ?? 1)
+}
+
+/// The first of a month, in seconds.
+priv fn month_start(y: u64, m: u64) -> u64 {
+    // Years begin in March here, so the odd day of a leap year comes last.
+    let (yy, mm): (u64, u64) = if m > 2 { (y, m - 3) } else { (y - 1, m + 9) }
+    (yy * 365 + yy / 4 - yy / 100 + yy / 400 + (153 * mm + 2) / 5 - 719468) * DAY_S
+}
+
+/// "3 Oct", or with another year than now's "3 Oct 2024".
+pub fn day_named(s: u64, now: u64) -> str {
+    let (y, m, d) = day_parts(s)
+    if y == day_parts(now).0 { "$d ${MONTHS[m - 1][0..3]}" } else { "$d ${MONTHS[m - 1][0..3]} $y" }
+}
+
+/// Where the time axis has a word: how far along from 0 to 1, and which.
+pub fn time_marks(from: u64, to: u64, most: u64) -> Vec<(f32, str)> {
+    let out: Vec<(f32, str)> = []
+    if to <= from { return out }
+    let months: u64 = (to - from) / DAY_S / 30 + 1
+    let step: u64 = 12
+    for k in [1u64, 2, 3, 6, 12, 24, 36, 60] { step = k; if months / k <= most { break } }
+    let (y, m, _) = day_parts(from)
+    let at: u64 = y * 12 + (m - 1)
+    at = (at / step + 1) * step
+    while out.len() < 24 {
+        let s: u64 = month_start(at / 12, at % 12 + 1)
+        if s >= to { break }
+        let word: str = if step >= 12 || (at % 12 == 0 && months > 14) { "${at / 12}" } else { MONTHS[at % 12][0..3].clone() }
+        if s > from { out.push((((s - from).to_f64() / (to - from).to_f64()).to_f32(), word)) }
+        at += step
+    }
+    out
+}
+
+// ---- What stands above a chart ----
+
+/// 13,855,674 as "13.9M", 713,057 bytes as "713 kB".
+pub fn short_number(x: f64) -> str {
+    let a: f64 = x.abs()
+    let sign: str = if x < 0.0 { "-" } else { "" }
+    for u in [(1.0e9f64, "B"), (1.0e6, "M"), (1.0e3, "k")] {
+        // 999,960 is a million.
+        if a >= u.0 * 0.99995 { return "$sign${tenths(a / u.0)}${u.1}" }
+    }
+    if a >= 100.0 || std.f64.round(a) == a { return "$sign${std.f64.round(a).to_u64()}" }
+    if a >= 1.0 { return "$sign${tenths(a)}" }
+    let s: str = ""
+    std.text.push_f64_trimmed(mut s, a, 4)
+    "$sign$s"
+}
+
+priv fn tenths(x: f64) -> str {
+    if x >= 100.0 { return "${std.f64.round(x).to_u64()}" }
+    let t: u64 = std.f64.round(x * 10.0).to_u64()
+    if t % 10 == 0 { "${t / 10}" } else { "${t / 10}.${t % 10}" }
+}
+
+pub fn size_words(bytes: u64) -> str {
+    let b: f64 = bytes.to_f64()
+    if b >= 1.0e6 { "${tenths(b / 1.0e6)} MB" } else if b >= 1000.0 { "${std.f64.round(b / 1000.0).to_u64()} kB" } else { "$bytes bytes" }
+}
+
+priv fn own_name(repo: str) -> str { let bits: Vec<str> = repo.split("/"); bits[bits.len() - 1].clone() }
+
+priv fn time_words(span: u64) -> str {
+    match span { 0 => "so far", 13 => "in the last 3 months", 26 => "in the last 6 months", 52 => "in the last year", _ => "in the last $span weeks" }
+}
+
+/// How much came in over the time shown: for downloads the latest week.
+pub fn Track.sum(t: Track, m: Measure, span: u64) -> u64 {
+    let all: Vec<u64> = t.counted(if m == .Stars { .NewStars } else { m })
+    if m == .Downloads { return if all.is_empty() { 0 } else { all[all.len() - 1] } }
+    let n: u64 = if m == .NewStars { 0 } else if m == .Stars { t.today } else { 0 }
+    for k in 0..all.len() { if span == 0 || k + span >= all.len() { n += all[k] } }
+    n
+}
+
+pub fn Track.released(t: Track, now: u64) -> u64 { let n: u64 = 0; for r in t.releases { if r + 365 * DAY_S > now { n += 1 } }; n }
+
+/// The same dates in a few kilobytes. Some projects hang so many files on every release that the plain answer has 40 MB.
+pub fn releases_question(slug: str) -> str {
+    let b: Vec<str> = repo_meant(slug).split("/")
+    hub_ask("query{repository(owner:\"${b[0]}\",name:\"${b[b.len() - 1]}\"){releases(first:100,orderBy:{field:CREATED_AT,direction:DESC}){nodes{publishedAt}}}}")
+}
+
+pub fn releases_answered(v: rl.V) -> Option<Vec<u64>> {
+    let all = v.get("data").get("repository").get("releases").get("nodes")
+    if !all.is_list() { return .None }
+    let out: Vec<u64> = []
+    for n in all.list() { let at: u64 = seconds(n.get("publishedAt")); if at > 0 { out.push(at) } }
+    .Some(out)
+}
+
+/// GitHub hands out a hundred at a time, so more than that are "100+".
+pub fn released_words(t: Track, now: u64) -> str { let n: u64 = t.released(now); if n >= 100 { "$n+" } else { "$n" } }
+
+/// What the numbers of a measure are.
+pub fn unit_words(m: Measure, span: u64) -> str {
+    let each: u64 = std.num.max(span / BUCKETS, 1)
+    let every: str = if each == 1 { "a week" } else { "every $each weeks" }
+    match m {
+        .Stars => "Stars on GitHub", .NewStars => "New stars $every", .Commits => "Commits $every", .Downloads => "npm downloads a week",
+        .Releases => "Releases in the last 12 months", .Size => "The package itself on disk, from npm", .Benches => "",
+    }
+}
+
+/// The one thing a chart says, in a sentence. "" when it says nothing. `span` is 0 for all there is.
+pub fn chart_says(ts: Vec<Track>, m: Measure, span: u64, now: u64) -> str {
+    let best: Option<u64> = .None
+    let much: u64 = 0
+    let next: u64 = 0
+    let n: u64 = 0
+    for i in 0..ts.len() {
+        let t: view Track = ts[i]
+        let has: bool = match m { .Size => if t.pack is .Some(p) { p.size > 0 } else { false }, .Releases => !t.missing.contains("releases"), .Benches => false, _ => !t.counted(if m == .Stars { .NewStars } else { m }).is_empty() }
+        if !has { continue }
+        n += 1
+        let x: u64 = match m { .Size => if t.pack is .Some(p) { p.size } else { 0 }, .Releases => t.released(now), .Downloads => if t.curve(m, span) is .Some(c) { c.ys[c.ys.len() - 1].round().to_u64() } else { t.sum(m, span) }, _ => if m == .Stars && span == 0 { t.stars } else { t.sum(m, span) } }
+        let wins: bool = best.is_none() || if m == .Size { x < much } else { x > much }
+        if wins { if best.is_some() { next = much }; best = .Some(i); much = x } else if n == 2 || (if m == .Size { x < next } else { x > next }) { next = x }
+    }
+    let .Some(i) = best else { return "" }
+    let name: str = own_name(ts[i].repo)
+    if much == 0 { return if n == 1 { "$name: nothing ${time_words(span)}" } else { "Nothing in any of them ${time_words(span)}" } }
+    // Two that are the same have no winner.
+    let tie: bool = n > 1 && much == next
+    if m == .Stars && span == 0 { return if n == 1 { "$name has ${count(much, "star")}" } else if tie { "" } else { "$name has the most stars: ${grouped(much)}" } }
+    match m {
+        .Stars | .NewStars => if n == 1 { "$name got ${count(much, "new star")} ${time_words(span)}" } else if tie { "" } else { "$name got the most new stars ${time_words(span)}: ${grouped(much)}" },
+        .Commits => if n == 1 { "$name had ${count(much, "commit")} ${time_words(span)}" } else if tie { "" } else { "$name is the busiest: ${count(much, "commit")} ${time_words(span)}" },
+        .Downloads => if n == 1 { "$name is downloaded ${short_number(much.to_f64())} times a week" } else if tie { "" } else { "$name is downloaded the most: ${short_number(much.to_f64())} a week" },
+        .Releases => if n == 1 { "$name had ${released_words(ts[i], now)} release${if much == 1 { "" } else { "s" }} in the last year" } else if tie { "" } else { "$name releases the most: ${released_words(ts[i], now)} in the last year" },
+        .Size => {
+            let needs: u64 = if ts[i].pack is .Some(p) { p.needs } else { 0 }
+            let with: str = if needs == 0 { "with nothing else to install" } else { "plus ${count(needs, "other package")}" }
+            if n == 1 { "$name is ${size_words(much)}, $with" } else { "$name is the smallest: ${size_words(much)}, $with" }
+        },
+        .Benches => "",
+    }
+}
+
+// ---- Benchmarks in a README ----
+
+const HEAD_WORDS: [str; 58] = [
+    "time", "times", "ms", "sec", "secs", "seconds", "s", "ns", "ops", "ops/s", "ops/sec", "op/s", "req/s", "req/sec", "reqs/sec", "requests/sec", "requests/second", "requests/s", "rps", "qps", "tps", "throughput", "latency", "speed",
+    "speedup", "memory", "mem", "rss", "vram", "ram", "size", "mb", "kb", "gb", "mb/s", "gb/s", "tokens/s", "tok/s", "t/s", "score", "accuracy", "wer", "fps", "it/s", "mean", "avg", "average", "median", "p50", "p95", "p99", "duration",
+    "runtime", "faster", "slower", "performance", "requests", "relative",
+]
+
+const BENCH_WORDS: [str; 14] = ["bench", "perform", "speed", "fast", "compar", "latency", "throughput", "ops/s", "req/s", "requests/s", "accuracy", "footprint", "runtime", "efficien"]
+
+const LESS_WORDS: [str; 17] = ["time", "times", "ms", "sec", "secs", "seconds", "s", "ns", "latency", "memory", "mem", "rss", "vram", "ram", "size", "duration", "wer"]
+
+/// A cell without its Markdown.
+priv fn cell_words(s: str) -> str {
+    let o: Vec<u8> = []
+    let b: Vec<u8> = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < b.len() {
+        let c: u8 = b[i]
+        // `](address)` and `<tag>` go, the words around them stay.
+        if c == 93 && i + 1 < b.len() && b[i + 1] == 40 {
+            while i < b.len() && b[i] != 41 { i += 1 }
+            i += 1
+            continue
+        }
+        if c == 60 && i + 1 < b.len() && (b[i + 1] == 47 || (b[i + 1] | 32) >= 97 && (b[i + 1] | 32) <= 122) {
+            let j: u64 = i
+            while j < b.len() && b[j] != 62 { j += 1 }
+            if j < b.len() { i = j + 1; continue }
+        }
+        if c != 42 && c != 96 && c != 91 && c != 93 && !(c == 33 && i + 1 < b.len() && b[i + 1] == 91) { o.push(c) }
+        i += 1
+    }
+    let words: str = std.text.from_utf8_lossy(o).replace("&nbsp;", " ").replace("&micro;", "µ").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+    rl.one_line(words, 90).trim().clone()
+}
+
+priv fn table_cells(line: str) -> Vec<str> {
+    let t: str = line.trim().clone()
+    if t.starts_with("|") { t = t[1..t.len()].clone() }
+    if t.ends_with("|") && !t.ends_with("\\|") { t = t[0..t.len() - 1].clone() }
+    let out: Vec<str> = []
+    for c in t.replace("\\|", "¦").split("|") { out.push(c.replace("¦", "|")) }
+    out
+}
+
+/// The line under a table's head: only dashes, colons and pipes.
+priv fn is_rule(line: str) -> bool {
+    let dashes: u64 = 0
+    for c in std.bytes.of_str(line) { if c == 45 { dashes += 1 } else if c != 124 && c != 58 && c != 32 && c != 9 && c != 13 { return false } }
+    dashes >= 2 && line.contains("|")
+}
+
+priv fn head_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let one: str = ""
+    for c in std.bytes.of_str(std.text.ascii_lower_str(s)) {
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 47 { one.push_byte(c) } else if !one.is_empty() { out.push(one.clone()); one = "" }
+    }
+    if !one.is_empty() { out.push(one.clone()) }
+    out
+}
+
+/// What a cell measures, like "77,193", "0.082s (1.00x)" or "~10x": the number, and its unit as it's written.
+pub fn amount_in(cell: str) -> Option<(f64, str)> {
+    let b: Vec<u8> = std.bytes.of_str(cell)
+    let i: u64 = 0
+    // Only signs may stand before it: "v4" and "HTTP2" are names.
+    while i < b.len() && !(b[i] >= 48 && b[i] <= 57) {
+        if (b[i] | 32) >= 97 && (b[i] | 32) <= 122 { return .None }
+        i += 1
+    }
+    if i >= b.len() { return .None }
+    let n: str = ""
+    let dots: u64 = 0
+    while i < b.len() {
+        let c: u8 = b[i]
+        let digit_next: bool = i + 1 < b.len() && b[i + 1] >= 48 && b[i + 1] <= 57
+        if c >= 48 && c <= 57 { n.push_byte(c) } else if c == 46 && digit_next { n.push_byte(c); dots += 1 } else if (c == 44 || c == 95) && digit_next {
+            // Three digits behind a comma make thousands, fewer make a fraction.
+            let k: u64 = i + 1
+            while k < b.len() && b[k] >= 48 && b[k] <= 57 { k += 1 }
+            if k - i - 1 != 3 { n.push_byte(46); dots += 1 }
+        } else { break }
+        i += 1
+    }
+    // 1.2.3 is a version, 2024-05-01 a day, 3/5 a grade.
+    if dots > 1 || (i < b.len() && (b[i] == 45 || b[i] == 47 || b[i] == 58)) { return .None }
+    let x: f64 = rl.V.of(n).num() ?? return .None
+    // "12.3 ± 0.4 ms" has its unit at the end.
+    let rest: str = std.text.trim_start(cell[i..cell.len()])
+    if rest.starts_with("±") {
+        let r: Vec<u8> = std.bytes.of_str(rest)
+        let k: u64 = 2
+        while k < r.len() && (r[k] == 32 || r[k] == 46 || r[k] == 37 || (r[k] >= 48 && r[k] <= 57)) { k += 1 }
+        rest = rest[k..rest.len()].clone()
+    }
+    let unit: str = ""
+    for c in std.bytes.of_str(rest) { if c == 32 || c == 40 || c == 41 || c == 44 || c == 59 { break }; unit.push_byte(c) }
+    .Some((x, if unit.len() <= 12 { unit } else { "" }))
+}
+
+/// What to multiply with, and what kind of thing it is: seconds, bytes, or nothing in particular.
+priv fn unit_of(unit: str) -> (f64, str) {
+    match unit {
+        "k" | "K" => return (1000.0, "n"), "M" => return (1.0e6, "n"), "B" => return (1.0, "bytes"), _ => {},
+    }
+    match std.text.ascii_lower_str(unit) {
+        "ns" => (1.0e-9, "time"), "us" | "µs" | "μs" => (1.0e-6, "time"), "ms" => (0.001, "time"), "s" | "sec" | "secs" | "seconds" => (1.0, "time"), "min" | "mins" | "minutes" => (60.0, "time"), "h" | "hours" => (3600.0, "time"),
+        "kb" | "kib" => (1000.0, "bytes"), "mb" | "mib" => (1.0e6, "bytes"), "gb" | "gib" => (1.0e9, "bytes"),
+        "" => (1.0, "n"), _ => (1.0, unit.clone()),
+    }
+}
+
+/// The columns of a table that measure something.
+priv fn benches_of(title: str, near: str, heads: Vec<str>, rows: Vec<Vec<str>>) -> Vec<BenchTable> {
+    let out: Vec<BenchTable> = []
+    let about: str = std.text.ascii_lower_str("$title $near ${std.text.join(heads, " ")}")
+    if !BENCH_WORDS.any({ w => about.contains(w) }) { return out }
+    // A table that has the same names twice needs the second column to tell them apart.
+    let twice: bool = false
+    for i in 0..rows.len() { for j in 0..i { if cell_words(rows[i][0]) == cell_words(rows[j][0]) { twice = true } } }
+    for k in 1..heads.len() {
+        let head: str = cell_words(heads[k])
+        let words: Vec<str> = head_words(head)
+        if !words.any({ w => HEAD_WORDS.any({ h => h == w }) }) || words.any({ w => workshop.one_of(w, ["version", "year", "date", "stars", "count", "limit", "timeout", "default"]) }) { continue }
+        let found: Vec<(str, str, f64, str)> = []
+        for r in rows {
+            if k >= r.len() { continue }
+            let said: str = cell_words(r[k])
+            let .Some((x, unit)) = amount_in(said) else { continue }
+            let (by, kind) = unit_of(unit)
+            let name: str = cell_words(r[0])
+            if twice && k > 1 && r.len() > 1 { name = rl.one_line("$name ${cell_words(r[1])}", 90) }
+            if !name.is_empty() { found.push((name, said, x * by, kind)) }
+        }
+        if found.len() < 2 || found.len() * 10 < rows.len() * 7 { continue }
+        // Seconds and megabytes don't go into one chart.
+        if found.any({ f => f.3 != found[0].3 }) { continue }
+        let b = BenchTable { title: title.clone(), what: head, less: found[0].3 == "time" || found[0].3 == "bytes" || (!head.contains("/") && words.any({ w => LESS_WORDS.any({ h => h == w }) })) }
+        for f in found { if b.rows.len() < MOST_BENCH_ROWS { b.rows.push(BenchRow { name: f.0.clone(), said: f.1.clone(), much: f.2 }) } }
+        out.push(b)
+    }
+    out
+}
+
+/// The benchmark tables of a README, as they stand there.
+pub fn benches_in(readme: str) -> Vec<BenchTable> {
+    let out: Vec<BenchTable> = []
+    let lines: Vec<str> = readme.split("\n")
+    let title: str = ""
+    let fenced: bool = false
+    let i: u64 = 0
+    while i < lines.len() && out.len() < MOST_BENCHES {
+        let l: str = lines[i].trim().clone()
+        if l.starts_with("```") || l.starts_with("~~~") { fenced = !fenced }
+        if !fenced && l.starts_with("#") { title = cell_words(std.text.trim_matches(l, "#")) }
+        if !fenced && i > 0 && is_rule(l) && lines[i - 1].contains("|") {
+            let heads: Vec<str> = table_cells(lines[i - 1])
+            let near: str = ""
+            for k in (if i > 9 { i - 9 } else { 0 })..i - 1 { near.push(lines[k]); near.push(" ") }
+            let rows: Vec<Vec<str>> = []
+            let j: u64 = i + 1
+            while j < lines.len() && lines[j].contains("|") { if rows.len() < 60 { rows.push(table_cells(lines[j])) }; j += 1 }
+            if heads.len() >= 2 && rows.len() >= 2 { for b in benches_of(title, near, heads, rows) { if out.len() < MOST_BENCHES { out.push(b.clone()) } } }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+// ---- On disk ----
+
+priv fn ints_json(all: Vec<u64>) -> str { let o: Vec<str> = []; for x in all { o.push("$x") }; rl.json_arr(o) }
+
+priv fn ints_from(v: rl.V) -> Vec<u64> { let o: Vec<u64> = []; for x in v.list() { o.push(whole(x)) }; o }
+
+pub fn track_json(t: Track) -> str {
+    let o = rl.Obj.new()
+    o.text("repo", t.repo)
+    o.int("at", t.at)
+    o.int("born", t.born)
+    o.int("stars", t.stars)
+    o.int("today", t.today)
+    o.raw("weeks", ints_json(t.weeks))
+    o.raw("commits", ints_json(t.commits))
+    o.raw("releases", ints_json(t.releases))
+    if t.pack is .Some(p) {
+        let x = rl.Obj.new()
+        x.text("name", p.name); x.text("version", p.version); x.raw("weeks", ints_json(p.weeks)); x.int("size", p.size); x.int("needs", p.needs)
+        o.raw("npm", x.done())
+    }
+    let bs: Vec<str> = []
+    for b in t.benches {
+        let rows: Vec<str> = []
+        for r in b.rows { rows.push(rl.json_arr([rl.jstr(r.name), rl.jstr(r.said), rl.jnum(r.much)])) }
+        let x = rl.Obj.new()
+        x.text("title", b.title); x.text("what", b.what); x.bool("less", b.less); x.raw("rows", rl.json_arr(rows))
+        bs.push(x.done())
+    }
+    o.raw("benches", rl.json_arr(bs))
+    o.raw("missing", rl.json_list(t.missing))
+    o.done()
+}
+
+/// The numbers of a repo the way a live page gets them, all by week with the oldest first.
+pub fn track_facts(t: Track, mut o: rl.Obj) {
+    o.int("stars", t.stars)
+    if t.born > 0 { o.int("born", t.born) }
+    o.raw("newStars", ints_json(t.weeks))
+    o.raw("commits", ints_json(t.commits))
+    o.raw("releases", ints_json(t.releases))
+    if t.pack is .Some(p) { o.raw("downloads", ints_json(p.weeks)); o.text("version", p.version); o.int("size", p.size) }
+    let bs: Vec<str> = []
+    for b in t.benches {
+        let rows: Vec<str> = []
+        for r in b.rows { let y = rl.Obj.new(); y.text("name", r.name); y.text("said", r.said); y.raw("value", rl.jnum(r.much)); rows.push(y.done()) }
+        let x = rl.Obj.new()
+        x.text("title", b.title); x.text("what", b.what); x.bool("lessIsBetter", b.less); x.raw("rows", rl.json_arr(rows))
+        bs.push(x.done())
+    }
+    o.raw("benches", rl.json_arr(bs))
+}
+
+pub fn track_from(v: rl.V) -> Option<Track> {
+    let repo: str = repo_meant(v.get("repo").text())
+    if repo.is_empty() { return .None }
+    let t = Track { repo, at: whole(v.get("at")), born: whole(v.get("born")), stars: whole(v.get("stars")), today: whole(v.get("today")), weeks: ints_from(v.get("weeks")), commits: ints_from(v.get("commits")), releases: ints_from(v.get("releases")), missing: v.get("missing").strs() }
+    let p = v.get("npm")
+    if p.is_obj() { t.pack = .Some(Packed { name: p.get("name").text(), version: p.get("version").text(), weeks: ints_from(p.get("weeks")), size: whole(p.get("size")), needs: whole(p.get("needs")) }) }
+    for x in v.get("benches").list() {
+        let b = BenchTable { title: x.get("title").text(), what: x.get("what").text(), less: x.get("less").truthy() }
+        for r in x.get("rows").list() { b.rows.push(BenchRow { name: r.at(0).text(), said: r.at(1).text(), much: r.at(2).num0() }) }
+        if b.rows.len() > 1 { t.benches.push(b) }
+    }
+    .Some(t)
+}
+
+// ---- A chart that somebody asked for ----
+
+@derive(Eq)
+pub struct ChartLine { pub name: str, pub ys: Vec<f64> }
+
+/// A chart in an answer. Either a measure of some repos, which the window fills in by itself, or numbers that came with it.
+@derive(Eq)
+pub struct ChartAsk {
+    pub title: str = "",
+    pub measure: Option<Measure> = .None,
+    pub repos: Vec<str> = [],
+    /// How far back. 0 is all there is.
+    pub weeks: u64 = 52,
+    pub bars: bool = false,
+    pub labels: Vec<str> = [],
+    pub lines: Vec<ChartLine> = [],
+    pub unit: str = "",
+    pub less: bool = false,
+    pub source: str = "",
+}
+
+pub const MOST_CHARTED: u64 = 6
+
+pub const MOST_BARS: u64 = 16
+
+/// Reads a chart as an AI wrote it: the chart, or what's wrong with it.
+pub fn chart_asked(v: rl.V) -> (ChartAsk, str) {
+    let c = ChartAsk { title: rl.one_line(v.get("title").text(), 90), unit: rl.one_line(v.get("unit").text(), 40), less: v.get("less_is_better").truthy(), source: rl.one_line(v.get("source").text(), 160) }
+    if !v.get("measure").text().is_empty() {
+        let .Some(m) = measure_of(v.get("measure").text()) else { return (c, "measure has to be one of stars, new_stars, commits, downloads, releases, size, benchmarks") }
+        c.measure = .Some(m)
+        for r in v.get("repos").strs() {
+            let slug: str = repo_meant(r)
+            if slug.is_empty() { return (c, "\"${rl.one_line(r, 80)}\" is no repo. Write owner/name") }
+            if !c.repos.any({ x => std.text.ascii_lower_str(x) == std.text.ascii_lower_str(slug) }) { c.repos.push(slug) }
+        }
+        if c.repos.is_empty() { return (c, "say which repos in repos") }
+        if c.repos.len() > MOST_CHARTED { return (c, "at most $MOST_CHARTED repos fit into one chart") }
+        let months: f64 = v.get("months").num() ?? 12.0
+        c.weeks = if months <= 0.0 { 0 } else if months <= 3.0 { 13 } else if months <= 6.0 { 26 } else if months <= 12.0 { 52 } else { 0 }
+        return (c, "")
+    }
+    c.bars = !v.get("kind").is("line")
+    for l in v.get("labels").list() { c.labels.push(rl.one_line(l.show(), 60)) }
+    for s in v.get("series").list() {
+        let line = ChartLine { name: rl.one_line(s.get("name").text(), 60), ys: [] }
+        for y in s.get("values").list() {
+            let .Some(n) = y.num() else { return (c, "every value has to be a number: \"${rl.one_line(y.show(), 40)}\" in ${line.name} is none. Leave a label out that has no number") }
+            line.ys.push(n)
+        }
+        if line.ys.len() != c.labels.len() { return (c, "${line.name} has ${count(line.ys.len(), "value")} for ${count(c.labels.len(), "label")}. There has to be one for each") }
+        c.lines.push(line)
+    }
+    if c.labels.len() < 2 || c.lines.is_empty() { return (c, "give a measure and repos, or at least two labels and one series with a value for each") }
+    if c.lines.len() > MOST_CHARTED { return (c, "at most $MOST_CHARTED series fit into one chart") }
+    if c.bars && c.labels.len() * c.lines.len() > MOST_BARS * 2 { return (c, "that's too many bars to read. Leave out what matters least") }
+    if c.bars && c.labels.len() > MOST_BARS { return (c, "at most $MOST_BARS bars can be read. Leave out what matters least") }
+    if c.labels.len() > 400 { return (c, "at most 400 points fit into a line") }
+    if c.source.is_empty() { return (c, "say in source where the numbers are from: the user has to be able to look it up. Never chart numbers from memory") }
+    (c, "")
+}
+
+/// The same, the way `chart_asked` reads it.
+pub fn chart_json(c: ChartAsk) -> str {
+    let o = rl.Obj.new()
+    o.text("title", c.title)
+    if c.measure is .Some(m) {
+        o.text("measure", m.key())
+        o.raw("repos", rl.json_list(c.repos))
+        o.int("months", match c.weeks { 0 => 0, 13 => 3, 26 => 6, _ => 12 })
+        return o.done()
+    }
+    o.text("kind", if c.bars { "bars" } else { "line" })
+    o.raw("labels", rl.json_list(c.labels))
+    let ls: Vec<str> = []
+    for l in c.lines {
+        let ys: Vec<str> = []
+        for y in l.ys { ys.push(rl.jnum(y)) }
+        let x = rl.Obj.new()
+        x.text("name", l.name); x.raw("values", rl.json_arr(ys))
+        ls.push(x.done())
+    }
+    o.raw("series", rl.json_arr(ls))
+    o.text("unit", c.unit)
+    o.bool("less_is_better", c.less)
+    o.text("source", c.source)
+    o.done()
+}

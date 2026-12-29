@@ -1,0 +1,75 @@
+namespace workshop
+
+fn dictation() -> Survey {
+    Survey {
+        name: "apps", title: "voice dictation apps", is: "Is this one?", searches: ["dictation"], named: ["me/mine"], asks: [SurveyAsk { name: "offline", ask: "Is it offline?" }, SurveyAsk { name: "Mac", ask: "Does it run on a Mac?" }],
+        rows: [
+            SurveyRow { repo: Repo { name: "a/big", about: "Big \"one\"", stars: 900, license: "MIT", pushed: 1000 }, is: 95, says: [10, 90] },
+            SurveyRow { repo: Repo { name: "b/small", stars: 5 }, is: 80, says: [99, 80] },
+            SurveyRow { repo: Repo { name: "c/list", stars: 9000 }, is: 3, says: [99, 99] },
+            SurveyRow { repo: Repo { name: "d/maybe", stars: 40 }, is: 50, says: [50, 85] },
+        ],
+        kinds: [SurveyAsk { name: "models", ask: "speech models" }, SurveyAsk { name: "look", ask: "how it looks" }, SurveyAsk { name: "never", ask: "nothing" }],
+        wishes: [SurveyWish { kind: 1, repo: "a/big", n: 7, title: "Dark mode", up: 30 }, SurveyWish { kind: 0, repo: "a/big", n: 8, title: "A model" }, SurveyWish { kind: 0, repo: "b/small", n: 9, title: "Another", up: 4 }],
+        issues: 40, issues_of: 2, unread: 6, at: 2000, tokens: 1000000,
+    }
+}
+
+test "a survey comes back from its file, and a broken one isn't there" {
+    let s: Survey = dictation()
+    let .Some(back) = survey_from(survey_json(s)) else { assert false; return }
+    assert back == s
+    for bad in ["", "{", "[]", "{\"name\":\"x\"}", "{\"asks\":[{\"name\":\"a\",\"ask\":\"b\"}]}"] { assert survey_from(bad).is_none() }
+    // A line with too few answers would put them under the wrong questions, and a wish needs a kind.
+    let odd: str = survey_json(s).replace("[10,90]", "[10]").replace("\"kind\":1", "\"kind\":9")
+    let .Some(less) = survey_from(odd) else { assert false; return }
+    assert less.rows.len() == 3 && less.wishes.len() == 2
+}
+
+test "a question needs a name of its own" {
+    let v: str = "[{\"name\":\"a\",\"ask\":\"A?\"},{\"name\":\"a\",\"ask\":\"B?\"},{\"name\":\"\",\"ask\":\"C?\"},{\"name\":\"d\"},{\"name\":\"e\",\"ask\":\"E?\"},{\"name\":\"f\",\"ask\":\"F?\"}]"
+    assert asks_from(rl.V.of(v), 2) == [SurveyAsk { name: "a", ask: "A?" }, SurveyAsk { name: "e", ask: "E?" }]
+}
+
+test "only what belongs there counts, a doubt is no yes, and the most yeses come first" {
+    let s: Survey = dictation()
+    assert s.size() == 3 && s.tally(0) == (1, 1, 1) && s.tally(1) == (3, 0, 0)
+    assert s.fitting([]) == [1, 0, 3] && s.fitting([0]) == [1] && s.fitting([1]) == [1, 0, 3]
+    assert s.ask_at(" mac") == .Some(1) && s.ask_at("linux").is_none()
+}
+
+test "what people ask for is counted by kind, and the most wanted one leads" {
+    let w: Vec<Wanted> = dictation().wanted()
+    assert w.len() == 2 && w[0].kind == 0 && w[0].wishes == 2 && w[0].projects == 2 && w[0].up == 4 && w[0].top == [2, 1]
+    assert wish_url(dictation().wishes[0]) == "https://github.com/a/big/issues/7"
+}
+
+test "Jev gets the project and the questions, and long texts are cut" {
+    let s: Survey = dictation()
+    let v = rl.V.of(rl.json_parse(ask_about_readme(s, s.rows[0].repo, "x".repeat(90000))) ?? "{}")
+    assert v.get("model").text() == JEV_MODEL && v.get("state").get("project").get("name").text() == "a/big" && v.get("state").get("project").get("readme").text().len() == README_SEEN
+    assert v.get("questions").keys() == ["p0", "p1", "p2"] && v.get("questions").get("p0").get("instructions").text() == "Is this one? Judge by `project`."
+    let i = rl.V.of(rl.json_parse(ask_about_issue(s, "T", "y".repeat(9000))) ?? "{}")
+    assert i.get("state").get("issue").get("text").text().len() == ISSUE_SEEN && i.get("questions").get("kind").get("criteria").keys() == ["k0", "k1", "k2"]
+}
+
+fn issue_said(kind: str, fits: str, wish: str) -> str { "{\"answers\":{\"kind\":{\"choice\":\"$kind\"},\"fits\":{\"noul\":$fits},\"wish\":{\"noul\":$wish}},\"usage\":{\"input_tokens\":12}}" }
+
+test "an issue is a wish only when both are likely, and a broken answer is none" {
+    assert wish_in(issue_said("k1", "0.9", "0.8"), 3) == (.Some(1), true) && wish_in(issue_said("k1", "0.2", "0.8"), 3) == (.None, true) && wish_in(issue_said("k1", "0.9", "0.1"), 3) == (.None, true)
+    assert wish_in(issue_said("k7", "0.9", "0.8"), 3) == (.None, false) && wish_in("", 3) == (.None, false) && wish_in("{}", 3) == (.None, false)
+    assert tokens_in(issue_said("k1", "1", "1")) == 12 && tokens_in("no") == 0
+}
+
+test "an agent is told what matters, and what it costs" {
+    let s: Survey = dictation()
+    let o: rl.Obj = survey_told(s, [0], 9000)
+    let text: str = o.done()
+    let v = rl.V.of(text)
+    assert v.get("read").num0() == 4.0 && v.get("are").num0() == 3.0 && v.get("notRead").num0() == 6.0 && v.get("yesToAll").num0() == 1.0 && v.get("fit").num0() == 1.0
+    assert v.get("best").len() == 1 && v.get("best").at(0).get("repo").text() == "b/small" && v.get("best").at(0).get("license").text() == "none that GitHub knows"
+    assert v.get("peopleAskFor").at(0).get("kind").text() == "models" && v.get("peopleAskFor").at(0).get("most").at(0).text() == "Another (b/small#9, 4 thumbs)"
+    // Few say yes to "offline", so those that came close are named: they could be a no by mistake.
+    assert v.get("answers").at(0).get("closest").strs() == ["d/maybe", "a/big"] && !v.get("answers").at(1).get("closest").is_list()
+    assert s.cost() == "about 4 cents" && Survey { name: "x", tokens: 10 }.cost() == "less than a cent"
+}

@@ -1,0 +1,124 @@
+namespace app
+
+fn pulled(kind: ui.DragKind, x: f32, y: f32, dx: f32, dy: f32) -> ui.DragEvent {
+    ui.DragEvent { kind, x, y, start_x: x - dx, start_y: y - dy, dx, dy, rect: ui.Rect.zero() }
+}
+
+fn numbers(name: str, now: u64) -> workshop.Track {
+    let t = workshop.Track { repo: name.clone(), at: now, born: 1, stars: 9000, weeks: [], commits: [] }
+    for i in 0..60u64 { t.weeks.push(i); t.commits.push(60 - i) }
+    t
+}
+
+test "a small slip is still a click, a pull over the chat drops the repo into it" {
+    let r = repo("a/b", 1)
+    let click: bool = hauled(pulled(.End, 400.0, 200.0, 3.0, 2.0), r, .Some(.DropPicks), false, false, 800.0, (-1.0, 201.0)) is .Some(.DropPicks)
+    assert click
+    assert hauled(pulled(.Move, 400.0, 200.0, 3.0, 2.0), r, .None, false, false, 800.0, (-1.0, 201.0)).is_none()
+    let tray: bool = hauled(pulled(.End, 700.0, 760.0, 300.0, 500.0), r, .None, false, false, 800.0, (-1.0, 201.0)) is .Some(.Haul(.Drop { over, out, .. })) && over && !out
+    assert tray
+    let nowhere: bool = hauled(pulled(.End, 700.0, 300.0, 300.0, 90.0), r, .None, false, false, 800.0, (-1.0, 201.0)) is .Some(.Haul(.Drop { over, .. })) && !over
+    assert nowhere
+    // A chip has to come off its row first.
+    let near: bool = hauled(pulled(.End, 500.0, 390.0, 90.0, 8.0), r, .None, true, true, 800.0, (-1.0, 201.0)) is .Some(.Haul(.Drop { over, out, .. })) && over && out
+    assert near
+}
+
+test "dropping adds a repo, pulling a chip off takes it out, and Escape lets go of it" {
+    let s: State = opened()
+    update(mut s, .Haul(.Move { repo: repo("a/b", 1), x: 1.0, y: 1.0, out: false, over: true }))
+    assert s.lands() && s.picks.is_empty()
+    update(mut s, .Haul(.Drop { repo: repo("a/b", 1), out: false, over: true }))
+    assert s.picked("a/b") && s.haul.is_none()
+    update(mut s, .Haul(.Drop { repo: repo("A/B", 1), out: false, over: true }))
+    assert s.picks.len() == 1
+    update(mut s, .Haul(.Drop { repo: repo("c/d", 1), out: false, over: false }))
+    assert s.picks.len() == 1
+    update(mut s, .Haul(.Move { repo: repo("a/b", 1), x: 1.0, y: 1.0, out: true, over: false }))
+    update(mut s, .Escape)
+    assert s.haul.is_none() && s.picked("a/b")
+    update(mut s, .Haul(.Drop { repo: repo("a/b", 1), out: true, over: false }))
+    assert s.picks.is_empty()
+}
+
+test "links to repos become chips, everything else stays text" {
+    assert links_in("https://github.com/honojs/hono") == ["honojs/hono"]
+    assert links_in("https://github.com/honojs/hono/issues/3?x=1\nhttps://github.com/koajs/koa") == ["honojs/hono", "koajs/koa"]
+    assert links_in("honojs/hono") == ["honojs/hono"]
+    assert links_in("look at https://github.com/honojs/hono").is_empty()
+    assert links_in("/Users/me").is_empty() && links_in("~/code").is_empty() && links_in("").is_empty()
+    assert links_in("https://github.com/topics/web").is_empty() && links_in("https://github.com/trending/go").is_empty()
+    let s: State = opened()
+    s.page = .Chat
+    update(mut s, .Handed { text: "https://github.com/honojs/hono", dropped: false })
+    assert s.picked("honojs/hono") && s.draft.text.is_empty()
+    update(mut s, .Handed { text: "what about this", dropped: false })
+    assert s.draft.text == "what about this" && s.picks.len() == 1
+    // Two words with a slash in the middle of a sentence are only words.
+    update(mut s, .Handed { text: "and/or", dropped: false })
+    assert s.picks.len() == 1 && s.draft.text == "what about thisand/or"
+}
+
+test "repos stay in the chat for the next question and come back with an old chat" {
+    let s: State = opened()
+    update(mut s, .Pick(repo("a/b", 1)))
+    update(mut s, .Send)
+    let id: str = s.chat.id.clone()
+    assert s.picked("a/b") && !s.fresh() && s.chat.turns[0].repos.len() == 1
+    let back: Chat = chat_from(chat_json(s.chat)) ?? Chat {}
+    assert back.with.len() == 1 && back.with[0].name == "a/b"
+    s.talker = ""
+    s.draft = Draft.of("and now?")
+    update(mut s, .Send)
+    // The same repos aren't shown on the second question again.
+    assert s.chat.turns[2].repos.is_empty() && s.picked("a/b")
+    s.talker = ""
+    update(mut s, .Pick(repo("c/d", 1)))
+    update(mut s, .NewChat)
+    assert !s.picked("a/b") && s.picked("c/d") && s.chat.id != id
+}
+
+test "a repo keeps its colour when another one leaves, and the free one goes to the next" {
+    let s: State = opened()
+    for n in ["a/a", "b/b", "c/c"] { update(mut s, .Pick(repo(n, 1))) }
+    assert s.slot_of("a/a") == .Some(0) && s.slot_of("b/b") == .Some(1) && s.slot_of("c/c") == .Some(2)
+    update(mut s, .Unpick("b/b"))
+    assert s.slot_of("c/c") == .Some(2)
+    update(mut s, .Pick(repo("d/d", 1)))
+    assert s.slot_of("d/d") == .Some(1) && s.slot_of("c/c") == .Some(2)
+}
+
+test "the chart fills up as the numbers come in" {
+    let s: State = opened()
+    update(mut s, .Pick(repo("a/a", 1)))
+    update(mut s, .Pick(repo("b/b", 1)))
+    assert s.glass.now.lines.is_empty() && s.glass.asked == ["a/a", "b/b"]
+    hear(mut s, .Tracked { track: numbers("a/a", s.now) })
+    assert s.glass.now.lines.len() == 1
+    hear(mut s, .Tracked { track: numbers("b/b", s.now) })
+    hear(mut s, .TracksRead { repos: ["a/a", "b/b"], lost: [] })
+    assert s.glass.now.lines.len() == 2 && s.glass.asked.is_empty()
+    update(mut s, .Chart(.Show(.Commits)))
+    assert s.glass.now.lines[0].ys.len() > 1 && s.glass.now.says.contains("busiest") == false
+    update(mut s, .Unpick("a/a"))
+    assert s.glass.now.lines.len() == 1 && s.glass.now.lines[0].slot == 1
+}
+
+test "labels next to each other never lie on top of each other" {
+    let at: Vec<f32> = apart([10.0, 12.0, 11.0, 90.0], 16.0, 0.0, 100.0)
+    for i in 0..at.len() { for j in 0..at.len() { if i != j { assert (at[i] - at[j]).abs() > 15.9 } } }
+    assert at[0] < at[2] && at[2] < at[1]
+}
+
+test "a benchmark's row belongs to the repo it names" {
+    assert names_repo("Hono", "honojs/hono") && names_repo("fastify 5.1", "fastify/fastify")
+    assert !names_repo("Honolulu", "honojs/hono") && !names_repo("Express", "koajs/koa")
+}
+
+test "the agent changes what's in the chat" {
+    let s: State = opened()
+    update(mut s, .Pick(repo("a/b", 1)))
+    s.glass.folded = true
+    s.told_to_change(["+c/d", "-a/b"])
+    assert s.glass.folded && s.picks.len() == 1 && s.picked("c/d") && !s.fresh()
+}

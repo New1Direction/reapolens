@@ -1,0 +1,110 @@
+namespace workshop
+
+// Two repos against each other, round by round. Every round is one number both of them have, so whoever wins it won it for a
+// reason that can be read. What only one of them has isn't held against the other: that round is left out.
+
+@derive(Eq)
+pub struct Round {
+    pub name: str,
+    /// What each of them has, in words.
+    pub left: str,
+    pub right: str,
+    /// 1 for the left one, 2 for the right one, 0 when it's even.
+    pub win: u64 = 0,
+    /// How hard it hits, from 1 to 10: 10 is ten times as much or more.
+    pub hit: u64 = 0,
+    pub why: str = "",
+}
+
+pub struct Battle {
+    pub left: str,
+    pub right: str,
+    pub rounds: Vec<Round> = [],
+    pub win: u64 = 0,
+    /// Why somebody won who hasn't won more rounds.
+    pub close: str = "",
+    /// Rounds that couldn't be fought, and why.
+    pub off: Vec<str> = [],
+}
+
+priv const EVEN: f64 = 1.03
+
+priv fn fought(name: str, a: f64, b: f64, left: str, right: str, less: bool, why: str) -> Round {
+    let (low, high): (f64, f64) = if a < b { (a, b) } else { (b, a) }
+    let times: f64 = if low <= 0.0 { if high <= 0.0 { 1.0 } else { 10.0 } } else { high / low }
+    let win: u64 = if times < EVEN { 0 } else if (a > b) != less { 1 } else { 2 }
+    Round { name: name.clone(), left: left.clone(), right: right.clone(), win, hit: if win == 0 { 0 } else { std.num.clamp(times.round(), 1.0, 10.0).to_u64() }, why: why.clone() }
+}
+
+/// The last word of `owner/name`, or the owner when that says nothing, as in `vuejs/core`. The page has the same rule.
+fn repo_word(repo: str) -> str {
+    let b: Vec<str> = repo.split("/")
+    let last: str = b[b.len() - 1].clone()
+    for plain in ["core", "framework", "monorepo", "app", "main"] { if b.len() > 1 && std.text.ascii_lower_str(last) == plain { return b[0].clone() } }
+    last
+}
+
+/// Whether a row of a benchmark is about this repo.
+priv fn bench_row(t: BenchTable, repo: str) -> Option<BenchRow> {
+    let want: str = std.text.ascii_lower_str(repo_word(repo))
+    for r in t.rows {
+        let words: str = std.text.ascii_lower_str(r.name)
+        if words == want || words == "${want}.js" || words.starts_with("$want ") { return .Some(r.clone()) }
+    }
+    .None
+}
+
+/// A speed test that has both of them in it, from the README of either.
+priv fn both_in(a: Track, b: Track) -> Option<(BenchTable, BenchRow, BenchRow, str)> {
+    for t in [a.clone(), b.clone()] { for x in t.benches { if bench_row(x, a.repo) is .Some(l) && bench_row(x, b.repo) is .Some(r) { return .Some((x.clone(), l.clone(), r.clone(), t.repo.clone())) } } }
+    .None
+}
+
+pub fn battle(a: Track, b: Track, now: u64) -> Battle {
+    let o = Battle { left: a.repo.clone(), right: b.repo.clone() }
+    if a.stars + b.stars > 0 { o.rounds.push(fought("Stars", a.stars.to_f64(), b.stars.to_f64(), short_number(a.stars.to_f64()), short_number(b.stars.to_f64()), false, "How many people starred it")) }
+    let pairs: [(Measure, str, str); 3] = [(.NewStars, "Momentum", "New stars in the last 3 months"), (.Commits, "Work", "Commits in the last 3 months"), (.Downloads, "Downloads", "npm downloads last week")]
+    for p in pairs {
+        if a.curve(p.0, 13) is .None || b.curve(p.0, 13) is .None {
+            o.off.push("${p.1}: ${if p.0 == .Downloads { "no npm package found for ${lacking_one(a.pack is .None, a.repo, b.pack is .None, b.repo)}" } else { "GitHub has no numbers" }}")
+            continue
+        }
+        let (x, y): (f64, f64) = (a.sum(p.0, 13).to_f64(), b.sum(p.0, 13).to_f64())
+        if x + y <= 0.0 { continue }
+        o.rounds.push(fought(p.1, x, y, short_number(x), short_number(y), false, p.2))
+    }
+    let (ra, rb): (u64, u64) = (a.released(now), b.released(now))
+    // An answer that didn't come is no zero.
+    if a.missing.contains("releases") || b.missing.contains("releases") { o.off.push("Releases: GitHub did not say") } else if ra + rb > 0 { o.rounds.push(fought("Releases", ra.to_f64(), rb.to_f64(), released_words(a, now), released_words(b, now), false, "Releases in the last year")) }
+    if a.pack is .Some(p) && b.pack is .Some(q) && p.size > 0 && q.size > 0 { o.rounds.push(fought("Weight", p.size.to_f64(), q.size.to_f64(), size_words(p.size), size_words(q.size), true, "Size of the npm package. The lighter one wins")) }
+    if both_in(a, b) is .Some((t, l, r, from)) { o.rounds.push(fought("Speed", l.much, r.much, l.said, r.said, t.less, "${rl.one_line(if t.title.is_empty() { t.what } else { "${t.title}: ${t.what}" }, 90)}, as measured by ${repo_word(from)}'s own README")) } else { o.off.push("Speed: no README has a test with both in it") }
+    let (wa, wb, ha, hb): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    for r in o.rounds { if r.win == 1 { wa += 1; ha += r.hit } else if r.win == 2 { wb += 1; hb += r.hit } }
+    o.win = if wa > wb { 1 } else if wb > wa { 2 } else if ha > hb { 1 } else if hb > ha { 2 } else { 0 }
+    if wa == wb && o.win > 0 { o.close = "Even on rounds, but ${repo_word(if o.win == 1 { a.repo } else { b.repo })} hit harder" }
+    o
+}
+
+priv fn lacking_one(a: bool, left: str, b: bool, right: str) -> str { if a && b { "either" } else if a { repo_word(left) } else { repo_word(right) } }
+
+pub fn battle_json(b: Battle) -> str {
+    let o = rl.Obj.new()
+    o.text("left", b.left)
+    o.text("right", b.right)
+    let rows: Vec<str> = []
+    for r in b.rounds {
+        let x = rl.Obj.new()
+        x.text("name", r.name)
+        x.text("left", r.left)
+        x.text("right", r.right)
+        x.int("win", r.win)
+        x.int("hit", r.hit)
+        x.text("why", r.why)
+        rows.push(x.done())
+    }
+    o.raw("rounds", rl.json_arr(rows))
+    o.int("win", b.win)
+    o.text("close", b.close)
+    o.raw("off", rl.json_list(b.off))
+    o.done()
+}

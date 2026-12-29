@@ -29,37 +29,44 @@ const SHEET_X: f32 = 26.0
 /// The labels on a sheet stand in a column of their own.
 const LABEL_W: f32 = 112.0
 
-priv fn words_font() -> ui.Font { ui.Font.sized(14.5, ui.FACE_REGULAR) }
+priv fn words_font() -> ui.Font needs { Skin } { ui.Font.sized(14.5, cut_of(ui.FACE_REGULAR)) }
 
 /// Where the keyboard goes when a message can be written. The box keeps its place on the page, so it keeps its name.
 pub fn box_id() -> ui.Id { ui.Id.root().child("root").child("page").child("in").child("line").child("ask") }
 
 pub fn chat_view(s: State, mut v: ui.View<Msg>, w: f32, h: f32) needs { Skin } {
     let page: ui.Box = page_box(mut v)
-    let wide: f32 = std.num.min(TALK_W, w - 56.0)
+    let wide: f32 = std.num.min(if s.shape.fit.chat > 0 { s.shape.fit.chat.to_f32() } else { TALK_W }, w - 56.0)
     let shown: str = s.draft.drawn()
     let steps: Vec<f32> = widths(mut v, shown)
     let rows: Vec<Row> = rows_of(shown, steps, wide - 2.0 * PAD_X - 4.0 - SEND_W)
     let seen: u64 = std.num.min(rows.len(), MOST_LINES)
-    let tall: f32 = seen.to_f32() * LINE_H + 2.0 * PAD_Y + tags_h(s)
+    // The box opens a place for a repo that hangs over it, before it's let go.
+    let tags: f32 = v.spring("tags", tags_h(s), ui.motion.SETTLE)
+    let tall: f32 = seen.to_f32() * LINE_H + 2.0 * PAD_Y + tags
+    let chart: f32 = v.spring("chart", card_tall(s, h), ui.motion.SETTLE)
+    let chart_h: f32 = if chart > 1.0 { chart + 10.0 } else { 0.0 }
     // With repos picked and nothing typed yet, the questions are a click away.
-    let offer: bool = !s.picks.is_empty() && shown.is_empty() && no_answer_now(s).is_empty()
+    let offer: bool = !s.picks.is_empty() && s.fresh() && shown.is_empty() && no_answer_now(s).is_empty()
     let asks: Vec<Vec<u64>> = if offer { question_lines(mut v, s.picks.len(), wide) } else { [] }
     let asks_h: f32 = if offer { asks.len().to_f32() * 37.0 + 6.0 } else { 0.0 }
     let first: bool = s.chat.turns.is_empty()
     v.stack("page", page) { mut v =>
-        v.canvas_static("pegs", ui.Size { w, h }) { mut c => pegboard(mut c, w, h) }
+        v.canvas_static("pegs", ui.Size { w, h }) { mut c => if !s.hides("dots") { pegboard(mut c, w, h) } }
         v.decorative()
         v.col("in", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
-            if first { welcome(s, mut v, wide, h) } else {
+            if first { hello(s, mut v, wide, h) } else {
                 v.spacer("top", .Fill, .Fixed(TOP_H))
-                talk(s, mut v, w, wide, h - TOP_H - tall - FOOT_H - asks_h)
+                talk(s, mut v, w, wide, h - TOP_H - tall - FOOT_H - asks_h - chart_h)
             }
             if offer && !first {
                 v.col("offer", ui.Box { w: .Fixed(wide), h: .Fixed(asks_h) }) { mut v => questions(mut v, asks) }
             }
+            if chart_h > 0.0 && !s.picks.is_empty() {
+                v.row("nums", ui.Box { w: .Fill, h: .Fixed(chart_h), justify: .Center }) { mut v => chart_card(s, mut v, wide, chart) }
+            } else if chart_h > 0.0 { v.spacer("nums", .Fill, .Fixed(chart_h)) }
             v.row("line", ui.Box { w: .Fill, justify: .Center }) { mut v =>
-                composer(s, mut v, shown, steps, rows, wide, tall)
+                composer(s, mut v, shown, steps, rows, wide, tall, tags)
             }
             if first { below(s, mut v, w, wide, asks, offer) } else {
                 v.row("foot", ui.Box { w: .Fill, h: .Fixed(FOOT_H), align: .Center, justify: .Center }) { mut v =>
@@ -71,7 +78,7 @@ pub fn chat_view(s: State, mut v: ui.View<Msg>, w: f32, h: f32) needs { Skin } {
 }
 
 /// How much taller the message box is with repos in it.
-priv fn tags_h(s: State) -> f32 { if s.picks.is_empty() { 0.0 } else { 38.0 } }
+priv fn tags_h(s: State) -> f32 { if s.picks.is_empty() && !(s.page == .Chat && s.lands()) { 0.0 } else { 38.0 } }
 
 /// Only what the user has to know now.
 priv fn foot_words(s: State) -> str {
@@ -89,16 +96,28 @@ const STARTS: [(str, str); 5] = [
     ("Can I trust it?", "Should I depend on this one: "),
 ]
 
-/// Above the big reaper.
-priv fn sky(h: f32) -> f32 { std.num.clamp(h * 0.17, 40.0, 170.0) }
+/// Above the big reaper. With less on the page, the message box moves to where the eye rests.
+priv fn sky(s: State, h: f32) -> f32 {
+    let top: f32 = std.num.clamp(h * 0.17, 40.0, 170.0)
+    if s.with_reaper() { top } else if s.with_words() { top + BIG * 0.55 } else { h * 0.36 }
+}
 
 /// Where the middle of its eye is in the window.
-pub fn big_eye(w: f32, h: f32) -> (f32, f32) { (RAIL_W + 1.0 + (w - RAIL_W - 1.0) / 2.0 - BIG * 0.015, sky(h) + BIG * 0.54) }
+pub fn big_eye(s: State, w: f32, h: f32) -> (f32, f32) { (s.page_x() + (w - s.bar_out()) / 2.0 - BIG * 0.015, sky(s, h) + BIG * 0.54) }
+
+/// The welcome makes room when repos come in, and comes back when the last one leaves.
+priv fn hello(s: State, mut v: ui.View<Msg>, wide: f32, h: f32) needs { Skin } {
+    let away: f32 = v.spring("away", if s.picks.is_empty() { 0.0 } else { 1.0 }, ui.motion.SETTLE)
+    if away < 0.01 { welcome(s, mut v, wide, h); return }
+    let whole: f32 = sky(s, h) + (if s.with_reaper() { BIG + 14.0 } else { 0.0 }) + (if s.with_words() { 52.0 } else { 0.0 }) + 26.0
+    let st = v.style(ui.Style { clip_children: true, opacity: std.num.max(1.0 - away * 1.6, 0.0) })
+    v.col("lift", ui.Box { w: .Fill, h: .Fixed(whole * (1.0 - away) + 30.0 * away), align: .Center, justify: .End, style: st }) { mut v => if away < 0.6 { welcome(s, mut v, wide, h) } }
+}
 
 priv fn welcome(s: State, mut v: ui.View<Msg>, wide: f32, h: f32) needs { Skin } {
-    v.col("hello", ui.Box { w: .Fixed(wide), align: .Center, gap: 14.0, pad: ui.Insets { left: 0.0, right: 0.0, top: sky(h), bottom: 26.0 } }) { mut v =>
-        reaper(mut v, "mark", BIG, s.reaper, s.reaper.big, BIG_STEPS, s.thinks())
-        head(mut v, "t", if s.shape.greeting.is_empty() { "What should we take apart?" } else { trimmed(s.shape.greeting, wide, 30.0, 1) }, 40.0)
+    v.col("hello", ui.Box { w: .Fixed(wide), align: .Center, gap: 14.0, pad: ui.Insets { left: 0.0, right: 0.0, top: sky(s, h), bottom: 26.0 } }) { mut v =>
+        if s.with_reaper() { if s.shape.fit.icon("reaper").is_empty() { reaper(mut v, "mark", BIG, s.reaper, s.reaper.big, BIG_STEPS, s.thinks()) } else { v.row("mark", ui.Box { w: .Fill, h: .Fixed(BIG), align: .End, justify: .Center }) { mut v => mark(s, mut v, "own", "reaper", "", BIG * 0.8, hot_ink()) } } }
+        if s.with_words() { head(mut v, "t", if s.shape.greeting.is_empty() { "What should we take apart?" } else { trimmed(s.shape.greeting, wide, 30.0, 1) }, 40.0) }
     }
 }
 
@@ -106,7 +125,7 @@ priv fn below(s: State, mut v: ui.View<Msg>, w: f32, wide: f32, asks: Vec<Vec<u6
     let side: f32 = std.num.max((w - wide) / 2.0, 0.0)
     v.scroll("below", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: side, right: side, top: 14.0, bottom: 20.0 } }) { mut v =>
         v.col("in", ui.Box { w: .Fixed(wide), gap: 10.0 }) { mut v =>
-            if s.guided() { guide_card(s, mut v); return }
+            if s.guided() && !s.hides("guide") { guide_card(s, mut v); return }
             if s.loaded && s.ai.is_none() {
                 v.row("none", ui.Box { w: .Fill, h: .Fixed(34.0), align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
                     v.text("w", "Paste a repo and it comes apart. To ask about it too, connect an AI in Settings.", say(mut v, 12.5, ui.FACE_REGULAR, soft_ink()))
@@ -114,11 +133,12 @@ priv fn below(s: State, mut v: ui.View<Msg>, w: f32, wide: f32, asks: Vec<Vec<u6
                 }
             }
             if offer { questions(mut v, asks) } else {
-                v.row("starts", ui.Box { w: .Fill, h: .Fixed(30.0), gap: 8.0, justify: .Center }) { mut v =>
+                if !s.hides("starts") { v.row("starts", ui.Box { w: .Fill, h: .Fixed(30.0), gap: 8.0, justify: .Center }) { mut v =>
                     for x in STARTS { chip(mut v, x.0, x.0, false, .Say(x.1.clone())) }
-                }
+                } }
                 if !s.shape.buttons.is_empty() { own_buttons(s, mut v, wide) }
             }
+            if s.hides("trending") { return }
             v.spacer("tg", .Fill, .Fixed(26.0))
             front_trend(s, mut v, wide)
         }
@@ -146,17 +166,18 @@ priv fn front_trend(s: State, mut v: ui.View<Msg>, wide: f32) needs { Skin } {
 priv fn trend_tile(s: State, mut v: ui.View<Msg>, k: u64, r: workshop.Repo, w: f32) needs { Skin } {
     let on: bool = s.picked(r.name)
     let st = v.style(ui.Style {
-        bg: .Some(card_ink()), hover_bg: .Some(lift_ink()), border_w: 1.0, border: .Some(if on { hot_ink() } else { line_ink() }), hover_border: .Some(if on { hot_ink() } else { faint_ink() }), radius: 11.0,
+        bg: .Some(card_ink()), hover_bg: .Some(lift_ink()), border_w: 1.0, border: .Some(if on { hot_ink() } else { line_ink() }), hover_border: .Some(if on { hot_ink() } else { faint_ink() }), radius: bent(11.0),
         pad: ui.Insets.xy(13.0, 13.0), transition: .Curve(ui.motion.SWIFT.enter), clip_children: true,
     })
     v.col_ix(k, ui.Box { w: .Fixed(w), h: .Fixed(118.0), gap: 9.0, style: st }) { mut v =>
         v.on_click(.Pick(r.clone()))
+        carry(s, mut v, r, .Some(.Pick(r.clone())))
         v.row("t", ui.Box { w: .Fill, align: .Center, gap: 9.0 }) { mut v =>
             face(s, mut v, "face", r.name, 26.0)
             one_line(mut v, "n", halves(r.name).1, 13.0, ui.FACE_SEMIBOLD, text_ink())
         }
         v.text_box("a", trimmed(r.about, w - 26.0, 11.8, 2), .Fill, .Fixed(32.0), say(mut v, 11.8, ui.FACE_REGULAR, soft_ink()))
-        v.text("up", if on { "In your message" } else if r.gained > 0 { "+${workshop.grouped(r.gained)} stars" } else { workshop.count(r.stars, "star") }, say(mut v, 11.5, ui.FACE_MEDIUM, if on { hot_ink() } else { good_ink() }))
+        v.text("up", if on { "In the chat" } else if r.gained > 0 { "+${workshop.grouped(r.gained)} stars" } else { workshop.count(r.stars, "star") }, say(mut v, 11.5, ui.FACE_MEDIUM, if on { hot_ink() } else { good_ink() }))
     }
 }
 
@@ -227,7 +248,7 @@ priv fn folded_job(s: State, mut v: ui.View<Msg>, from: u64, to: u64, key: str, 
         for r in s.chat.turns[from].repos { names.push(halves(r.name).1.clone()) }
         asked = "${std.text.join(names, ", ")}: $asked"
     }
-    let st = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(wall_ink(), card_ink(), 0.7)), hover_bg: .Some(card_ink()), radius: 9.0, pad: ui.Insets.xy(14.0, 0.0), transition: .Curve(ui.motion.SWIFT.enter) })
+    let st = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(wall_ink(), card_ink(), 0.7)), hover_bg: .Some(card_ink()), radius: bent(9.0), pad: ui.Insets.xy(14.0, 0.0), transition: .Curve(ui.motion.SWIFT.enter) })
     v.row_ix(from, ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center, gap: 10.0, style: st }) { mut v =>
         v.on_click(.Fold(key.clone()))
         sign(mut v, "s", "chevron.right", 9.0, faint_ink())
@@ -297,7 +318,7 @@ priv fn sheet(s: State, mut v: ui.View<Msg>, i: u64, t: Turn, wide: f32) needs {
     for b in t.bits {
         if b.step is .Some(k) { if k.ended { done += 1 } else { now = step_words(k) } }
     }
-    let st = v.style(ui.Style { bg: .Some(card_ink()), border_w: 1.0, border: .Some(line_ink()), radius: 14.0, pad: ui.Insets { left: SHEET_X, right: SHEET_X, top: 22.0, bottom: 14.0 }, shadow_blur: 18.0, shadow_dy: 5.0, shadow_alpha: 0.28 })
+    let st = v.style(ui.Style { bg: .Some(card_ink()), border_w: 1.0, border: .Some(line_ink()), radius: bent(14.0), pad: ui.Insets { left: SHEET_X, right: SHEET_X, top: 22.0, bottom: 14.0 }, shadow_blur: 18.0, shadow_dy: 5.0, shadow_alpha: 0.28 })
     v.col_ix(i, ui.Box { w: .Fill, gap: 14.0, style: st }) { mut v =>
         if !x.head.is_empty() { v.text_box("head", x.head, .Fill, .Hug, say(mut v, 29.0, ui.FACE_USER, text_ink())) }
         let named: Vec<str> = named_parts(s, answer_of(t))
@@ -322,7 +343,7 @@ priv fn sheet(s: State, mut v: ui.View<Msg>, i: u64, t: Turn, wide: f32) needs {
                 for id in named { if s.part(id) is .Some(at) { part_card(mut v, at, s.parts[at], (room - 24.0) / 3.0, false, .SeePart(id.clone())) } }
             }
         }
-        made(s, mut v, t, room)
+        made(s, mut v, i, t, room)
         if !going && !x.checks.is_empty() { check_cards(s, mut v, i, x.checks, room) }
         if going {
             v.row("live", ui.Box { w: .Fill, min_h: 34.0, align: .Center, gap: 11.0 }) { mut v =>
@@ -338,7 +359,7 @@ priv fn sheet(s: State, mut v: ui.View<Msg>, i: u64, t: Turn, wide: f32) needs {
                     v.row("steps", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 6.0 }) { mut v =>
                         v.on_click(.Fold("steps$i"))
                         sign(mut v, "s", if s.unfolded.contains("steps$i") { "chevron.down" } else { "chevron.right" }, 8.0, faint_ink())
-                        v.text("w", workshop.count(done, "step"), v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(faint_ink()), hover_color: .Some(soft_ink()) }))
+                        v.text("w", workshop.count(done, "step"), v.style(ui.Style { font: ui.Font.sized(11.5, cut_of(ui.FACE_REGULAR)), color: .Some(faint_ink()), hover_color: .Some(soft_ink()) }))
                     }
                 }
                 v.space()
@@ -354,7 +375,7 @@ priv fn sheet(s: State, mut v: ui.View<Msg>, i: u64, t: Turn, wide: f32) needs {
 /// What could come next, a click each.
 priv fn next_moves(mut v: ui.View<Msg>, all: Vec<str>, wide: f32) needs { Skin } {
     let needs: Vec<f32> = []
-    for m in all { needs.push(v.measure_text(m, ui.Font.sized(12.5, ui.FACE_SEMIBOLD)) + 36.0) }
+    for m in all { needs.push(v.measure_text(m, ui.Font.sized(12.5, cut_of(ui.FACE_SEMIBOLD))) + 36.0) }
     let lines: Vec<Vec<u64>> = wrapped(needs, wide)
     v.col("next", ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
         for l in 0..lines.len() {
@@ -369,7 +390,7 @@ priv fn next_moves(mut v: ui.View<Msg>, all: Vec<str>, wide: f32) needs { Skin }
 priv fn sheet_row(s: State, mut v: ui.View<Msg>, i: u64, r: u64, row: (str, str), room: f32, tags: bool) needs { Skin } {
     let key: str = "row$i.$r"
     let lone: bool = row.0.is_empty()
-    let beside: bool = !lone && room > 480.0 && v.measure_text(row.0, ui.Font.sized(13.0, ui.FACE_SEMIBOLD)) <= LABEL_W * 1.9
+    let beside: bool = !lone && room > 480.0 && v.measure_text(row.0, ui.Font.sized(13.0, cut_of(ui.FACE_SEMIBOLD))) <= LABEL_W * 1.9
     let whole: Vec<Block> = blocks(without_owners(s, row.1))
     let (some, more) = first_blocks(whole, if lone { 520 } else { 260 })
     let open: bool = s.unfolded.contains(key)
@@ -403,7 +424,7 @@ priv fn row_words(s: State, mut v: ui.View<Msg>, key: str, raw: str, bs: Vec<Blo
     if more {
         v.row("more", ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center, gap: 5.0 }) { mut v =>
             v.on_click(.Fold(key.clone()))
-            v.text("w", if open { "Less" } else { "More" }, v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(faint_ink()), hover_color: .Some(text_ink()) }))
+            v.text("w", if open { "Less" } else { "More" }, v.style(ui.Style { font: ui.Font.sized(12.5, cut_of(ui.FACE_MEDIUM)), color: .Some(faint_ink()), hover_color: .Some(text_ink()) }))
         }
     }
 }
@@ -424,7 +445,7 @@ priv fn without_owners(s: State, words: str) -> str {
 }
 
 pub fn drawn_blocks(mut v: ui.View<Msg>, bs: Vec<Block>, pt: f32) needs { Skin } {
-    let font = ui.Font.sized(pt, ui.FACE_REGULAR)
+    let font = ui.Font.sized(pt, cut_of(ui.FACE_REGULAR))
     let st = v.style(ui.Style { font, color: .Some(text_ink()) })
     let n: u64 = 0
     for b in bs {
@@ -438,7 +459,7 @@ pub fn drawn_blocks(mut v: ui.View<Msg>, bs: Vec<Block>, pt: f32) needs { Skin }
                 v.text_box("m", mark, .Fixed(if mark == "•" { 10.0 } else { 20.0 }), .Hug, v.style(ui.Style { font, color: .Some(hot_ink()) }))
                 v.text_box("w", p, .Fill, .Hug, st)
             },
-            .Code(p) => v.col("c$n", ui.Box { w: .Fill, style: v.style(ui.Style { bg: .Some(floor_ink()), border_w: 1.0, border: .Some(line_ink()), radius: 8.0, pad: ui.Insets.xy(13.0, 10.0) }) }) { mut v =>
+            .Code(p) => v.col("c$n", ui.Box { w: .Fill, style: v.style(ui.Style { bg: .Some(floor_ink()), border_w: 1.0, border: .Some(line_ink()), radius: bent(8.0), pad: ui.Insets.xy(13.0, 10.0) }) }) { mut v =>
                 v.text_box("w", p, .Fill, .Hug, say(mut v, pt - 2.0, ui.FACE_MONO, code_ink()))
             },
         }
@@ -451,7 +472,7 @@ priv fn repo_links(s: State, mut v: ui.View<Msg>, rs: Vec<workshop.Repo>, wide: 
         return
     }
     let needs: Vec<f32> = []
-    for r in rs { needs.push(v.measure_text(trimmed(halves(r.name).1, 200.0, 12.0, 1), ui.Font.sized(12.0, ui.FACE_MEDIUM)) + 50.0) }
+    for r in rs { needs.push(v.measure_text(trimmed(halves(r.name).1, 200.0, 12.0, 1), ui.Font.sized(12.0, cut_of(ui.FACE_MEDIUM))) + 50.0) }
     let lines: Vec<Vec<u64>> = wrapped(needs, wide)
     v.col("repos", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
         for l in 0..lines.len() {
@@ -463,9 +484,10 @@ priv fn repo_links(s: State, mut v: ui.View<Msg>, rs: Vec<workshop.Repo>, wide: 
 }
 
 priv fn repo_tag(s: State, mut v: ui.View<Msg>, r: workshop.Repo) needs { Skin } {
-    let st = v.style(ui.Style { bg: .Some(card_ink()), hover_bg: .Some(lift_ink()), border_w: 1.0, border: .Some(line_ink()), hover_border: .Some(faint_ink()), radius: 7.0, pad: ui.Insets { left: 5.0, right: 10.0, top: 0.0, bottom: 0.0 }, transition: .Curve(ui.motion.SWIFT.enter) })
+    let st = v.style(ui.Style { bg: .Some(card_ink()), hover_bg: .Some(lift_ink()), border_w: 1.0, border: .Some(line_ink()), hover_border: .Some(faint_ink()), radius: bent(7.0), pad: ui.Insets { left: 5.0, right: 10.0, top: 0.0, bottom: 0.0 }, transition: .Curve(ui.motion.SWIFT.enter) })
     v.row(r.name, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0, style: st }) { mut v =>
         v.on_click(.Peek(r.clone()))
+        carry(s, mut v, r, .Some(.Peek(r.clone())))
         face(s, mut v, "face", r.name, 18.0)
         v.text("n", trimmed(halves(r.name).1, 200.0, 12.0, 1), say(mut v, 12.0, ui.FACE_MEDIUM, text_ink()))
     }
@@ -477,7 +499,7 @@ priv fn part_links(s: State, mut v: ui.View<Msg>, ids: Vec<str>, wide: f32) need
         return
     }
     let needs: Vec<f32> = []
-    for id in ids { needs.push(v.measure_text(short_name(id), ui.Font.sized(12.0, ui.FACE_MEDIUM)) + 32.0) }
+    for id in ids { needs.push(v.measure_text(short_name(id), ui.Font.sized(12.0, cut_of(ui.FACE_MEDIUM))) + 32.0) }
     let lines: Vec<Vec<u64>> = wrapped(needs, wide)
     v.col("named", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
         for l in 0..lines.len() {
@@ -499,7 +521,7 @@ priv fn short_name(id: str) -> str {
     }
     let name: str = std.text.join(bits.slice(1, bits.len()), "#")
     let repo: str = halves(bits[0]).1
-    if name == repo { trimmed(name, 200.0, 12.0, 1) } else { "${trimmed(name, 200.0, 12.0, 1)} · ${trimmed(repo, 130.0, 12.0, 1)}" }
+    if name == repo { cut_short(name, 200.0, 12.0, 1) } else { "${cut_short(name, 200.0, 12.0, 1)} · ${cut_short(repo, 130.0, 12.0, 1)}" }
 }
 
 priv fn step_sign(tool: str) -> str {
@@ -511,6 +533,10 @@ priv fn step_sign(tool: str) -> str {
         "read_map" => "point.3.connected.trianglepath.dotted",
         "explain_repo" => "atom",
         "real_problems" => "person.wave.2.fill",
+        "ask_repos" => "tablecells",
+        "show_chart" => "chart.xyaxis.line",
+        "make_page" => "sparkles",
+        "change_repos" => "plus.forwardslash.minus",
         "find_bricks" => "puzzlepiece.fill",
         "make_build" | "read_build" => "square.stack.3d.up.fill",
         "make_brick" => "puzzlepiece.fill",
@@ -546,7 +572,7 @@ priv fn all_steps(mut v: ui.View<Msg>, t: Turn, room: f32) needs { Skin } {
 }
 
 /// What came out of an answer besides words: parts, repos, a build, a project, predictions. The last of each kind.
-priv fn made(s: State, mut v: ui.View<Msg>, t: Turn, room: f32) needs { Skin } {
+priv fn made(s: State, mut v: ui.View<Msg>, i: u64, t: Turn, room: f32) needs { Skin } {
     let took: Vec<Step> = []
     let found: Option<Step> = .None
     let laid: Option<Step> = .None
@@ -556,6 +582,8 @@ priv fn made(s: State, mut v: ui.View<Msg>, t: Turn, room: f32) needs { Skin } {
     let tried: Option<Step> = .None
     let told: Vec<Step> = []
     let asked_back: bool = false
+    let table: Option<Step> = .None
+    let charts: Vec<workshop.ChartAsk> = []
     for b in t.bits {
         let .Some(x) = b.step else { continue }
         if !x.ended || x.bad { continue }
@@ -570,6 +598,12 @@ priv fn made(s: State, mut v: ui.View<Msg>, t: Turn, room: f32) needs { Skin } {
             "test_project" => tried = .Some(x.clone()),
             "save_forecast" => if x.forecast.is_some() && told.len() < 3 { told.push(x.clone()) },
             "my_forecasts" => asked_back = true,
+            "show_chart" => if x.chart is .Some(c) {
+                // The same again in another way takes the place of the one before.
+                charts.retain { d => d.title != c.title || d.measure != c.measure || d.repos != c.repos }
+                charts.push(c.clone())
+            },
+            "ask_repos" => if x.total > 0 && !x.kind.is_empty() && s.shape.widgets.any({ w => w.survey == x.kind }) { table = .Some(x.clone()) },
             _ => {},
         }
     }
@@ -582,6 +616,9 @@ priv fn made(s: State, mut v: ui.View<Msg>, t: Turn, room: f32) needs { Skin } {
         let x: view Step = bricks[k]
         thing(mut v, "brick$k", "puzzlepiece.fill", "${short_name(x.ids[0])}: a brick now, ${x.said}", "See it", .SeePart(x.ids[0].clone()))
     }
+    for k in 0..charts.len() { drawn_chart(s, mut v, "chart$k", charts[k], room) }
+    for m in s.made_here() { if m.0 == i && s.life(m.1) is .Some(l) { stage_card(s, mut v, l, room) } }
+    if table is .Some(x) { thing(mut v, "table", "tablecells", "${x.what}: ${workshop.count(x.total, "project")} compared", "See the table", .Go(.Board)) }
     if found is .Some(x) {
         let rs: Vec<workshop.Repo> = x.repos.clone()
         // Only the names of rising repos are kept with the chat.
@@ -634,7 +671,7 @@ priv fn made(s: State, mut v: ui.View<Msg>, t: Turn, room: f32) needs { Skin } {
 
 /// One thing that was made, and the button that leads to it.
 priv fn thing(mut v: ui.View<Msg>, key: str, symbol: str, words: str, label: str, move msg: Msg) needs { Skin } {
-    v.row(key, ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, gap: 10.0, style: v.style(ui.Style { bg: .Some(wall_ink()), radius: 9.0, pad: ui.Insets { left: 14.0, right: 7.0, top: 0.0, bottom: 0.0 } }) }) { mut v =>
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, gap: 10.0, style: v.style(ui.Style { bg: .Some(wall_ink()), radius: bent(9.0), pad: ui.Insets { left: 14.0, right: 7.0, top: 0.0, bottom: 0.0 } }) }) { mut v =>
         sign(mut v, "s", symbol, 12.0, hot_ink())
         one_line(mut v, "w", words, 13.5, ui.FACE_MEDIUM, text_ink())
         push(mut v, "go", label, .Quiet, move msg)
@@ -644,7 +681,7 @@ priv fn thing(mut v: ui.View<Msg>, key: str, symbol: str, words: str, label: str
 // ---- The message box ----
 
 /// The width of every letter, at its first byte.
-priv fn widths(mut v: ui.View<Msg>, s: str) -> Vec<f32> {
+priv fn widths(mut v: ui.View<Msg>, s: str) -> Vec<f32> needs { Skin } {
     let known: Map<u32, f32> = Map.new()
     let out: Vec<f32> = []
     for c in s.chars() {
@@ -669,10 +706,12 @@ priv fn first_row(rows: Vec<Row>, caret: u64) -> u64 {
     if at >= MOST_LINES { at + 1 - MOST_LINES } else { 0 }
 }
 
-priv fn composer(s: State, mut v: ui.View<Msg>, shown: str, steps: Vec<f32>, rows: Vec<Row>, wide: f32, tall: f32) needs { Skin } {
+priv fn composer(s: State, mut v: ui.View<Msg>, shown: str, steps: Vec<f32>, rows: Vec<Row>, wide: f32, tall: f32, tags: f32) needs { Skin } {
     let live: bool = s.writing
+    // A repo hangs over it.
+    let open: bool = s.page == .Chat && s.lands()
     let st = v.style(ui.Style {
-        bg: .Some(field_ink()), border_w: if live { 1.4 } else { 1.0 }, border: .Some(if live { ui.Color.over_srgb(field_ink(), hot_ink(), 0.7) } else { edge_ink() }), hover_border: .Some(if live { hot_ink() } else { faint_ink() }), radius: 14.0,
+        bg: .Some(if open { ui.Color.over_srgb(field_ink(), hot_ink(), 0.10) } else { field_ink() }), border_w: if open { 2.0 } else if live { 1.4 } else { 1.0 }, border: .Some(if open { hot_ink() } else if live { ui.Color.over_srgb(field_ink(), hot_ink(), 0.7) } else { edge_ink() }), hover_border: .Some(if live { hot_ink() } else { faint_ink() }), radius: bent(14.0),
         shadow_blur: 16.0, shadow_dy: 4.0, shadow_alpha: 0.25, transition: .Curve(ui.motion.SWIFT.enter),
     })
     let caret: u64 = s.draft.caret + s.draft.half.len()
@@ -680,8 +719,8 @@ priv fn composer(s: State, mut v: ui.View<Msg>, shown: str, steps: Vec<f32>, row
     let last: u64 = std.num.min(first + MOST_LINES, rows.len())
     let (a, b) = s.draft.span()
     v.col("ask", ui.Box { w: .Fixed(wide), h: .Fixed(tall), style: st }) { mut v =>
-        if !s.picks.is_empty() {
-            v.row("tags", ui.Box { w: .Fill, h: .Fixed(tags_h(s)), align: .End, gap: 6.0, pad: ui.Insets { left: 11.0, right: 11.0, top: 0.0, bottom: 0.0 } }) { mut v => pick_tags(s, mut v, wide - 22.0) }
+        if tags > 1.0 {
+            v.row("tags", ui.Box { w: .Fill, h: .Fixed(tags), align: .End, gap: 6.0, pad: ui.Insets { left: 11.0, right: 11.0, top: 0.0, bottom: 0.0 } }) { mut v => pick_tags(s, mut v, wide - 22.0) }
         }
         v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.stack("text", ui.Box { w: .Fill, h: .Fill }) { mut v =>
@@ -709,7 +748,7 @@ priv fn composer(s: State, mut v: ui.View<Msg>, shown: str, steps: Vec<f32>, row
             v.decorative()
             v.col("rows", ui.Box { w: .Fill, pad: ui.Insets { left: PAD_X, right: PAD_X, top: PAD_Y, bottom: 0.0 } }) { mut v =>
                 if shown.is_empty() {
-                    v.row("hint", ui.Box { w: .Fill, h: .Fixed(LINE_H), align: .Center }) { mut v => v.text("w", if !s.picks.is_empty() { "Ask about ${if s.picks.len() == 1 { "it" } else { "them" }}" } else if s.chat.turns.is_empty() { "Paste a repo, or ask for anything" } else { "Ask for more" }, v.style(ui.Style { font: words_font(), color: .Some(faint_ink()) })) }
+                    v.row("hint", ui.Box { w: .Fill, h: .Fixed(LINE_H), align: .Center }) { mut v => v.text("w", if !s.shape.fit.name("hint", "").is_empty() { trimmed(s.shape.fit.name("hint", ""), 560.0, 14.5, 1) } else if !s.picks.is_empty() { "Ask about ${if s.picks.len() == 1 { "it" } else { "them" }}" } else if s.chat.turns.is_empty() { "Drop a repo here, or ask for anything" } else { "Ask for more" }, v.style(ui.Style { font: words_font(), color: .Some(faint_ink()) })) }
                 } else {
                     for r in first..last {
                         v.row_ix(r, ui.Box { w: .Fill, h: .Fixed(LINE_H), align: .Center }) { mut v => v.text("w", shown[rows[r].from..rows[r].to], v.style(ui.Style { font: words_font(), color: .Some(text_ink()) })) }
@@ -718,12 +757,22 @@ priv fn composer(s: State, mut v: ui.View<Msg>, shown: str, steps: Vec<f32>, row
             }
         }
         v.col("go", ui.Box { w: .Fixed(SEND_W), h: .Fill, justify: .End, pad: ui.Insets { left: 0.0, right: 0.0, top: 0.0, bottom: 9.0 } }) { mut v =>
-            if !s.talker.is_empty() && s.talker == s.chat.id { round_button(mut v, "stop", "stop.fill", "Stop", 33.0, .Quiet, .Hush) } else { round_button(mut v, "send", "arrow.up", "Send", 33.0, if s.can_send() { .Hot } else { .Off }, .Send) }
+            if !s.talker.is_empty() && s.talker == s.chat.id { round_button(mut v, "stop", "stop.fill", "Stop", 33.0, .Quiet, .Hush) } else { send_button(s, mut v) }
         }
         }
     }
     v.on_input(|move e| pen_for(s, move e, shown, steps, rows))
     v.describe(0, if shown.is_empty() { "Message" } else { shown })
+}
+
+priv fn send_button(s: State, mut v: ui.View<Msg>) needs { Skin } {
+    let how: Push = if s.can_send() { .Hot } else { .Off }
+    if s.shape.fit.icon("send").is_empty() { round_button(mut v, "send", "arrow.up", "Send", 33.0, how, .Send); return }
+    v.stack("send", ui.Box { w: .Fixed(33.0), h: .Fixed(33.0) }) { mut v =>
+        round_button(mut v, "b", "", "Send", 33.0, how, .Send)
+        v.row("s", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => mark(s, mut v, "sign", "send", "arrow.up", 14.0, if how == .Off { faint_ink() } else { on_hot_ink() }) }
+        v.decorative()
+    }
 }
 
 /// What a key or the mouse means in the message box.
@@ -734,6 +783,8 @@ priv fn pen_for(s: State, move e: ui.InputEvent, shown: str, steps: Vec<f32>, ro
             if button != .Left {
                 return .Take
             }
+            // A click on the chips is theirs.
+            if e.y < tags_h(s) { return .Pass }
             let at: u64 = spot(e.x, e.y - tags_h(s), shown, steps, rows, first)
             .Send(.Press(if clicks == 2 { .Word(at) } else if clicks > 2 { .All } else { .At(at, e.mods.shift) }))
         },
@@ -760,7 +811,8 @@ priv fn key_for(s: State, key: ui.KeyIn, m: ui.Mods, shown: str, steps: Vec<f32>
     match key {
         .Enter => if m.shift || m.opt { .Send(.Write(.Put("\n"))) } else { .Send(.Send) },
         .Space => if m.cmd || m.ctrl { .Pass } else { .Send(.Write(.Put(" "))) },
-        .Backspace => .Send(.Write(.Rub(reach, true))),
+        // With nothing left to rub out, the last repo goes.
+        .Backspace => if s.draft.text.is_empty() && !s.picks.is_empty() { .Send(.Unpick(s.picks[s.picks.len() - 1].name.clone())) } else { .Send(.Write(.Rub(reach, true))) },
         .Delete => .Send(.Write(.Rub(reach, false))),
         .Left => .Send(.Write(.Go(reach, true, m.shift))),
         .Right => .Send(.Write(.Go(reach, false, m.shift))),

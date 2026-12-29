@@ -9,9 +9,6 @@ pub const MOST_WIDGETS: u64 = 12
 const MOST_BUTTONS: u64 = 8
 const MOST_SHAPES: u64 = 40
 
-/// The pages that can be put away. The others are always there, so there's always a way back.
-pub const HIDEABLE: [str; 3] = ["discover", "build", "github"]
-
 /// What a widget can be given of what the app knows.
 const APP_DATA: [str; 5] = ["projects", "parts", "trending", "rising", "kept"]
 
@@ -38,6 +35,8 @@ pub struct Widget {
     /// Who works out what it shows; "" for one that only has `text`.
     pub plugin: str = "",
     pub text: str = "",
+    /// Answers about many projects that it shows, see core/workshop/survey.blood; "" for none.
+    pub survey: str = "",
     /// JSON: for each thing the plugin takes a value, `{"ask": "label"}` for a field, or `{"app": "rising"}`.
     pub with: str = "{}",
     /// One of `SHOWS`, or "" for what goes with the result.
@@ -52,7 +51,9 @@ pub struct AppShape {
     /// Buttons on the first page: what's on them, and the message they start.
     pub buttons: Vec<(str, str)> = [],
     pub greeting: str = "",
+    /// Parts of the app that were put away, by the names in app_parts.blood.
     pub hide: Vec<str> = [],
+    pub fit: Fitting = Fitting {},
 }
 
 // ---- Colours ----
@@ -189,7 +190,8 @@ pub fn shape_from(text: str) -> AppShape {
         let (label, say) = (rl.one_line(b.get("label").text(), 28), rl.slice16(b.get("message").text().trim(), 2000))
         if !label.is_empty() && !say.is_empty() && a.buttons.len() < MOST_BUTTONS { a.buttons.push((label, say)) }
     }
-    for h in v.get("hide").strs() { if workshop.one_of(h, ["discover", "build", "github"]) { workshop.add_once(mut a.hide, h) } }
+    for h in v.get("hide").strs() { if a.hide.len() < 60 && h.len() <= 40 && (if thing(h) is .Some(t) { t.hides } else { true }) { workshop.add_once(mut a.hide, h) } }
+    a.fit = fitting_from(v)
     a
 }
 
@@ -232,11 +234,11 @@ priv fn look_json(l: AppLook) -> str {
 
 priv fn widget_from(v: rl.V) -> Widget fails { rl.Thrown } {
     let w = Widget {
-        name: widget_name(v.get("name").text())?, title: rl.one_line(v.get("title").text(), 60), plugin: v.get("plugin").text().trim().clone(), text: rl.slice16(v.get("text").text(), 2000),
+        name: widget_name(v.get("name").text())?, title: rl.one_line(v.get("title").text(), 60), plugin: v.get("plugin").text().trim().clone(), text: rl.slice16(v.get("text").text(), 2000), survey: v.get("survey").text().trim().clone(),
         with: if v.get("with").is_obj() { rl.json_canon(v.get("with").json()) ?? "{}" } else { "{}" }, show: v.get("show").text().trim().clone(), wide: v.get("wide").truthy(),
     }
     if w.title.is_empty() { w.title = w.name.replace("_", " ") }
-    if w.plugin.is_empty() && w.text.trim().is_empty() { fail thrown("a widget needs a `plugin` that works out what it shows, or `text`") }
+    if w.plugin.is_empty() && w.text.trim().is_empty() && w.survey.is_empty() { fail thrown("a widget needs a `plugin` that works out what it shows, a `survey`, or `text`") }
     if !w.show.is_empty() && !is_show(w.show) { fail thrown("`show` is one of ${std.text.join(show_names(), ", ")}. Leave it out for what goes with the result") }
     w
 }
@@ -252,6 +254,7 @@ priv fn widget_json(w: Widget) -> str {
     o.text("name", w.name)
     o.text("title", w.title)
     if !w.plugin.is_empty() { o.text("plugin", w.plugin); o.raw("with", w.with) }
+    if !w.survey.is_empty() { o.text("survey", w.survey) }
     if !w.text.is_empty() { o.text("text", w.text) }
     if !w.show.is_empty() { o.text("show", w.show) }
     if w.wide { o.bool("wide", true) }
@@ -269,6 +272,7 @@ pub fn shape_json(a: AppShape) -> str {
     o.raw("buttons", rl.json_arr(buttons))
     if !a.greeting.is_empty() { o.text("greeting", a.greeting) }
     o.raw("hide", rl.json_list(a.hide))
+    a.fit.tell(mut o)
     o.done()
 }
 
@@ -278,9 +282,10 @@ pub fn read_shape(shelf: str) -> AppShape needs { std.sys.Fs } { if shelf.is_emp
 pub fn shape_mark(shelf: str) -> str needs { std.sys.Fs } {
     if shelf.is_empty() { return "" }
     let o: str = ""
-    for p in [shape_path(shelf), plugins_dir(shelf)] { if (try std.sys.Fs.stat(p)) is .Ok(s) { o.push("${s.modified.ns}/${s.len} ") } else { o.push("- ") } }
+    for p in [shape_path(shelf), plugins_dir(shelf), surveys_dir(shelf), lives_dir(shelf)] { if (try std.sys.Fs.stat(p)) is .Ok(s) { o.push("${s.modified.ns}/${s.len} ") } else { o.push("- ") } }
     // A change by hand to a file in the folder doesn't change the folder.
     for e in std.sys.Fs.list(plugins_dir(shelf)) ?? [] { if e.name.ends_with(".json") && (try std.sys.Fs.stat("${plugins_dir(shelf)}/${e.name}")) is .Ok(s) { o.push("${s.modified.ns} ") } }
+    o.push(lives_mark(shelf))
     o
 }
 
@@ -452,6 +457,7 @@ pub fn is_number(v: rl.V) -> bool { let j: str = v.json(); !v.is_str() && !v.is_
 
 /// Works out what a widget shows now. A widget that can't says why; the others go on.
 pub fn show_widget(w: Widget, typed: Vec<(str, str)>, set: Settings) -> Shown needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if !w.survey.is_empty() { return if read_survey(set.shelf, w.survey) is .Some(s) { Shown { show: "survey", answer: workshop.survey_json(s) } } else { Shown { why: "There is no survey called “${rl.one_line(w.survey, 40)}”. ask_repos makes one." } } }
     if w.plugin.is_empty() { return Shown { show: "text", answer: rl.jstr(w.text) } }
     try { shown_or_why(w, typed, set)? } catch { e => Shown { why: e.msg.clone() } }
 }
@@ -485,6 +491,8 @@ pub fn change_app(args: rl.V, set: Settings) -> str needs { http.Client, std.sys
     let a: AppShape = read_shape(set.shelf)
     let was: AppShape = a.clone()
     let said: Vec<str> = []
+    if args.get("reset").truthy() { a = AppShape {} }
+    a.fit.change(args, live_names(set.shelf), mut said)?
     if args.get("look").is_obj() {
         a.look = look_from(args.get("look"))?
         if a.look is .Some(l) {
@@ -510,7 +518,7 @@ pub fn change_app(args: rl.V, set: Settings) -> str needs { http.Client, std.sys
             let mix = rl.Obj.new()
             let old: str = if at is .Some(i) { widget_json(a.widgets[i]) } else { "{}" }
             let had = rl.V.of(old)
-            for k in ["name", "title", "plugin", "text", "with", "show", "wide"] { if !one.get(k).nullish() { mix.val(k, one.get(k)) } else if !had.get(k).nullish() { mix.val(k, had.get(k)) } }
+            for k in ["name", "title", "plugin", "survey", "text", "with", "show", "wide"] { if !one.get(k).nullish() { mix.val(k, one.get(k)) } else if !had.get(k).nullish() { mix.val(k, had.get(k)) } }
             let both: str = mix.done()
             let w: Widget = widget_from(rl.V.of(both))?
             if at.is_none() && a.widgets.len() >= MOST_WIDGETS { fail thrown("there are $MOST_WIDGETS widgets already, and more don't fit. Take one away first") }
@@ -526,7 +534,7 @@ pub fn change_app(args: rl.V, set: Settings) -> str needs { http.Client, std.sys
             }
             if at is .Some(i) { a.widgets[i] = w.clone() } else { a.widgets.push(w.clone()) }
             o.text("widget", w.name)
-            o.text("shows", if s.waits { "nothing until the user types something" } else { "as ${s.show}: ${rl.slice16(s.answer, 1500)}" })
+            o.text("shows", if s.waits { "nothing until the user types something" } else if s.show == "survey" { "the survey ${w.survey}" } else { "as ${s.show}: ${rl.slice16(s.answer, 1500)}" })
             if !misses.is_empty() { o.text("notDrawn", "The app can't draw ${std.text.join(misses, ", ")}, so the picture shows without. Change the plugin if that matters") }
         }
     }
@@ -540,16 +548,14 @@ pub fn change_app(args: rl.V, set: Settings) -> str needs { http.Client, std.sys
     }
     if args.get("greeting").is_str() { a.greeting = rl.one_line(args.get("greeting").text(), 80) }
     if args.get("hide").is_list() {
-        a.hide = []
-        for h in args.get("hide").strs() {
-            if !workshop.one_of(h, ["discover", "build", "github"]) { fail thrown("only discover, build and github can be put away: without the others there's no way back") }
-            workshop.add_once(mut a.hide, h)
-        }
+        a.hide = hidden_from(args.get("hide"), live_names(set.shelf))?
     }
     if a != was { keep_shape(set.shelf, a)? }
     if a == was && args.keys().is_empty() {
         o.raw("now", shape_json(a))
         o.raw("plugins", rl.json_list(plugin_names(set.shelf)))
+        o.raw("livePages", rl.json_list(live_names(set.shelf)))
+        o.raw("parts", things_json())
         o.text("next", "This is what was changed about the app so far. A widget shows what a plugin gives, so make that with make_plugin first.")
         return o.done()
     }

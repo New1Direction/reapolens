@@ -11,7 +11,7 @@ root="$(cd "$(dirname "$0")" && pwd)"
 cd "$root"
 # The core must not be able to reach anything outside: no function in it may ask for a service.
 sealed() {
-  if grep -rnE '(^|[^[:alnum:]_])(needs|provide)[[:space:]]*\{|(^|[[:space:]])extern[[:space:]]' "$1" --include='*.blood' \
+  if grep -rnE '(^|[^[:alnum:]_.])(needs|provide)[[:space:]]*\{|(^|[[:space:]])extern[[:space:]]' "$1" --include='*.blood' \
       | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//'; then
     echo "$1: the core may not declare needs (see core/package.blood)" >&2
     return 1
@@ -46,7 +46,7 @@ step() {
 same_core() { git diff --quiet HEAD -- extension/src/core/wasm-bytes.js || { echo "extension/src/core/wasm-bytes.js isn't what core/ makes. Commit the new one."; return 1; }; }
 case "${1:-test}" in
   test)  shift 2>/dev/null || true; blood test core repolen app app/icon --all-reaching "$@" ;;
-  check) sealed core && blood check core repolen app shots icon mcptest mcpwasm ;;
+  check) sealed core && blood check core repolen app shots icon mcptest mcpwasm arena press ;;
   doctor) doctor ;;
   # Everything there is to check, one after the other. Takes a few minutes.
   verify) mkdir -p .blood; failed=""
@@ -77,7 +77,9 @@ case "${1:-test}" in
   shot)  blood build shots.main -o .blood/shots >/dev/null && REPOLEN_SHOT="${3:-rising}" .blood/shots --headless-render "${2:-shot.png}" --frames 60 ;;
   # The MCP server: the original's own tests, then the port's. See mcp/README.md for the comparisons.
   mcp)   "$root/mcp/tests/build.sh" && cd "$root/extension" && npx vitest run --root ../mcp/tests ;;
+  # The battle pages of the website, with today's numbers. Looks only; publishing is a step of its own.
+  battle) "$root/web/build.sh" && node "$root/web/cards.mjs" ;;
   # The extension: build the Blood core to WASM, run RepoLens's tests on it, then check it in Chrome.
   ext)   "$root/wasm/build.sh" && cd "$root/extension" && npx vitest run && npm run -s test:chrome ;;
-  *)     echo "usage: ./dev.sh doctor|verify|test|check|build|run <repo>|app|shot|mcp|ext" >&2; exit 2 ;;
+  *)     echo "usage: ./dev.sh doctor|verify|test|check|build|run <repo>|app|shot|mcp|ext|battle" >&2; exit 2 ;;
 esac

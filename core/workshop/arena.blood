@@ -1,0 +1,168 @@
+namespace workshop
+
+// Two repos in the arena on the website. The page in the browser only asks GitHub and npm and hands over what they said; what it
+// means is decided here, by the same rules as in the app. Nothing in here can reach the network itself.
+
+const ARENA_NPM: str = "https://registry.npmjs.org"
+
+/// Without a key GitHub gives sixty answers an hour, so a fight asks for no more than it needs: four of them for each repo.
+/// The README and package.json come from another machine that doesn't count.
+pub fn arena_asks(slug: str) -> Vec<str> {
+    let base: str = "https://api.github.com/repos/$slug"
+    let raw: str = "https://raw.githubusercontent.com/$slug/HEAD"
+    [base.clone(), "$base/stargazers/history?per_page=30", "$base/stats/participation", "$base/releases?per_page=100", "$raw/README.md", "$raw/package.json"]
+}
+
+/// Where npm may know it.
+pub fn arena_npm(slug: str, package_json: str, readme: str) -> Vec<str> {
+    let o: Vec<str> = []
+    for n in npm_names(slug, package_json, readme) { o.push("$ARENA_NPM/$n/latest") }
+    o
+}
+
+/// The package that really comes from this repo: where its downloads are, and what it's called. "" when there's none.
+pub fn arena_pack(slug: str, latest: rl.V) -> str {
+    for v in latest.list() { if v.is_obj() && is_packed_from(v, slug) { return v.get("name").text() } }
+    ""
+}
+
+/// One repo out of what GitHub and npm said about it. An answer that didn't come is null.
+pub fn arena_track(v: rl.V, now: u64) -> Option<Track> {
+    let r: Repo = repo_github(v.get("repo"))
+    if repo_meant(r.name).is_empty() || v.get("repo").get("private").truthy() { return .None }
+    let t = Track { repo: r.name.clone(), at: now, stars: r.stars, born: r.born }
+    if v.get("stars").is_list() {
+        let days: Vec<(u64, u64)> = star_days(v.get("stars"))
+        t.weeks = by_week(days, now)
+        for d in days { if d.0 == now / DAY_S { t.today = d.1 } }
+    } else { t.missing.push("star history") }
+    for n in v.get("commits").get("all").list() { t.commits.push(whole(n)) }
+    if t.commits.is_empty() { t.missing.push("commits") }
+    if v.get("releases").is_list() { for x in release_times(v.get("releases")) { t.releases.push(x.0) } } else { t.missing.push("releases") }
+    if v.get("readme").is_str() { t.benches = benches_in(v.get("readme").text()) }
+    let name: str = arena_pack(r.name, v.get("npm"))
+    if !name.is_empty() {
+        for p in v.get("npm").list() {
+            if p.is_obj() && t.pack.is_none() && p.get("name").text() == name {
+                let q: Packed = packed(p)
+                q.weeks = npm_weeks(v.get("downloads"))
+                t.pack = .Some(q)
+            }
+        }
+    }
+    .Some(t)
+}
+
+/// What a fight needs of a track, so that many of them fit into one small file: half a year of weeks.
+pub fn Track.short(t: Track) -> Track {
+    let o: Track = t.clone()
+    o.weeks = last_of(t.weeks, 26)
+    o.commits = last_of(t.commits, 26)
+    if o.pack is .Some(p) { let q: Packed = p.clone(); q.weeks = last_of(p.weeks, 26); o.pack = .Some(q) }
+    o
+}
+
+priv fn last_of(all: Vec<u64>, n: u64) -> Vec<u64> { if all.len() > n { all.slice(all.len() - n, all.len()) } else { all.clone() } }
+
+/// What the page asks for by name. `None` when there's no such thing.
+pub fn arena_call(what: str, a: rl.V) -> Option<str> {
+    match what {
+        "meant" => .Some(rl.jstr(repo_meant(a.at(0).text()))),
+        "asks" => .Some(rl.json_list(arena_asks(repo_meant(a.at(0).text())))),
+        "npm" => .Some(rl.json_list(arena_npm(repo_meant(a.at(0).text()), a.at(1).text(), a.at(2).text()))),
+        "pack" => .Some(rl.jstr(arena_pack(a.at(0).text(), a.at(1)))),
+        "track" => .Some(if arena_track(a.at(0), whole(a.at(1))) is .Some(t) { track_json(t.short()) } else { "null" }),
+        "fight" => .Some(if track_from(a.at(0)) is .Some(x) && track_from(a.at(1)) is .Some(y) { battle_json(battle(x, y, whole(a.at(2)))) } else { "null" }),
+        _ => .None,
+    }
+}
+
+/// Names under which npm may have this repo, the best first: the one it gives itself, those its README tells people to install,
+/// then those that people usually take. A bare name is only tried when the repo has a package.json: anybody can take one on npm
+/// and say it comes from here, and `claude-code` is such a stand-in (seen 2026-12-28).
+pub fn npm_names(slug: str, package_json: str, readme: str = "") -> Vec<str> {
+    let v = rl.V.of(rl.json_parse(package_json) ?? "{}")
+    let all: Vec<str> = []
+    if !v.get("private").truthy() { all.push(v.get("name").text()) }
+    for n in npm_in(readme) { all.push(n.clone()) }
+    let (owner, name) = halves_of(std.text.ascii_lower_str(slug))
+    if v.is_obj() && !v.keys().is_empty() {
+        all.push(name.clone())
+        // next.js is called next there.
+        if name.ends_with(".js") { all.push(name[0..name.len() - 3].clone()) }
+    }
+    all.push("@$owner/$name")
+    all.push("@$name/$name")
+    let out: Vec<str> = []
+    for n in all { if npm_name(n) && !out.contains(n) { out.push(n.clone()) } }
+    out
+}
+
+const NPM_MARKS: [str; 11] = ["npmjs.com/package/", "npmjs.org/package/", "shields.io/npm/v/", "shields.io/npm/dm/", "shields.io/npm/dw/", "npm install ", "npm i ", "pnpm add ", "yarn add ", "bun add ", "npm add "]
+
+/// The first packages that a README links to or tells people to install.
+pub fn npm_in(readme: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in readme.split("\n") {
+        for m in NPM_MARKS {
+            let bits: Vec<str> = l.split(m)
+            for k in 1..bits.len() {
+                // Flags come before the name: `npm install -g @openai/codex`.
+                for w in bits[k].split(" ") {
+                    if w.starts_with("-") { continue }
+                    let n: str = npm_word(w)
+                    if !n.is_empty() && !out.contains(n) { out.push(n) }
+                    break
+                }
+                if out.len() >= 4 { return out }
+            }
+        }
+    }
+    out
+}
+
+/// The name at the start of this, without a version, a page behind it or the end of a picture's address.
+priv fn npm_word(s: str) -> str {
+    let n: str = ""
+    let slashes: u64 = 0
+    let scoped: bool = s.starts_with("@")
+    for c in std.bytes.of_str(s) {
+        if c == 47 { slashes += 1; if !scoped || slashes > 1 { break } }
+        if c == 64 && !n.is_empty() { break }
+        if !((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 47 || c == 64 || c == 95) { break }
+        n.push_byte(c)
+    }
+    if n.ends_with(".svg") { n = n[0..n.len() - 4].clone() }
+    while n.ends_with(".") { n = n[0..n.len() - 1].clone() }
+    if npm_name(n) { n } else { "" }
+}
+
+priv fn halves_of(slug: str) -> (str, str) { let b: Vec<str> = slug.split("/"); if b.len() == 2 { (b[0].clone(), b[1].clone()) } else { ("", slug.clone()) } }
+
+/// A name that npm could have. Anything else could turn the address into another one.
+priv fn npm_name(n: str) -> bool {
+    if n.is_empty() || n.len() > 200 || n.starts_with(".") || n.contains("..") { return false }
+    let slashes: u64 = 0
+    for c in std.bytes.of_str(n) {
+        if c == 47 { slashes += 1 } else if !((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95 || c == 64) { return false }
+    }
+    if n.starts_with("@") { slashes == 1 && !n.ends_with("/") } else { slashes == 0 && !n.contains("@") }
+}
+
+/// Whether a package says that it comes from this repo. Some name it only as their home or as the place for bugs.
+pub fn is_packed_from(v: rl.V, slug: str) -> bool {
+    let at: str = if v.get("repository").is_str() { v.get("repository").text() } else { v.get("repository").get("url").text() }
+    if at.is_empty() { at = v.get("homepage").text() }
+    if at.is_empty() { at = v.get("bugs").get("url").text() }
+    let bare: str = std.text.ascii_lower_str(before(before(at, "#"), "?")).replace(".git", "")
+    let want: str = std.text.ascii_lower_str(slug)
+    bare.ends_with("github.com/$want") || bare.contains("github.com/$want/") || bare.contains("github.com:$want") || bare == want || bare == "github:$want"
+}
+
+/// What npm knows about a package, without its downloads.
+pub fn packed(v: rl.V) -> Packed {
+    let p = Packed { name: v.get("name").text(), version: rl.one_line(v.get("version").text(), 40), size: whole(v.get("dist").get("unpackedSize")), needs: v.get("dependencies").keys().len() }
+    // It only fetches the real program for this kind of computer, so its own size says nothing.
+    for k in v.get("optionalDependencies").keys() { if k.contains("darwin") || k.contains("linux") || k.contains("win32") { p.size = 0 } }
+    p
+}

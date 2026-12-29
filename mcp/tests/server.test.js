@@ -114,7 +114,7 @@ describe('protocol', () => {
   it('offers valid schemas, and its answers fit them', async () => {
     await serve({}, KEY);
     const { tools } = (await c.ask('tools/list')).result;
-    expect(tools.map((t) => t.name)).toEqual(['check_dependency', 'find_parts', 'read_part', 'copy_parts', 'take_apart', 'open_up', 'make_plugin', 'change_app', 'pick_up', 'scan_repo', 'blueprint_scene', 'deep_dive', 'compare_repos', 'evaluate_for_goal', 'analyze_product', 'fit_parts', 'spark_ideas', 'build_project', 'verify_quote', 'challenge_assumptions', 'check_spec', 'consult_memory', 'research_problem']);
+    expect(tools.map((t) => t.name)).toEqual(['check_dependency', 'find_parts', 'read_part', 'copy_parts', 'take_apart', 'open_up', 'make_plugin', 'change_app', 'make_page', 'ask_repos', 'pick_up', 'scan_repo', 'blueprint_scene', 'deep_dive', 'compare_repos', 'evaluate_for_goal', 'analyze_product', 'fit_parts', 'spark_ideas', 'build_project', 'verify_quote', 'challenge_assumptions', 'check_spec', 'consult_memory', 'research_problem']);
     const ajv = new Ajv({ allErrors: true });
     const calls = { scan_repo: { repo: 'acme/tool' }, check_dependency: { repo: 'npm:tool' }, compare_repos: { repos: ['acme/tool', 'acme/other'] }, evaluate_for_goal: { repo: 'acme/tool', goal: 'g' } };
     for (const t of tools) {
@@ -550,12 +550,49 @@ describe('workshop', () => {
     // Words, buttons and pages. The ones that lead back can't be put away.
     await change({ greeting: 'Hello', buttons: [{ label: 'Tidy', message: 'Tidy my shelf' }], hide: ['build'] });
     expect(file()).toMatchObject({ greeting: 'Hello', buttons: [{ label: 'Tidy', message: 'Tidy my shelf' }], hide: ['build'], look: sea });
-    expect(await change({ hide: ['settings'] })).toMatch(/^ERROR /);
+    for (const h of ['chat', 'send', 'nobody']) expect(await change({ hide: [h] })).toMatch(/^ERROR /);
+    await change({ names: { shelf: 'Graveyard' }, icons: { chat: '💬' }, order: ['shelf', 'chat'], rail: 'icons', side: 'right', corners: 0 });
+    expect(file()).toMatchObject({ names: { shelf: 'Graveyard' }, icons: { chat: '💬' }, order: ['shelf', 'chat'], rail: 'icons', side: 'right', corners: 0, hide: ['build'] });
+    expect(await change({ icons: { chat: 'no.such.symbol' } })).toMatch(/^ERROR .*no symbol/);
+    await change({ undo: true });
+    expect(file().names).toBeUndefined();
     expect(await change({ look: { name: 'normal' } })).not.toMatch(/^ERROR/);
     expect(file().look).toBeUndefined();
     await change({ widget: { name: 'echo', remove: true } });
     expect(file().widgets.map((w) => w.name)).toEqual(['shy']);
   });
+
+  it('writes live pages, changes them by small edits, and puts code from the shelf into them', async () => {
+    await open();
+    const page = async (args) => { const r = await c.call('make_page', args); return `${r.isError ? 'ERROR ' : ''}${r.content[0].text}`; };
+    const file = (n) => JSON.parse(readFileSync(join(home, `lens/live/${n}.json`), 'utf8'));
+    expect(JSON.parse(await page({})).pages.map((p) => p.name)).toEqual(['battle']);
+    expect(await page({ name: 'dice' })).toMatch(/^ERROR .*no page called dice/);
+    expect(await page({ name: 'chat', html: 'x' })).toMatch(/^ERROR .*already|^ERROR .*app itself/);
+    // Nobody has the app open, and that is said instead of "it works".
+    expect(JSON.parse(await page({ name: 'dice', title: 'Dice', icon: '🎲', html: '<p>one</p><p>two</p>' })).done).toMatch(/isn't, so nobody has seen/);
+    expect(await page({ name: 'dice', edits: [{ find: '<p>', replace: '<b>' }] })).toMatch(/^ERROR .*2 times/);
+    expect(await page({ name: 'dice', edits: [{ find: 'three', replace: '' }] })).toMatch(/^ERROR .*isn't in the page/);
+    await page({ name: 'dice', edits: [{ find: 'two', replace: 'six' }], place: 'board' });
+    expect(file('dice')).toMatchObject({ title: 'Dice', icon: '🎲', place: 'board', html: '<p>one</p><p>six</p>' });
+    await page({ name: 'dice', undo: true });
+    expect(file('dice').html).toBe('<p>one</p><p>two</p>');
+    await page({ name: 'dice', remove: true });
+    expect(JSON.parse(await page({})).pages).toHaveLength(1);
+    await page({ name: 'dice', undo: true });
+    expect(file('dice').title).toBe('Dice');
+    expect(await page({ name: 'battle', remove: true })).toMatch(/^ERROR .*came with the app/);
+
+    // Typed code of a part, with what it needs from other files, as modules a page can load.
+    put('ink/package.json', '{"name":"ink","type":"module"}');
+    put('ink/round.ts', 'export const round = (n: number): number => Math.round(n);\n');
+    put('ink/wave.ts', "import { round } from './round.ts';\ntype P = { x: number };\n/** Makes a wave of points. */\nexport function wave(points: P[], tall: number): number[] {\n  const out: number[] = [];\n  for (const p of points) out.push(round(Math.sin(p.x) * tall));\n  return out;\n}\n");
+    const took = await c.call('open_up', { repo: join(home, 'ink'), piece: 'wave', take: true });
+    const id = took.content[0].text.match(/local\/ink#[\w.-]+/)[0];
+    const made = JSON.parse(await page({ name: 'waves', html: `<script type="module">import { wave } from "${id}"; wave([], 1)</script>`, parts: [id] }));
+    expect(made.imports).toEqual([`import { wave } from "${id}"`]);
+    expect(await page({ name: 'waves', parts: ['no/such#part'] })).toMatch(/^ERROR .*isn't on the shelf/);
+  }, 60000);
 
   it('makes tools out of parts, and only lets a change through that works', async () => {
     await open();
@@ -697,6 +734,107 @@ describe('workshop', () => {
   const archive = () => ({ status: 200, bytes: packed('tool', TEXT) });
   // With a login the archive comes from another address.
   const texts = { 'codeload.github.com/acme/tool': archive, 'repos/acme/tool/tarball': archive };
+
+  // Many projects at once: a search finds them, and a pretend Jev answers for each.
+  const found = (name, over = {}) => repo({ full_name: name, private: false, visibility: 'public', description: `About ${name}`, ...over });
+  const readme = (words) => text(`# One\n${words} ${'Plain words about it. '.repeat(30)}`, 'text/plain');
+  const issue = (number, title, over = {}) => ({ number, title, body: 'Please.', state: 'open', user: { login: 'somebody-else', type: 'User' }, reactions: { '+1': number }, ...over });
+  const many = (over = {}) => ({
+    'api.github.com/search/repositories': json({ total_count: 4, items: [found('ada/live', { stargazers_count: 50 }), found('bob/plain', { stargazers_count: 9000 }), found('me/hidden', { private: true, visibility: 'private', description: 'HIDDEN-WORDS' }), found('cy/bare')] }),
+    'raw.githubusercontent.com/ada/live/HEAD/README.md': readme('It is LIVE and OFFLINE.'),
+    'raw.githubusercontent.com/bob/plain/HEAD/README.md': readme('It is OFFLINE.'),
+    'raw.githubusercontent.com/eve/new/HEAD/README.md': readme('It is LIVE.'),
+    'raw.githubusercontent.com/me/hidden': readme('HIDDEN-WORDS'),
+    'raw.githubusercontent.com/cy/bare': json({}, 404),
+    'api.github.com/repos/eve/new': json(found('eve/new', { stargazers_count: 1 })),
+    'api.github.com/repos/me/hidden': json(found('me/hidden', { private: true, visibility: 'private' })),
+    'api.github.com/repos/bob/plain/issues': json([issue(3, 'Add more models'), issue(4, 'It crashes'), issue(5, 'A robot wants models', { user: { login: 'x[bot]', type: 'Bot' } }), issue(6, 'Add models here', { pull_request: {} })]),
+    'api.github.com/repos/ada/live/issues': json([issue(8, 'Add a model, please')]),
+    'api.typesafe.ai': (url, init) => {
+      const q = JSON.parse(init.body);
+      const yes = (v) => (/LIVE/.test(v) ? 1 : 0);
+      const answers = q.state.issue
+        ? { kind: { type: 'choice', choice: 'k0' }, fits: { noul: 0.9 }, wish: { noul: /^Add/.test(q.state.issue.title) ? 0.95 : 0.1 } }
+        : { p0: { noul: 0.97 }, p1: { noul: yes(q.state.project.readme) }, p2: { noul: /OFFLINE/.test(q.state.project.readme) ? 0.9 : 0.5 } };
+      return json({ answers, usage: { input_tokens: 100 } });
+    },
+    ...over,
+  });
+  const SURVEY = { name: 'dictation', about: 'dictation apps', is: 'Is this a dictation app?', searches: ['dictation', 'voice typing'], questions: [{ name: 'live', ask: 'Do words appear at once?' }, { name: 'offline', ask: 'Does it work offline?' }], wishes: [{ name: 'models', ask: 'speech models' }, { name: 'look', ask: 'how it looks' }] };
+
+  it('asks many projects at once, and only what everybody can read goes out', async () => {
+    await open(many(), { ...JEV, GITHUB_TOKEN: 'ghp_secret_token' });
+    const got = await ask('ask_repos', { ...SURVEY, repos: ['me/hidden', 'https://github.com/eve/new'] });
+    expect(got).toMatchObject({ survey: 'dictation', read: 3, are: 3, notRead: 1, yesToAll: 1, noPublicProject: ['me/hidden'], askedIn: '3 open issues of 2 projects', cost: 'less than a cent at TypeSafe' });
+    expect(got.answers).toEqual([{ question: 'live', yes: 2, no: 1 }, { question: 'offline', yes: 2, no: 0, unsure: 1, closest: ['eve/new'] }]);
+    expect(got.best.map((b) => [b.repo, b.no, b.unsure])).toEqual([['ada/live', undefined, undefined], ['bob/plain', ['live'], undefined], ['eve/new', undefined, ['offline']]]);
+    expect(got.peopleAskFor).toEqual([{ kind: 'models', wishes: 2, thumbs: 11, projects: 2, most: ['Add a model, please (ada/live#8, 8 thumbs)', 'Add more models (bob/plain#3, 3 thumbs)'] }]);
+    expect(got.next).toMatch(/on the Board page/);
+
+    // The login goes to GitHub's API only, the key to Jev only, and what's private or who wrote an issue to nobody.
+    const auth = (q) => q.headers.Authorization ?? q.headers.authorization ?? '';
+    for (const q of c.seen) {
+      expect(auth(q)).toBe(q.url.startsWith('https://api.github.com/') ? 'Bearer ghp_secret_token' : q.url.includes('typesafe') ? `Bearer ${JEV.TYPESAFE_API_KEY}` : '');
+      if (q.url.includes('search/repositories')) expect(decodeURIComponent(q.url)).toMatch(/is:public/);
+    }
+    expect(toJev().length).toBe(6);
+    expect(JSON.stringify(toJev())).not.toMatch(/HIDDEN-WORDS|me\/hidden|somebody-else|ghp_/);
+    expect(c.seen.some((q) => /raw\.githubusercontent\.com\/me\/hidden/.test(q.url))).toBe(false);
+
+    // What was read isn't kept, and the board shows the answers.
+    const kept = readFileSync(join(home, 'lens/surveys/dictation.json'), 'utf8');
+    expect(kept).not.toMatch(/Plain words|somebody-else|k{60}/);
+    const app = () => JSON.parse(readFileSync(join(home, 'lens/app.json'), 'utf8'));
+    expect(app().widgets).toEqual([{ name: 'dictation', title: 'dictation apps', survey: 'dictation', wide: true }]);
+
+    // Narrowing it down asks nobody.
+    const before = c.seen.length;
+    expect(await ask('ask_repos', { name: 'dictation', must: ['Live', 'offline'] })).toMatchObject({ must: ['live', 'offline'], fit: 1, best: [{ repo: 'ada/live' }] });
+    expect((await ask('ask_repos', {})).kept).toEqual([{ name: 'dictation', about: 'dictation apps', projects: 3, asked: 'just now' }]);
+    const say = async (args) => { const r = await c.call('ask_repos', args); return `${r.isError ? 'ERROR ' : ''}${r.content[0].text}`; };
+    expect(await say({ name: 'dictation', must: ['mac'] })).toMatch(/^ERROR .*no question called “mac”.*live, offline/);
+    expect(await say({ name: 'nothing_here' })).toMatch(/^ERROR .*no survey called nothing_here/);
+    expect(c.seen.length).toBe(before);
+    // The widget can be taken away and put back.
+    expect(await c.call('change_app', { widget: { name: 'dictation', remove: true } })).not.toMatchObject({ isError: true });
+    expect(JSON.parse((await c.call('change_app', { widget: { name: 'mine', survey: 'dictation' } })).content[0].text).shows).toBe('the survey dictation');
+    expect((await c.call('change_app', { widget: { name: 'lost', survey: 'nobody' } })).content[0].text).toMatch(/no survey called/);
+  });
+
+  it('adds projects to a survey and asks only about those', async () => {
+    await open(many(), JEV);
+    await ask('ask_repos', { ...SURVEY, wishes: undefined, board: false });
+    expect(existsSync(join(home, 'lens/app.json'))).toBe(false);
+    expect(toJev().length).toBe(2);
+    expect(await ask('ask_repos', { name: 'dictation', repos: ['eve/new'], board: false })).toMatchObject({ read: 3 });
+    expect(toJev().length).toBe(3);
+    // Asking again takes the added one along.
+    expect(await ask('ask_repos', { name: 'dictation', again: true, board: false })).toMatchObject({ read: 3, notRead: 1 });
+    expect(toJev().length).toBe(6);
+  });
+
+  it('says why a survey fails, stops when paying on makes no sense, and tries again when Jev is only busy', async () => {
+    const say = async (args) => { const r = await c.call('ask_repos', args); return `${r.isError ? 'ERROR ' : ''}${r.content[0].text}`; };
+    await open(many());
+    expect(await say(SURVEY)).toMatch(/^ERROR .*needs Jev.*Settings/);
+    expect(c.seen).toEqual([]);
+    await c.stop();
+    let left = Infinity;
+    const jevs = many()['api.typesafe.ai'];
+    let bad = json({}, 402);
+    await open(many({ 'api.typesafe.ai': (url, init) => (left-- > 0 ? bad : jevs(url, init)) }), JEV);
+    for (const [args, why] of [
+      [{ ...SURVEY, is: undefined }, /say in `about`/], [{ ...SURVEY, searches: [] }, /say in `searches`/], [{ ...SURVEY, name: 'x' }, /3 to 40 letters/], [{ ...SURVEY, repos: ['nonsense'] }, /no owner\/name/],
+      [{ ...SURVEY, questions: [{ name: 'a', ask: 'A?' }, { name: 'a', ask: 'B?' }] }, /`name` of its own/],
+      [{ ...SURVEY, questions: [{ name: 'a', ask: 'Is it like the one in /Users/me/secret/app?' }] }, /place on this Mac/],
+    ]) expect(await say(args)).toMatch(new RegExp(`^ERROR .*${why.source}`));
+    expect(c.seen).toEqual([]);
+    expect(await say(SURVEY)).toMatch(/^ERROR .*no credit left/);
+    expect(toJev().length).toBe(1);
+    expect(existsSync(join(home, 'lens/surveys/dictation.json'))).toBe(false);
+    [left, bad] = [1, json({}, 429)];
+    expect(JSON.parse(await say(SURVEY))).toMatchObject({ read: 2, are: 2 });
+  });
 
   it('has Jev put the parts in order, and tells it no more than it needs', async () => {
     await open({ ...texts, 'api.github.com/repos/acme/tool': (url) => (/\/tool$/.test(url) ? json(repo({ private: false })) : json({}, 404)), 'api.typesafe.ai': jev((p) => (/width/i.test(p.name) ? 0.97 : 0.2)) }, { ...JEV, GITHUB_TOKEN: 'ghp_secret_token' });

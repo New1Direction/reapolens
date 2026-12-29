@@ -1,0 +1,402 @@
+namespace app
+
+// Live pages in the window: what somebody wrote for a browser, each in a web view of its own that reaches neither the internet nor this
+// Mac (see stage.m). Here is which one gets a view, what it's told, and what it may ask the app for.
+
+pub extern service Stage {
+    /// Something to wait on for what pages say, or -1.
+    fn start() -> i32 = "reapo_stage_start"
+    /// The next thing one said: its place, a new line and JSON. 0 when there's nothing, below that how much room it needs.
+    fn heard(mut out: [u8]) -> i32 = "reapo_stage_heard"
+    fn close(slot: i32) = "reapo_stage_close"
+    fn file(slot: i32, path: [u8], data: [u8]) = "reapo_stage_file"
+    /// Opens `index.html`. `before` runs ahead of everything in it.
+    fn open(slot: i32, before: [u8]) -> i32 = "reapo_stage_open"
+    fn place(slot: i32, x: f32, y: f32, w: f32, h: f32, cx: f32, cy: f32, cw: f32, ch: f32, round: f32, scale: f32, shows: i32) = "reapo_stage_place"
+    fn tell(slot: i32, script: [u8]) = "reapo_stage_tell"
+    fn leave() = "reapo_stage_leave"
+}
+
+/// As many as stage.m has places for.
+pub const BOOTHS: u64 = 8
+
+/// A place for a live page, and the one that's in it.
+pub struct Booth {
+    pub name: str = "",
+    /// Which version of it.
+    pub mark: str = "",
+    /// It started, or something went wrong first.
+    pub up: bool = false,
+    pub trouble: Vec<str> = [],
+    /// Why there's nothing to see.
+    pub failed: str = "",
+    /// When it was last wanted, so that the oldest one makes room.
+    pub used: u64 = 0,
+    /// What it was told last, as a key.
+    pub told: str = "",
+    /// Plugins it waits for.
+    pub asks: u64 = 0,
+}
+
+/// What a view opens with, on its way there.
+pub struct Raise { pub slot: u64, pub files: Vec<(str, str)>, pub before: str }
+
+/// A picture a page made, until the user saves it.
+pub struct Offer { pub page: str, pub name: str, pub data: str, pub saving: bool = false, pub at: str = "", pub why: str = "" }
+
+/// A page may wait for this many plugins at once.
+const MOST_ASKS: u64 = 6
+
+/// The inside of a live card's corners.
+pub const CARD_ROUND: f32 = 11.0
+
+/// How long a page that isn't on the screen is kept open to see whether it starts.
+const TRIAL_NS: u64 = 12000000000
+
+pub fn State.life(s: State, name: str) -> Option<repolen.Live> { for l in s.lives { if l.name == name { return .Some(l.clone()) } }; .None }
+
+pub fn State.booth(s: State, name: str) -> Option<u64> { for i in 0..s.booths.len() { if !name.is_empty() && s.booths[i].name == name { return .Some(i) } }; .None }
+
+/// The pages there are now. One that's new or was changed is tried out, wherever the user is, so that whoever wrote it hears how it went.
+pub fn State.lives_in(mut s: State, lives: Vec<repolen.Live>, fresh: bool) {
+    for l in lives {
+        let same: bool = false
+        for old in s.lives { same = same || old.name == l.name && old.mark == l.mark }
+        if !same && !fresh && !l.own { s.trials.retain { t => t.0 != l.name }; s.trials.push((l.name.clone(), s.tick)) }
+    }
+    s.lives = lives.clone()
+    if s.page == .Live && s.life(s.lit).is_none() { s.page = .Chat }
+}
+
+/// The pages this chat made, with the answer each one stands under: always the newest.
+pub fn State.made_here(s: State) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    let i: u64 = s.chat.turns.len()
+    while i > 0 {
+        i -= 1
+        for b in s.chat.turns[i].bits {
+            let .Some(x) = b.step else { continue }
+            if x.tool != "make_page" || !x.ended || x.bad || x.kind.is_empty() || s.life(x.kind).is_none() { continue }
+            let had: bool = false
+            for o in out { had = had || o.1 == x.kind }
+            if !had && out.len() < 3 { out.push((i, x.kind.clone())) }
+        }
+    }
+    out
+}
+
+/// Pages that are to be seen now, and those that are only tried.
+pub fn State.on_stage(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    match s.page {
+        .Live => out.push(s.lit.clone()),
+        .Board => for l in s.lives { if l.place == "board" && !s.hides(l.name) { out.push(l.name.clone()) } },
+        .Chat => for x in s.made_here() { workshop.add_once(mut out, x.1) },
+        _ => {},
+    }
+    for t in s.trials { workshop.add_once(mut out, t.0) }
+    out
+}
+
+/// Gives every page that's wanted a place, and tells those that are up what's new.
+pub fn State.seat(mut s: State) {
+    s.trials.retain { t => s.tick < t.1 + TRIAL_NS }
+    let want: Vec<str> = s.on_stage()
+    for name in want {
+        let .Some(l) = s.life(name) else { continue }
+        let at: u64 = BOOTHS
+        if s.booth(name) is .Some(i) {
+            if s.booths[i].mark == l.mark { s.booths[i].used = s.tick; continue }
+            at = i
+        } else {
+            for i in 0..s.booths.len() {
+                if want.contains(s.booths[i].name) { continue }
+                if at == BOOTHS || s.booths[i].used < s.booths[at].used { at = i }
+            }
+        }
+        if at >= s.booths.len() { continue }
+        if !s.booths[at].name.is_empty() { s.shut.push(at) }
+        s.booths[at] = Booth { name: name.clone(), mark: l.mark.clone(), used: s.tick }
+        s.send(.OpenLive { slot: at, live: l.clone() })
+    }
+    // Nobody works out what the app knows while no page is there to hear it.
+    let any: bool = false
+    for b in s.booths { any = any || b.up && b.failed.is_empty() }
+    if !any { return }
+    let key: str = s.data_key()
+    let data: str = ""
+    for i in 0..s.booths.len() {
+        if !s.booths[i].up || !s.booths[i].failed.is_empty() || s.booths[i].told == key { continue }
+        if data.is_empty() { data = repolen.script_safe(s.live_data()) }
+        s.booths[i].told = key.clone()
+        s.tells.push((i, "__reapo('data',$data)"))
+    }
+}
+
+/// Its files are here.
+pub fn State.live_came(mut s: State, slot: u64, name: str, mark: str, files: Vec<(str, str)>, kept: str, why: str) {
+    if slot >= s.booths.len() || s.booths[slot].name != name || s.booths[slot].mark != mark { return }
+    if !why.is_empty() { s.booths[slot].failed = why.clone(); s.booths[slot].up = true; s.went(slot, [why.clone()]); return }
+    s.booths[slot].told = s.data_key()
+    s.raises.push(Raise { slot, files: files.clone(), before: repolen.live_start(s.live_data(), kept) })
+}
+
+/// Whoever wrote it wants to know how it went.
+priv fn State.went(mut s: State, slot: u64, trouble: Vec<str>) {
+    s.send(.SayLive { name: s.booths[slot].name.clone(), mark: s.booths[slot].mark.clone(), trouble: trouble.clone() }, 0)
+}
+
+/// Something a page said.
+pub fn State.page_said(mut s: State, slot: u64, json: str) {
+    if slot >= s.booths.len() || s.booths[slot].name.is_empty() { return }
+    let v = rl.V.of(rl.json_parse(json) ?? return)
+    let name: str = s.booths[slot].name.clone()
+    if v.get("ready").truthy() {
+        s.booths[slot].up = true
+        s.trials.retain { t => t.0 != name }
+        s.went(slot, s.booths[slot].trouble.clone())
+    }
+    if v.get("error").is_str() {
+        let said: str = rl.one_line(v.get("error").text(), 400)
+        if v.get("dead").truthy() {
+            s.booths[slot].failed = "It stopped by itself."
+            s.booths[slot].up = true
+        }
+        if s.booths[slot].trouble.len() < 12 { workshop.add_once(mut s.booths[slot].trouble, said) }
+        s.went(slot, s.booths[slot].trouble.clone())
+    }
+    if v.keys().contains("keep") { s.send(.KeepLive { name: name.clone(), json: v.get("keep").json() }, 0) }
+    // What follows changes what the user is looking at, so only a page they look at may ask for it.
+    if !s.on_stage().contains(name) { return }
+    if v.get("say").is_str() {
+        s.page = .Chat
+        s.draft = Draft.of(rl.slice16(v.get("say").text(), 4000))
+        s.want_keys = true
+        s.left_stage = true
+    }
+    if v.get("open").is_str() { s.left_stage = true; s.board_does(.See { what: v.get("open").text() }) }
+    if v.get("plugin").is_str() {
+        let n: u64 = std.num.max(v.get("n").num0(), 0.0).to_u64()
+        if s.booths[slot].asks >= MOST_ASKS { s.tells.push((slot, "__reapo('answer',$n,false,'Too many plugins at once: wait for the ones before.')")); return }
+        s.booths[slot].asks += 1
+        s.send(.AskPlugin { slot, mark: s.booths[slot].mark.clone(), n, name: v.get("plugin").text(), args: v.get("args").json() })
+    }
+    if v.get("picture").is_str() && v.get("picture").text().starts_with(PNG_AHEAD) { s.offer = .Some(Offer { page: name.clone(), name: rl.one_line(v.get("name").text(), 80), data: v.get("picture").text() }) }
+}
+
+const PNG_AHEAD: str = "data:image/png;base64,"
+
+pub fn State.plugin_came(mut s: State, slot: u64, mark: str, n: u64, ok: bool, answer: str) {
+    if slot >= s.booths.len() || s.booths[slot].mark != mark { return }
+    if s.booths[slot].asks > 0 { s.booths[slot].asks -= 1 }
+    s.tells.push((slot, "__reapo('answer',$n,$ok,${repolen.script_safe(answer)})"))
+}
+
+/// Saves the picture a page made. Only a click of the user leads here.
+pub fn State.save_offer(mut s: State) {
+    let o: Offer = s.offer.clone() ?? return
+    if o.saving || !o.at.is_empty() || o.data.is_empty() { return }
+    s.offer = .Some(Offer { page: o.page.clone(), name: o.name.clone(), data: "", saving: true })
+    s.send(.SavePicture { name: o.name.clone(), data: o.data.clone() })
+}
+
+pub fn State.offer_saved(mut s: State, at: str, why: str) { let o: Offer = s.offer.clone() ?? return; s.offer = .Some(Offer { page: o.page.clone(), name: o.name.clone(), data: "", at: at.clone(), why: why.clone() }) }
+
+// ---- What a page knows ----
+
+const WEB_INKS: [(str, repolen.Role, u32, u32); 11] = [
+    ("back", .Wall, 0x110809, 0xf8f5f4), ("card", .Card, 0x1b0d0f, 0xffffff), ("text", .Text, 0xf4e8de, 0x1f1213), ("soft", .Soft, 0xbfaaa2, 0x584648), ("faint", .Faint, 0x97827c, 0x705d5e),
+    ("line", .Line, 0x3a1c20, 0xddd3d1), ("accent", .Fill, 0xb8101a, 0xb8101a), ("onaccent", .OnFill, 0xfff3ea, 0xfff3ea), ("good", .Good, 0x62d08f, 0x15703b), ("warn", .Warn, 0xffcf5a, 0x806000), ("bad", .Bad, 0xff9142, 0xa84300),
+]
+
+pub fn hex(c: u32) -> str {
+    let o: str = "#"
+    let k: u32 = 24
+    while k > 0 { k -= 4; let d: u32 = (c >> k) & 15; o.push("0123456789abcdef"[d.to_u64()..d.to_u64() + 1]) }
+    o
+}
+
+/// Changes when any of what a page is told does.
+pub fn State.data_key(s: State) -> str {
+    let o: str = "${s.light()} ${s.parts.len()} ${s.all.len()} ${s.glass.tracks.len()} ${s.shape.fit.small}"
+    for c in s.colours { o.push(" $c") }
+    for r in s.picks { o.push(" ${r.name} ${if s.track(r.name) is .Some(t) { t.at } else { 0 }}") }
+    o
+}
+
+/// The language most of these are in.
+priv fn most_in(parts: Vec<workshop.Part>) -> str {
+    let all: Vec<(str, u64)> = []
+    for p in parts {
+        let had: bool = false
+        for i in 0..all.len() { if all[i].0 == p.lang.label() { all[i].1 += 1; had = true } }
+        if !had { all.push((p.lang.label(), 1)) }
+    }
+    let best: (str, u64) = ("", 0)
+    for x in all { if x.1 > best.1 { best = x.clone() } }
+    best.0
+}
+
+pub fn State.live_data(s: State) -> str {
+    let o = rl.Obj.new()
+    let ink = rl.Obj.new()
+    for x in WEB_INKS { ink.text(x.0, hex(if x.1.at() < s.colours.len() { s.colours[x.1.at()] } else if s.light() { x.3 } else { x.2 })) }
+    let slots: Vec<u32> = slot_colours(s.light())
+    for i in 0..slots.len() { ink.text("c${i + 1}", hex(slots[i])) }
+    let t = rl.Obj.new()
+    t.bool("dark", !s.light())
+    t.text("font", if s.shape.fit.small.is_empty() { "-apple-system" } else { "\"${s.shape.fit.small}\"" })
+    t.raw("ink", ink.done())
+    o.raw("theme", t.done())
+    let repos: Vec<str> = []
+    let tracks: Vec<workshop.Track> = []
+    for r in s.picks {
+        let x = rl.Obj.new()
+        x.text("name", r.name)
+        if !r.about.is_empty() { x.text("about", r.about) }
+        if !r.language.is_empty() { x.text("language", r.language) }
+        x.text("color", hex(slots[(s.slot_of(r.name) ?? 0) % slots.len()]))
+        if s.track(r.name) is .Some(k) {
+            tracks.push(k.clone())
+            workshop.track_facts(k, mut x)
+        }
+        repos.push(x.done())
+    }
+    o.raw("repos", rl.json_arr(repos))
+    let fights: Vec<str> = []
+    for i in 0..tracks.len() { for k in i + 1..tracks.len() { fights.push(workshop.battle_json(workshop.battle(tracks[i], tracks[k], s.now))) } }
+    o.raw("battles", rl.json_arr(fights))
+    let shelf: Vec<str> = []
+    for a in s.all { let x = rl.Obj.new(); x.text("repo", a.teardown.repo); x.int("parts", a.teardown.parts.len()); x.text("language", most_in(a.teardown.parts)); shelf.push(x.done()) }
+    o.raw("shelf", rl.json_arr(shelf))
+    let parts: Vec<str> = []
+    for p in s.parts {
+        if parts.len() >= 4000 { break }
+        let x = rl.Obj.new()
+        x.text("part", p.id); x.text("repo", p.repo); x.text("about", rl.one_line(p.about, 120)); x.text("language", p.lang.label())
+        if !p.license.is_empty() { x.text("license", p.license) }
+        parts.push(x.done())
+    }
+    o.raw("parts", rl.json_arr(parts))
+    o.done()
+}
+
+// ---- The worker's side ----
+
+pub fn live_job(j: Job, news: std.sync.Channel<News>) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let shelf: str = repolen.shelf_dir() ?? ""
+    match j {
+        .OpenLive { slot, live } => {
+            let files: Vec<(str, str)> = []
+            let why: str = ""
+            let head: str = ""
+            if !live.parts.is_empty() {
+                try {
+                    let p: repolen.PackedParts = repolen.pack_parts(live, repolen.read_settings())?
+                    for f in p.files { files.push(f.clone()) }
+                    let o = rl.Obj.new()
+                    for x in p.imports { o.text(x.0, x.1) }
+                    head = "<script type=\"importmap\">{\"imports\":${o.done().replace("<", "\\u003c")}}</script>"
+                } catch { rl.Thrown { msg } => why = sentence(msg) }
+            }
+            files.push(("index.html", repolen.with_head(live.html, head)))
+            let _ = news.send(.LiveCame { slot, name: live.name.clone(), mark: live.mark.clone(), files: move files, kept: repolen.live_kept(shelf, live.name), why })
+        },
+        .SayLive { name, mark, trouble } => repolen.report_live(shelf, name, mark, trouble),
+        .KeepLive { name, json } => repolen.keep_for_live(shelf, name, json),
+        .AskPlugin { slot, mark, n, name, args } => {
+            let ok: bool = true
+            let answer: str = try { repolen.use_plugin(name, rl.V.of(rl.json_parse(args) ?? "{}"), repolen.read_settings())?.answer.clone() } catch { rl.Thrown { msg } => { ok = false; rl.jstr(msg) } }
+            let _ = news.send(.PluginCame { slot, mark: mark.clone(), n, ok, answer: rl.json_parse(answer) ?? rl.jstr(answer) })
+        },
+        .SavePicture { name, data } => {
+            let why: str = ""
+            let at: str = try { save_picture(name, data)? } catch { rl.Thrown { msg } => { why = sentence(msg); "" } }
+            let _ = news.send(.PictureSaved { at, why })
+        },
+        .DrawStamps { all, ink } => for x in all {
+            if (try repolen.draw_picture(x.1, ink)) is .Ok(p) { let _ = news.send(.Stamped { name: x.0.clone(), ink, pic: Pic { w: p.w, h: p.h, dots: p.dots.clone() } }) } else { let _ = news.send(.Stamped { name: x.0.clone(), ink, pic: Pic {} }) }
+        },
+        _ => {},
+    }
+}
+
+/// Into the user's Downloads, next to what's there already, and shown in the Finder.
+priv fn save_picture(name: str, data: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { rl.Thrown } {
+    let home: str = std.sys.Env.var("HOME") ?? fail rl.Thrown { msg: "your home folder isn't known" }
+    let at: str = picture_in("$home/Downloads", name, data)?
+    let _ = repolen.show_file(at)
+    at
+}
+
+/// Writes it into a folder under a name nothing there has yet.
+fn picture_in(folder: str, name: str, data: str) -> str needs { std.sys.Fs } fails { rl.Thrown } {
+    let plain: str = ""
+    for c in name.chars() { plain.push_char(if c == 45 || c == 95 || c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 192 { c } else { std.text.Char(32) }) }
+    let words: str = rl.one_line(plain, 70).trim().clone()
+    if words.is_empty() { words = "ReapoLens" }
+    let dots: Vec<u8> = std.enc.base64_decode_vec(std.bytes.of_str(data[PNG_AHEAD.len()..data.len()]), .Standard) catch { _ => fail rl.Thrown { msg: "that picture can't be read" } }
+    let at: str = "$folder/$words.png"
+    let n: u64 = 2
+    while (try std.sys.Fs.stat(at)) is .Ok(_) { at = "$folder/$words $n.png"; n += 1 }
+    try { std.sys.Fs.write_atomic(at, dots)? } catch { e => fail rl.Thrown { msg: "it couldn't be saved in Downloads: ${e.kind.message()}" } }
+    at
+}
+
+// ---- How it's drawn ----
+
+/// A live page in the place it has now, or why there's none.
+pub fn booth_view(s: State, mut v: ui.View<Msg>, name: str, h: ui.Sizing) needs { Skin } {
+    let at: Option<u64> = s.booth(name)
+    if at is .Some(i) && s.booths[i].failed.is_empty() {
+        v.stack("web", ui.Box { w: .Fill, h }) { mut v =>
+            if !s.booths[i].up { v.row("wait", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => turning(mut v, "turn", 18.0) } }
+            v.surface("page", i.to_u32(), .Fill, .Fill)
+        }
+        return
+    }
+    v.col("web", ui.Box { w: .Fill, h, align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
+        if at is .Some(i) { note(mut v, "why", s.booths[i].failed, false, true) } else { turning(mut v, "turn", 18.0) }
+    }
+}
+
+/// What can be done with a page: mend it, change it, save what it drew.
+pub fn booth_tools(s: State, mut v: ui.View<Msg>, l: repolen.Live, whole: bool) needs { Skin } {
+    if s.offer is .Some(o) && o.page == l.name {
+        if !o.at.is_empty() { v.text("saved", "Saved in Downloads", say(mut v, 12.0, ui.FACE_MEDIUM, good_ink())) } else if !o.why.is_empty() { v.text("saved", trimmed(o.why, 260.0, 12.0, 1), say(mut v, 12.0, ui.FACE_MEDIUM, bad_ink())) } else {
+            push(mut v, "save", if o.saving { "Saving…" } else { "Save the picture" }, if o.saving { .Off } else { .Hot }, .SaveOffer)
+        }
+    }
+    if s.booth(l.name) is .Some(i) && !s.booths[i].trouble.is_empty() { push(mut v, "fix", "Fix it", .Warm, .Say("The page “${l.title}” ran into trouble: ${std.text.join(s.booths[i].trouble, "; ")}. Fix it.")) }
+    push(mut v, "change", "Change it", .Bare, .Say("Change the page “${l.title}”: "))
+    if !whole { small_button(mut v, "open", "arrow.up.left.and.arrow.down.right", "Open ${l.title} in the whole window", .OpenLive(l.name.clone())) }
+}
+
+/// A live page that has the whole window next to the bar.
+pub fn stage_view(s: State, mut v: ui.View<Msg>, w: f32, h: f32) needs { Skin } {
+    let _ = (w, h)
+    v.col("live", page_box(mut v)) { mut v =>
+        let .Some(l) = s.life(s.lit) else { return }
+        // The window's own buttons are up there when no bar is.
+        v.row("top", ui.Box { w: .Fill, h: .Fixed(50.0), align: .Center, gap: 9.0, pad: ui.Insets { left: if s.page_x() < 1.0 { 150.0 } else { 22.0 }, right: 16.0, top: 6.0, bottom: 0.0 } }) { mut v =>
+            mark(s, mut v, "sign", l.name, "sparkles", 15.0, hot_ink())
+            v.text("t", trimmed(l.title, 300.0, 15.0, 1), say(mut v, 15.0, ui.FACE_SEMIBOLD, text_ink()))
+            v.space()
+            booth_tools(s, mut v, l, true)
+        }
+        booth_view(s, mut v, l.name, .Fill)
+    }
+}
+
+/// The same as a card, on the Board or under an answer.
+pub fn stage_card(s: State, mut v: ui.View<Msg>, l: repolen.Live, w: f32) needs { Skin } {
+    let st = v.style(ui.Style { bg: .Some(wall_ink()), radius: bent(CARD_ROUND + 1.0), border_w: 1.0, border: .Some(line_ink()), clip_children: true, fade_enter: true })
+    v.col("live-${l.name}", ui.Box { w: .Fixed(w), style: st }) { mut v =>
+        v.row("top", ui.Box { w: .Fill, h: .Fixed(40.0), align: .Center, gap: 7.0, pad: ui.Insets { left: 14.0, right: 9.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+            mark(s, mut v, "sign", l.name, "sparkles", 12.0, hot_ink())
+            one_line(mut v, "t", l.title, 13.0, ui.FACE_SEMIBOLD, text_ink())
+            booth_tools(s, mut v, l, false)
+        }
+        booth_view(s, mut v, l.name, .Fixed(l.tall.to_f32()))
+    }
+}

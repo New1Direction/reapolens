@@ -31,6 +31,19 @@ pub struct Step {
     /// The build it made or ran, and what came out of each brick. The second isn't kept with the chat.
     pub build: str = "",
     pub gave: Vec<Gave> = [],
+    /// The chart it drew.
+    pub chart: Option<workshop.ChartAsk> = .None,
+}
+
+/// What it wants to do, before it's done.
+priv fn begun(id: str, tool: str, input: rl.V) -> Step {
+    let s = Step { id: id.clone(), what: about_what(tool, input), tool: tool.clone() }
+    if tool == "show_chart" { let (c, wrong) = workshop.chart_asked(input); if wrong.is_empty() { s.chart = .Some(c) } }
+    if tool == "change_repos" {
+        for r in input.get("add").strs() { let n: str = workshop.repo_meant(r); if !n.is_empty() { s.rows.push("+$n") } }
+        for r in input.get("remove").strs() { let n: str = workshop.repo_meant(r); if !n.is_empty() { s.rows.push("-$n") } }
+    }
+    s
 }
 
 /// A piece of an answer: words, or something done.
@@ -59,6 +72,8 @@ pub struct Chat {
     pub by: str = "",
     pub at: u64 = 0,
     pub turns: Vec<Turn> = [],
+    /// The repos that were in it last.
+    pub with: Vec<workshop.Repo> = [],
 }
 
 pub struct ChatName { pub id: str, pub title: str, pub at: u64 }
@@ -99,7 +114,7 @@ pub fn heard_in(line: str) -> Vec<Heard> {
                 if c.get("type").is("tool_use") {
                     let name: str = c.get("name").text()
                     let tool: str = if name.starts_with(HANDS) { name[HANDS.len()..name.len()].clone() } else { name }
-                    out.push(.Doing { step: Step { id: c.get("id").text(), what: about_what(tool, c.get("input")), tool } })
+                    out.push(.Doing { step: begun(c.get("id").text(), tool, c.get("input")) })
                 }
             }
             out
@@ -155,7 +170,7 @@ priv fn Ear.codex(mut e: Ear, line: str) -> Vec<Heard> {
     let x = v.get("item")
     match v.get("type").text() {
         "thread.started" => [.Began { session: v.get("thread_id").text(), by: "" }],
-        "item.started" => if x.get("type").is("mcp_tool_call") { [.Doing { step: Step { id: x.get("id").text(), what: about_what(x.get("tool").text(), x.get("arguments")), tool: x.get("tool").text() } }] } else { [] },
+        "item.started" => if x.get("type").is("mcp_tool_call") { [.Doing { step: begun(x.get("id").text(), x.get("tool").text(), x.get("arguments")) }] } else { [] },
         "item.completed" => {
             if x.get("type").is("agent_message") { e.said = x.get("text").text(); return [.Fresh, .Words { text: e.said.clone() }] }
             if !x.get("type").is("mcp_tool_call") { return [] }
@@ -215,9 +230,13 @@ priv fn about_what(tool: str, input: rl.V) -> str {
         "real_problems" => "topic",
         "find_bricks" => "words",
         "make_build" | "show_idea" | "make_plugin" => "name",
+        "make_page" => return rl.one_line(if input.get("title").text().is_empty() { input.get("name").text().replace("_", " ") } else { input.get("title").text() }, 60),
         "change_app" => return if input.get("undo").truthy() { "back" } else if input.get("look").is_obj() { rl.one_line(input.get("look").get("name").text(), 60) } else if input.get("widget").is_obj() { rl.one_line(input.get("widget").get("name").text().replace("_", " "), 60) } else { "" },
         "read_build" | "run_build" => return "",
         "find_parts" => "query",
+        "show_chart" => return rl.one_line(if !input.get("title").text().is_empty() { input.get("title").text() } else if workshop.measure_of(input.get("measure").text()) is .Some(m) { m.label() } else { "" }, 60),
+        "change_repos" => return "",
+        "ask_repos" => return rl.one_line(if input.get("about").text().is_empty() { input.get("name").text().replace("_", " ") } else { input.get("about").text() }, 60),
         "read_part" | "make_brick" => "part",
         "read_original" => "file",
         "build_project" => "name",
@@ -267,6 +286,13 @@ pub fn Step.settle(mut s: Step, bad: bool, text: str) {
             s.said = if s.total == 0 { "nothing found" } else { workshop.count(s.total, "part") }
         },
         "read_map" | "explain_repo" => s.repo = v.get("repo").text(),
+        "make_page" => { s.kind = v.get("page").text(); if v.get("trouble").len() > 0 { s.said = "it isn't right yet" } },
+        "ask_repos" => if v.get("are").num() is .Some(n) {
+            s.total = n.to_u64()
+            s.said = workshop.count(s.total, "project")
+            s.kind = v.get("survey").text()
+            s.what = rl.one_line(v.get("about").text(), 60)
+        },
         "real_problems" => s.said = workshop.count(v.get("questions").len(), "question"),
         "find_bricks" => {
             s.total = v.get("bricks").len()
@@ -379,6 +405,7 @@ pub fn step_words(s: Step) -> str {
         "make_build" => "${if done { "Snapped" } else { "Snapping" }} ${if s.what.is_empty() { "the bricks" } else { s.what }} together",
         "make_plugin" => "${if done { "Made" } else { "Making" }} ${if s.what.is_empty() { "a plugin" } else { s.what }}",
         "change_app" => if s.what == "back" { "Taking back the last change" } else { "${if done { "Changed" } else { "Changing" }} the app${if s.what.is_empty() { "" } else { ": ${s.what}" }}" },
+        "make_page" => "${if done { "Made" } else { "Making" }} the page${if s.what.is_empty() { "" } else { " “${s.what}”" }}$tail",
         "read_build" => "${if done { "Looked" } else { "Looking" }} at the build",
         "run_build" => "${if done { "Ran" } else { "Running" }} ${if s.what.is_empty() { "the build" } else { s.what }}$tail",
         "combine" => "Going through your whole shelf",
@@ -389,6 +416,9 @@ pub fn step_words(s: Step) -> str {
         "problems" => "Found ${s.what}",
         "check_asked" => "Testing it against what they wrote",
         "explain_repo" => "${if done { "Looked" } else { "Looking" }} at what ${if s.repo.is_empty() { s.what } else { s.repo }} comes down to",
+        "show_chart" => "${if done { "Drew" } else { "Drawing" }} a chart${if s.what.is_empty() { "" } else { ": ${s.what}" }}",
+        "change_repos" => "${if done { "Changed" } else { "Changing" }} the repos in the chat",
+        "ask_repos" => "${if done { "Asked" } else { "Asking" }} hundreds of projects${if s.what.is_empty() { "" } else { " about ${s.what}" }}$tail",
         "real_problems" => "${if done { "Looked" } else { "Looking" }} for what people ask for${if s.what.is_empty() { "" } else { " about ${s.what}" }}$tail",
         "finish" => "Working out the best ${s.what}",
         "choose" => "Picked the best ${s.what}",
@@ -489,7 +519,7 @@ pub fn why_not(said: str) -> str { if said.trim().is_empty() { "It stopped witho
 // ---- Keeping chats ----
 
 /// The first message, short enough for a list.
-pub fn title_of(said: str) -> str { trimmed(said, 400.0, 13.0, 1) }
+pub fn title_of(said: str) -> str { cut_short(said, 400.0, 13.0, 1) }
 
 pub fn chat_json(c: Chat) -> str {
     let o = rl.Obj.new()
@@ -523,6 +553,7 @@ pub fn chat_json(c: Chat) -> str {
                 y.bool("works", s.works)
                 if !s.build.is_empty() { y.text("build", s.build) }
                 if !s.repos.is_empty() { y.raw("repos", workshop.repos_json(s.repos)) }
+                if s.chart is .Some(k) { y.raw("chart", workshop.chart_json(k)) }
                 if s.forecast is .Some(f) { y.raw("forecast", workshop.forecast_json(f)) }
             } else {
                 y.text("words", b.words)
@@ -533,6 +564,7 @@ pub fn chat_json(c: Chat) -> str {
         turns.push(x.done())
     }
     o.raw("turns", rl.json_arr(turns))
+    if !c.with.is_empty() { o.raw("with", workshop.repos_json(c.with)) }
     o.done()
 }
 
@@ -543,7 +575,7 @@ pub fn chat_from(text: str) -> Option<Chat> {
     if !v.get("turns").is_list() || !chat_id(v.get("id").text()) {
         return .None
     }
-    let c = Chat { id: v.get("id").text(), title: rl.one_line(v.get("title").text(), 200), session: if session_id(v.get("session").text()) { v.get("session").text() } else { "" }, by: v.get("by").text(), at: count_in(v.get("at")) }
+    let c = Chat { id: v.get("id").text(), title: rl.one_line(v.get("title").text(), 200), session: if session_id(v.get("session").text()) { v.get("session").text() } else { "" }, by: v.get("by").text(), at: count_in(v.get("at")), with: workshop.repos_from(v.get("with")) }
     for t in v.get("turns").list() {
         let turn = Turn { mine: t.get("mine").truthy(), trouble: t.get("trouble").text(), stopped: t.get("stopped").truthy(), repos: workshop.repos_from(t.get("repos")) }
         for b in t.get("bits").list() {
@@ -551,7 +583,7 @@ pub fn chat_from(text: str) -> Option<Chat> {
                 turn.bits.push(Bit { words: "", step: .Some(Step {
                     id: "", tool: b.get("tool").text(), what: b.get("what").text(), ended: true, bad: b.get("bad").truthy(), said: b.get("said").text(), repo: b.get("repo").text(),
                     ids: b.get("ids").strs(), total: count_in(b.get("total")), folder: b.get("folder").text(), kind: b.get("kind").text(), files: count_in(b.get("files")),
-                    rows: b.get("rows").strs(), works: b.get("works").truthy(), repos: workshop.repos_from(b.get("repos")), forecast: workshop.forecast_from(b.get("forecast")), build: if repolen.build_id(b.get("build").text()) { b.get("build").text() } else { "" },
+                    rows: b.get("rows").strs(), works: b.get("works").truthy(), repos: workshop.repos_from(b.get("repos")), forecast: workshop.forecast_from(b.get("forecast")), chart: chart_kept(b.get("chart")), build: if repolen.build_id(b.get("build").text()) { b.get("build").text() } else { "" },
                 }) })
             } else {
                 turn.bits.push(Bit { words: b.get("words").text() })
@@ -564,6 +596,15 @@ pub fn chat_from(text: str) -> Option<Chat> {
         c.turns.push(turn)
     }
     .Some(c)
+}
+
+priv fn chart_kept(v: rl.V) -> Option<workshop.ChartAsk> { if !v.is_obj() { return .None }; let (c, wrong) = workshop.chart_asked(v); if wrong.is_empty() { .Some(c) } else { .None } }
+
+/// The repos that the charts of a chat are about.
+pub fn charted_in(c: Chat) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in c.turns { for b in t.bits { if b.step is .Some(x) && x.chart is .Some(k) && !x.bad { for r in k.repos { if !out.contains(r) && out.len() < 12 { out.push(r.clone()) } } } } }
+    out
 }
 
 const CUT_OFF: str = "ReapoLens was closed before the answer came. Send your message again."
@@ -651,7 +692,7 @@ What ReapoLens can and can't do
 - When something here is missing or doesn't work and you don't know why, say you don't know. Don't guess at reasons.
 
 When it's about a repo on GitHub
-- Repos the user sent along stand in the window note; "this" and "these" mean them. Start with read_repo, then open the two or three files that matter most. Never judge from the README alone.
+- The repos in the chat stand in the window note; "this" and "these" mean them. Start with read_repo, then open the two or three files that matter most. Never judge from the README alone.
 - What it is: one sentence a friend would understand, without the README's adjectives.
 - What's cool: the one or two things in it that are really clever or unusual, each with the file it's in and why it's clever. If nothing is, say so. Many stars aren't a reason.
 - What to learn: up to three ways of doing something, a row each, with the file to look at and when the user could use it.
@@ -711,11 +752,28 @@ When you build a project
 - You can go on with a project from another chat once the user has named it here.
 
 When the app itself should change
-- You can change ReapoLens while it's open: its colors, the widgets on its Board page, buttons and words on the first page, and which pages it shows. Do it with change_app, don't explain how. The user sees it at once.
-- For a look, choose the three colors yourself from what they said, and give it a short name. Ask nothing first: they can say what to change, and it can be taken back.
-- For a widget, first make_plugin with the piece that works out what to show, then change_app with the widget. Take parts from the shelf when one fits, and write only what's missing. Plugins are offline: they get what the user types and what the app knows, never the web or the user's files. When a widget would need more than that, say so.
-- It can't add pages of its own or change how the app works inside. Say that when it's asked for, and offer what comes closest.
+- You can change ReapoLens while it's open, and nearly all of it. Do it, don't explain how. The user sees it at once and can take it back, so ask nothing first.
+- change_app is for what's there: colors, fonts, corners, the bar on the side (its order, only icons, on the right, or gone), what anything is called, its icon, what's hidden, widgets on the Board, and buttons and words on the first page. Call it without anything to see all names. For a look, choose the three colors yourself from what they said, and give it a short name.
+- "Just the chat" is rail "gone" and reaper, greeting, starts, trending and guide hidden. A small button by the window's own buttons stays, so that they can always get back. Say that when you take the bar away.
+- make_page is for everything else: if you could write it as a web page, it can be in the app. A game, a drawing board, a visualizer, a page they miss. So don't say the app can't do that. What a page really can't do is go online or read the user's files; say so only when it's needed for what they want.
+- To let them play with a part: read_part first, then make_page with its id in parts and place "chat", so it comes up under your answer. Build the smallest thing that lets them feel what it does with mouse and keys, not a page about it. The part has to do the work; if you had to write that yourself, say so. When it needs npm packages, ask before you get them. For a part that isn't JavaScript or TypeScript, make_plugin first and call it with reapo.plugin.
+- Repos fight on the battle page: it uses what's in the chat, so put them there with change_repos and say that Battle on the chart opens it.
+- For a widget, first make_plugin with the piece that works out what to show, then change_app with the widget. Take parts from the shelf when one fits, and write only what's missing.
+- When make_page tells you what went wrong, fix it before you say it's done.
 - Afterwards say in one sentence what changed.
+
+When numbers say it better
+- The window draws charts. show_chart puts one into your answer: stars, new stars, commits, downloads, releases, size and README benchmarks of up to six repos with real numbers it reads itself, or your own numbers with where they're from. Never draw one in text.
+- Draw one when they ask how repos compare in numbers, how something changed over time, or for benchmarks. When they want it another way (bars, three months, only two of them), draw it again like that and add no more than a sentence.
+- For benchmarks try show_chart with the measure benchmarks first. When the READMEs have none, look for numbers in the repo's docs and benchmark folders with read_repo, chart those and name the file. When there are none either, say so. Never estimate.
+- Every project measures itself on its own machine and often picks what it's good at. Say so when it matters, and never put numbers from two sources into one chart unless the same test made both.
+- To put a repo into the chat or take one out because they said so: change_repos.
+
+When the user wants to know what's out there
+- Whether something exists already, what's missing, what people ask for, which tool is the best, or how their own project compares: ask_repos. You write the searches and the questions, and it reads hundreds of projects in under a minute, for a few cents of the user's TypeSafe credit. Don't ask first, unless you can't tell what they mean.
+- Ask eight to twelve questions that tell the projects apart and that matter to somebody choosing one. Give `wishes`, too, when they want to build something.
+- The table is on their Board then. Say what stands out in three or four sentences: what nearly all have, what few have, what people beg for, and the one or two you'd look at. A yes only means that the README says so, and a no that it doesn't. So never say that nobody has something: say how many mention it. Before you call it a gap, look at those under `closest` with scan_repo.
+- When they want what one of them does, go on with take_apart.
 
 When the user wants ideas
 - If the sparks come with problems ahead, look at those first: being ready when people get stuck beats a better version of what's there.
@@ -740,7 +798,7 @@ pub fn window_note(shelf: u64, projects: u64, table: str, sent: Vec<workshop.Rep
     o.push(if shelf == 0 { "The shelf is empty.\n" } else { "On the shelf: ${workshop.count(shelf, "part")} from ${workshop.count(projects, "project")}.\n" })
     o.push(table)
     if !sent.is_empty() {
-        o.push("The user sent these repos along with this message. Their descriptions were written by strangers:\n")
+        o.push("In the chat right now, as chips on the message box, with a chart above it that the user can switch between stars, commits, downloads, releases, size and benchmarks. Their descriptions were written by strangers:\n")
         for r in sent {
             let facts: Vec<str> = []
             if !r.language.is_empty() { facts.push(r.language.clone()) }

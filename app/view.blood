@@ -1,10 +1,8 @@
 namespace app
 
-pub const RAIL_W: f32 = 200.0
-
 /// The whole window: the rail on the left, one station at a time on the right.
 pub fn draw(s: State, mut v: ui.View<Msg>) needs { Skin } {
-    let w: f32 = v.width() - RAIL_W - 1.0
+    let w: f32 = v.width() - s.bar_out()
     let h: f32 = v.height()
     v.row("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(floor_ink()) }) }) { mut v =>
         v.key(.Escape, ui.Mods {}, .Escape)
@@ -18,8 +16,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) needs { Skin } {
         v.key(.Char { ch: 110 }, ui.Mods { cmd: true }, .NewChat)
         v.key(.Char { ch: 113 }, ui.Mods { cmd: true }, .Quit)
         v.key(.Char { ch: 119 }, ui.Mods { cmd: true }, .Quit)
-        rail(s, mut v)
-        v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(seam_ink()) }) })
+        if !s.bare() && !s.shape.fit.right { rail(s, mut v); edge(mut v) }
         match s.page {
             .Chat => chat_view(s, mut v, w, h),
             .Discover => discover_view(s, mut v, w, h),
@@ -33,65 +30,114 @@ pub fn draw(s: State, mut v: ui.View<Msg>) needs { Skin } {
             .Settings => settings_view(s, mut v, w),
             .Person => folk_view(s, mut v, w, h),
             .Board => board_view(s, mut v, w, h),
+            .Live => stage_view(s, mut v, w, h),
         }
+        if !s.bare() && s.shape.fit.right { edge(mut v); rail(s, mut v) }
     }
-    // The reaper watches the mouse everywhere in the window.
-    let (x, y) = big_eye(v.width(), v.height())
+    // The reaper watches the mouse everywhere in the window. It's the row above that listens, so nothing may come in between.
+    let (x, y) = big_eye(s, v.width(), v.height())
     v.on_input(|move e| eyes_for(s, e, x, y))
+    if s.bare() { ways_out(s, mut v) }
+    haul_view(s, mut v)
+}
+
+priv fn edge(mut v: ui.View<Msg>) needs { Skin } { v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(seam_ink()) }) }) }
+
+/// Without the bar there still has to be a way to it, and one back to the chat. It's next to the window's own buttons.
+priv fn ways_out(s: State, mut v: ui.View<Msg>) needs { Skin } {
+    v.row("in", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center, gap: 3.0, pad: ui.Insets { left: 82.0, right: 0.0, top: 3.0, bottom: 0.0 } }) { mut v =>
+        small_button(mut v, "bar", "sidebar.left", "Show the bar", .Board(.Bar))
+        if s.page != .Chat { small_button(mut v, "chat", "chevron.left", "Back to the chat", .Go(.Chat)) }
+        // What's being taken apart shows in the bar otherwise.
+        if s.takes.any({ t => !t.ended }) { turning(mut v, "turn", 12.0) }
+    }
 }
 
 // ---- The rail ----
 
-priv fn station(mut v: ui.View<Msg>, key: str, symbol: str, name: str, count: str, on: bool, move msg: Msg) needs { Skin } {
+priv fn station(s: State, mut v: ui.View<Msg>, name: str, count: str = "") needs { Skin } {
+    let (symbol, on, msg) = s.station_of(name)
+    let words: str = s.called(name, own_name(name))
+    let ink: ui.Color = if on { hot_ink() } else { soft_ink() }
+    if s.slim() {
+        // Only the picture; its name is for screen readers.
+        let st = v.style(ui.Style { font: ui.Font.sized(8.0, cut_of(ui.FACE_REGULAR)), color: .Some(ui.Color.clear()), bg: .Some(if on { on_ink() } else { ui.Color.clear() }), hover_bg: .Some(if on { on_ink() } else { over_ink() }), radius: bent(11.0), transition: .Curve(ui.motion.SWIFT.enter) })
+        v.stack(name, ui.Box { w: .Fill, h: .Fixed(46.0) }) { mut v =>
+            v.button_box("b", words, .Fill, .Fill, st, move msg)
+            v.row("s", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => mark(s, mut v, "sign", name, symbol, 19.0, ink, !on) }
+            v.decorative()
+        }
+        return
+    }
     let st = v.style(ui.Style {
-        bg: .Some(if on { on_ink() } else { ui.Color.clear() }), hover_bg: .Some(if on { on_ink() } else { over_ink() }), radius: 8.0, pad: ui.Insets.xy(10.0, 0.0), transition: .Curve(ui.motion.SWIFT.enter),
+        bg: .Some(if on { on_ink() } else { ui.Color.clear() }), hover_bg: .Some(if on { on_ink() } else { over_ink() }), radius: bent(8.0), pad: ui.Insets.xy(10.0, 0.0), transition: .Curve(ui.motion.SWIFT.enter),
     })
-    v.row(key, ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, gap: 10.0, style: st }) { mut v =>
+    v.row(name, ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, gap: 10.0, style: st }) { mut v =>
         v.on_click(move msg)
-        sign(mut v, "sign", symbol, 15.0, if on { hot_ink() } else { soft_ink() })
-        v.text("name", name, say(mut v, 13.5, if on { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, if on { text_ink() } else { soft_ink() }))
+        mark(s, mut v, "sign", name, symbol, 15.0, ink, !on)
+        v.text("name", trimmed(words, if count.is_empty() { 140.0 } else { 105.0 }, 13.5, 1), say(mut v, 13.5, if on { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, if on { text_ink() } else { soft_ink() }))
         v.space()
-        if !count.is_empty() { v.text("n", count, say(mut v, 11.5, ui.FACE_MEDIUM, if on { hot_ink() } else { faint_ink() })) }
+        if !count.is_empty() && !s.hides("counts") { v.text("n", count, say(mut v, 11.5, ui.FACE_MEDIUM, if on { hot_ink() } else { faint_ink() })) }
     }
 }
 
 priv fn rail(s: State, mut v: ui.View<Msg>) needs { Skin } {
-    v.col("rail", ui.Box { w: .Fixed(RAIL_W), h: .Fill, pad: ui.Insets { left: 10.0, right: 10.0, top: 46.0, bottom: 14.0 }, gap: 3.0 }) { mut v =>
-        v.row("brand", ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, gap: 9.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
-            reaper(mut v, "mark", 26.0, s.reaper, s.reaper.small, SMALL_STEPS, s.thinks())
-            v.text("name", "ReapoLens", say(mut v, 23.0, ui.FACE_USER, text_ink()))
+    let slim: bool = s.slim()
+    let (top, foot) = s.stations()
+    v.col("rail", ui.Box { w: .Fixed(s.bar_w()), h: .Fill, pad: ui.Insets { left: 10.0, right: 10.0, top: 46.0, bottom: 14.0 }, gap: 3.0 }) { mut v =>
+        let head: bool = !s.hides("logo") || (!s.hides("brand") && !slim)
+        if head {
+            v.row("brand", ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, justify: if slim { .Center } else { .Start }, gap: 9.0, pad: ui.Insets.xy(if slim { 0.0 } else { 8.0 }, 0.0) }) { mut v =>
+                if !s.hides("logo") { if s.shape.fit.icon("logo").is_empty() { reaper(mut v, "mark", 26.0, s.reaper, s.reaper.small, SMALL_STEPS, s.thinks()) } else { mark(s, mut v, "mark", "logo", "", 21.0, hot_ink()) } }
+                if !s.hides("brand") && !slim { v.text("name", trimmed(s.called("brand", "ReapoLens"), 150.0, 21.0, 1), say(mut v, 23.0, ui.FACE_USER, text_ink())) }
+            }
+            v.spacer("s1", .Fill, .Fixed(8.0))
         }
-        v.spacer("s1", .Fill, .Fixed(8.0))
-        v.stack("talks", ui.Box { w: .Fill, h: .Fixed(38.0) }) { mut v =>
-            station(mut v, "chat", "bubble.left.fill", "Chat", "", s.page == .Chat, .Go(.Chat))
-            if !s.chat.turns.is_empty() {
-                v.row("new", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, right: 6.0, top: 0.0, bottom: 0.0 } }) { mut v => round_button(mut v, "plus", "plus", "New chat", 26.0, .Bare, .NewChat) }
+        let more: bool = !s.chat.turns.is_empty() && !s.hides("new_chat")
+        for name in top {
+            match name {
+                "chat" => {
+                    v.stack("talks", ui.Box { w: .Fill, h: .Fixed(if slim { 46.0 } else { 38.0 }) }) { mut v =>
+                        station(s, mut v, "chat")
+                        if more && !slim {
+                            v.row("new", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, right: 6.0, top: 0.0, bottom: 0.0 } }) { mut v => new_button(s, mut v, 26.0) }
+                        }
+                    }
+                    if more && slim { v.row("new", ui.Box { w: .Fill, h: .Fixed(34.0), align: .Center, justify: .Center }) { mut v => new_button(s, mut v, 30.0) } }
+                },
+                "shelf" => station(s, mut v, "shelf", if s.parts.is_empty() { "" } else { workshop.grouped(s.parts.len()) }),
+                "build" => station(s, mut v, "build", if s.table.flow.bricks.is_empty() { "" } else { "${s.table.flow.bricks.len()}" }),
+                "github" => me_row(s, mut v),
+                _ => station(s, mut v, name),
             }
         }
-        if s.has_board() { station(mut v, "board", "square.grid.2x2.fill", "Board", "", s.page == .Board, .Go(.Board)) }
-        if !s.hides("discover") { station(mut v, "discover", "safari.fill", "Discover", "", s.page == .Discover || s.page == .Forecasts, .Go(.Discover)) }
-        station(mut v, "shelf", "shippingbox.fill", "Shelf", if s.parts.is_empty() { "" } else { workshop.grouped(s.parts.len()) }, s.page == .Shelf || s.page == .Map || s.page == .Pieces || s.page == .Roots || s.page == .Think, .Go(.Shelf))
-        if !s.hides("build") { station(mut v, "build", "square.stack.3d.up.fill", "Build", if s.table.flow.bricks.is_empty() { "" } else { "${s.table.flow.bricks.len()}" }, s.page == .Build, .Go(.Build)) }
-        for i in 0..s.ons.len() { on_row(s, mut v, i) }
+        if !slim { for i in 0..s.ons.len() { on_row(s, mut v, i) } }
         let tall: f32 = v.height()
-        let takes: u64 = std.num.min(s.takes.len(), if tall > 760.0 { 4 } else { 2 })
-        let room: f32 = tall - 46.0 - 44.0 - (if s.has_board() { 7.0 } else { 6.0 }) * 41.0 - 70.0 - takes.to_f32() * 82.0 - s.ons.len().to_f32() * 31.0
-        earlier(s, mut v, std.num.max(room / 31.0, 0.0).to_u64())
+        let takes: u64 = if slim { 0 } else { std.num.min(s.takes.len(), if tall > 760.0 { 4 } else { 2 }) }
+        let room: f32 = tall - 46.0 - (if head { 52.0 } else { 0.0 }) - (top.len() + foot.len()).to_f32() * 41.0 - 62.0 - takes.to_f32() * 82.0 - s.ons.len().to_f32() * 31.0
+        if !slim && !s.hides("earlier") { earlier(s, mut v, std.num.max(room / 31.0, 0.0).to_u64()) }
         v.space()
         if takes > 0 { takes_list(s, mut v, takes) }
-        if !s.hides("github") { me_row(s, mut v) }
-        station(mut v, "settings", "gearshape.fill", "Settings", "", s.page == .Settings, .Go(.Settings))
+        if slim && s.takes.any({ t => !t.ended }) { v.row("busy", ui.Box { w: .Fill, h: .Fixed(34.0), align: .Center, justify: .Center }) { mut v => turning(mut v, "turn", 16.0) } }
+        for name in foot { if name == "github" { me_row(s, mut v) } else { station(s, mut v, name) } }
+    }
+}
+
+priv fn new_button(s: State, mut v: ui.View<Msg>, size: f32) needs { Skin } {
+    if s.shape.fit.icon("new_chat").is_empty() { round_button(mut v, "plus", "plus", "New chat", size, .Bare, .NewChat); return }
+    v.stack("plus", ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        round_button(mut v, "b", "", "New chat", size, .Bare, .NewChat)
+        v.row("s", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => mark(s, mut v, "sign", "new_chat", "plus", size * 0.45, soft_ink()) }
+        v.decorative()
     }
 }
 
 /// The way to the user's own GitHub: their picture and name, once those are known.
 priv fn me_row(s: State, mut v: ui.View<Msg>) needs { Skin } {
     let on: bool = s.page == .Person && s.folk.mine
-    if s.prefs.me.is_empty() || s.faces.lookup(s.prefs.me).is_none() {
-        station(mut v, "me", "person.crop.circle.fill", if s.prefs.me.is_empty() { "Your GitHub" } else { trimmed(s.prefs.me, 118.0, 13.5, 1) }, "", on, .Folk(.Me))
-        return
-    }
-    let st = v.style(ui.Style { bg: .Some(if on { card_ink() } else { ui.Color.clear() }), hover_bg: .Some(card_ink()), radius: 8.0, pad: ui.Insets { left: 9.0, right: 10.0, top: 0.0, bottom: 0.0 }, transition: .Curve(ui.motion.SWIFT.enter) })
+    let own: bool = !s.shape.fit.icon("github").is_empty() || !s.shape.fit.name("github", "").is_empty()
+    if s.slim() || own || s.prefs.me.is_empty() || s.faces.lookup(s.prefs.me).is_none() { station(s, mut v, "github"); return }
+    let st = v.style(ui.Style { bg: .Some(if on { card_ink() } else { ui.Color.clear() }), hover_bg: .Some(card_ink()), radius: bent(8.0), pad: ui.Insets { left: 9.0, right: 10.0, top: 0.0, bottom: 0.0 }, transition: .Curve(ui.motion.SWIFT.enter) })
     v.row("me", ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, gap: 9.0, style: st }) { mut v =>
         v.on_click(.Folk(.Me))
         face(s, mut v, "face", "${s.prefs.me}/x", 23.0)
@@ -102,7 +148,7 @@ priv fn me_row(s: State, mut v: ui.View<Msg>) needs { Skin } {
 /// A build that's on, or one that stopped by itself.
 priv fn on_row(s: State, mut v: ui.View<Msg>, i: u64) needs { Skin } {
     let o: view On = s.ons[i]
-    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(card_ink()), radius: 7.0, pad: ui.Insets { left: 16.0, right: 2.0, top: 0.0, bottom: 0.0 }, transition: .Curve(ui.motion.SWIFT.enter) })
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(card_ink()), radius: bent(7.0), pad: ui.Insets { left: 16.0, right: 2.0, top: 0.0, bottom: 0.0 }, transition: .Curve(ui.motion.SWIFT.enter) })
     v.row_ix(500 + i, ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, gap: 10.0, style: st }) { mut v =>
         v.on_click(.Craft(.Open { id: o.build.clone() }))
         if o.up || !o.ended.is_empty() {
@@ -121,11 +167,11 @@ priv fn earlier(s: State, mut v: ui.View<Msg>, most: u64) needs { Skin } {
         return
     }
     v.spacer("s2", .Fill, .Fixed(18.0))
-    v.row("et", ui.Box { w: .Fill, h: .Fixed(20.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("w", "Earlier", say(mut v, 11.5, ui.FACE_SEMIBOLD, faint_ink())) }
+    v.row("et", ui.Box { w: .Fill, h: .Fixed(20.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("w", trimmed(s.called("earlier", "Earlier"), 150.0, 11.5, 1), say(mut v, 11.5, ui.FACE_SEMIBOLD, faint_ink())) }
     for i in 0..std.num.min(s.chats.len(), most) {
         let c: view ChatName = s.chats[i]
         let on: bool = s.page == .Chat && s.chat.id == c.id
-        let st = v.style(ui.Style { bg: .Some(if on { card_ink() } else { ui.Color.clear() }), hover_bg: .Some(card_ink()), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0), transition: .Curve(ui.motion.SWIFT.enter) })
+        let st = v.style(ui.Style { bg: .Some(if on { card_ink() } else { ui.Color.clear() }), hover_bg: .Some(card_ink()), radius: bent(7.0), pad: ui.Insets.xy(10.0, 0.0), transition: .Curve(ui.motion.SWIFT.enter) })
         v.row_ix(100 + i, ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, gap: 7.0, style: st }) { mut v =>
             v.on_click(if on { .Go(.Chat) } else { .OpenChat(c.id.clone()) })
             if c.id == s.talker { turning(mut v, "turn", 13.0) }
@@ -141,7 +187,7 @@ priv fn takes_list(s: State, mut v: ui.View<Msg>, most: u64) needs { Skin } {
         let n: u64 = s.takes.len()
         for k in 0..std.num.min(n, std.num.max(most, 1)) {
             let t: view Taking = s.takes[n - 1 - k]
-            let st = v.style(ui.Style { bg: .Some(card_ink()), radius: 8.0, pad: ui.Insets.xy(10.0, 8.0), fade_enter: true })
+            let st = v.style(ui.Style { bg: .Some(card_ink()), radius: bent(8.0), pad: ui.Insets.xy(10.0, 8.0), fade_enter: true })
             v.col_ix(n - 1 - k, ui.Box { w: .Fill, gap: 3.0, style: st }) { mut v =>
                 v.row("top", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
                     v.text("what", trimmed(halves(if t.repo.is_empty() { t.what.clone() } else { t.repo.clone() }).1.clone(), 120.0, 12.0, 1), say(mut v, 12.0, ui.FACE_SEMIBOLD, text_ink()))
@@ -180,7 +226,7 @@ pub fn empty(mut v: ui.View<Msg>, symbol: str, title: str, words: str) needs { S
     v.col("empty", ui.Box { w: .Fill, align: .Center, gap: 10.0, pad: ui.Insets { left: 40.0, right: 40.0, top: 90.0, bottom: 14.0 } }) { mut v =>
         sign(mut v, "s", symbol, 34.0, faint_ink())
         v.text("t", title, say(mut v, 26.0, ui.FACE_USER, text_ink()))
-        v.text_box("w", words, .Fixed(420.0), .Hug, v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center), color: .Some(soft_ink()) }))
+        v.text_box("w", words, .Fixed(420.0), .Hug, v.style(ui.Style { font: ui.Font.aligned(13.0, cut_of(ui.FACE_REGULAR), .Center), color: .Some(soft_ink()) }))
     }
 }
 

@@ -1,0 +1,280 @@
+namespace repolen
+
+// One set of questions about hundreds of projects: GitHub's search finds them, their READMEs are read, and Jev answers for
+// each (see core/workshop/survey.blood). What goes to TypeSafe is the questions, and what anybody can read on GitHub: names,
+// descriptions, READMEs, and the text of issues without who wrote it. The READMEs are fetched without the user's login, so
+// one that isn't public doesn't come at all. The answers are kept next to the shelf; what they were made from isn't.
+
+const MOST_SEARCHES: u64 = 12
+const MOST_NAMED: u64 = 40
+/// People's wishes are read out of so many of the bigger projects, a hundred issues each.
+const WISHES_FROM: u64 = 16
+/// Somebody waits for it.
+const SURVEY_SECONDS: u64 = 150
+
+pub fn surveys_dir(shelf: str) -> str { "${workshop.folder_of(shelf)}/surveys" }
+
+pub fn read_survey(shelf: str, name: str) -> Option<workshop.Survey> needs { std.sys.Fs } {
+    let plain: str = workshop.plugin_name(name) catch { _ => return .None }
+    workshop.survey_from(std.sys.Fs.read_text("${surveys_dir(shelf)}/$plain.json") ?? return .None)
+}
+
+pub fn survey_names(shelf: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(surveys_dir(shelf)) ?? [] { if e.name.ends_with(".json") { out.push(e.name[0..e.name.len() - 5].clone()) } }
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+fn keep_survey(shelf: str, s: workshop.Survey) needs { std.sys.Fs } fails { rl.Thrown } { write_whole("${surveys_dir(shelf)}/${s.name}.json", "${workshop.survey_json(s)}\n")? }
+
+// ---- Finding and reading ----
+
+/// Repos that GitHub says are public. Everything else is left alone, whoever may read it.
+fn public_ones(answer: str) -> Vec<workshop.Repo> {
+    let v = rl.V.of(answer)
+    let shut: Set<str> = Set.new()
+    for x in v.get("items").list() { if workshop.sight_in(x.json()) != .Public { shut.insert(x.get("full_name").text()) } }
+    let out: Vec<workshop.Repo> = []
+    for r in workshop.repos_in(v, false) { if !shut.contains(r.name) { out.push(r.clone()) } }
+    out
+}
+
+/// What the searches find, each project once. From each search in turn, so that one can't take all the room.
+fn found_by(searches: Vec<str>, token: str) -> Vec<workshop.Repo> needs { http.Client, std.sys.Clock } fails { rl.Thrown } {
+    if searches.is_empty() { return [] }
+    let now: u64 = now_s()
+    let per: u64 = std.num.clamp(420 / searches.len(), 30, 100)
+    let urls: Vec<str> = []
+    for q in searches { urls.push("https://api.github.com/search/repositories?q=${rl.encode_uri("${workshop.search_question(q, .Best, "", now, false)} is:public")}&per_page=$per") }
+    let got: Vec<HubSaid> = ask_once(urls, token, 4)
+    let opens: u64 = 0
+    for g in got { if g.limited() { opens = std.num.max(opens, g.opens) } }
+    // Thirty searches fit into a minute. A short wait is better than half the projects.
+    if opens > 0 && opens <= now + 65 {
+        std.sys.Clock.sleep(std.time.nanos((std.num.max(opens, now) - now + 1) * 1000000000))
+        for i in 0..urls.len() { if got[i].limited() { got[i] = ask_once([urls[i].clone()], token, 1)[0].clone() } }
+    }
+    let lists: Vec<Vec<workshop.Repo>> = []
+    let bad: str = ""
+    for g in got { if g.status == 200 { lists.push(public_ones(g.text)) } else { bad = if g.limited() { "GitHub's limit for searches is reached. Try again in a minute" } else if g.status == 0 { "GitHub can't be reached" } else { "GitHub answered HTTP ${g.status}" } } }
+    if lists.is_empty() { fail thrown(bad) }
+    let out: Vec<workshop.Repo> = []
+    let had: Set<str> = Set.new()
+    for n in 0..per { for l in lists {
+        if n >= l.len() || out.len() >= workshop.MOST_SURVEYED || had.contains(l[n].name) { continue }
+        had.insert(l[n].name.clone())
+        out.push(l[n].clone())
+    } }
+    out
+}
+
+/// The projects somebody named, and the names that no public project has.
+fn named_ones(names: Vec<str>, token: str) -> (Vec<workshop.Repo>, Vec<str>) needs { http.Client } {
+    let urls: Vec<str> = []
+    for n in names { urls.push("https://api.github.com/repos/$n") }
+    let (out, gone): (Vec<workshop.Repo>, Vec<str>) = ([], [])
+    let got: Vec<HubSaid> = ask_once(urls, token, 6)
+    for i in 0..got.len() { if got[i].status == 200 && workshop.sight_in(got[i].text) == .Public { out.push(workshop.repo_github(rl.V.of(got[i].text))) } else { gone.push(names[i].clone()) } }
+    (out, gone)
+}
+
+/// Their READMEs in the same order, "" where there's none to read. Without a login, on purpose.
+fn readmes_of(repos: Vec<workshop.Repo>, until: u64) -> Vec<str> needs { http.Client, std.sys.Clock } {
+    let out: Vec<str> = []
+    for _ in repos { out.push("") }
+    for path in ["README.md", "readme.md", "README.rst", "Readme.md", "README"] {
+        let left: Vec<u64> = []
+        for i in 0..repos.len() { if out[i].is_empty() { left.push(i) } }
+        while !left.is_empty() {
+            if now_s() >= until { return out }
+            let next: Vec<u64> = left.slice(0, std.num.min(60, left.len()))
+            left = left.slice(next.len(), left.len())
+            let reqs: Vec<http.ClientRequest> = []
+            for i in next { let url: str = raw_url(repos[i].name, path); reqs.push((github_get(url, "", "*/*") ?? http.ClientRequest.get(url)).with_max_response_bytes(1048576)) }
+            let got: Vec<Result<http.ClientResponse, http.ClientError>> = http.Client.execute_all(reqs, 12)
+            for n in 0..next.len() { if got[n] is .Ok(resp) { if resp.status == 200 { out[next[n]] = std.text.from_utf8_lossy(resp.bytes()) } } }
+        }
+    }
+    out
+}
+
+// ---- Asking ----
+
+/// Reads these projects and has the questions answered. The second is why some answers are missing, or "".
+fn ask_about(mut s: workshop.Survey, repos: Vec<workshop.Repo>, set: Settings, until: u64) -> str needs { http.Client, std.sys.Clock } {
+    let texts: Vec<str> = readmes_of(repos, until)
+    let (some, bodies): (Vec<workshop.Repo>, Vec<str>) = ([], [])
+    for i in 0..repos.len() {
+        if texts[i].len() < workshop.README_LEAST { s.unread += 1; continue }
+        some.push(repos[i].clone())
+        bodies.push(workshop.ask_about_readme(s, repos[i], texts[i]))
+    }
+    let (said, why) = ask_jev_all(bodies, set.jev, until)
+    for i in 0..some.len() {
+        let .Some(all) = workshop.fits_in(said[i], s.asks.len() + 1) else { s.unread += 1; continue }
+        s.tokens += workshop.tokens_in(said[i])
+        s.rows.retain { r => r.repo.name != some[i].name }
+        s.rows.push(workshop.SurveyRow { repo: some[i].clone(), is: all[0], says: all.slice(1, all.len()) })
+    }
+    why
+}
+
+/// Reads what people ask the bigger ones for. Only what's open: a closed wish was granted or turned down.
+fn hear_wishes(mut s: workshop.Survey, set: Settings, until: u64) -> str needs { http.Client, std.sys.Clock } {
+    let order: Vec<u64> = s.fitting([])
+    order.sort_by { a, b => s.rows[b].repo.stars.cmp(s.rows[a].repo.stars) }
+    let (repos, urls): (Vec<str>, Vec<str>) = ([], [])
+    for i in order { if repos.len() < WISHES_FROM { repos.push(s.rows[i].repo.name.clone()); urls.push("https://api.github.com/repos/${s.rows[i].repo.name}/issues?state=open&per_page=100&sort=comments") } }
+    let (all, bodies): (Vec<workshop.SurveyWish>, Vec<str>) = ([], [])
+    let got: Vec<HubSaid> = ask_once(urls, set.github_token, 4)
+    for i in 0..got.len() {
+        let before: u64 = all.len()
+        for x in rl.V.of(got[i].text).list() {
+            if !x.get("pull_request").nullish() || x.get("user").get("type").text() == "Bot" { continue }
+            let title: str = rl.one_line(x.get("title").text(), 160)
+            if title.is_empty() { continue }
+            all.push(workshop.SurveyWish { kind: 0, repo: repos[i].clone(), n: x.get("number").num0().to_u64(), title: title.clone(), up: std.num.max(x.get("reactions").get("+1").num0(), 0.0).to_u64() })
+            bodies.push(workshop.ask_about_issue(s, title, if x.get("body").is_str() { x.get("body").text() } else { "" }))
+        }
+        if all.len() > before { s.issues_of += 1 }
+    }
+    if all.is_empty() { return "" }
+    let (said, why) = ask_jev_all(bodies, set.jev, until)
+    for i in 0..all.len() {
+        let (kind, read) = workshop.wish_in(said[i], s.kinds.len())
+        if !read { continue }
+        s.issues += 1
+        s.tokens += workshop.tokens_in(said[i])
+        if kind is .Some(k) { let w: workshop.SurveyWish = all[i].clone(); w.kind = k; s.wishes.push(w) }
+    }
+    why
+}
+
+/// Does the whole thing. The rest are the names that no public project has, and why some answers are missing, or "".
+fn run_survey(move s: workshop.Survey, set: Settings) -> (workshop.Survey, Vec<str>, str) needs { http.Client, std.sys.Clock } fails { rl.Thrown } {
+    let until: u64 = now_s() + SURVEY_SECONDS
+    let (repos, gone) = named_ones(s.named, set.github_token)
+    for r in found_by(s.searches, set.github_token)? { if repos.len() < workshop.MOST_SURVEYED && !repos.any(|x| x.name == r.name) { repos.push(r.clone()) } }
+    if repos.is_empty() { fail thrown("GitHub has nothing for these searches. Use fewer or other words, such as what people call such a program") }
+    s.rows = []
+    s.wishes = []
+    s.unread = 0
+    s.issues = 0
+    s.issues_of = 0
+    s.tokens = 0
+    let why: str = ask_about(mut s, repos, set, until)
+    if s.rows.is_empty() { fail thrown(if why.is_empty() { "none of the ${workshop.count(repos.len(), "project")} has a README to go by" } else { why }) }
+    if !s.kinds.is_empty() && why.is_empty() { why = hear_wishes(mut s, set, until) }
+    s.at = now_s()
+    (s, gone, why)
+}
+
+/// What no question may have in it, the same as for a wish.
+fn may_ask(s: workshop.Survey, set: Settings) needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { rl.Thrown } {
+    let all: Vec<str> = [s.title.clone(), s.is.clone()]
+    for q in s.searches { all.push(q.clone()) }
+    for a in s.asks { all.push("${a.name}: ${a.ask}") }
+    for k in s.kinds { all.push("${k.name}: ${k.ask}") }
+    let g: workshop.Guard = wish_guard([all.clone()], set)
+    for t in all { may_search(t, g)? }
+}
+
+const NO_JEV: str = "this needs Jev, which reads all the projects in seconds. The user can give ReapoLens a TypeSafe key in the app under Settings, or with `repolen jev key`. For two to five projects, compare_repos works without"
+
+/// Asks the same again, for a click on the board. What was there stays when it doesn't work out.
+pub fn survey_again(name: str, set: Settings) -> workshop.Survey needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { rl.Thrown } {
+    if set.jev.is_empty() { fail thrown("this needs Jev. Give ReapoLens a TypeSafe key in Settings") }
+    let old: workshop.Survey = read_survey(set.shelf, name) ?? fail thrown("there is no survey called $name")
+    may_ask(old, set)?
+    let had: u64 = old.rows.len()
+    let (s, _, why) = run_survey(old, set)?
+    if !why.is_empty() && s.rows.len() < had / 2 { fail thrown(why) }
+    keep_survey(set.shelf, s)?
+    s
+}
+
+// ---- For an agent ----
+
+/// Puts it on the board, unless it's there. "" when that worked, else why not.
+fn on_the_board(s: workshop.Survey, shelf: str) -> str needs { std.sys.Fs } {
+    let a: AppShape = read_shape(shelf)
+    if a.widgets.any(|w| w.survey == s.name) { return "" }
+    if a.widgets.len() >= MOST_WIDGETS || a.widget(s.name).is_some() { return "the board is full, or has something else called ${s.name}" }
+    a.widgets.push(Widget { name: s.name.clone(), title: s.title.clone(), survey: s.name.clone(), wide: true })
+    try { keep_shape(shelf, a)?; "" } catch { e => e.msg.clone() }
+}
+
+pub fn ask_repos(args: rl.V, set: Settings) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { rl.Thrown } {
+    if args.get("name").text().trim().is_empty() {
+        let o = rl.Obj.new()
+        let rows: Vec<str> = []
+        for n in survey_names(set.shelf) { if read_survey(set.shelf, n) is .Some(s) { let x = rl.Obj.new(); x.text("name", n); x.text("about", s.title); x.int("projects", s.size()); x.text("asked", workshop.long_ago(s.at, now_s())); rows.push(x.done()) } }
+        o.raw("kept", rl.json_arr(rows))
+        o.text("next", "A `name` alone reads one of these again, for nothing. For a new one, give name, about, is, searches and questions.")
+        return o.done()
+    }
+    let name: str = workshop.plugin_name(args.get("name").text()) catch { _ => fail thrown("the name has 3 to 40 letters, digits or _, and starts with a letter, such as dictation_apps") }
+    let named: Vec<str> = []
+    for r in args.get("repos").strs() { let one: str = workshop.repo_meant(r); if one.is_empty() { fail thrown("“${rl.one_line(r, 60)}” is no owner/name of a project on GitHub") }; if named.len() < MOST_NAMED { workshop.add_once(mut named, one) } }
+    let asks: Vec<workshop.SurveyAsk> = workshop.asks_from(args.get("questions"), workshop.MOST_ASKS)
+    if asks.len() < args.get("questions").len() { fail thrown("each of up to ${workshop.MOST_ASKS} questions needs a short `name` of its own and an `ask`") }
+    let kinds: Vec<workshop.SurveyAsk> = workshop.asks_from(args.get("wishes"), workshop.MOST_KINDS)
+    if kinds.len() < args.get("wishes").len() { fail thrown("each of up to ${workshop.MOST_KINDS} kinds of wishes needs a short `name` of its own and an `ask`") }
+    let old: Option<workshop.Survey> = read_survey(set.shelf, name)
+    let notes: Vec<str> = []
+    let gone: Vec<str> = []
+    let s: workshop.Survey = workshop.Survey { name: name.clone() }
+    let paid: bool = false
+    if !asks.is_empty() {
+        s.title = rl.one_line(args.get("about").text(), 60)
+        s.is = rl.one_line(args.get("is").text(), 400)
+        s.asks = asks.clone()
+        s.kinds = kinds.clone()
+        s.named = named.clone()
+        for q in args.get("searches").strs() { let one: str = rl.one_line(q, 120); if !one.is_empty() && s.searches.len() < MOST_SEARCHES { workshop.add_once(mut s.searches, one) } }
+        if s.title.is_empty() || s.is.is_empty() { fail thrown("say in `about` what the projects are, such as \"voice dictation apps\", and in `is` the question that sorts out what doesn't belong, such as \"Is this a program a person can use to dictate? Not a library, a course or a list of links.\"") }
+        if s.searches.is_empty() && named.is_empty() { fail thrown("say in `searches` what to look for on GitHub, in up to $MOST_SEARCHES different ways, or name projects in `repos`") }
+        if set.jev.is_empty() { fail thrown(NO_JEV) }
+        may_ask(s, set)?
+        let (done, none, why) = run_survey(s, set)?
+        s = done
+        gone = none
+        paid = true
+        if !why.is_empty() { notes.push("Some answers are missing, because $why.") }
+        keep_survey(set.shelf, s)?
+    } else {
+        s = old ?? fail thrown("there is no survey called $name yet. For a new one, give about, is, searches and questions")
+        if args.get("again").truthy() || !named.is_empty() {
+            if set.jev.is_empty() { fail thrown(NO_JEV) }
+            may_ask(s, set)?
+            let why: str = ""
+            for n in named { workshop.add_once(mut s.named, n) }
+            if args.get("again").truthy() { let (done, none, said) = run_survey(s, set)?; s = done; gone = none; why = said } else {
+                let (repos, none) = named_ones(named, set.github_token)
+                gone = none
+                why = ask_about(mut s, repos, set, now_s() + SURVEY_SECONDS)
+            }
+            for g in gone { s.named.retain { n => n != g } }
+            paid = true
+            if !why.is_empty() { notes.push("Some answers are missing, because $why.") }
+            keep_survey(set.shelf, s)?
+        }
+    }
+    let must: Vec<u64> = []
+    for m in args.get("must").strs() {
+        let names: Vec<str> = []
+        for a in s.asks { names.push(a.name.clone()) }
+        must.push(s.ask_at(m) ?? fail thrown("there is no question called “${rl.one_line(m, 40)}”. This survey has ${std.text.join(names, ", ")}"))
+    }
+    let o: rl.Obj = workshop.survey_told(s, must, now_s())
+    if !gone.is_empty() { o.raw("noPublicProject", rl.json_list(gone)) }
+    if paid { o.text("cost", "${s.cost()} at TypeSafe") }
+    if args.get("board").json().trim() != "false" {
+        let why: str = on_the_board(s, set.shelf)
+        if why.is_empty() { notes.push("The user sees all of it as a table on the Board page of the ReapoLens app, and can sort out there what has to be a yes.") } else { notes.push("It isn't on the user's Board: $why.") }
+    }
+    notes.push("A yes means that the README says so; nothing was tried. A no mostly means that it doesn't say so, and some are wrong. So never call something missing by a low count alone: read the READMEs under `closest` first, and say how many mention it instead of \"nobody\". Before you recommend one, look at it with scan_repo. `name` with `must` narrows this down, for nothing. To see how one of them does something, or to take that out: open_up.")
+    o.text("next", std.text.join(notes, " "))
+    o.done()
+}

@@ -1,0 +1,345 @@
+namespace app
+
+// The chart of the repos in the chat. It's there as soon as there's a repo, without an AI, and changes with every repo that
+// comes or goes. A repo keeps its colour for as long as it stays, so that nothing changes colour because something else left.
+
+/// So long a chart takes to turn into the next one.
+pub const FLIP_NS: u64 = 400000000
+
+/// The measures that have a button. An AI can show the others, too.
+pub const CHART_TABS: [workshop.Measure; 6] = [.Stars, .Commits, .Downloads, .Releases, .Size, .Benches]
+
+/// How far back: weeks, and what the button says.
+pub const CHART_SPANS: [(u64, str); 3] = [(13, "3 mo"), (52, "1 yr"), (0, "All")]
+
+@derive(Eq)
+pub struct GraphLine {
+    pub key: str,
+    pub name: str,
+    pub slot: u64,
+    pub ys: Vec<f64> = [],
+    pub from: u64 = 0,
+}
+
+@derive(Eq)
+pub struct GraphBar {
+    pub key: str,
+    /// Only on the first bar of a group.
+    pub name: str,
+    pub said: str,
+    /// From 0 to 1.
+    pub much: f32,
+    /// Whose colour it has. `None` for something that isn't in the chat.
+    pub slot: Option<u64> = .None,
+}
+
+/// A chart, worked out and ready to draw.
+@derive(Eq)
+pub struct Graph {
+    pub lines: Vec<GraphLine> = [],
+    pub bars: Vec<GraphBar> = [],
+    /// So many bars didn't fit.
+    pub more: u64 = 0,
+    pub low: f64 = 0.0,
+    pub high: f64 = 1.0,
+    pub step: f64 = 1.0,
+    /// Words on the time axis, from 0 to 1.
+    pub marks: Vec<(f32, str)> = [],
+    /// What stands over the numbers when the mouse is there: one for every point, or for every `snap` of them.
+    pub times: Vec<str> = [],
+    pub snap: u64 = 1,
+    /// The sentence above it, what the numbers are, and what's missing or where they're from.
+    pub says: str = "",
+    pub unit: str = "",
+    pub foot: str = "",
+}
+
+pub fn Graph.empty(p: Graph) -> bool { p.lines.is_empty() && p.bars.is_empty() }
+
+pub struct Glass {
+    /// Who has which colour.
+    pub slots: Vec<str> = ["", "", "", "", "", ""],
+    pub tracks: Vec<workshop.Track> = [],
+    /// On their way, and since when.
+    pub asked: Vec<str> = [],
+    pub asked_at: u64 = 0,
+    /// Those that couldn't be read, and why.
+    pub lost: Vec<(str, str)> = [],
+    pub measure: workshop.Measure = .Stars,
+    pub weeks: u64 = 52,
+    /// Which of the benchmark tables.
+    pub table: u64 = 0,
+    pub folded: bool = false,
+    pub now: Graph = Graph {},
+    pub before: Graph = Graph {},
+    /// How often it changed, and when it last did.
+    pub flips: u64 = 0,
+    pub flipped: u64 = 0,
+    /// The chart and the point in it that the mouse is on.
+    pub over: Option<(str, u64)> = .None,
+}
+
+pub enum ChartDo {
+    Show(workshop.Measure),
+    Back(u64),
+    Table(u64),
+    Fold,
+    /// The mouse is on this point of this chart, or left it.
+    Over(str, u64),
+    Off,
+}
+
+priv fn low_name(repo: str) -> str { std.text.ascii_lower_str(repo) }
+
+/// The colour of a repo in the chat.
+pub fn State.slot_of(s: State, repo: str) -> Option<u64> {
+    let want: str = low_name(repo)
+    for i in 0..s.glass.slots.len() { if s.glass.slots[i] == want && !want.is_empty() { return .Some(i) } }
+    .None
+}
+
+pub fn State.track(s: State, repo: str) -> Option<workshop.Track> {
+    let want: str = low_name(repo)
+    for t in s.glass.tracks { if low_name(t.repo) == want { return .Some(t.clone()) } }
+    .None
+}
+
+/// Whoever left gives their colour back, and whoever is new gets the first free one.
+priv fn State.colour_in(mut s: State) -> bool {
+    let more: bool = false
+    for i in 0..s.glass.slots.len() { if !s.glass.slots[i].is_empty() && !s.picks.any({ r => low_name(r.name) == s.glass.slots[i] }) { s.glass.slots[i] = "" } }
+    for r in s.picks {
+        if s.slot_of(r.name).is_some() { continue }
+        for i in 0..s.glass.slots.len() { if s.glass.slots[i].is_empty() { s.glass.slots[i] = low_name(r.name); more = true; break } }
+    }
+    more
+}
+
+/// Asks for the numbers of repos that aren't here yet.
+pub fn State.ask_tracks(mut s: State, repos: Vec<str>) {
+    let fresh: Vec<str> = []
+    for r in repos {
+        let want: str = low_name(r)
+        if workshop.repo_meant(r).is_empty() || s.track(r).is_some() || s.glass.asked.contains(want) || s.glass.lost.any({ l => l.0 == want }) { continue }
+        s.glass.asked.push(want)
+        fresh.push(r.clone())
+    }
+    if fresh.is_empty() { return }
+    s.glass.asked_at = s.tick
+    s.send(.Tracks { repos: fresh })
+}
+
+/// The repos in the chat changed.
+pub fn State.new_picks(mut s: State) {
+    // A new one is a reason to look at the chart again.
+    if s.colour_in() { s.glass.folded = false }
+    s.chat.with = s.picks.clone()
+    let names: Vec<str> = names_of(s.picks)
+    // Another try is only worth it when it comes into the chat again.
+    s.glass.lost.retain { l => names.any({ n => low_name(n) == l.0 }) }
+    if s.picks.is_empty() { s.glass.folded = false; s.glass.over = .None }
+    s.ask_tracks(names)
+    s.rechart()
+}
+
+/// Works the chart out again. When it's another one than before, the old one turns into it.
+pub fn State.rechart(mut s: State) {
+    let ts: Vec<(u64, workshop.Track)> = []
+    for r in s.picks { if s.track(r.name) is .Some(t) { ts.push((s.slot_of(r.name) ?? 0, t)) } }
+    let p: Graph = graph_of(ts, s.glass.measure, s.glass.weeks, s.glass.table, s.now)
+    if p == s.glass.now { return }
+    let gone: u64 = if s.tick > s.glass.flipped { s.tick - s.glass.flipped } else { 0 }
+    // In the middle of a turn, it goes on from what can be seen.
+    s.glass.before = if gone < FLIP_NS && s.glass.flips > 0 { between(s.glass.before, s.glass.now, gone.to_f64() / FLIP_NS.to_f64()) } else { s.glass.now.clone() }
+    s.glass.now = p
+    s.glass.flips += 1
+    s.glass.flipped = s.tick
+}
+
+pub fn State.chart(mut s: State, c: ChartDo) {
+    match c {
+        .Show(m) => { s.glass.folded = false; s.glass.measure = m; s.glass.over = .None; s.rechart() },
+        .Back(w) => { s.glass.folded = false; s.glass.weeks = w; s.glass.over = .None; s.rechart() },
+        .Table(i) => { s.glass.table = i; s.rechart() },
+        .Fold => s.glass.folded = !s.glass.folded,
+        .Over(key, i) => s.glass.over = .Some((key.clone(), i)),
+        .Off => s.glass.over = .None,
+    }
+}
+
+pub fn State.tracked(mut s: State, t: workshop.Track) {
+    repolen.put_track(mut s.glass.tracks, t)
+    // All that was known of a pasted link is its name.
+    for i in 0..s.picks.len() { if s.picks[i].is_bare() && repolen.same_repo(s.picks[i].name, t.repo) { s.picks[i].stars = t.stars } }
+    s.rechart()
+}
+
+/// Everything that was asked for is here, or won't come.
+pub fn State.tracks_over(mut s: State, repos: Vec<str>, lost: Vec<(str, str)>) {
+    s.glass.asked.retain { a => !repos.any({ r => low_name(r) == a }) }
+    for l in lost { s.glass.lost.push((low_name(l.0), l.1.clone())) }
+    s.rechart()
+}
+
+/// Whether somebody has waited long enough to be told that they wait.
+pub fn State.chart_waits(s: State) -> bool { !s.glass.asked.is_empty() && s.tick > s.glass.asked_at + 300000000 }
+
+// ---- What a chart is made of ----
+
+/// A line on its way from one chart to another: each goes from where it was on its own scale to where it will be on its own.
+priv fn between(a: Graph, b: Graph, t: f64) -> Graph {
+    if a.lines.is_empty() || b.lines.is_empty() { return b.clone() }
+    let p: Graph = b.clone()
+    for i in 0..p.lines.len() {
+        for l in a.lines {
+            if l.key != p.lines[i].key || l.ys.len() != p.lines[i].ys.len() { continue }
+            for k in 0..l.ys.len() {
+                let was: f64 = (l.ys[k] - a.low) / (a.high - a.low)
+                let is: f64 = (p.lines[i].ys[k] - b.low) / (b.high - b.low)
+                p.lines[i].ys[k] = b.low + (was * (1.0 - t) + is * t) * (b.high - b.low)
+            }
+        }
+    }
+    p
+}
+
+const BARS_SHOWN: u64 = 9
+
+/// The chart of some repos, each with its colour.
+pub fn graph_of(ts: Vec<(u64, workshop.Track)>, m: workshop.Measure, weeks: u64, table: u64, now: u64) -> Graph {
+    let p = Graph {}
+    let all: Vec<workshop.Track> = []
+    for t in ts { all.push(t.1.clone()) }
+    if all.is_empty() { return p }
+    let span: u64 = workshop.weeks_shown(all, m, weeks)
+    p.unit = workshop.unit_words(m, span)
+    p.says = workshop.chart_says(all, m, if weeks == 0 { 0 } else { span }, now)
+    let without: Vec<str> = []
+    if m.runs() {
+        let low: f64 = 1.0e300
+        let high: f64 = 0.0
+        for t in ts {
+            let .Some(c) = t.1.curve(m, span) else { let name: str = halves(t.1.repo).1; without.push(name); continue }
+            for k in c.from..c.ys.len() { low = std.num.min(low, c.ys[k]); high = std.num.max(high, c.ys[k]) }
+            p.lines.push(GraphLine { key: low_name(t.1.repo), name: halves(t.1.repo).1, slot: t.0, ys: c.ys, from: c.from })
+        }
+        if !p.lines.is_empty() {
+            let (a, b, step) = workshop.scale_for(if m == .Stars { low } else { 0.0 }, high)
+            p.low = a
+            p.high = if b > a { b } else { a + 1.0 }
+            p.step = step
+            p.snap = if m == .Stars { 1 } else { workshop.BUCKET_STEP }
+            let first: u64 = workshop.sample_time(m, span, 0, now).1
+            let last: u64 = workshop.sample_time(m, span, workshop.SAMPLES - 1, now).1
+            p.marks = workshop.time_marks(first, last, 7)
+            for i in 0..workshop.SAMPLES {
+                let (x, y) = workshop.sample_time(m, span, i, now)
+                p.times.push(if x == y { workshop.day_named(y, now) } else { "${workshop.day_named(x, now)} to ${workshop.day_named(y, now)}" })
+            }
+        }
+    } else if m == .Benches {
+        let tables: Vec<(str, workshop.BenchTable)> = bench_tables(all)
+        for t in all { if t.benches.is_empty() { let name: str = halves(t.repo).1; without.push(name) } }
+        if !tables.is_empty() {
+            let at: u64 = std.num.min(table, tables.len() - 1)
+            let b: workshop.BenchTable = tables[at].1.clone()
+            let top: f64 = 0.0
+            for r in b.rows { top = std.num.max(top, r.much) }
+            p.says = b.title.clone()
+            p.unit = "${b.what}, ${if b.less { "less is better" } else { "more is better" }}"
+            // The best first. When they don't all fit, those from the chat stay.
+            let rows: Vec<workshop.BenchRow> = b.rows.clone()
+            rows.sort_by { x, y => if b.less { by_much(x.much, y.much) } else { by_much(y.much, x.much) } }
+            let own: u64 = 0
+            for r in rows { if ts.any({ t => names_repo(r.name, t.1.repo) }) { own += 1 } }
+            for r in rows {
+                let whose: Option<u64> = .None
+                for t in ts { if names_repo(r.name, t.1.repo) { whose = .Some(t.0) } }
+                if whose.is_some() { own -= 1 }
+                if p.bars.len() + own >= BARS_SHOWN { p.more += 1; continue }
+                p.bars.push(GraphBar { key: r.name.clone(), name: r.name.clone(), said: r.said.clone(), much: if top > 0.0 { (r.much / top).to_f32() } else { 0.0 }, slot: whose })
+            }
+            p.foot = "From ${halves(tables[at].0).1}'s README, measured by its makers."
+            return p
+        }
+    } else {
+        let top: f64 = 0.0
+        for t in all { top = std.num.max(top, if m == .Size { if t.pack is .Some(k) { k.size.to_f64() } else { 0.0 } } else { t.released(now).to_f64() }) }
+        for t in ts {
+            let name: str = halves(t.1.repo).1
+            if m == .Size {
+                let .Some(k) = t.1.pack else { without.push(name); continue }
+                if k.size == 0 { without.push(name); continue }
+                p.bars.push(GraphBar { key: low_name(t.1.repo), name, said: "${workshop.size_words(k.size)}${if k.needs > 0 { " + ${workshop.count(k.needs, "package")}" } else { "" }}", much: (k.size.to_f64() / top).to_f32(), slot: .Some(t.0) })
+            } else {
+                if t.1.missing.contains("releases") { without.push(name); continue }
+                p.bars.push(GraphBar { key: low_name(t.1.repo), name, said: workshop.released_words(t.1, now), much: if top > 0.0 { (t.1.released(now).to_f64() / top).to_f32() } else { 0.0 }, slot: .Some(t.0) })
+            }
+        }
+    }
+    if m == .Size { p.bars.sort_by { x, y => by_much(x.much.to_f64(), y.much.to_f64()) } } else if m == .Releases { p.bars.sort_by { x, y => by_much(y.much.to_f64(), x.much.to_f64()) } }
+    if !without.is_empty() { p.foot = "${std.text.join(without, ", ")}: ${repolen.no_number(m)}" }
+    p
+}
+
+/// All benchmark tables of these repos, one after the other.
+pub fn bench_tables(ts: Vec<workshop.Track>) -> Vec<(str, workshop.BenchTable)> {
+    let out: Vec<(str, workshop.BenchTable)> = []
+    for t in ts { for b in t.benches { if out.len() < 12 { out.push((t.repo.clone(), b.clone())) } } }
+    out
+}
+
+/// "Fastify" or "ripgrep (Unicode)" in a table is that repo. "fastify-cli" isn't.
+pub fn names_repo(row: str, repo: str) -> bool {
+    let name: str = low_name(halves(repo).1)
+    let r: str = low_name(row)
+    if name.is_empty() || !r.starts_with(name) { return false }
+    if r.len() == name.len() { return true }
+    let c: u8 = r.byte(name.len())
+    c == 32 || c == 40 || c == 64 || c == 44 || c == 58
+}
+
+/// A chart from an answer. The repos in the chat keep their colours in it.
+pub fn State.graph_asked(s: State, c: workshop.ChartAsk) -> Graph {
+    if c.measure is .Some(m) {
+        let ts: Vec<(u64, workshop.Track)> = []
+        let used: Vec<u64> = []
+        for r in c.repos { if s.slot_of(r) is .Some(i) { used.push(i) } }
+        for r in c.repos {
+            let slot: u64 = 0
+            if s.slot_of(r) is .Some(i) { slot = i } else { while used.contains(slot) && slot < 5 { slot += 1 }; used.push(slot) }
+            if s.track(r) is .Some(t) { ts.push((slot, t)) }
+        }
+        let p: Graph = graph_of(ts, m, c.weeks, 0, s.now)
+        if !c.title.is_empty() { p.says = c.title.clone() }
+        return p
+    }
+    let p = Graph { says: c.title.clone(), unit: if c.unit.is_empty() { "" } else if c.less { "${c.unit}, less is better" } else { c.unit.clone() }, foot: if c.source.is_empty() { "" } else { "From ${c.source}" } }
+    let (low, high): (f64, f64) = (c.lines[0].ys[0], c.lines[0].ys[0])
+    for l in c.lines { for y in l.ys { low = std.num.min(low, y); high = std.num.max(high, y) } }
+    if c.bars {
+        let top: f64 = std.num.max(high.abs(), low.abs())
+        for i in 0..c.labels.len() {
+            for k in 0..c.lines.len() {
+                let y: f64 = c.lines[k].ys[i]
+                p.bars.push(GraphBar { key: "$i.$k", name: if k == 0 { c.labels[i].clone() } else { "" }, said: number_words(y), much: if top > 0.0 { (y.abs() / top).to_f32() } else { 0.0 }, slot: .Some(k) })
+            }
+        }
+        // Several series need to say which is which.
+        if c.lines.len() > 1 { for k in 0..c.lines.len() { p.lines.push(GraphLine { key: "$k", name: c.lines[k].name.clone(), slot: k }) } }
+        return p
+    }
+    let (a, b, step) = if low < 0.0 { let (_, x, st) = workshop.scale_for(0.0, std.num.max(high.abs(), low.abs())); (-x, x, st) } else { workshop.scale_for(low, high) }
+    p.low = a
+    p.high = if b > a { b } else { a + 1.0 }
+    p.step = step
+    for k in 0..c.lines.len() { p.lines.push(GraphLine { key: "$k", name: c.lines[k].name.clone(), slot: k, ys: c.lines[k].ys.clone() }) }
+    p.times = c.labels.clone()
+    let n: u64 = c.labels.len()
+    let each: u64 = (n + 6) / 7
+    for i in 0..n { if i % each == 0 { p.marks.push((i.to_f32() / std.num.max(n - 1, 1).to_f32(), cut_short(c.labels[i], 80.0, 11.0, 1))) } }
+    p
+}
+
+/// The smaller one first.
+priv fn by_much(a: f64, b: f64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }

@@ -1,0 +1,126 @@
+namespace app
+
+priv fn page(name: str, place: str, mark: str) -> repolen.Live { repolen.Live { name: name.clone(), title: name.clone(), html: "<p>", place: place.clone(), mark: mark.clone() } }
+
+priv fn with_lives(shape: str, lives: Vec<repolen.Live>) -> State {
+    let s: State = opened()
+    s.wear(repolen.shape_from(shape), "1", true)
+    s.lives_in(lives, true)
+    s
+}
+
+test "the bar has what is there, by the names and in the order that were asked for" {
+    let s: State = with_lives(r#"{"names":{"shelf":"Graveyard"},"order":["snake","settings"],"hide":["build","logo"]}"#, [page("snake", "page", "1"), page("card", "board", "1"), page("battle", "chat", "1")])
+    let (top, foot) = s.stations()
+    assert top == ["snake", "settings", "chat", "board", "discover", "shelf"] && foot == ["github"]
+    assert s.called("shelf", "Shelf") == "Graveyard" && s.called("snake", "x") == "snake" && s.called("chat", "Chat") == "Chat"
+    update(mut s, .OpenLive("snake"))
+    assert s.page == .Live && s.lit == "snake" && s.station_of("snake").1 && !s.station_of("chat").1
+}
+
+test "without a bar the page starts at the edge, and the bar can be had back" {
+    let s: State = with_lives(r#"{"rail":"gone"}"#, [])
+    assert s.bare() && s.bar_w() == 0.0 && s.page_x() == 0.0 && s.dressed()
+    s.bar_back()
+    assert !s.bare() && s.page_x() == 201.0 && sent(mut s).contains("keep-shape")
+    let r: State = with_lives(r#"{"rail":"icons","side":"right"}"#, [])
+    assert r.slim() && r.page_x() == 0.0 && r.bar_at(1000.0).0 == 921.0
+    r.undress()
+    assert !r.dressed() && r.page_x() == 201.0
+}
+
+test "a page gets a place when it is looked at, once, and hears what is new" {
+    let s: State = with_lives("{}", [page("snake", "page", "1")])
+    s.seat()
+    assert sent(mut s) == [] && s.booth("snake").is_none()
+    update(mut s, .OpenLive("snake"))
+    s.seat()
+    s.seat()
+    assert s.outbox.len() == 1 && s.outbox[0] is .OpenLive { slot: 0, live } && live.name == "snake"
+    let _ = sent(mut s)
+    hear(mut s, .LiveCame { slot: 0, name: "snake", mark: "1", files: [("index.html", "<p>")], kept: "null", why: "" })
+    assert s.raises.len() == 1 && s.raises[0].files.len() == 1
+    s.page_said(0, "{\"ready\":true}")
+    assert s.booths[0].up && s.outbox.len() == 1 && s.outbox[0] is .SayLive { trouble, .. } && trouble.is_empty()
+    // The colours changed, so it's told.
+    s.tells = []
+    s.wear(repolen.shape_from(r##"{"look":{"name":"n","back":"#071a2b","text":"#e3f1ff","accent":"#2fb7ff"}}"##), "2", false)
+    s.seat()
+    assert s.tells.len() == 1 && s.tells[0].1.contains("#071a2b")
+}
+
+test "a page that was changed is tried out wherever the user is, and its trouble goes back to who wrote it" {
+    let s: State = with_lives("{}", [page("snake", "page", "1")])
+    s.lives_in([page("snake", "page", "2")], false)
+    assert s.page == .Chat && s.on_stage() == ["snake"]
+    s.seat()
+    let _ = sent(mut s)
+    hear(mut s, .LiveCame { slot: 0, name: "snake", mark: "2", files: [], kept: "null", why: "" })
+    s.page_said(0, r#"{"error":"boom is not defined"}"#)
+    s.page_said(0, r#"{"error":"boom is not defined"}"#)
+    assert s.booths[0].trouble == ["boom is not defined"]
+    assert s.outbox[0] is .SayLive { name, mark, trouble } && name == "snake" && mark == "2" && trouble.len() == 1
+    s.page_said(0, "{\"ready\":true}")
+    assert s.on_stage().is_empty()
+}
+
+test "a page nobody looks at can't touch the app, and one that is seen can't do much" {
+    let s: State = with_lives("{}", [page("snake", "page", "1")])
+    s.booths[0] = Booth { name: "snake", mark: "1", up: true }
+    for x in [r#"{"say":"rm -rf"}"#, r#"{"open":"settings"}"#, r#"{"plugin":"p","n":1,"args":{}}"#, r#"{"picture":"data:image/png;base64,AA","name":"x"}"#] { s.page_said(0, x) }
+    assert s.draft.text.is_empty() && s.page == .Chat && s.offer.is_none() && sent(mut s) == []
+    update(mut s, .OpenLive("snake"))
+    let _ = sent(mut s)
+    // Words it wants to say wait in the message box: only the user sends.
+    s.page_said(0, r#"{"say":"What is hono?"}"#)
+    assert s.page == .Chat && s.draft.text == "What is hono?" && s.chat.turns.is_empty() && s.left_stage
+    update(mut s, .OpenLive("snake"))
+    s.page_said(0, r#"{"picture":"https://example.com/a.png","name":"x"}"#)
+    assert s.offer.is_none()
+    s.page_said(0, r#"{"picture":"data:image/png;base64,AA","name":"card"}"#)
+    assert s.offer is .Some(o) && o.name == "card" && sent(mut s) == []
+    s.save_offer()
+    s.save_offer()
+    assert sent(mut s).len() == 1
+    for i in 0..9u64 { s.page_said(0, "{\"plugin\":\"p\",\"n\":$i,\"args\":{}}") }
+    assert s.booths[0].asks == 6 && s.tells.len() == 3
+}
+
+test "the app opens with the page that was asked for" {
+    let s = State { now: 1000000, waiting: 1, prefs: repolen.Prefs { ai: "claude" } }
+    s.shape = repolen.shape_from(r#"{"opens":"snake"}"#)
+    s.lives_in([page("snake", "page", "1")], true)
+    hear(mut s, .Shelf { all: shelf(), bad: [], feed: repolen.Feed {}, ai: .Some(.Claude), bill: "", chats: [], trend: repolen.Trend {}, forecasts: [], builds: [] })
+    assert s.page == .Live && s.lit == "snake"
+}
+
+test "playing with a piece asks for it in a new chat" {
+    let s: State = opened()
+    s.chat = Chat { id: "old", turns: [Turn { mine: true }] }
+    s.play_with("a/b#wave")
+    assert s.page == .Chat && s.chat.id != "old" && s.chat.turns.len() >= 1
+    assert sent(mut s).contains("talk")
+}
+
+test "texts are cut earlier when the user's own font is a wide one" {
+    let long: str = "a word and one more until nobody can count them any longer"
+    let s: State = with_lives(r#"{"fonts":{"text":"Menlo"}}"#, [])
+    let (own, wide): (str, str) = ("", "")
+    provide { Skin.Is(false, [], 1.0, 0.0) } { own = trimmed(long, 300.0, 12.0, 1) }
+    provide { Skin.Is(false, [], 1.0, s.lettered()) } { wide = trimmed(long, 300.0, 12.0, 1) }
+    assert own == cut_short(long, 300.0, 12.0, 1) && wide.len() < own.len() && wide.ends_with("…")
+}
+
+test "a picture is saved under a plain name, and never over another one" {
+    provide { std.sys.Host } {
+        let dir: str = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/repolen-card-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let dot: str = "data:image/png;base64,iVBORw0KGgo="
+        let one: str = picture_in(dir, "../../hono / vs: express", dot)?
+        let two: str = picture_in(dir, "../../hono / vs: express", dot)?
+        assert one.starts_with("$dir/") && one.ends_with(".png") && !one.contains("..") && two != one && two.ends_with(" 2.png")
+        assert std.sys.Fs.read(one)? == [137u8, 80, 78, 71, 13, 10, 26, 10]
+        assert (try picture_in(dir, "x", "data:image/png;base64,***")) is .Err(_)
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

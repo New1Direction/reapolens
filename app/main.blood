@@ -10,13 +10,13 @@ pub fn main() -> u8 needs { std.sys.Host } {
     match errand() {
         .Tools => return provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Live } { repolen.serve_mcp(repolen.with_jev(repolen.read_settings()), repolen.chat_kit()) },
         // Plain http only for product pages, as in `repolen mcp`.
-        .Mcp => return provide { std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true }) } { repolen.serve_mcp(repolen.with_jev(repolen.read_settings())) },
+        .Mcp => return provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(repolen.agent_rules()) } { repolen.serve_mcp(repolen.with_jev(repolen.read_settings())) },
         .Web => return provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(repolen.web_rules()) } { repolen.web_talk() },
         .Watch { pid, dir } => return keep_watch(pid, dir),
         .Nothing => return 2,
         .Window => {},
     }
-    provide { ui.WindowHost, ui.desktop.Host.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live } {
+    provide { Drops, Stage, ui.WindowHost, ui.desktop.Host.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live } {
         let quick = std.sync.Channel.unbounded<Job>()
         let slow = std.sync.Channel.unbounded<Job>()
         let finds = std.sync.Channel.unbounded<Job>()
@@ -54,6 +54,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             let mac_dark: bool = prefs.look != .Auto || repolen.mac_is_dark()
             let start = State { now: now_s(), waiting: 1, prefs, mac_dark, lessons: repolen.read_lessons(), deck: Deck { kept: repolen.read_keepers() } }
             let shelf: str = repolen.shelf_dir() ?? ""
+            start.lives_in(repolen.read_lives(shelf), true)
             start.wear(repolen.read_shape(shelf), repolen.shape_mark(shelf), repolen.can_undo_shape(shelf))
             code = window(move start, ui.app.Size { w: 1240.0, h: 800.0 }, quick, slow, finds, talks, runs, tries, makes, digs, l1, l2, l3, l4, news)
             // Files are written whole or not at all, so a job that's cut off here leaves nothing broken.
@@ -90,7 +91,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
 }
 
 /// Opens the window on a state and keeps it going until it's closed.
-pub fn window(move start: State, size: ui.app.Size, quick: std.sync.Channel<Job>, slow: std.sync.Channel<Job>, finds: std.sync.Channel<Job>, talks: std.sync.Channel<Job>, runs: std.sync.Channel<Job>, tries: std.sync.Channel<Job>, makes: std.sync.Channel<Job>, digs: std.sync.Channel<Job>, l1: std.sync.Channel<Job>, l2: std.sync.Channel<Job>, l3: std.sync.Channel<Job>, l4: std.sync.Channel<Job>, news: std.sync.Channel<News>) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Env, ui.desktop.Host, std.sys.Fs } {
+pub fn window(move start: State, size: ui.app.Size, quick: std.sync.Channel<Job>, slow: std.sync.Channel<Job>, finds: std.sync.Channel<Job>, talks: std.sync.Channel<Job>, runs: std.sync.Channel<Job>, tries: std.sync.Channel<Job>, makes: std.sync.Channel<Job>, digs: std.sync.Channel<Job>, l1: std.sync.Channel<Job>, l2: std.sync.Channel<Job>, l3: std.sync.Channel<Job>, l4: std.sync.Channel<Job>, news: std.sync.Channel<News>) -> u8 needs { Stage, Drops, ui.WindowHost, std.sys.Clock, std.sys.Env, ui.desktop.Host, std.sys.Fs } {
     let s: State = move start
     let r = ui.app.Runner.open<Win, Msg>()
     defer r.close()
@@ -99,6 +100,8 @@ pub fn window(move start: State, size: ui.app.Size, quick: std.sync.Channel<Job>
     fonts.add(ui.FACE_USER, "DIN Condensed")
     r.set_fonts(move fonts)
     let sized: u64 = 100
+    let (big, small): (str, str) = ("", "")
+    let opened: u64 = std.sys.Clock.now()
     while r.next(mut s, |s, mut sh| {
         // Bigger words need a bigger window for the same things.
         let grown: f32 = s.prefs.size.to_f32() / 100.0
@@ -109,13 +112,15 @@ pub fn window(move start: State, size: ui.app.Size, quick: std.sync.Channel<Job>
         sh.on_change(|info| Msg.Focus(info.focused))
         // An AI may change how the app looks while it works, in the chat here or anywhere else. That's a look at two files.
         sh.every("glance", std.time.millis(1000), .Glance)
+        if s.door >= 0 { sh.fd(s.door, .AtTheDoor) }
+        if s.stage >= 0 { sh.fd(s.stage, .AtTheStage) }
         // Only while something is going on.
         let ms: i64 = s.tempo()
         if ms > 0 { sh.every("news$ms", std.time.millis(ms), .Poll) }
         let next: u64 = s.wakes()
         if next > 0 { sh.at("reaper", next, .Eyes(.Beat)) }
         if s.deck.ends > 0 { sh.at("swipe", s.deck.ends, .Swipe(.Rest)) }
-    }, |_w, s, mut v| { provide { Skin.Is(s.light(), s.colours) } { draw(s, mut v) } }, |mut s, move m, mut c| {
+    }, |_w, s, mut v| { provide { Skin.Is(s.light(), s.colours, s.bend(), s.lettered()) } { draw(s, mut v) } }, |mut s, move m, mut c| {
         s.tick = std.sys.Clock.now()
         if m is .Poll {
             loop {
@@ -127,9 +132,17 @@ pub fn window(move start: State, size: ui.app.Size, quick: std.sync.Channel<Job>
             let mark: str = repolen.shape_mark(repolen.shelf_dir() ?? "")
             if mark != s.shape_mark { s.shape_mark = mark; s.send(.ReadShape) }
         }
+        if m is .AtTheDoor {
+            let room: Vec<u8> = Vec.filled(20000, 0u8)
+            let n: i32 = Drops.take(mut room[0..room.len()])
+            s.guest = n == -1
+            if n > 0 { s.handed(str.from_utf8_lossy(room[0..n.to_u64()]), true) }
+        }
+        if m is .AtTheStage { hear_pages(mut s) }
         if m is .Quit { c.quit() }
         s.now = now_s()
         update(mut s, m)
+        s.seat()
         for j in s.outbox {
             if place_of(j) is .Some(p) {
                 let _ = match p { 1 => l1.send(j.clone()), 2 => l2.send(j.clone()), 3 => l3.send(j.clone()), _ => l4.send(j.clone()) }
@@ -199,6 +212,38 @@ pub fn window(move start: State, size: ui.app.Size, quick: std.sync.Channel<Job>
                 r.invalidate(.Main)
             }
         }
+        for i in 0..s.stamps.len() {
+            if s.stamps[i].pic.dots.is_empty() { continue }
+            let p: Pic = s.stamps[i].pic.clone()
+            s.stamps[i].pic.dots = []
+            let id: ui.ImageId = ui.ImageId.none()
+            let _ = r.with_window(.Main, |mut w| { id = w.upload_image(p.dots, p.w, p.h) })
+            if s.stamps[i].image is .Some(old) { s.spare.push(old) }
+            s.stamps[i].image = if id.is_none() { .None } else { .Some(id) }
+            r.invalidate(.Main)
+        }
+        if s.shape.fit.big != big || s.shape.fit.small != small {
+            big = s.shape.fit.big.clone()
+            small = s.shape.fit.small.clone()
+            r.font(ui.FACE_USER, if big.is_empty() { "DIN Condensed" } else { big })
+            // Heavier letters of a font of one's own come by their weight.
+            for f in [(ui.FACE_REGULAR, 0u8), (ui.FACE_MEDIUM, 1u8), (ui.FACE_SEMIBOLD, 2u8), (ui.FACE_BOLD, 3u8)] { if !small.is_empty() { r.font(ui.FACE_USER + 1 + f.0, small, f.1) } }
+            r.invalidate(.Main)
+        }
+        if s.stage < 0 { s.stage = Stage.start() }
+        put_pages(mut r, mut s)
+        if s.door < 0 { s.door = Drops.start() }
+        if !s.mouse.is_empty() {
+            let gone: u64 = (std.sys.Clock.now() - opened) / 1000000
+            while !s.mouse.is_empty() && s.mouse[0].0 <= gone {
+                let (_, how, x, y) = s.mouse[0]
+                s.mouse = s.mouse.slice(1, s.mouse.len())
+                // 3 is the end: the picture is taken then.
+                if how == 3 { r.request_quit(); continue }
+                let _ = r.with_window(.Main, |mut w| { let _ = w.post_event(if how == 0 { ui.engine.EV_DOWN } else if how == 1 { ui.engine.EV_MOVE } else { ui.engine.EV_UP }, 0, x * 16, y * 16) })
+            }
+            r.invalidate(.Main)
+        }
         // The clipboard belongs to the window, so it's served here.
         match s.clip {
             .Nothing => {},
@@ -206,7 +251,9 @@ pub fn window(move start: State, size: ui.app.Size, quick: std.sync.Channel<Job>
             .Want => {
                 s.clip = .Nothing
                 if ui.engine.host_clipboard_read(r.window_handle(.Main)) is .Some(text) {
-                    s.draft.write(.Put(text))
+                    update(mut s, .Handed { text, dropped: false })
+                    for j in s.outbox { let _ = if is_find(j) { finds.send(j.clone()) } else { quick.send(j.clone()) } }
+                    s.outbox = []
                     r.invalidate(.Main)
                 }
             },
@@ -236,16 +283,66 @@ pub fn window(move start: State, size: ui.app.Size, quick: std.sync.Channel<Job>
     if r.open_error_count() > 0 { 2 } else { 0 }
 }
 
+/// What live pages have to say. One that never stops is only heard for a while at a time.
+fn hear_pages(mut s: State) needs { Stage } {
+    let room: Vec<u8> = Vec.filled(65536, 0u8)
+    for _ in 0..200 {
+        let n: i32 = Stage.heard(mut room[0..room.len()])
+        if n == 0 { return }
+        if n < 0 { room = Vec.filled((0 - n).to_u64(), 0u8); continue }
+        let said: str = str.from_utf8_lossy(room[0..n.to_u64()])
+        let end: u64 = std.text.find(said, "\n") ?? continue
+        let slot: f64 = std.num.parse_f64(said[0..end]) catch { _ => continue }
+        s.page_said(slot.to_u64(), said[end + 1..said.len()])
+    }
+}
+
+/// Opens, tells and moves the web views, so that each lies where the window has a place for it.
+priv fn put_pages(mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { Stage, ui.WindowHost } {
+    for i in s.shut { Stage.close(i.to_i32()) }
+    s.shut = []
+    for x in s.raises {
+        for f in x.files { Stage.file(x.slot.to_i32(), std.bytes.of_str(f.0), std.bytes.of_str(f.1)) }
+        let _ = Stage.open(x.slot.to_i32(), std.bytes.of_str(x.before))
+    }
+    s.raises = []
+    for t in s.tells { Stage.tell(t.0.to_i32(), std.bytes.of_str(t.1)) }
+    s.tells = []
+    if s.left_stage { s.left_stage = false; Stage.leave(); r.invalidate(.Main) }
+    let any: bool = false
+    for b in s.booths { any = any || !b.name.is_empty() }
+    if !any { return }
+    let seen: Vec<bool> = Vec.filled(BOOTHS, false)
+    let round: f32 = if s.page == .Live { 0.0 } else { CARD_ROUND * s.bend() }
+    let scale: f32 = s.prefs.size.to_f32() / 100.0
+    // While repos are in the air, the place that takes them comes up from below, and a web view would lie on top of it.
+    let tray: bool = s.page != .Chat && (s.guest || s.haul.is_some())
+    if r.find_slot(.Main) is .Some(ix) {
+        if r.take_slot(ix) is .Some(lw) {
+            for p in lw.session.scene.surfaces() {
+                let i: u64 = p.slot_id.to_u64()
+                if i >= BOOTHS || !p.visible || !s.booths[i].up || !s.booths[i].failed.is_empty() { continue }
+                seen[i] = true
+                let c: ui.Rect = if p.clip == ui.Rect.zero() { p.rect } else { p.clip }
+                let ch: f32 = if tray { std.num.max(c.h - TRAY_H, 0.0) } else { c.h }
+                Stage.place(i.to_i32(), p.rect.x, p.rect.y, p.rect.w, p.rect.h, c.x, c.y, c.w, ch, round, scale, if s.page == .Live { 2 } else { 1 })
+            }
+            r.restore_slot(ix, move lw)
+        }
+    }
+    for i in 0..BOOTHS { if !seen[i] { Stage.place(i.to_i32(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, scale, 0) } }
+}
+
 priv fn is_quick(j: Job) -> bool {
     match j {
-        .Load | .ReadShape | .KeepShape { .. } | .UndoShape | .KeepPrefs { .. } | .KeepLessons { .. } | .KeepKept { .. } | .AskMac | .Ring | .Match { .. } | .Fits { .. } | .KeepBuild { .. } | .ReadBuild { .. } | .DropBuild { .. } | .ShareBuild { .. } | .ReadShared { .. } | .Open { .. } | .Keep { .. } | .ReadChat { .. } | .ReadForecasts | .ReadMade | .Judge { .. } | .JudgeBundle { .. } | .DropForecast { .. } => true,
+        .Load | .SayLive { .. } | .KeepLive { .. } | .DrawStamps { .. } | .ReadShape | .KeepShape { .. } | .UndoShape | .KeepPrefs { .. } | .KeepLessons { .. } | .KeepKept { .. } | .AskMac | .Ring | .Match { .. } | .Fits { .. } | .KeepBuild { .. } | .ReadBuild { .. } | .DropBuild { .. } | .ShareBuild { .. } | .ReadShared { .. } | .Open { .. } | .Keep { .. } | .ReadChat { .. } | .ReadForecasts | .ReadMade | .Judge { .. } | .JudgeBundle { .. } | .DropForecast { .. } => true,
         _ => false,
     }
 }
 
 priv fn is_find(j: Job) -> bool {
     match j {
-        .CheckLinks | .ShowWidget { .. } | .AddTools | .KeepKey { .. } | .DropKey { .. } | .KeepJev { .. } | .DropJev | .Trend { .. } | .Visit { .. } | .Likes { .. } | .Nods | .Devs { .. } | .Habits { .. } | .Search { .. } | .Readme { .. } | .Faces { .. } | .Cover { .. } | .Star { .. } | .CheckForecasts { .. } | .Who { .. } | .Radar { .. } => true,
+        .CheckLinks | .OpenLive { .. } | .AskPlugin { .. } | .SavePicture { .. } | .Tracks { .. } | .ShowWidget { .. } | .AddTools | .KeepKey { .. } | .DropKey { .. } | .KeepJev { .. } | .DropJev | .Trend { .. } | .Visit { .. } | .Likes { .. } | .Nods | .Devs { .. } | .Habits { .. } | .Search { .. } | .Readme { .. } | .Faces { .. } | .Cover { .. } | .Star { .. } | .CheckForecasts { .. } | .Who { .. } | .Radar { .. } => true,
         _ => false,
     }
 }

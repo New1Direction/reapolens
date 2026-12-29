@@ -55,7 +55,7 @@ test "a change from outside keeps what was typed, and the page goes when the las
     update(mut s, .Go(.Board))
     update(mut s, .Board(.Type { name: "cut", field: "text", text: "hey" }))
     let _ = sent(mut s)
-    hear(mut s, .Shaped { shape: repolen.shape_from(TWO.replace("Deep sea", "Night")), mark: "2", undo: true })
+    hear(mut s, .Shaped { shape: repolen.shape_from(TWO.replace("Deep sea", "Night")), mark: "2", undo: true, lives: [] })
     assert s.shape_mark == "2" && s.tiles[1].typed == [("text", "hey")] && sent(mut s) == ["show-widget", "show-widget"]
     update(mut s, .Board(.Drop { name: "top" }))
     assert s.tiles.len() == 1 && s.page == .Board && sent(mut s).contains("keep-shape")
@@ -105,4 +105,82 @@ test "every button on the board does one thing, and what's put away isn't there"
         }
     }
     assert undo && add && drop && see && !discover && !me
+}
+
+fn surveyed() -> State {
+    let s: State = with_board(r#"{"widgets":[{"name":"apps","title":"Apps","survey":"apps","wide":true}]}"#)
+    let x = workshop.Survey { name: "apps", title: "Apps", is: "?", asks: [workshop.SurveyAsk { name: "offline", ask: "?" }, workshop.SurveyAsk { name: "live", ask: "?" }], kinds: [workshop.SurveyAsk { name: "models", ask: "?" }], issues: 9, issues_of: 1, at: 1 }
+    for i in 0..40u64 { x.rows.push(workshop.SurveyRow { repo: workshop.Repo { name: "a/r$i", stars: i }, is: 90, says: [if i < 3 { 95 } else { 5 }, 50] }) }
+    x.wishes.push(workshop.SurveyWish { kind: 0, repo: "a/r1", n: 4, title: "More models", up: 2 })
+    update(mut s, .Go(.Board))
+    let n: u64 = s.tiles[0].n
+    hear(mut s, .WidgetCame { name: "apps", n, seen: seen_from(repolen.Shown { show: "survey", answer: workshop.survey_json(x) }), pic: Pic {} })
+    let _ = sent(mut s)
+    s
+}
+
+test "a click on a question keeps those that say yes, and that stays when the board changes" {
+    let s: State = surveyed()
+    let .Some(x) = s.tiles[0].seen.survey.clone() else { assert false; return }
+    assert x.rows.len() == 40 && x.fitting(musts(s.tiles[0], x)).len() == 40
+    update(mut s, .Board(.More { name: "apps" }))
+    assert s.tiles[0].rows == LINES_MORE
+    update(mut s, .Board(.Must { name: "apps", ask: "offline" }))
+    assert x.fitting(musts(s.tiles[0], x)).len() == 3 && s.tiles[0].rows == 0
+    update(mut s, .Board(.Must { name: "apps", ask: "live" }))
+    assert x.fitting(musts(s.tiles[0], x)).is_empty()
+    hear(mut s, .Shaped { shape: s.shape.clone(), mark: "3", undo: true, lives: [] })
+    assert s.tiles[0].must == ["offline", "live"]
+    update(mut s, .Board(.Must { name: "apps", ask: "live" }))
+    assert s.tiles[0].must == ["offline"]
+}
+
+test "asking a survey again costs money, so one click asks once, and opening the board never does" {
+    let s: State = surveyed()
+    update(mut s, .Go(.Chat))
+    update(mut s, .Go(.Board))
+    let sends: Vec<str> = sent(mut s)
+    assert sends.contains("show-widget") && !sends.contains("ask-survey")
+    hear(mut s, .WidgetCame { name: "apps", n: s.tiles[0].n, seen: s.tiles[0].seen.clone(), pic: Pic {} })
+    update(mut s, .Board(.Again { name: "apps" }))
+    update(mut s, .Board(.Again { name: "apps" }))
+    assert sent(mut s) == ["ask-survey"] && s.tiles[0].busy && s.tiles[0].seen.survey.is_some()
+}
+
+test "the survey's table can be clicked everywhere, also in a small window" {
+    let s: State = surveyed()
+    for size in [(1240.0f32, 800.0f32), (980.0f32, 620.0f32)] {
+        let (must, more, row, wish, again) = (0u64, false, false, false, false)
+        for m in click_all(s, size.0, size.1) {
+            match m {
+                .Board(d) => match d { .Must { .. } => must += 1, .More { .. } => more = true, .See { what } => row = row || what.starts_with("a/r"), .Again { .. } => again = true, _ => {} },
+                .Open(url) => wish = wish || url == "https://github.com/a/r1/issues/4",
+                _ => {},
+            }
+        }
+        assert must >= 2 && more && row && again && (wish || size.1 < 700.0)
+    }
+}
+
+test "the chat leads to the table, as long as it's on the board" {
+    let s: State = surveyed()
+    let step = Step { id: "1", tool: "ask_repos", what: "", ended: true }
+    step.settle(false, "{\"survey\":\"apps\",\"about\":\"dictation apps\",\"are\":40}")
+    assert step.total == 40 && step.kind == "apps" && step.what == "dictation apps"
+    s.chat.turns = [Turn { mine: true, bits: [Bit { words: "What's there?" }] }, Turn { mine: false, bits: [Bit { words: "", step: .Some(step.clone()) }, Bit { words: "# A lot\n\nForty of them." }] }]
+    // It survives being saved, too.
+    assert chat_from(chat_json(Chat { id: "1", turns: s.chat.turns.clone() })) is .Some(c) && c.turns[1].bits[0].step is .Some(x) && x.kind == "apps" && x.total == 40
+    update(mut s, .Go(.Chat))
+    let both: u64 = to_the_board(s)
+    // Another table than this answer's: only the side bar leads there.
+    s.shape.widgets[0].survey = "others"
+    let bar: u64 = to_the_board(s)
+    assert both > bar && bar > 0
+}
+
+/// How many of the clicks all over the window lead to the board.
+fn to_the_board(s: State) -> u64 {
+    let n: u64 = 0
+    for m in click_all(s, 1240.0, 800.0) { if m is .Go(.Board) { n += 1 } }
+    n
 }

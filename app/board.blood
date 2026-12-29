@@ -19,6 +19,9 @@ pub struct Pane {
     /// A picture on its way to the graphics card, and the one that's there.
     pub pic: Pic = Pic {},
     pub image: Option<ui.ImageId> = .None,
+    /// In a survey: the questions that have to be a yes, and how many more lines are open.
+    pub must: Vec<str> = [],
+    pub rows: u64 = 0,
 }
 
 pub struct Pic { pub dots: Vec<u8> = [], pub w: u64 = 0, pub h: u64 = 0 }
@@ -37,6 +40,7 @@ pub struct Seen {
     pub nums: Vec<f64> = [],
     /// So many rows didn't fit.
     pub more: u64 = 0,
+    pub survey: Option<workshop.Survey> = .None,
 }
 
 pub enum BoardDo {
@@ -45,8 +49,14 @@ pub enum BoardDo {
     Drop { name: str },
     /// Go to what a row is about.
     See { what: str },
+    /// Whether a project in a survey has to say yes to a question, or doesn't have to any more.
+    Must { name: str, ask: str },
+    More { name: str },
     /// Take back the last change to the app.
     Undo,
+    /// The bar comes back, or the whole app as it was.
+    Bar,
+    Plain,
 }
 
 const ROWS_SHOWN: u64 = 12
@@ -82,6 +92,7 @@ pub fn seen_from(x: repolen.Shown) -> Seen {
     if x.waits || !x.why.is_empty() { return s }
     let v = rl.V.of(x.answer)
     match x.show {
+        "survey" => s.survey = workshop.survey_from(x.answer),
         "number" => s.words = cell(v),
         "picture" => s.words = v.text(),
         "line" => for y in v.list() { if repolen.is_number(y) && s.nums.len() < 600 { s.nums.push(y.num0()) } },
@@ -129,7 +140,7 @@ priv fn Seen.bar(mut s: Seen, label: str, much: rl.V) {
 
 // ---- What happens ----
 
-pub fn State.has_board(s: State) -> bool { !s.tiles.is_empty() }
+pub fn State.has_board(s: State) -> bool { !s.tiles.is_empty() || s.lives.any({ l => l.place == "board" && !s.hides(l.name) }) }
 
 pub fn State.hides(s: State, page: str) -> bool { s.shape.hide.contains(page) }
 
@@ -146,7 +157,9 @@ pub fn State.wear(mut s: State, shape: repolen.AppShape, mark: str, undo: bool) 
             // What it showed stays until there's something new, and so does what was typed.
             t.image = old.image
             t.typed = old.typed.clone()
-            if old.widget.show == w.show && old.widget.plugin == w.plugin { t.seen = old.seen.clone(); t.came = old.came }
+            t.must = old.must.clone()
+            t.rows = old.rows
+            if old.widget.show == w.show && old.widget.plugin == w.plugin && old.widget.survey == w.survey { t.seen = old.seen.clone(); t.came = old.came }
         }
         tiles.push(move t)
     }
@@ -157,6 +170,7 @@ pub fn State.wear(mut s: State, shape: repolen.AppShape, mark: str, undo: bool) 
     }
     s.tiles = move tiles
     s.shape = shape.clone()
+    s.restamp()
     if s.page == .Board { if s.has_board() { s.fill_board() } else { s.page = .Chat } }
 }
 
@@ -173,7 +187,7 @@ priv fn State.fill(mut s: State, i: u64) {
 }
 
 /// The colour words have now, for pictures that go along with it.
-priv fn State.words_ink(s: State) -> u32 { if s.colours.is_empty() { if s.light() { 0x1f1213 } else { 0xf4e8de } } else { s.colours[repolen.Role.Text.at()] } }
+pub fn State.words_ink(s: State) -> u32 { if s.colours.is_empty() { if s.light() { 0x1f1213 } else { 0xf4e8de } } else { s.colours[repolen.Role.Text.at()] } }
 
 priv fn State.tile(s: State, name: str) -> Option<u64> {
     for i in 0..s.tiles.len() { if s.tiles[i].widget.name == name { return .Some(i) } }
@@ -189,7 +203,19 @@ pub fn State.board_does(mut s: State, d: BoardDo) {
             s.tiles[i].typed = move all
             s.fill(i)
         },
-        .Again { name } => if s.tile(name) is .Some(i) { s.fill(i) },
+        .Again { name } => if s.tile(name) is .Some(i) {
+            if s.tiles[i].widget.survey.is_empty() { s.fill(i); return }
+            if s.tiles[i].busy { return }
+            s.tile_no += 1
+            s.tiles[i].n = s.tile_no
+            s.tiles[i].busy = true
+            s.send(.AskSurvey { n: s.tile_no, widget: s.tiles[i].widget.clone() })
+        },
+        .Must { name, ask } => if s.tile(name) is .Some(i) {
+            if s.tiles[i].must.contains(ask) { s.tiles[i].must.retain { m => m != ask } } else { s.tiles[i].must.push(ask.clone()) }
+            s.tiles[i].rows = 0
+        },
+        .More { name } => if s.tile(name) is .Some(i) { s.tiles[i].rows += LINES_MORE },
         .Drop { name } => {
             let a: repolen.AppShape = s.shape.clone()
             let left: Vec<repolen.Widget> = []
@@ -209,6 +235,8 @@ pub fn State.board_does(mut s: State, d: BoardDo) {
             update(mut s, .Peek(workshop.Repo { name: repo }))
         },
         .Undo => s.send(.UndoShape),
+        .Bar => s.bar_back(),
+        .Plain => s.undress(),
     }
 }
 
@@ -234,7 +262,7 @@ pub fn State.tile_came(mut s: State, name: str, n: u64, seen: Seen, pic: Pic) {
 // ---- The worker's side ----
 
 /// Jobs about the look and the board.
-pub fn board_job(j: Job, news: std.sync.Channel<News>) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn board_job(j: Job, news: std.sync.Channel<News>) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let shelf: str = repolen.shelf_dir() ?? ""
     match j {
         .ShowWidget { n, widget, typed, ink } => {
@@ -251,11 +279,17 @@ pub fn board_job(j: Job, news: std.sync.Channel<News>) needs { http.Client, std.
             let _ = news.send(.WidgetCame { name: widget.name.clone(), n, seen, pic: move pic })
             return
         },
+        .AskSurvey { n, widget } => {
+            let set: repolen.Settings = repolen.with_jev(repolen.read_settings())
+            try { let _ = repolen.survey_again(widget.survey, set)? } catch { e => { let _ = news.send(.Said { line: sentence(e.msg) }) } }
+            let _ = news.send(.WidgetCame { name: widget.name.clone(), n, seen: seen_from(repolen.show_widget(widget, [], set)), pic: Pic {} })
+            return
+        },
         .KeepShape { shape } => try { repolen.keep_shape(shelf, shape)? } catch { e => { let _ = news.send(.Said { line: sentence(e.msg) }) } },
         .UndoShape => { let _ = try repolen.undo_shape(shelf) },
         _ => {},
     }
     // How it looked before it's read: a change in between is seen the next time.
     let mark: str = repolen.shape_mark(shelf)
-    let _ = news.send(.Shaped { shape: repolen.read_shape(shelf), mark, undo: repolen.can_undo_shape(shelf) })
+    let _ = news.send(.Shaped { shape: repolen.read_shape(shelf), mark, undo: repolen.can_undo_shape(shelf), lives: repolen.read_lives(shelf) })
 }

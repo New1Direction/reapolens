@@ -31,6 +31,11 @@ Added after the two reviews, so nobody but its author has looked at it for secur
   that names a private project, or has a key or a path of your Mac in it, isn't sent. Descriptions are written by strangers, who
   could try to talk Jev into a high `fit`: it decides the order and what's shown, never the risk verdict, and it starts nothing.
   Tests: `mcp/tests/server.test.js`.
+- **Asking many projects** (`ask_repos`) sends TypeSafe more than that: the READMEs of up to 300 public projects, their descriptions,
+  the questions, and the titles and texts of open issues of the 16 biggest, without who wrote them. Only projects that GitHub calls
+  public are read, and the READMEs are fetched without your GitHub login, so a private one can't come along. A question that names a
+  private project, or has a key or a path of your Mac in it, stops the whole thing. The answers are kept in `surveys/` next to the
+  shelf; the READMEs and the texts of issues aren't. Tests: `mcp/tests/server.test.js`.
 - `find_parts` with `further` searches GitHub for the wish and unpacks up to six projects in memory, chosen by what they say about
   themselves. It runs none of their code. Those with a likely part go on the shelf.
 - `mcp` uses the login of GitHub's `gh` command when `GITHUB_TOKEN` isn't set, as the rest of `repolen` does. It goes to GitHub only.

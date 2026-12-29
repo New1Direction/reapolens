@@ -23,6 +23,7 @@ In the order an agent needs them. None of these needs an AI key.
 | `open_up` | What's all of it made of? Its features, the pieces of one, and their steps down to the code. With `take` any piece becomes a part, also one the author didn't export. |
 | `make_plugin` | Turns parts into a tool of the agent's own, there at once. Also changes one, goes back a version, or takes it away. |
 | `change_app` | Changes the ReapoLens app while it's open: its colors, the widgets on its board, buttons and words on the first page, and which pages it shows. |
+| `ask_repos` | Asks up to twelve yes-or-no questions about hundreds of GitHub projects at once, and what people ask them for. Needs a TypeSafe key. |
 | `pick_up` | Where did the work in this project stop? With `note` it leaves word for whoever goes on. |
 | `scan_repo` | What is this, how risky is it, and how does its README begin? |
 | `compare_repos` | The same facts and verdict for two to five projects, side by side. |
@@ -57,6 +58,25 @@ in the app's Settings or with `pbpaste | repolen jev key`. `repolen jev` says wh
   signatures. Only for projects that GitHub says are public. Parts from folders on your Mac and private repos are shown without a
   `fit`. A wish with a private project's name, a key or a path of your Mac in it isn't sent, and then only words are compared.
 - When Jev is down, slow or out of credit, `find_parts` answers by words and says so.
+
+### Asking hundreds of projects at once
+
+`ask_repos` is for what a search can't tell: what exists already, which of 200 tools does all you need, and what people beg for.
+The agent writes the GitHub searches and the questions, Jev answers them for every README, and the agent gets the counts and the best twelve:
+
+```json
+{ "name": "dictation_apps", "about": "voice dictation apps", "is": "Is this a program that types what a person says? Not a library or a list.",
+  "searches": ["voice dictation", "speech to text app"], "questions": [{ "name": "offline", "ask": "Does it work without the internet?" }],
+  "wishes": [{ "name": "models", "ask": "choosing speech models" }] }
+```
+
+- **`wishes`** sorts the open issues of the 16 biggest projects by what they ask for, at most the 100 most discussed ones of each.
+- **It's kept** under its name. `must: ["offline"]` narrows it down for nothing, `repos` adds projects (your own, too, if it's public), and
+  `again` asks everything once more. In the Mac app it's a table on the **Board**.
+- **What it costs:** two real ones, with 280 projects, 11 and 12 questions and 476 and 810 issues, took about half a minute and 5 and 7 cents (2026-12-28).
+- **What a yes is worth:** the README says so; nothing was tried. A no mostly means that the README doesn't say so, and some are wrong.
+  Where few say yes, the answer names those that came `closest`, so the agent can look before it calls something missing.
+- **What goes out** is in [SECURITY.md](../docs/SECURITY.md): public READMEs and issues go to TypeSafe, without who wrote them.
 
 ### Plugins: tools an agent makes itself
 
