@@ -19,6 +19,10 @@ pub const AIR: u64 = 4
 /// Poked this often without a pause, it gets dizzy.
 const TOO_MUCH: u64 = 5
 
+/// While something is going on, everything that turns moves on this often, and whatever came in is read: twelve times a
+/// second, like the Mac's own wheel. It's the only clock there is then.
+pub const STEP_MS: i64 = 80
+
 @derive(Copy, Eq) pub enum Mien { Open, Shut, Smile, Droop, Wide }
 
 /// Where an eye looks: whole steps to the right and down, eight at most for the big one and two for the small one.
@@ -36,6 +40,8 @@ const PONDERING: [Gaze; 6] = [Gaze { x: 5, y: -6 }, Gaze { x: -5, y: -6 }, Gaze 
 pub struct Reaper {
     pub big: Gaze = Gaze {}
     pub small: Gaze = Gaze {}
+    /// Where the big one is on its way to while it works.
+    priv to: Gaze = Gaze {}
     pub mien: Mien = .Open
     /// Breathing in or out, and how far that is: `AIR` steps make it one dot taller.
     pub up: bool = false
@@ -142,17 +148,11 @@ pub fn Reaper.beat(mut r: Reaper, now: u64, thinking: bool) {
         r.still = now >= r.seen + GONE
     }
     if now >= r.breathe_at {
-        // Working, the window moves anyway: there it breathes in one go. Asleep, the letters above it come and go with its breath.
-        let (step, rest): (u64, u64) = if r.asleep { (480, 480) } else { (150, 1100) }
-        if thinking {
-            r.up = !r.up
-            r.air = if r.up { AIR } else { 0 }
-            r.breathe_at = now + ms(520)
-        } else {
-            if r.air == 0 { r.up = true } else if r.air >= AIR { r.up = false }
-            r.air = if r.up { r.air + 1 } else { r.air - 1 }
-            r.breathe_at = now + ms(if r.air == 0 || r.air == AIR { rest } else { step })
-        }
+        // Asleep, the letters above it come and go with its breath. Working, it's quick.
+        let (step, rest): (u64, u64) = if thinking { (70, 230) } else if r.asleep { (480, 480) } else { (150, 1100) }
+        if r.air == 0 { r.up = true } else if r.air >= AIR { r.up = false }
+        r.air = if r.up { r.air + 1 } else { r.air - 1 }
+        r.breathe_at = now + ms(if r.air == 0 || r.air == AIR { rest } else { step })
     }
     if r.asleep { return }
     if now >= r.blink_at {
@@ -162,11 +162,20 @@ pub fn Reaper.beat(mut r: Reaper, now: u64, thinking: bool) {
     }
     if now >= r.look_at {
         let g: Gaze = if thinking { PONDERING[r.some(0, 5)] } else { AROUND[r.some(0, 7)] }
-        r.big = g
-        r.small = Gaze { x: g.x / 3, y: g.y / 3 }
+        if thinking { r.to = g } else {
+            r.big = g
+            r.small = Gaze { x: g.x / 3, y: g.y / 3 }
+        }
         r.look_at = now + ms(if thinking { r.some(700, 1500) } else { r.some(1100, 3200) })
     }
+    if thinking {
+        r.big = Gaze { x: halfway(r.big.x, r.to.x), y: halfway(r.big.y, r.to.y) }
+        r.small = Gaze { x: r.big.x / 3, y: r.big.y / 3 }
+    }
 }
+
+/// Half of the way that's left, and at least one step of it.
+priv fn halfway(from: i64, to: i64) -> i64 { if to > from { from + (to - from + 1) / 2 } else { from - (from - to + 1) / 2 } }
 
 /// When it wants the next `beat`, or 0 for never. Breathing only counts where it can be seen.
 pub fn Reaper.due(r: Reaper, breathes: bool) -> u64 {
@@ -198,15 +207,24 @@ const SMALL_Y: f32 = 69.0
 /// Whether ReapoLens works on something the user waits for.
 pub fn State.thinks(s: State) -> bool { !s.talker.is_empty() || !s.on_now().is_empty() || s.making.is_some() || s.rewriting.is_some() }
 
+/// Whether it's drawn at work: that also goes for the Shelf, while the AI goes through a project or a repo.
+priv fn State.works(s: State) -> bool { s.thinks() || (s.waiting > 0 && (s.aim.busy != "-" || s.choosing())) }
+
+/// Everything that turns moves on, and the reaper with it when it's at work.
+pub fn State.step_on(mut s: State) {
+    s.step += 1
+    if s.prefs.alive && s.works() { s.reaper.beat(s.tick, true) }
+}
+
 /// The front page before the first message, where the big one stands.
 pub fn State.greets(s: State) -> bool { s.page == .Chat && s.chat.turns.is_empty() }
 
 /// When the reaper wants to be woken, or 0. Behind other windows it keeps still, but never in the middle of a blink, and
-/// whoever waits for an answer sees it think.
+/// whoever waits for an answer sees it think. For that it has `step_on`, and needs no second clock.
 pub fn State.wakes(s: State) -> u64 {
-    if !s.prefs.alive { return 0 }
-    if s.behind && !s.thinks() { return s.reaper.ends() }
-    s.reaper.due(s.page == .Chat && (s.greets() || !s.talker.is_empty()))
+    if !s.prefs.alive || s.works() { return 0 }
+    if s.behind { return s.reaper.ends() }
+    s.reaper.due(s.page == .Chat && s.greets())
 }
 
 /// What the mouse means to the reaper. It never takes anything away from what is under the mouse.
@@ -235,7 +253,7 @@ pub fn eyes_for(s: State, e: ui.InputEvent, big_x: f32, big_y: f32) -> ui.Reply<
 pub fn State.eyes(mut s: State, e: Eyes) {
     match e {
         // A timer may ring a few milliseconds early, and never again for the same moment. So what is due then counts as due.
-        .Beat => s.reaper.beat(std.num.max(s.tick, s.wakes()), s.thinks()),
+        .Beat => s.reaper.beat(std.num.max(s.tick, s.wakes()), false),
         .At(big, small) => s.reaper.look(big, small, s.tick),
         .Lost => s.reaper.lose(s.tick),
         .Poke => {

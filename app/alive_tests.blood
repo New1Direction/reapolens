@@ -60,10 +60,9 @@ test "work keeps it awake and its eyes busy" {
     let r = Reaper {}
     r.beat(SEC, true)
     let seen: Vec<Gaze> = []
-    let n: u64 = live(mut r, SEC, 400 * SEC, true, |_r| {})
+    let _ = live(mut r, SEC, 400 * SEC, true, |_r| {})
+    // How often it's drawn then is up to the one clock there is at work: see below.
     assert !r.asleep && r.due(true) > 0
-    // Lively, but no more than a few times a second.
-    assert n > 400 && n < 2400
     let at: u64 = 400 * SEC
     for _ in 0..40u64 { at = std.num.max(at, r.due(true)); r.beat(at, true); if !seen.contains(r.big) { seen.push(r.big) } }
     assert seen.len() >= 3
@@ -101,11 +100,84 @@ test "breathing is a few small steps, all the way in and all the way out" {
     assert m < 20 * 3 && !faint.contains(false) && !full.contains(false)
 }
 
-test "at work it breathes in one go, and goes on from there" {
-    let r = Reaper {}
-    r.beat(SEC, true)
-    let _ = live(mut r, SEC, 5 * SEC, true, |x| { assert x.air == (if x.up { AIR } else { 0 }) })
-    let _ = live(mut r, 5 * SEC, 9 * SEC, false, |x| { assert x.air <= AIR })
+/// The way the window does it at work: a step at a time.
+priv fn at_work(mut s: State, steps: u64, see: |State| -> ()) {
+    for _ in 0..steps { s.tick += STEP_MS.to_u64() * 1_000_000; update(mut s, .Poll); see(s) }
+}
+
+test "at work one clock moves everything, a little at a time" {
+    let s = State { loaded: true, tick: SEC, now: 1000 }
+    assert s.tempo() == 0 && s.wakes() > 0
+    s.talker = "c"
+    assert s.tempo() == STEP_MS && s.wakes() == 0
+    let was: Reaper = Reaper {}
+    let (airs, looks, bright, faint): (Vec<u64>, Vec<Gaze>, bool, bool) = ([], [], false, false)
+    // Ten seconds of it.
+    at_work(mut s, 125, |x| {
+        let r: view Reaper = x.reaper
+        assert !r.asleep && (r.air == was.air || r.air == was.air + 1 || r.air + 1 == was.air)
+        // Half of the way at most, or the eye would jump.
+        assert (r.big.x - was.big.x).abs() <= 8 && (r.big.y - was.big.y).abs() <= 7
+        if !airs.contains(r.air) { airs.push(r.air) }
+        if !looks.contains(r.big) { looks.push(r.big) }
+        let g: f32 = glow_at(x.step)
+        assert g > 0.24 && g < 1.01
+        if g > 0.95 { bright = true }
+        if g < 0.3 { faint = true }
+        was = x.reaper.clone()
+    })
+    assert airs.len() == AIR + 1 && looks.len() >= 6 && bright && faint
+    // It's over: back to a clock that only rings when something is due.
+    s.talker = ""
+    assert s.tempo() == 0 && s.wakes() > 0
+}
+
+test "who wants it still gets a turning eye at work, and no more" {
+    let s = State { loaded: true, tick: SEC, now: 1000 }
+    s.prefs.alive = false
+    s.talker = "c"
+    at_work(mut s, 40, |x| { assert x.reaper.air == 0 && x.reaper.big == Gaze {} && x.reaper.mien == .Open })
+    assert s.step == 40
+}
+
+/// Lets four seconds go by in front of a page without anything happening, and says whether it still wants a new picture then.
+priv fn restless(s: State) -> bool {
+    let hand = Hand { s: s.clone() }
+    let scene = ui.Scene.open<Msg>(4096, 1240.0, 800.0)
+    let shell = ui.FakeShell {}
+    for _ in 0..3 { let _ = scene.step_outline_with(hand, mut shell, ui.OutlineText {}, |p, mut v| { provide { Skin.Is(p.s.light(), p.s.colours, p.s.bend(), p.s.lettered(), p.s.step) } { draw(p.s, mut v) } }) }
+    for i in 1..250u64 {
+        scene.input_with(mut hand, ui.Input.Tick { now_ns: i * 16_000_000 }, |p, mut v| { provide { Skin.Is(p.s.light(), p.s.colours, p.s.bend(), p.s.lettered(), p.s.step) } { draw(p.s, mut v) } }, |mut _p, move _m, move c| c)
+        let _ = scene.step_outline_with(hand, mut shell, ui.OutlineText {}, |p, mut v| { provide { Skin.Is(p.s.light(), p.s.colours, p.s.bend(), p.s.lettered(), p.s.step) } { draw(p.s, mut v) } })
+    }
+    scene.wants_frame_now()
+}
+
+test "nothing on a page asks for pictures by itself, whatever is going on" {
+    let s: State = opened()
+    s.now = 1000
+    // It thinks, it writes, and it's done.
+    s.chat = Chat { id: "c", title: "x", turns: [Turn { mine: true, bits: [Bit { words: "What is it?" }] }, Turn { mine: false, bits: [Bit { words: "", step: .Some(Step { id: "1", tool: "read_repo", what: "a/one" }) }] }] }
+    s.chats = [ChatName { id: "c", title: "x", at: 1 }]
+    s.page = .Chat
+    s.talker = "c"
+    s.waiting = 1
+    assert s.phase() == .Ponder && !restless(s)
+    s.chat.turns[1].bits.push(Bit { words: "# It's an engine\nIt runs.\n\n## The catch\nIt's loud." })
+    s.inked = 1000
+    assert s.phase() == .Write && !restless(s)
+    s.talker = ""
+    s.waiting = 0
+    assert s.phase() == .Rest && !restless(s)
+    // Something else is being fetched, on every page.
+    s.waiting = 1
+    s.searching = true
+    s.need.busy = true
+    for p in [Page.Discover, .Shelf, .Build, .Settings] { s.page = p; assert !restless(s) }
+    // Except for a moment: it's dizzy.
+    s.page = .Chat
+    for _ in 0..5u64 { s.reaper.poke(SEC) }
+    assert restless(s)
 }
 
 test "poking it is fun, five times is too much" {
@@ -132,7 +204,7 @@ test "the window wakes it only in front, and it reacts to what comes back" {
     while s.wakes() > 0 && n < 20 { s.tick = std.num.max(s.tick, s.wakes()); update(mut s, .Eyes(.Beat)); n += 1 }
     assert s.wakes() == 0 && s.reaper.mien == .Open && !s.reaper.hop
     s.talker = "c"
-    assert s.wakes() > 0
+    assert s.wakes() == 0 && s.tempo() > 0
     s.talker = ""
     update(mut s, .Focus(true))
     assert s.wakes() > 0
@@ -168,14 +240,14 @@ priv fn blind_spots(shape: str, step: f32) -> u64 {
     let hand = Hand { s: s.clone() }
     let scene = ui.Scene.open<Msg>(4096, 1240.0, 800.0)
     let shell = ui.FakeShell {}
-    for _ in 0..3 { let _ = scene.step_outline_with(hand, mut shell, ui.OutlineText {}, |p, mut v| { provide { Skin.Is(p.s.light(), p.s.colours, p.s.bend(), p.s.lettered()) } { draw(p.s, mut v) } }) }
+    for _ in 0..3 { let _ = scene.step_outline_with(hand, mut shell, ui.OutlineText {}, |p, mut v| { provide { Skin.Is(p.s.light(), p.s.colours, p.s.bend(), p.s.lettered(), p.s.step) } { draw(p.s, mut v) } }) }
     let missed: u64 = 0
     let y: f32 = 8.0
     while y < 800.0 {
         let x: f32 = 8.0
         while x < 1240.0 {
             let before: u64 = hand.asked.len()
-            scene.input_with(mut hand, ui.Input.Move { x, y }, |p, mut v| { provide { Skin.Is(p.s.light(), p.s.colours, p.s.bend(), p.s.lettered()) } { draw(p.s, mut v) } }, |mut p, move m, move c| {
+            scene.input_with(mut hand, ui.Input.Move { x, y }, |p, mut v| { provide { Skin.Is(p.s.light(), p.s.colours, p.s.bend(), p.s.lettered(), p.s.step) } { draw(p.s, mut v) } }, |mut p, move m, move c| {
                 if m is .Eyes(.At(a, b)) { p.s.reaper.look(a, b, SEC) }
                 p.asked.push(m)
                 c
