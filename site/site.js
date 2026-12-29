@@ -106,7 +106,7 @@ function start() {
   fit(); again = fit; splashAt = e => { if (calm) return; const r = e.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2; for (let i = 0; i < 5; i++) splash(x, y, any(-1, 1), any(-1, .4), 5, .9); };
   // Links and the keyboard land where the words are, not where the page would put them.
   const go = (to, smooth = true) => scrollTo({ top: to * innerHeight, behavior: calm || !smooth ? 'instant' : 'smooth' }), WHERE = { how: 8.05, end: LONG };
-  for (const l of document.querySelectorAll('nav a')) l.onclick = e => { e.preventDefault(); go(WHERE[l.hash.slice(1)]); };
+  for (const l of document.querySelectorAll('nav a[href^="#"]')) l.onclick = e => { e.preventDefault(); go(WHERE[l.hash.slice(1)]); };
   document.addEventListener('focusin', e => { if (e.target.closest('#end') && !layers.end.classList.contains('on')) go(WHERE.end, false); else if (e.target.closest('#hero') && !layers.hero.classList.contains('on')) go(0, false); });
   if (WHERE[location.hash.slice(1)]) requestAnimationFrame(() => go(WHERE[location.hash.slice(1)], false));
   const img = $('shot'); const ready = () => view.shot(img); img.complete && img.naturalWidth ? ready() : img.addEventListener('load', ready);
