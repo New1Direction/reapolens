@@ -1,0 +1,169 @@
+namespace app
+
+priv fn with_book(n: u64) -> State {
+    let s: State = opened()
+    s.now = 1798400000
+    for i in 0..n { s.book.push(repolen.Leaf { id: "p$i", title: "Prompt $i", text: "Do thing $i", at: s.now - i * 90000 }) }
+    s.book.push(repolen.Leaf { id: "a7-1", answer: true, title: "It's fine", text: "# It's fine\nReally.", chat: "7", turn: 1, at: s.now })
+    s.page = .Book
+    let _ = sent(mut s)
+    s
+}
+
+test "a prompt goes into the book once, with a name on it" {
+    let s: State = with_book(0)
+    update(mut s, .Book(.Keep("Find the leak", "Find it.\n")))
+    update(mut s, .Book(.Keep("Another name", "Find it.")))
+    assert s.book.len() == 2 && s.book[0].title == "Find the leak" && s.book[0].text == "Find it." && sent(mut s) == ["keep-leaf"]
+    // Without a name it's called what it begins with.
+    update(mut s, .Book(.Keep("", "\n## Review my **change**\nand so on")))
+    assert s.book[0].title == "Review my change" && s.book[0].id != s.book[1].id
+    update(mut s, .Book(.Keep("x", "  \n ")))
+    assert s.book.len() == 3
+    // One of the same second gets a number of its own, also when another one went.
+    let _ = sent(mut s)
+    let first: str = s.book[1].id.clone()
+    update(mut s, .Book(.Erase(first.clone())))
+    update(mut s, .Book(.Erase(first.clone())))
+    update(mut s, .Book(.Keep("New", "New one")))
+    assert s.book.len() == 3 && s.book[0].id != s.book[1].id && sent(mut s) == ["drop-leaf", "keep-leaf"]
+}
+
+test "an answer is kept with one click, and let go with the next" {
+    let s: State = opened()
+    s.now = 1798400000
+    s.chat = Chat { id: "9", title: "x", turns: [Turn { mine: true, bits: [Bit { words: "What is it?" }] }, Turn { mine: false, bits: [Bit { words: "# It's an engine\nIt runs.\n\nNext: More | Less" }] }] }
+    s.page = .Chat
+    update(mut s, .Book(.Save(1)))
+    assert s.saved(1) && s.book.len() == 1 && s.book[0].answer && s.book[0].title == "It's an engine" && s.book[0].chat == "9"
+    // Not the question, and nothing that isn't there.
+    update(mut s, .Book(.Save(0)))
+    update(mut s, .Book(.Save(5)))
+    assert s.book.len() == 1 && sent(mut s) == ["keep-leaf"]
+    // It stays when the chat is erased.
+    s.chats = [ChatName { id: "9", title: "x", at: 1 }]
+    let gone: State = s.clone()
+    update(mut gone, .Erase("9"))
+    update(mut gone, .Erase("9"))
+    assert gone.chat.id == "" && gone.book.len() == 1
+    update(mut s, .Book(.Save(1)))
+    assert s.book.is_empty() && sent(mut s) == ["drop-leaf"]
+}
+
+test "a prompt in the book is copied whole, used in the chat, and erased with two clicks" {
+    let s: State = with_book(3)
+    update(mut s, .Book(.Open("p1")))
+    assert s.page == .Book && s.page_of.open == "p1"
+    update(mut s, .Book(.Copy("p1")))
+    assert s.clip is .Give { text: "Do thing 1" } && s.page_of.copied == "p1"
+    update(mut s, .Book(.Erase("p1")))
+    assert s.page_of.sure == "p1" && s.book.len() == 4
+    update(mut s, .Book(.Copy("p1")))
+    assert s.page_of.sure == ""
+    update(mut s, .Escape)
+    assert s.page_of.open == "" && s.page == .Book
+    update(mut s, .Book(.Open("p1")))
+    update(mut s, .Book(.Erase("p1")))
+    update(mut s, .Book(.Erase("p1")))
+    assert s.page_of.open == "" && s.leaf("p1").is_none() && sent(mut s) == ["drop-leaf"]
+    update(mut s, .Book(.Use("p2")))
+    assert s.page == .Chat && s.draft.text == "Do thing 2"
+    // One that isn't there does nothing.
+    update(mut s, .Book(.Open("zzz")))
+    update(mut s, .Book(.Use("zzz")))
+    update(mut s, .Book(.Copy("zzz")))
+    assert s.page == .Chat && s.page_of.open == ""
+}
+
+test "a prompt from somewhere else comes in from the clipboard" {
+    let s: State = with_book(1)
+    update(mut s, .Book(.Paste))
+    assert s.clip is .WantLeaf
+    update(mut s, .Book(.Pasted("  ")))
+    assert !s.page_of.said.is_empty() && s.book.len() == 2
+    update(mut s, .Book(.Pasted("Write it down first.\n")))
+    assert s.page_of.said == "" && s.book.len() == 3 && s.page_of.open == s.book[0].id && s.book[0].text == "Write it down first."
+    // Again: the one that's there opens.
+    update(mut s, .Go(.Book))
+    assert s.page_of.open == ""
+    update(mut s, .Book(.Pasted("Write it down first.")))
+    assert s.book.len() == 3 && s.page_of.open == s.book[0].id
+}
+
+/// Clicks all over the page, and draws it again after every step: a stone comes up under the mouse, and has a button then.
+priv fn click_page(s: State, w: f32, h: f32) -> Vec<Msg> {
+    let hand = Hand { s: s.clone() }
+    let scene = ui.Scene.open<Msg>(4096, w, h)
+    let shell = ui.FakeShell {}
+    for _ in 0..3 { let _ = scene.step_outline_with(hand, mut shell, ui.OutlineText {}, |p, mut v| { provide { Skin.Is(p.s.light(), p.s.colours, p.s.bend(), p.s.lettered(), p.s.step) } { draw(p.s, mut v) } }) }
+    let y: f32 = 20.0
+    while y < h {
+        let x: f32 = 220.0
+        while x < w {
+            let before: u64 = hand.asked.len()
+            for ev in [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Up { x, y }] {
+                scene.input_with(mut hand, ev, |p, mut v| { provide { Skin.Is(p.s.light(), p.s.colours, p.s.bend(), p.s.lettered(), p.s.step) } { draw(p.s, mut v) } }, |mut p, move m, move c| {
+                    // The message box tells more of a click, and the reaper only watches.
+                    match m { .Eyes(_) | .Press(_) | .Release | .Write(_) | .Writing(_) => {}, _ => p.asked.push(m.clone()) }
+                    c
+                })
+                let _ = scene.step_outline_with(hand, mut shell, ui.OutlineText {}, |p, mut v| { provide { Skin.Is(p.s.light(), p.s.colours, p.s.bend(), p.s.lettered(), p.s.step) } { draw(p.s, mut v) } })
+            }
+            assert hand.asked.len() <= before + 1
+            x += 24.0
+        }
+        y += 14.0
+    }
+    hand.asked.clone()
+}
+
+priv fn asked_of(ms: Vec<Msg>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in ms {
+        let t: str = match m {
+            .Book(b) => match b { .Open(id) => "open $id", .Copy(id) => "copy $id", .Use(id) => "use $id", .Erase(id) => "erase $id", .Paste => "paste", .Side(on) => "side $on", .Back => "back", .Chat(id) => "chat $id", .Keep(t, _) => "keep $t", .Save(i) => "save $i", .Take(_) => "take", .Older => "older", .Pasted(_) => "" },
+            _ => "",
+        }
+        if !t.is_empty() && !out.contains(t) { out.push(t) }
+    }
+    out.sort()
+    out
+}
+
+test "every stone and button of the book can be reached with the mouse, one thing at a click" {
+    let s: State = with_book(3)
+    assert asked_of(click_page(s, 1240.0, 560.0)) == ["copy p0", "copy p1", "copy p2", "open p0", "open p1", "open p2", "paste", "side false", "side true"]
+    s.page_of.open = "p1"
+    assert asked_of(click_page(s, 900.0, 620.0)) == ["back", "copy p1", "erase p1", "use p1"]
+    s.page_of = BookAt { answers: true }
+    assert asked_of(click_page(s, 1000.0, 300.0)) == ["copy a7-1", "erase a7-1", "open a7-1", "side false", "side true"]
+    s.page_of = BookAt { answers: true, open: "a7-1" }
+    s.chats = [ChatName { id: "7", title: "x", at: 1 }]
+    let on_it: Vec<str> = asked_of(click_page(s, 1000.0, 620.0))
+    for t in ["back", "chat 7", "copy a7-1", "erase a7-1"] { assert on_it.contains(t) }
+    // Nobody's in it yet.
+    s.page_of = BookAt {}
+    s.book = []
+    assert asked_of(click_page(s, 1000.0, 620.0)).contains("paste")
+}
+
+test "a prompt in an answer has a button that puts it into the book" {
+    let s: State = opened()
+    s.chat = Chat { id: "9", title: "x", turns: [Turn { mine: true, bits: [Bit { words: "Write me a prompt" }] }, Turn { mine: false, bits: [Bit { words: "# Measure first\n```prompt Find the leak\nFind it.\n```" }] }] }
+    s.page = .Chat
+    let got: Vec<str> = asked_of(click_page(s, 1000.0, 700.0))
+    assert got.contains("keep Find the leak") && got.contains("take") && got.contains("save 1")
+    update(mut s, .Book(.Keep("Find the leak", "Find it.")))
+    let then: Vec<str> = asked_of(click_page(s, 1000.0, 700.0))
+    assert !then.contains("keep Find the leak") && then.contains("open ${s.book[0].id}")
+}
+
+test "a very full book is drawn a part at a time" {
+    let s: State = with_book(400)
+    assert s.page_of.shown == STONES && !restless(s)
+    update(mut s, .Book(.Older))
+    assert s.page_of.shown == 2 * STONES
+    for l in mut s.book { if !l.answer { l.text = "word ".repeat(30000) } }
+    s.page_of = BookAt { open: "p3" }
+    assert !restless(s)
+}

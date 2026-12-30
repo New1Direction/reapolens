@@ -1,0 +1,133 @@
+namespace app
+
+// The list of earlier chats in the bar: some are pinned to its top, and some are archived, which only means out of sight.
+// Every chat keeps its own file, until it's erased.
+
+/// How many chats the list draws at first, and how many more each time.
+pub const LISTED: u64 = 60
+
+/// The chats in the list: the pinned ones in the order they were pinned, then the others, the latest first.
+pub fn State.listed(s: State) -> Vec<ChatName> {
+    let out: Vec<ChatName> = []
+    for id in s.prefs.pinned { for c in s.chats { if c.id == id { out.push(c.clone()) } } }
+    for c in s.chats { if !s.prefs.pinned.contains(c.id) && !s.prefs.archived.contains(c.id) { out.push(c.clone()) } }
+    out
+}
+
+pub fn State.archived(s: State) -> Vec<ChatName> {
+    let out: Vec<ChatName> = []
+    for c in s.chats { if s.prefs.archived.contains(c.id) && !s.prefs.pinned.contains(c.id) { out.push(c.clone()) } }
+    out
+}
+
+/// A list of chats without this one, and without those that are gone.
+priv fn State.others(s: State, ids: Vec<str>, id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in ids { if x != id && s.chats.any({ c => c.id == x }) { out.push(x.clone()) } }
+    out
+}
+
+/// To the top of the list, or back to its place.
+fn State.pin(mut s: State, id: str) {
+    let was: bool = s.prefs.pinned.contains(id)
+    s.prefs.pinned = s.others(s.prefs.pinned, id)
+    s.prefs.archived = s.others(s.prefs.archived, id)
+    if !was { s.prefs.pinned.push(id.clone()) }
+    s.send(.KeepPrefs { prefs: s.prefs.clone() }, 0)
+}
+
+/// Out of sight, or back into the list.
+fn State.archive(mut s: State, id: str) {
+    let was: bool = s.prefs.archived.contains(id)
+    s.prefs.pinned = s.others(s.prefs.pinned, id)
+    s.prefs.archived = s.others(s.prefs.archived, id)
+    if !was { s.prefs.archived.push(id.clone()) }
+    s.send(.KeepPrefs { prefs: s.prefs.clone() }, 0)
+    if !was && s.chat.id == id { s.leave_chat() }
+}
+
+/// Gone for good, with its file. The first click only asks. What was kept from it in the prompt book stays there.
+fn State.erase(mut s: State, id: str) {
+    // "" is a no.
+    if id.is_empty() { s.sure = ""; return }
+    // An answer that's on its way would write the file again.
+    if id == s.talker { return }
+    if s.sure != id { s.sure = id.clone(); return }
+    s.sure = ""
+    let listed: bool = s.prefs.pinned.contains(id) || s.prefs.archived.contains(id)
+    let left: Vec<ChatName> = []
+    for c in s.chats { if c.id != id { left.push(c.clone()) } }
+    s.chats = move left
+    if listed {
+        s.prefs.pinned = s.others(s.prefs.pinned, id)
+        s.prefs.archived = s.others(s.prefs.archived, id)
+        s.send(.KeepPrefs { prefs: s.prefs.clone() }, 0)
+    }
+    if s.aside is .Some(c) && c.id == id { s.aside = .None }
+    s.send(.DropChat { id: id.clone() }, 0)
+    if s.chat.id == id { s.leave_chat() }
+}
+
+/// What's put away or gone isn't left open.
+priv fn State.leave_chat(mut s: State) {
+    let page: Page = s.page
+    update(mut s, .NewChat)
+    s.page = page
+    s.want_keys = page == .Chat
+}
+
+/// Who goes on with an archived chat wants it back.
+fn State.unarchive(mut s: State, id: str) { if s.prefs.archived.contains(id) { s.archive(id) } }
+
+/// The list itself. It takes the room that's left in the bar.
+fn earlier(s: State, mut v: ui.View<Msg>) needs { Skin } {
+    let away: Vec<ChatName> = s.archived()
+    let all: Vec<ChatName> = s.listed()
+    v.spacer("s2", .Fill, .Fixed(18.0))
+    v.row("et", ui.Box { w: .Fill, h: .Fixed(20.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("w", trimmed(s.called("earlier", "Earlier"), 150.0, 11.5, 1), say(mut v, 11.5, ui.FACE_SEMIBOLD, faint_ink())) }
+    v.scroll("chats", ui.Box { w: .Fill, h: .Fill, gap: 3.0 }) { mut v =>
+        for i in 0..std.num.min(all.len(), s.listing) { chat_line(s, mut v, 100 + i, all[i], false) }
+        if all.len() > s.listing { fold_line(mut v, "older", "Older", "", .Older) }
+        if !away.is_empty() {
+            fold_line(mut v, "away", "Archived", "${away.len()}", .Archived, if s.away { "chevron.down" } else { "chevron.right" })
+            if s.away { for i in 0..std.num.min(away.len(), LISTED) { chat_line(s, mut v, 100000 + i, away[i], true) } }
+        }
+    }
+    v.spacer("s3", .Fill, .Fixed(8.0))
+}
+
+priv fn fold_line(mut v: ui.View<Msg>, key: str, words: str, count: str, move msg: Msg, symbol: str = "") needs { Skin } {
+    let st = v.style(ui.Style { hover_bg: .Some(card_ink()), radius: bent(7.0), pad: ui.Insets.xy(10.0, 0.0), transition: .Curve(ui.motion.SWIFT.enter) })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, gap: 6.0, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.text("w", words, say(mut v, 11.5, ui.FACE_MEDIUM, faint_ink()))
+        if !count.is_empty() { v.text("n", count, say(mut v, 11.5, ui.FACE_REGULAR, faint_ink())) }
+        if !symbol.is_empty() { sign(mut v, "s", symbol, 7.0, faint_ink()) }
+    }
+}
+
+/// One chat. What can be done with it is only there under the mouse: a button for every chat would cost something at every
+/// step of the clock while an answer is on its way.
+priv fn chat_line(s: State, mut v: ui.View<Msg>, ix: u64, c: ChatName, away: bool) needs { Skin } {
+    let on: bool = s.page == .Chat && s.chat.id == c.id
+    let pinned: bool = s.prefs.pinned.contains(c.id)
+    let over: bool = v.hover_within(v.id_at("c", ix))
+    let st = v.style(ui.Style { bg: .Some(if on || over { card_ink() } else { ui.Color.clear() }), hover_bg: .Some(card_ink()), radius: bent(7.0), pad: ui.Insets { left: 10.0, right: if over { 3.0 } else { 10.0 }, top: 0.0, bottom: 0.0 }, transition: .Curve(ui.motion.SWIFT.enter) })
+    v.row_at("c", ix, ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, gap: 6.0, style: st }) { mut v =>
+        v.on_click(if on { .Go(.Chat) } else { .OpenChat(c.id.clone()) })
+        if c.id == s.talker { turning(mut v, "turn", 13.0) } else if pinned { sign(mut v, "pinned", "pin.fill", 8.0, hot_ink()) }
+        one_line(mut v, "n", c.title, 12.5, ui.FACE_REGULAR, if on { text_ink() } else if away { faint_ink() } else { soft_ink() })
+        if !over { return }
+        v.row("do", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center }) { mut v =>
+            if s.sure == c.id {
+                push(mut v, "sure", "Erase", .Hot, .Erase(c.id.clone()))
+                // Where the trash can was, so that clicking twice by accident erases nothing.
+                small_button(mut v, "no", "xmark", "Keep ${c.title}", .Erase(""))
+                return
+            }
+            if !away { small_button(mut v, "pin", if pinned { "pin.slash" } else { "pin" }, "${if pinned { "Unpin" } else { "Pin" }} ${c.title}", .Pin(c.id.clone())) }
+            small_button(mut v, "away", if away { "tray.and.arrow.up" } else { "archivebox" }, "${if away { "Put back" } else { "Archive" }} ${c.title}", .Archive(c.id.clone()))
+            if c.id != s.talker { small_button(mut v, "gone", "trash", "Erase ${c.title}", .Erase(c.id.clone())) }
+        }
+    }
+}

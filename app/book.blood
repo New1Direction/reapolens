@@ -1,0 +1,571 @@
+namespace app
+
+// The prompt book: a small graveyard. Every prompt the user wants to use again has a stone of its own, and next door are
+// the answers they kept. What's in it is in a file (see `cli/book`); here is what happens to it, and what it looks like.
+
+pub enum Booking {
+    /// Into the book: what it's called, or "", and the prompt.
+    Keep(str, str),
+    /// This answer of the open chat into the book, or out of it again.
+    Save(u64),
+    Open(str),
+    /// Into the message box.
+    Use(str),
+    Copy(str),
+    /// The same for a prompt that isn't in the book.
+    Take(str),
+    /// Out of the book for good. The first click only asks.
+    Erase(str),
+    /// The answers, or the prompts.
+    Side(bool),
+    Paste,
+    Pasted(str),
+    /// The chat an answer came from.
+    Chat(str),
+    Older,
+    Back,
+}
+
+/// Where the user is in it.
+pub struct BookAt {
+    pub open: str = "",
+    pub answers: bool = false,
+    /// What would be gone with the next click.
+    pub sure: str = "",
+    pub copied: str = "",
+    pub shown: u64 = STONES,
+    /// Why nothing was pasted.
+    pub said: str = "",
+}
+
+/// How many stones and answers are drawn at first, and how many more each time.
+pub const STONES: u64 = 24
+
+/// Longer texts are cut on the page. Copying always gives all of it.
+const SHOWN_LETTERS: u64 = 12000
+
+pub fn State.leaf(s: State, id: str) -> Option<u64> {
+    for i in 0..s.book.len() { if s.book[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The leaf with this prompt on it, or "".
+pub fn State.in_book(s: State, text: str) -> str {
+    for l in s.book { if !l.answer && l.text == text { return l.id.clone() } }
+    ""
+}
+
+pub fn State.saved(s: State, turn: u64) -> bool { s.leaf(answer_id(s.chat.id, turn)).is_some() }
+
+priv fn answer_id(chat: str, turn: u64) -> str { "a$chat-$turn" }
+
+/// What to write on the stone: its name, or how it begins.
+pub fn leaf_title(title: str, text: str) -> str {
+    let t: str = inline(title.trim())
+    if t.is_empty() {
+        for l in text.split("\n") {
+            let line: str = l.trim().clone()
+            let n: u64 = 0
+            while n < line.len() && (line.byte(n) == 35 || line.byte(n) == 32 || line.byte(n) == 96) { n += 1 }
+            t = inline(line[n..line.len()].trim())
+            if !t.is_empty() { break }
+        }
+    }
+    if t.is_empty() { "A prompt" } else { cut_short(t, 400.0, 12.0, 1) }
+}
+
+priv fn State.keep_it(mut s: State, l: repolen.Leaf) {
+    s.book = repolen.with_leaf(s.book, l)
+    s.send(.KeepLeaf { leaf: l.clone() }, 0)
+}
+
+priv fn State.drop_it(mut s: State, id: str) {
+    s.book = repolen.without_leaf(s.book, id)
+    s.send(.DropLeaf { id: id.clone() }, 0)
+}
+
+pub fn State.book_does(mut s: State, b: Booking) {
+    if !(b is .Erase(_)) { s.page_of.sure = "" }
+    s.page_of.said = ""
+    match b {
+        .Keep(title, text) => {
+            let words: str = text.trim_end().clone()
+            if words.trim().is_empty() || words.len() > repolen.MOST_LEAF || !s.in_book(words).is_empty() { return }
+            let n: u64 = s.book.len()
+            while s.leaf("p${s.now}-$n").is_some() { n += 1 }
+            s.keep_it(repolen.Leaf { id: "p${s.now}-$n", title: leaf_title(title, words), text: words, at: s.now })
+        },
+        .Save(i) => {
+            if i >= s.chat.turns.len() || s.chat.turns[i].mine { return }
+            let id: str = answer_id(s.chat.id, i)
+            if s.saved(i) { s.drop_it(id); return }
+            let text: str = answer_of(s.chat.turns[i])
+            if text.trim().is_empty() { return }
+            let head: str = sheet_of(text).head.clone()
+            let asked: str = if i > 0 && s.chat.turns[i - 1].mine { label_of(s.chat.turns[i - 1].text()) } else { "" }
+            s.keep_it(repolen.Leaf { id, answer: true, title: leaf_title(if head.is_empty() { asked } else { head }, text), text, chat: s.chat.id.clone(), turn: i, at: s.now })
+        },
+        .Open(id) => {
+            if s.leaf(id) is .Some(i) {
+                s.page_of.open = id.clone()
+                s.page_of.answers = s.book[i].answer
+                s.page_of.copied = ""
+                s.page = .Book
+            }
+        },
+        .Use(id) => if s.leaf(id) is .Some(i) { let t: str = s.book[i].text.clone(); update(mut s, .Say(t)) },
+        .Copy(id) => if s.leaf(id) is .Some(i) { s.clip = .Give { text: s.book[i].text.clone() }; s.page_of.copied = id.clone() },
+        .Take(text) => { s.clip = .Give { text: text.clone() }; s.page_of.copied = text.clone() },
+        .Erase(id) => {
+            if id.is_empty() { s.page_of.sure = ""; return }
+            if s.page_of.sure != id { s.page_of.sure = id.clone(); return }
+            s.page_of.sure = ""
+            if s.page_of.open == id { s.page_of.open = "" }
+            s.drop_it(id)
+        },
+        .Side(on) => s.page_of = BookAt { answers: on },
+        .Paste => s.clip = .WantLeaf,
+        .Pasted(text) => {
+            let t: str = text.trim().clone()
+            if t.is_empty() { s.page_of.said = "There are no words on the clipboard. Copy a prompt first."; return }
+            if t.len() > repolen.MOST_LEAF { s.page_of.said = "That's too long for a prompt."; return }
+            if s.in_book(t).is_empty() { s.book_does(.Keep("", t.clone())) }
+            let id: str = s.in_book(t)
+            s.page_of = BookAt {}
+            s.book_does(.Open(id))
+        },
+        .Chat(id) => if s.chat.id == id { s.page = .Chat } else { update(mut s, .OpenChat(id.clone())) },
+        .Older => s.page_of.shown += STONES,
+        .Back => { s.page_of.open = ""; s.page_of.copied = "" },
+    }
+}
+
+/// The leaves on this side.
+priv fn State.leaves(s: State, answers: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.book.len() { if s.book[i].answer == answers { out.push(i) } }
+    out
+}
+
+// ---- The page ----
+
+pub fn book_view(s: State, mut v: ui.View<Msg>, w: f32, h: f32) needs { Skin } {
+    let page: ui.Box = page_box(mut v)
+    let room: f32 = w - 56.0
+    let open: Option<u64> = s.leaf(s.page_of.open)
+    let at: BookAt = s.page_of.clone()
+    v.col("page", page) { mut v =>
+        v.scroll(if open.is_some() { "leaf-${at.open}" } else if at.answers { "answers" } else { "stones" }, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 28.0, right: 28.0, top: 26.0, bottom: 40.0 } }) { mut v =>
+            if open is .Some(i) {
+                v.row("back", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center }) { mut v => push(mut v, "b", if at.answers { "‹ All answers" } else { "‹ All prompts" }, .Bare, .Book(.Back)) }
+                v.spacer("bs", .Fill, .Fixed(14.0))
+                if at.answers { kept_answer(s, mut v, s.book[i], room) } else { slab(s, mut v, s.book[i], room) }
+                return
+            }
+            night(s, mut v, room)
+            if !at.said.is_empty() { note(mut v, "said", at.said, false, true) }
+            let all: Vec<u64> = s.leaves(at.answers)
+            if at.answers {
+                if all.is_empty() { empty(mut v, "bookmark.fill", "No answers yet", "Press the bookmark under an answer in the chat, and it's kept here."); return }
+                v.col("list", ui.Box { w: .Fixed(std.num.min(room, 780.0)), gap: 10.0 }) { mut v =>
+                    for k in 0..std.num.min(all.len(), at.shown) { answer_line(s, mut v, k, s.book[all[k]]) }
+                }
+            } else if all.is_empty() {
+                if s.loaded { nobody(s, mut v, room) }
+                return
+            } else {
+                yard(s, mut v, all, room)
+            }
+            if all.len() > at.shown { v.row("older", ui.Box { w: .Fill, justify: .Center, pad: ui.Insets { left: 0.0, right: 0.0, top: 18.0, bottom: 0.0 } }) { mut v => push(mut v, "o", "Older", .Quiet, .Book(.Older)) } }
+        }
+    }
+}
+
+// ---- Stone, and everything around it ----
+
+/// One dot of the drawings, as big as one of the big reaper's.
+const DOT: f32 = 4.0
+
+/// A stone, counted in dots.
+const STONE_W: u64 = 44
+const STONE_H: u64 = 50
+/// How much of it stays in the ground until the mouse is over it.
+const BURIED: f32 = 12.0
+const CELL_W: f32 = 200.0
+
+priv fn blend(a: ui.Color, b: ui.Color, much: f32) -> ui.Color { ui.Color.over_srgb(a, b, much) }
+
+/// The stone in the light, its face, and its dark side. They come from the colours of the app, whichever those are.
+priv fn stone_inks() -> (ui.Color, ui.Color, ui.Color) needs { Skin } {
+    if Skin.light() { (blend(card_ink(), text_ink(), 0.05), blend(card_ink(), text_ink(), 0.15), blend(card_ink(), text_ink(), 0.33)) } else { (blend(card_ink(), text_ink(), 0.40), blend(card_ink(), text_ink(), 0.17), blend(card_ink(), text_ink(), 0.05)) }
+}
+
+/// Always the same number for the same words, to give every stone a shape of its own.
+priv fn seed_of(words: str) -> u64 {
+    let n: u64 = 7
+    for i in 0..words.len() { n = (n * 31 + words.byte(i).to_u64()) % 1000003 }
+    n
+}
+
+priv fn next_of(mut seed: u64, most: u64) -> u64 {
+    seed = (seed * 7919 + 104729) % 1000003
+    (seed / 7) % most
+}
+
+/// A line of dots from left to right.
+priv fn dots(mut c: ui.canvas.Ctx, x: f32, y: f32, n: f32, tall: f32, ink: ui.Color) {
+    let mid: f32 = (y + tall / 2.0) * DOT
+    c.line(ui.canvas.Pt.new(x * DOT, mid), ui.canvas.Pt.new((x + n) * DOT, mid), ui.canvas.StrokeStyle { width: tall * DOT, ink })
+}
+
+/// How far the top reaches to each side in this row, in dots.
+priv fn reach_at(shape: u64, y: u64, half: f32) -> f32 {
+    let t: f32 = (y.to_f32() + 0.6) / 14.0
+    match shape {
+        // Round.
+        0 => half * (1.0 - (1.0 - t) * (1.0 - t)).sqrt(),
+        // Round, on shoulders.
+        1 => if y < 8 { let u: f32 = (y.to_f32() + 0.6) / 8.0; half * 0.6 * (1.0 - (1.0 - u) * (1.0 - u)).sqrt() } else if y == 8 { half - 4.0 } else if y == 9 { half - 2.0 } else if y == 10 { half - 1.0 } else { half },
+        // Pointed.
+        _ => half * (t.sqrt() * 0.8 + t * 0.2),
+    }
+}
+
+/// A stone with nothing on it. `lit` is the light on its edge while the mouse is over it.
+priv fn stone(mut c: ui.canvas.Ctx, seed: u64, lit: bool) needs { Skin } {
+    let (light, face, dark) = stone_inks()
+    let edge: ui.Color = if lit { hot_ink() } else { light }
+    let half: f32 = STONE_W.to_f32() / 2.0
+    let mid: f32 = half + 2.0
+    let shape: u64 = seed % 3
+    let n: u64 = seed
+    let last: f32 = 0.0
+    for y in 0..14u64 {
+        let r: f32 = reach_at(shape, y, half).round()
+        // What sticks out over the row above catches the light from the top.
+        let top: f32 = std.num.max(r - last, 1.0)
+        dots(mut c, mid - r, y.to_f32(), r * 2.0, 1.05, face)
+        if y == 0 { dots(mut c, mid - r, 0.0, r * 2.0, 1.0, edge) } else {
+            dots(mut c, mid - r, y.to_f32(), std.num.max(top, 1.0), 1.05, edge)
+            dots(mut c, mid + r - std.num.max(top, 2.0), y.to_f32(), std.num.max(top, 2.0), 1.05, dark)
+        }
+        last = r
+    }
+    let tall: f32 = STONE_H.to_f32() - 14.0
+    dots(mut c, 2.0, 14.0, STONE_W.to_f32(), tall, face)
+    dots(mut c, 2.0, 14.0, 1.0, tall, edge)
+    dots(mut c, mid + half - 2.0, 14.0, 2.0, tall, dark)
+    // Weather: a few holes, and a crack from the side.
+    for _ in 0..12 {
+        let x: u64 = next_of(mut n, STONE_W - 10) + 6
+        let y: u64 = next_of(mut n, STONE_H - 20) + 14
+        // Not behind the words.
+        if y > 18 && y < 38 && x > 7 { continue }
+        dots(mut c, x.to_f32(), y.to_f32(), 1.0 + next_of(mut n, 2).to_f32(), 1.0, blend(face, dark, 0.55))
+    }
+    let y: u64 = 18 + next_of(mut n, 16)
+    let x: f32 = mid + half - 3.0
+    for k in 0..5u64 {
+        dots(mut c, x - k.to_f32(), y.to_f32(), 1.0, 1.0, dark)
+        y += next_of(mut n, 2)
+        if k > 2 { dots(mut c, x - k.to_f32(), y.to_f32(), 1.0, 1.0, dark) }
+    }
+}
+
+/// The reaper's mark, cut into the stone. With the mouse over it, it looks back.
+priv fn eye_mark(mut c: ui.canvas.Ctx, lit: bool) needs { Skin } {
+    let (_, face, dark) = stone_inks()
+    let at = ui.canvas.Pt.new(10.0, 10.0)
+    c.arc(at, 7.6, 0.0, ui.motion.TAU, ui.canvas.StrokeStyle { width: 2.6, ink: if lit { ui.Color.from_rgb(0xf4e8de, 1.0) } else { dark } })
+    c.arc(at, 3.7, 0.0, ui.motion.TAU, ui.canvas.StrokeStyle { width: 2.6, ink: if lit { ui.Color.from_rgb(0x4d8cff, 1.0) } else { blend(face, dark, 0.8) } })
+}
+
+/// Dry grass along the ground.
+priv fn grass(mut c: ui.canvas.Ctx, w: f32, h: f32, seed: u64, thick: u64) needs { Skin } {
+    let n: u64 = seed
+    let far: ui.Color = blend(wall_ink(), hot_fill(), 0.34)
+    let near: ui.Color = blend(wall_ink(), hot_fill(), 0.55)
+    let floor: f32 = h / DOT
+    let x: u64 = 1 + next_of(mut n, thick)
+    let count: u64 = 0
+    while x.to_f32() * DOT < w - DOT && count < 110 {
+        let tall: u64 = 1 + next_of(mut n, 3)
+        dots(mut c, x.to_f32(), floor - tall.to_f32(), 1.0, tall.to_f32(), if tall == 3 { near } else { far })
+        if tall > 1 { dots(mut c, x.to_f32() + 1.0, floor - 1.0, 1.0, 1.0, far); count += 1 }
+        x += 2 + next_of(mut n, thick)
+        count += 1
+    }
+}
+
+/// The ground the stones stand on, as wide as the page.
+priv fn ground(mut v: ui.View<Msg>, key: str, w: f32) needs { Skin } {
+    v.col(key, ui.Box { w: .Fixed(w) }) { mut v =>
+        v.rect("line", ui.Box { w: .Fill, h: .Fixed(DOT), style: v.style(ui.Style { bg: .Some(blend(wall_ink(), hot_fill(), 0.34)) }) })
+        v.rect("earth", ui.Box { w: .Fill, h: .Fixed(30.0), style: v.style(ui.Style { gradient: .Some(ui.Gradient { from: blend(wall_ink(), hot_fill(), 0.15), to: wall_ink(), vertical: true }) }) })
+    }
+    v.decorative()
+}
+
+/// The top of the page: its name, the way to the other side, and a night sky.
+priv fn night(s: State, mut v: ui.View<Msg>, room: f32) needs { Skin } {
+    let at: BookAt = s.page_of.clone()
+    let tall: f32 = 104.0
+    v.stack("sky", ui.Box { w: .Fixed(room), h: .Fixed(tall) }) { mut v =>
+        v.canvas_static("night", ui.Size { w: room, h: tall }) { mut c =>
+            let moon: ui.Color = blend(wall_ink(), text_ink(), if Skin.light() { 0.16 } else { 0.86 })
+            let dim: ui.Color = blend(wall_ink(), text_ink(), if Skin.light() { 0.24 } else { 0.68 })
+            let x: f32 = (room / DOT).floor() - 12.0
+            // A moon of dots, with a few dents.
+            for y in 0..18u64 {
+                let d: f32 = y.to_f32() + 0.5 - 9.0
+                let r: f32 = (81.0 - d * d).sqrt().round()
+                dots(mut c, x - r, y.to_f32() + 1.0, r * 2.0, 1.05, moon)
+                dots(mut c, x + r - std.num.min(r, 3.0), y.to_f32() + 1.0, std.num.min(r, 3.0), 1.05, dim)
+            }
+            let dents: [(f32, f32, f32, f32); 4] = [(-5.0, 5.0, 3.0, 2.0), (1.0, 10.0, 4.0, 3.0), (-3.0, 13.0, 2.0, 1.0), (2.0, 4.0, 2.0, 1.0)]
+            for p in dents { dots(mut c, x + p.0, p.1 + 1.0, p.2, p.3, dim) }
+            let n: u64 = 4242
+            for _ in 0..std.num.min((room / 42.0).to_u64(), 40) {
+                let sx: f32 = next_of(mut n, std.num.max((room / DOT).to_u64(), 60) - 30).to_f32()
+                let sy: f32 = next_of(mut n, 24).to_f32()
+                let bright: f32 = 0.10 + next_of(mut n, 4).to_f32() * 0.09
+                // The words need a quiet place.
+                if sx * DOT < 430.0 && sy * DOT < 62.0 { continue }
+                dots(mut c, sx, sy, 1.0, 1.0, blend(wall_ink(), text_ink(), bright))
+            }
+        }
+        v.decorative()
+        v.row("top", ui.Box { w: .Fill, h: .Fixed(42.0), align: .Center }) { mut v =>
+            big_tabs(mut v, [(trimmed(s.called("book", "Prompt book"), 300.0, 24.0, 1), !at.answers, .Book(.Side(false))), ("Answers", at.answers, .Book(.Side(true)))], 30.0)
+            v.spacer("g", .Fixed(20.0), .Fixed(1.0))
+            if !at.answers && !s.leaves(false).is_empty() { push(mut v, "paste", "Paste a prompt", .Quiet, .Book(.Paste)) }
+        }
+    }
+}
+
+priv fn yard(s: State, mut v: ui.View<Msg>, all: Vec<u64>, room: f32) needs { Skin } {
+    let each: u64 = std.num.max((room / CELL_W).to_u64(), 1)
+    let n: u64 = std.num.min(all.len(), s.page_of.shown)
+    let gap: f32 = std.num.min((room - each.to_f32() * CELL_W) / each.to_f32(), 26.0)
+    let from: u64 = 0
+    let row: u64 = 0
+    while from < n {
+        let to: u64 = std.num.min(from + each, n)
+        v.row_ix(row * 2, ui.Box { w: .Fixed(room), gap, pad: ui.Insets { left: gap / 2.0, right: 0.0, top: if row == 0 { 14.0 } else { 6.0 }, bottom: 0.0 } }) { mut v =>
+            for k in from..to { grave(s, mut v, k, s.book[all[k]]) }
+        }
+        ground(mut v, "ground$row", room)
+        from = to
+        row += 1
+    }
+}
+
+/// One prompt: its name on a stone. Under the mouse it comes out of the ground, and can be copied right there.
+priv fn grave(s: State, mut v: ui.View<Msg>, ix: u64, l: repolen.Leaf) needs { Skin } {
+    let over: bool = v.hover_within(v.id_at("grave", ix))
+    let up: f32 = v.spring("up-${l.id}", if over { 1.0 } else { 0.0 }, ui.motion.POP)
+    let seed: u64 = seed_of(l.id)
+    let w: f32 = (STONE_W + 4).to_f32() * DOT
+    let h: f32 = STONE_H.to_f32() * DOT
+    v.stack_at("grave", ix, ui.Box { w: .Fixed(CELL_W), h: .Fixed(h + 3.0), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.on_click(.Book(.Open(l.id.clone())))
+        v.col("rise", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+            v.spacer("sunk", .Fill, .Fixed(4.0 + BURIED * (1.0 - up)))
+            v.stack("stone", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+                v.canvas_static("s", ui.Size { w, h }) { mut c => stone(mut c, seed, over) }
+                v.decorative()
+                v.col("words", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 22.0, right: 24.0, top: 26.0, bottom: 0.0 } }) { mut v =>
+                    v.canvas_static("eye", ui.Size { w: 20.0, h: 20.0 }) { mut c => eye_mark(mut c, over) }
+                    v.decorative()
+                    v.spacer("g1", .Fill, .Fixed(12.0))
+                    v.text_box("t", trimmed(l.title, w - 46.0, 17.0, 4), .Fill, .Fixed(92.0), v.style(ui.Style { font: ui.Font.aligned(19.0, ui.FACE_USER, .Center), color: .Some(text_ink()) }))
+                }
+            }
+        }
+        v.col("low", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End }) { mut v =>
+            if over {
+                push(mut v, "copy", if s.page_of.copied == l.id { "Copied" } else { "Copy" }, .Hot, .Book(.Copy(l.id.clone())))
+                v.spacer("g", .Fill, .Fixed(18.0))
+            } else {
+                v.text("d", workshop.day_words(l.at), say(mut v, 11.0, ui.FACE_MEDIUM, soft_ink()))
+                v.spacer("g", .Fill, .Fixed(22.0))
+            }
+        }
+        v.col("grass", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v => v.canvas_static("g", ui.Size { w: CELL_W, h: 16.0 }) { mut c => grass(mut c, CELL_W, 16.0, seed, 5) } }
+        v.decorative()
+    }
+}
+
+/// Nobody lies here yet: an empty stone, and who's waiting next to it.
+priv fn nobody(s: State, mut v: ui.View<Msg>, room: f32) needs { Skin } {
+    let w: f32 = (STONE_W + 4).to_f32() * DOT
+    let h: f32 = STONE_H.to_f32() * DOT
+    v.col("nobody", ui.Box { w: .Fixed(room), align: .Center, pad: ui.Insets { left: 0.0, right: 0.0, top: 26.0, bottom: 0.0 } }) { mut v =>
+        v.row("scene", ui.Box { w: .Hug, align: .End, gap: 22.0 }) { mut v =>
+            v.stack("stone", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+                v.canvas_static("s", ui.Size { w, h }) { mut c => stone(mut c, 9, false) }
+                v.decorative()
+                v.col("words", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 20.0, right: 22.0, top: 66.0, bottom: 0.0 }, gap: 6.0 }) { mut v =>
+                    v.text("t", "Here lies nothing.", say(mut v, 24.0, ui.FACE_USER, text_ink()))
+                    v.text("u", "Yet.", say(mut v, 24.0, ui.FACE_USER, soft_ink()))
+                }
+                v.col("grass", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v => v.canvas_static("g", ui.Size { w, h: 16.0 }) { mut c => grass(mut c, w, 16.0, 77, 4) } }
+                v.decorative()
+            }
+            if s.with_reaper() { reaper(mut v, "mark", 104.0, s.reaper, s.reaper.big, BIG_STEPS, s.thinks()) }
+        }
+        ground(mut v, "ground", std.num.min(room, 620.0))
+        v.text_box("how", "Ask the chat for a prompt and press Add to prompt book. Or bring one you already have.", .Fixed(std.num.min(room, 460.0)), .Hug, v.style(ui.Style { font: ui.Font.aligned(13.5, cut_of(ui.FACE_REGULAR), .Center), color: .Some(soft_ink()) }))
+        v.spacer("g", .Fill, .Fixed(16.0))
+        v.row("do", ui.Box { w: .Hug, gap: 9.0 }) { mut v =>
+            push(mut v, "ask", "Write me a prompt", .Hot, .Say("Write me a prompt that "))
+            push(mut v, "paste", "Paste a prompt", .Quiet, .Book(.Paste))
+        }
+    }
+}
+
+// ---- One of them, open ----
+
+/// The way back, and out of the book.
+priv fn last_words(s: State, mut v: ui.View<Msg>, l: repolen.Leaf) needs { Skin } {
+    let sure: bool = s.page_of.sure == l.id
+    v.space()
+    if sure { push(mut v, "yes", "Yes, erase it", .Hot, .Book(.Erase(l.id.clone()))) }
+    push(mut v, "erase", if sure { "Keep it" } else { "Erase" }, .Bare, .Book(.Erase(if sure { "" } else { l.id.clone() })))
+}
+
+/// The whole prompt, on a big stone.
+priv fn slab(s: State, mut v: ui.View<Msg>, l: repolen.Leaf, room: f32) needs { Skin } {
+    let (light, face, dark) = stone_inks()
+    let w: f32 = std.num.min(room, 700.0)
+    v.col("slab", ui.Box { w: .Fixed(room), align: .Center }) { mut v =>
+        // The round top, a step at a time.
+        let ins: [f32; 7] = [23.0, 15.0, 10.0, 6.0, 4.0, 2.0, 1.0]
+        for k in 0..7u64 {
+            let step: f32 = if k == 0 { ins[0] } else { ins[k - 1] - ins[k] }
+            v.row_ix(k, ui.Box { w: .Fixed(w - ins[k] * DOT * 2.0), h: .Fixed(DOT) }) { mut v =>
+                v.rect("l", ui.Box { w: if k == 0 { .Fill } else { .Fixed(step * DOT) }, h: .Fill, style: v.style(ui.Style { bg: .Some(light) }) })
+                if k == 0 { return }
+                v.rect("m", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(face) }) })
+                v.rect("r", ui.Box { w: .Fixed(std.num.max(step, 2.0) * DOT), h: .Fill, style: v.style(ui.Style { bg: .Some(dark) }) })
+            }
+        }
+        v.stack("body", ui.Box { w: .Fixed(w), style: v.style(ui.Style { bg: .Some(face) }) }) { mut v =>
+            v.col("in", ui.Box { w: .Fill, gap: 16.0, pad: ui.Insets { left: 38.0, right: 42.0, top: 14.0, bottom: 34.0 } }) { mut v =>
+                v.row("e", ui.Box { w: .Fill, justify: .Center }) { mut v => v.canvas_static("eye", ui.Size { w: 20.0, h: 20.0 }) { mut c => eye_mark(mut c, true) }; v.decorative() }
+                v.text_box("t", l.title, .Fill, .Hug, v.style(ui.Style { font: ui.Font.aligned(32.0, ui.FACE_USER, .Center), color: .Some(text_ink()) }))
+                v.rect("line", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(blend(face, dark, 0.7)) }) })
+                v.text_box("w", first_letters(l.text), .Fill, .Hug, say(mut v, 14.0, ui.FACE_REGULAR, text_ink()))
+                if l.text.len() > SHOWN_LETTERS { v.text_box("more", "There's more of it. Copy gives you everything.", .Fill, .Hug, say(mut v, 12.0, ui.FACE_REGULAR, soft_ink())) }
+                v.row("do", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, gap: 8.0 }) { mut v =>
+                    push(mut v, "copy", if s.page_of.copied == l.id { "Copied" } else { "Copy" }, .Hot, .Book(.Copy(l.id.clone())))
+                    push(mut v, "use", "Use it here", .Quiet, .Book(.Use(l.id.clone())))
+                    last_words(s, mut v, l)
+                }
+            }
+            v.row("sides", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.rect("l", ui.Box { w: .Fixed(DOT), h: .Fill, style: v.style(ui.Style { bg: .Some(light) }) })
+                v.space()
+                v.rect("r", ui.Box { w: .Fixed(DOT * 2.0), h: .Fill, style: v.style(ui.Style { bg: .Some(dark) }) })
+            }
+            v.decorative()
+            v.col("grass", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v => v.canvas_static("g", ui.Size { w, h: 16.0 }) { mut c => grass(mut c, w, 16.0, seed_of(l.id), 6) } }
+            v.decorative()
+        }
+        ground(mut v, "ground", std.num.min(room, w + 120.0))
+        v.text("d", "In your book since ${workshop.day_words(l.at)}", say(mut v, 12.0, ui.FACE_REGULAR, faint_ink()))
+    }
+}
+
+/// As much of a very long text as is good to look at.
+priv fn first_letters(text: str) -> str {
+    if text.len() <= SHOWN_LETTERS { return text.clone() }
+    let out: str = ""
+    for c in text.chars() { if out.len() > SHOWN_LETTERS { break }; out.push_char(std.text.Char(c)) }
+    "$out…"
+}
+
+// ---- Answers ----
+
+priv fn answer_line(s: State, mut v: ui.View<Msg>, ix: u64, l: repolen.Leaf) needs { Skin } {
+    let over: bool = v.hover_within(v.id_at("a", ix))
+    let x: Sheet = sheet_of(l.text)
+    let first: str = ""
+    for r in x.rows { if first.is_empty() { for b in blocks(r.1) { if first.is_empty() { match b { .Para(p) | .Head(p) => first = p.clone(), .Item(_, p, _) => first = p.clone(), _ => {} } } } } }
+    let sure: bool = s.page_of.sure == l.id
+    let st = v.style(ui.Style { bg: .Some(card_ink()), hover_bg: .Some(lift_ink()), border_w: 1.0, border: .Some(line_ink()), hover_border: .Some(faint_ink()), radius: bent(11.0), pad: ui.Insets { left: 17.0, right: 12.0, top: 13.0, bottom: 14.0 }, transition: .Curve(ui.motion.SWIFT.enter) })
+    v.row_at("a", ix, ui.Box { w: .Fill, align: .Center, gap: 12.0, style: st }) { mut v =>
+        v.on_click(.Book(.Open(l.id.clone())))
+        v.col("w", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+            v.text_box("t", trimmed(l.title, 620.0, 17.0, 1), .Fill, .Hug, say(mut v, 19.0, ui.FACE_USER, text_ink()))
+            if !first.is_empty() { one_line(mut v, "f", first, 13.0, ui.FACE_REGULAR, soft_ink()) }
+        }
+        v.row("do", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, justify: .End }) { mut v =>
+            if over && sure {
+                push(mut v, "sure", "Erase", .Hot, .Book(.Erase(l.id.clone())))
+                small_button(mut v, "no", "xmark", "Keep ${l.title}", .Book(.Erase("")))
+            } else if over {
+                small_button(mut v, "copy", if s.page_of.copied == l.id { "checkmark" } else { "doc.on.doc" }, "Copy ${l.title}", .Book(.Copy(l.id.clone())))
+                small_button(mut v, "gone", "trash", "Erase ${l.title}", .Book(.Erase(l.id.clone())))
+            } else { v.text("d", workshop.day_words(l.at), say(mut v, 11.5, ui.FACE_REGULAR, faint_ink())) }
+        }
+    }
+}
+
+/// An answer the way it stood in the chat.
+priv fn kept_answer(s: State, mut v: ui.View<Msg>, l: repolen.Leaf, room: f32) needs { Skin } {
+    let x: Sheet = sheet_of(l.text)
+    let w: f32 = std.num.min(room, 780.0)
+    let inner: f32 = w - 52.0
+    let there: bool = s.chats.any({ c => c.id == l.chat })
+    v.row("mid", ui.Box { w: .Fixed(room), justify: .Center }) { mut v =>
+        v.col("sheet", ui.Box { w: .Fixed(w), gap: 14.0, style: v.style(ui.Style { bg: .Some(card_ink()), border_w: 1.0, border: .Some(line_ink()), radius: bent(14.0), pad: ui.Insets { left: 26.0, right: 26.0, top: 22.0, bottom: 16.0 } }) }) { mut v =>
+            v.text_box("head", if x.head.is_empty() { l.title } else { x.head }, .Fill, .Hug, say(mut v, 29.0, ui.FACE_USER, text_ink()))
+            for r in 0..x.rows.len() { sheet_row(s, mut v, BOOK_ROWS, r, x.rows[r], inner, true) }
+            v.row("do", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, gap: 8.0 }) { mut v =>
+                push(mut v, "copy", if s.page_of.copied == l.id { "Copied" } else { "Copy" }, .Quiet, .Book(.Copy(l.id.clone())))
+                if there { push(mut v, "chat", "Open the chat", .Quiet, .Book(.Chat(l.chat.clone()))) }
+                last_words(s, mut v, l)
+            }
+        }
+    }
+}
+
+/// Counts the rows of an answer in the book, which belong to no message of the open chat.
+const BOOK_ROWS: u64 = 900000
+
+// ---- In the chat ----
+
+/// A prompt inside an answer, with the way into the book right on it.
+fn prompt_card(s: State, mut v: ui.View<Msg>, key: str, title: str, text: str) needs { Skin } {
+    let (_, face, dark) = stone_inks()
+    let kept: str = s.in_book(text.trim_end())
+    v.col(key, ui.Box { w: .Fill, style: v.style(ui.Style { bg: .Some(blend(card_ink(), face, 0.55)), border_w: 1.0, border: .Some(blend(face, dark, 0.4)), radii: .Some(ui.CornerRadii { tl: bent(22.0), tr: bent(22.0), br: bent(6.0), bl: bent(6.0) }), pad: ui.Insets { left: 20.0, right: 20.0, top: 15.0, bottom: 14.0 } }), gap: 11.0 }) { mut v =>
+        // The buttons are at the top: a long prompt would hide them below the edge of the window.
+        v.row("top", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center, gap: 8.0 }) { mut v =>
+            gravestone(mut v, "g", 14.0, if kept.is_empty() { faint_ink() } else { hot_ink() })
+            one_line(mut v, "t", leaf_title(title, text), 18.0, ui.FACE_USER, text_ink())
+            // Half a prompt is no prompt.
+            if s.going() { return }
+            push(mut v, "copy", if s.page_of.copied == text { "Copied" } else { "Copy" }, .Quiet, .Book(.Take(text.clone())))
+            if kept.is_empty() { push(mut v, "keep", "Add to prompt book", .Hot, .Book(.Keep(title.clone(), text.clone()))) } else { push(mut v, "see", "In your prompt book", .Warm, .Book(.Open(kept.clone()))) }
+        }
+        v.text_box("w", first_letters(text), .Fill, .Hug, say(mut v, 13.0, ui.FACE_REGULAR, code_ink()))
+    }
+}
+
+/// The sign of the prompt book, drawn here because the Mac has none: a stone with two lines cut into it, on the ground.
+pub fn gravestone<Msg>(mut v: ui.View<Msg>, key: str, pt: f32, ink: ui.Color) {
+    let size: f32 = pt + 6.0
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
+        let u: f32 = size / 21.0
+        let mid: f32 = 10.5 * u
+        let r: f32 = 5.6 * u
+        c.arc(ui.canvas.Pt.new(mid, 2.4 * u + r), r / 2.0, ui.motion.TAU / 2.0, ui.motion.TAU, ui.canvas.StrokeStyle { width: r, ink })
+        // From the left, to the right, from the top, to the bottom.
+        let bars: [(f32, f32, f32, f32); 7] = [(4.9, 16.1, 7.9, 8.6), (4.9, 7.9, 8.5, 10.0), (13.1, 16.1, 8.5, 10.0), (4.9, 16.1, 9.9, 11.5), (4.9, 7.9, 11.4, 12.9), (13.1, 16.1, 11.4, 12.9), (4.9, 16.1, 12.8, 16.0)]
+        for b in bars { c.line(ui.canvas.Pt.new(b.0 * u, (b.2 + b.3) / 2.0 * u), ui.canvas.Pt.new(b.1 * u, (b.2 + b.3) / 2.0 * u), ui.canvas.StrokeStyle { width: (b.3 - b.2) * u, ink }) }
+        c.line(ui.canvas.Pt.new(2.6 * u, 17.9 * u), ui.canvas.Pt.new(18.4 * u, 17.9 * u), ui.canvas.StrokeStyle { width: 1.8 * u, ink, caps: ui.CAP_ROUND })
+    }
+    v.decorative()
+}

@@ -1,0 +1,153 @@
+namespace app
+
+priv fn with_chats(n: u64) -> State {
+    let s: State = opened()
+    for i in 0..n { s.chats.push(ChatName { id: "${n - i}", title: "Chat ${n - i}", at: 1000 + n - i }) }
+    let _ = sent(mut s)
+    s
+}
+
+priv fn ids(cs: Vec<ChatName>) -> str {
+    let out: Vec<str> = []
+    for c in cs { out.push(c.id.clone()) }
+    std.text.join(out, " ")
+}
+
+test "a pinned chat stays on top, an archived one is out of sight, and both can be undone" {
+    let s: State = with_chats(5)
+    assert ids(s.listed()) == "5 4 3 2 1" && s.archived().is_empty()
+    update(mut s, .Pin("2"))
+    update(mut s, .Pin("4"))
+    assert ids(s.listed()) == "2 4 5 3 1" && sent(mut s) == ["keep-prefs", "keep-prefs"]
+    update(mut s, .Archive("3"))
+    update(mut s, .Archive("4"))
+    assert ids(s.listed()) == "2 5 1" && ids(s.archived()) == "4 3"
+    update(mut s, .Pin("2"))
+    update(mut s, .Archive("4"))
+    assert ids(s.listed()) == "5 4 2 1" && ids(s.archived()) == "3"
+    // It's in the settings file, so it's still like that tomorrow.
+    let again: repolen.Prefs = repolen.prefs_from(repolen.prefs_text(s.prefs))
+    assert again == s.prefs && again.archived == ["3"]
+    // A chat that's gone leaves nothing behind.
+    s.chats = [ChatName { id: "1", title: "x", at: 1 }]
+    update(mut s, .Pin("1"))
+    assert s.prefs.pinned == ["1"] && s.prefs.archived.is_empty()
+}
+
+test "the open chat closes when it's archived, and comes back when it goes on" {
+    let s: State = asked("first")
+    let id: str = s.chat.id.clone()
+    hear(mut s, .Heard { chat: id.clone(), heard: .Words { text: "Hi." } })
+    // It may still be writing: the answer isn't lost.
+    update(mut s, .Archive(id.clone()))
+    assert s.chat.id == "" && s.page == .Chat && ids(s.archived()) == id
+    hear(mut s, .Heard { chat: id.clone(), heard: .Over { bad: false, said: "" } })
+    assert ids(s.archived()) == id
+    // Another page stays open.
+    let other: State = asked("first")
+    other.page = .Shelf
+    update(mut other, .Archive(other.chat.id.clone()))
+    assert other.page == .Shelf && other.chat.id == ""
+    // Looking at it changes nothing, asking does.
+    s.chat = Chat { id: id.clone(), title: "first", turns: [Turn { mine: true, bits: [Bit { words: "first" }] }, Turn { mine: false, bits: [Bit { words: "Hi." }] }] }
+    assert ids(s.archived()) == id
+    update(mut s, .Say("and then?"))
+    update(mut s, .Send)
+    assert s.archived().is_empty() && s.listed()[0].id == id
+}
+
+test "erasing a chat asks once, and then nothing of it is left" {
+    let s: State = with_chats(4)
+    update(mut s, .Pin("2"))
+    let _ = sent(mut s)
+    s.chat = Chat { id: "2", title: "Chat 2", turns: [Turn { mine: true, bits: [Bit { words: "x" }] }] }
+    update(mut s, .Erase("2"))
+    assert s.sure == "2" && s.chats.len() == 4 && sent(mut s).is_empty()
+    // Any other click means no.
+    update(mut s, .Pin("1"))
+    assert s.sure == "" && sent(mut s) == ["keep-prefs"]
+    update(mut s, .Erase("2"))
+    update(mut s, .Erase("3"))
+    assert s.sure == "3" && s.chats.len() == 4
+    update(mut s, .Erase(""))
+    assert s.sure == "" && s.chats.len() == 4
+    update(mut s, .Erase("2"))
+    update(mut s, .Escape)
+    assert s.sure == "" && s.chat.id == "2"
+    update(mut s, .Erase("2"))
+    update(mut s, .Erase("2"))
+    assert s.sure == "" && ids(s.listed()) == "1 4 3" && s.chat.id == "" && s.prefs.pinned == ["1"]
+    assert sent(mut s) == ["keep-prefs", "drop-chat"]
+}
+
+test "a chat that's still being answered can't be erased" {
+    let s: State = asked("first")
+    let id: str = s.chat.id.clone()
+    let _ = sent(mut s)
+    update(mut s, .Erase(id.clone()))
+    update(mut s, .Erase(id.clone()))
+    assert s.chat.id == id && !sent(mut s).contains("drop-chat")
+    hear(mut s, .Heard { chat: id.clone(), heard: .Words { text: "Hi." } })
+    hear(mut s, .Heard { chat: id.clone(), heard: .Over { bad: false, said: "" } })
+    let _ = sent(mut s)
+    update(mut s, .Erase(id.clone()))
+    update(mut s, .Erase(id.clone()))
+    assert s.chat.id == "" && sent(mut s).contains("drop-chat")
+}
+
+/// Clicks all over the bar like a hand does: what shows under the mouse is drawn before the button goes down.
+priv fn click_bar(s: State, from: f32, to: f32) -> Vec<Msg> {
+    let hand = Hand { s: s.clone() }
+    let scene = ui.Scene.open<Msg>(4096, 1240.0, 800.0)
+    let shell = ui.FakeShell {}
+    for _ in 0..3 { let _ = scene.step_outline_with(hand, mut shell, ui.OutlineText {}, |p, mut v| { provide { Skin.Is(p.s.light(), p.s.colours, p.s.bend(), p.s.lettered(), p.s.step) } { draw(p.s, mut v) } }) }
+    let y: f32 = from
+    while y < to {
+        let x: f32 = 16.0
+        while x < 196.0 {
+            let before: u64 = hand.asked.len()
+            for ev in [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Up { x, y }] {
+                scene.input_with(mut hand, ev, |p, mut v| { provide { Skin.Is(p.s.light(), p.s.colours, p.s.bend(), p.s.lettered(), p.s.step) } { draw(p.s, mut v) } }, |mut p, move m, move c| {
+                    if !(m is .Eyes(_)) { p.asked.push(m) }
+                    c
+                })
+                let _ = scene.step_outline_with(hand, mut shell, ui.OutlineText {}, |p, mut v| { provide { Skin.Is(p.s.light(), p.s.colours, p.s.bend(), p.s.lettered(), p.s.step) } { draw(p.s, mut v) } })
+            }
+            assert hand.asked.len() <= before + 1
+            x += 12.0
+        }
+        y += 9.0
+    }
+    hand.asked.clone()
+}
+
+test "every chat can be reached, pinned, archived and erased with the mouse, one thing at a click" {
+    let s: State = with_chats(4)
+    update(mut s, .Pin("1"))
+    update(mut s, .Archive("2"))
+    update(mut s, .Archived)
+    let (open, pin, away, gone): (Vec<str>, Vec<str>, Vec<str>, Vec<str>) = ([], [], [], [])
+    for m in click_bar(s, 270.0, 510.0) {
+        match m {
+            .OpenChat(id) => if !open.contains(id) { open.push(id.clone()) },
+            .Pin(id) => if !pin.contains(id) { pin.push(id.clone()) },
+            .Archive(id) => if !away.contains(id) { away.push(id.clone()) },
+            .Erase(id) => if !gone.contains(id) { gone.push(id.clone()) },
+            _ => {},
+        }
+    }
+    assert open.len() == 4
+    assert away.len() == 4
+    assert gone.len() == 4
+    // What's archived is put back first.
+    assert pin.len() == 3 && !pin.contains("2")
+}
+
+test "a very long list is drawn a part at a time" {
+    let s: State = with_chats(150)
+    assert s.listing == LISTED
+    update(mut s, .Older)
+    update(mut s, .Older)
+    assert s.listing == 3 * LISTED
+    assert click_all(with_chats(150), 1000.0, 640.0).any({ m => m is .OpenChat(_) })
+}

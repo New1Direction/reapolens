@@ -8,27 +8,70 @@ pub enum Block {
     /// What stands before it, the words, and how far in it is.
     Item(str, str, u64),
     Code(str),
+    /// Words for another AI: what they're called, or "", and the words themselves.
+    Prompt(str, str),
 }
 
-pub fn blocks(text: str) -> Vec<Block> {
+/// Where code or a prompt begins and ends. A prompt can have code of its own in it, so what begins inside has to end there, too.
+pub struct Fencing { pub ticks: u64 = 0, pub deep: u64 = 0, pub about: str = "" }
+
+/// Whether this line only opens or closes something, and isn't a part of it.
+pub fn Fencing.takes(mut f: Fencing, line: str) -> bool {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == 96 { n += 1 }
+    if n < 3 { return false }
+    let about: str = line[n..line.len()].trim().clone()
+    if f.ticks == 0 {
+        // "```x```" is code on a line of its own.
+        if about.contains("`") { return false }
+        f.ticks = n
+        f.deep = 0
+        f.about = about
+        return true
+    }
+    if !about.is_empty() {
+        if n == f.ticks && !about.contains("`") { f.deep += 1 }
+        return false
+    }
+    if n < f.ticks { return false }
+    if f.deep > 0 && n == f.ticks { f.deep -= 1; return false }
+    f.ticks = 0
+    true
+}
+
+pub fn Fencing.inside(f: Fencing) -> bool { f.ticks > 0 }
+
+/// What stands in a fence. `asked` is for when the user wanted a prompt: then plain words in a fence are one.
+priv fn fenced(about: str, words: str, asked: bool) -> Block {
+    let low: str = std.text.ascii_lower_str(about)
+    if low == "prompt" || low.starts_with("prompt ") || low.starts_with("prompt:") {
+        let title: str = about[6..about.len()].trim().clone()
+        return .Prompt(if title.starts_with(":") { title[1..title.len()].trim().clone() } else { title }, words.clone())
+    }
+    if asked && words.len() > 60 && (low.is_empty() || low == "text" || low == "txt" || low == "md" || low == "markdown" || low == "plaintext") { return .Prompt("", words.clone()) }
+    .Code(words.clone())
+}
+
+pub fn blocks(text: str, asked: bool = false) -> Vec<Block> {
     let out: Vec<Block> = []
     let para: str = ""
-    let code: Option<str> = .None
+    let code: str = ""
+    let f = Fencing {}
     for raw in text.split("\n") {
         let line: str = raw.trim().clone()
-        if code is .Some(c) {
-            if line.starts_with("```") {
-                out.push(.Code(c.clone()))
-                code = .None
+        let was: bool = f.inside()
+        let fence: bool = f.takes(line)
+        if was {
+            if fence {
+                out.push(fenced(f.about, code, asked))
+                code = ""
             } else {
-                code = .Some(if c.is_empty() { raw.trim_end().clone() } else { "$c\n${raw.trim_end()}" })
+                code = if code.is_empty() { raw.trim_end().clone() } else { "$code\n${raw.trim_end()}" }
             }
             continue
         }
-        let fence: bool = line.starts_with("```")
         if fence || line.is_empty() || line == "---" || line == "***" {
             flush(mut out, mut para)
-            if fence { code = .Some("") }
             continue
         }
         if hashes(line) is .Some(n) {
@@ -61,9 +104,7 @@ pub fn blocks(text: str) -> Vec<Block> {
         if !para.is_empty() { para.push("\n") }
         para.push(line)
     }
-    if code is .Some(c) && !c.is_empty() {
-        out.push(.Code(c.clone()))
-    }
+    if f.inside() && !code.is_empty() { out.push(fenced(f.about, code, asked)) }
     flush(mut out, mut para)
     out
 }
@@ -259,13 +300,14 @@ pub fn sheet_of(text: str, going: bool = false) -> Sheet {
     }
     let label: str = ""
     let words: str = ""
-    let code: bool = false
+    let f = Fencing {}
     // Whether the line before was empty, so that a bold start can be a label.
     let fresh: bool = true
     for raw in lines {
         let line: str = raw.trim().clone()
-        if line.starts_with("```") { code = !code }
-        if !code {
+        let was: bool = f.inside()
+        let mark: bool = f.takes(line)
+        if !was && !mark {
             if check_in(line) is .Some(c) {
                 if o.checks.len() < MOST_CARDS { o.checks.push(c) }
                 fresh = true
@@ -309,7 +351,7 @@ pub fn first_blocks(bs: Vec<Block>, most: u64) -> (Vec<Block>, bool) {
         match b {
             .Para(p) | .Head(p) => all += p.len(),
             .Item(_, p, _) => all += p.len(),
-            .Code(_) => return (bs.clone(), false),
+            .Code(_) | .Prompt(_, _) => return (bs.clone(), false),
         }
     }
     // A few words more aren't worth a click.
@@ -319,7 +361,7 @@ pub fn first_blocks(bs: Vec<Block>, most: u64) -> (Vec<Block>, bool) {
     let out: Vec<Block> = []
     let left: u64 = most
     for b in bs {
-        let n: u64 = match b { .Para(p) | .Head(p) => p.len(), .Item(_, p, _) => p.len(), .Code(p) => p.len() }
+        let n: u64 = match b { .Para(p) | .Head(p) => p.len(), .Item(_, p, _) => p.len(), .Code(p) => p.len(), .Prompt(_, p) => p.len() }
         if n <= left {
             out.push(b.clone())
             left -= n

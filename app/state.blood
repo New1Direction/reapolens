@@ -4,7 +4,7 @@ namespace app
 // jobs go into the outbox, and `main` hands them to the workers.
 
 @derive(Copy, Eq)
-pub enum Page { Chat, Discover, Shelf, Wall, Map, Pieces, Roots, Think, Build, Forecasts, Settings, Person, Board, Live }
+pub enum Page { Chat, Discover, Shelf, Wall, Map, Pieces, Roots, Think, Build, Forecasts, Settings, Person, Board, Live, Book }
 
 /// A repo on its way to the shelf.
 pub struct Taking {
@@ -17,7 +17,7 @@ pub struct Taking {
 }
 
 /// What the window wants from the Mac's clipboard. `main` has it.
-pub enum Clip { Nothing, Give { text: str }, Want, WantText, WantKey { brain: repolen.Brain }, WantJev }
+pub enum Clip { Nothing, Give { text: str }, Want, WantText, WantKey { brain: repolen.Brain }, WantJev, WantLeaf }
 
 pub struct State {
     pub page: Page = .Chat,
@@ -263,6 +263,9 @@ pub struct State {
     /// It was told to stop.
     pub hushed: bool = false,
     pub chats: Vec<ChatName> = [],
+    /// How many of them the list draws, and whether it shows the archived ones.
+    pub listing: u64 = LISTED,
+    pub away: bool = false,
     /// The AI that answers, if there's one.
     pub ai: Option<repolen.Brain> = .None,
     /// What its answers are paid with.
@@ -301,6 +304,11 @@ pub struct State {
     /// The languages to choose from are showing.
     pub langs_open: bool = false,
     pub clip: Clip = .Nothing,
+    /// The prompt book, the newest first, and where the user is in it.
+    pub book: Vec<repolen.Leaf> = [],
+    pub page_of: BookAt = BookAt {},
+    /// The chat that would be gone with the next click.
+    pub sure: str = "",
     /// Why a shared build couldn't be opened.
     pub open_failed: str = "",
     /// The user wants to pick a shared build from their files. `main` shows the Mac's window for that.
@@ -461,6 +469,18 @@ pub enum Msg {
     Hush,
     NewChat,
     OpenChat(str),
+    /// A chat to the top of the list, or back.
+    Pin(str),
+    /// A chat out of sight, or back.
+    Archive(str),
+    /// A chat gone for good. The first click only asks.
+    Erase(str),
+    /// Something with the prompt book.
+    Book(Booking),
+    /// Show what's archived, or fold it away.
+    Archived,
+    /// More of a long list.
+    Older,
     /// Scroll the conversation by this much; how much of it shows.
     Roll(f32, f32),
     /// Almost a page further down.
@@ -701,6 +721,7 @@ pub fn update(mut s: State, msg: Msg) {
             if p == .Forecasts { s.ask_faces(foretold_repos(s.forecasts), false) }
             if p == .Build { s.own_up() }
             if p == .Board { s.fill_board() }
+            if p == .Book { s.page_of = BookAt { answers: s.page_of.answers } }
             if p == .Build && s.table.fits.is_empty() && !s.table.asking { s.ask_fits() }
         },
         .Tab(t) => {
@@ -946,6 +967,7 @@ pub fn update(mut s: State, msg: Msg) {
         .Hush => if !s.talker.is_empty() && !s.hushed { s.hushed = true; s.want_keys = true; s.send(.Hush, 0) },
         .NewChat => { let along: Vec<workshop.Repo> = s.new_ones(); s.set_aside(); s.chat = Chat {}; s.page = .Chat; s.want_keys = true; s.bring([], along) },
         .OpenChat(id) => {
+            s.sure = ""
             if s.chat.id == id {
                 return
             }
@@ -960,6 +982,12 @@ pub fn update(mut s: State, msg: Msg) {
             }
             s.send(.ReadChat { id: id.clone() })
         },
+        .Pin(id) => { s.sure = ""; s.pin(id) },
+        .Archive(id) => { s.sure = ""; s.archive(id) },
+        .Erase(id) => s.erase(id),
+        .Book(b) => s.book_does(b),
+        .Archived => s.away = !s.away,
+        .Older => s.listing += LISTED,
         .Roll(by, room) => s.roll(by, room),
         .Further(room) => { s.roll(room * 0.85, room); s.glide = true },
         .Latest => s.rest(true),
@@ -972,11 +1000,14 @@ pub fn update(mut s: State, msg: Msg) {
         .Escape => {
             // What hangs from the mouse goes back where it was.
             if s.haul.is_some() { s.haul = .None; return }
+            if !s.sure.is_empty() { s.sure = ""; return }
             if s.page == .Settings {
                 update(mut s, .Go(s.before))
             } else if s.page == .Discover {
                 if s.tab == .Swipe && s.peek.is_none() { s.deck.listed = false }
                 s.peek = .None
+            } else if s.page == .Book {
+                s.book_does(.Back)
             } else if s.page == .Person {
                 if s.peek.is_some() { s.peek = .None } else { s.folk_does(.Back) }
             } else if s.page == .Pieces {
@@ -1060,6 +1091,7 @@ priv fn State.ask(mut s: State) {
         }
         s.chat = Chat { id: "$n", title: title_of("${named_shortly(s.picks)}${label_of(words)}"), with: s.picks.clone() }
     }
+    s.unarchive(s.chat.id.clone())
     s.chat.at = s.now
     s.chat.turns.push(Turn { mine: true, bits: [Bit { words: words.clone() }], repos: if s.fresh() { s.picks.clone() } else { [] } })
     let typed: Vec<str> = []
@@ -1248,6 +1280,7 @@ priv fn take_note(mut s: State, news: News) {
         .Sought { .. } | .Named { .. } => s.need_heard(news),
         .AimSet { .. } | .AimSeen { .. } => s.aim_heard(news),
         .Said { line } => s.line = line.clone(),
+        .Leaves { all } => s.book = all.clone(),
         .Ungrafted { id, said, why } => s.ungrafted(id, said, why),
         .Tracked { track } => s.tracked(track),
         .TracksRead { repos, lost } => { s.answered(); s.tracks_over(repos, lost) },

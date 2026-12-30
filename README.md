@@ -40,6 +40,14 @@ The chat works with the Claude, ChatGPT or Gemini you already have. Say what you
 **Say what you need** on the **Shelf**, like *hide passwords in my logs*, and get a few things that do it, in plain words. Or
 click a repo to see what's worth taking from it, and go down to single functions with **Open it all the way**.
 
+**Keep the prompts that work.** When your AI writes you a prompt, press *Add to prompt book*. The book is a small graveyard: every
+prompt has its own stone, and one click copies it. The bookmark under an answer keeps the whole answer.
+
+![The prompt book: a graveyard with a stone for every prompt](docs/images/prompt-book.jpg)
+
+**Safe to share** hides passwords, keys, emails, names and folder paths in a log or a chat before you post it. All of that happens on
+your Mac. It can miss things, so look the text over once.
+
 ## Use it from Claude Code
 
 Open **Settings** in the app and press **Connect** next to "ReapoLens inside Claude Code". Or run:
